@@ -30,7 +30,8 @@ use query_planning::{
     chunk::{decoded::row_group_decoded_bytes_from_footer, row_group::parquet_schema_digest},
     expr::LiteralValue as NativeLiteralValue,
     parquet_stats::{
-        ColumnByteKind, file_column_bloom_filter_bytes, row_group_column_bytes, row_group_null_counts_for_file_column,
+        ColumnByteKind, file_column_bloom_filter_bytes, file_column_list_elements, row_group_column_bytes,
+        row_group_null_counts_for_file_column,
     },
     source::{
         ExcludedRows, GRAPH_SIMPLE_DIRECTED_EDGE_TOPOLOGY_PARQUET_METADATA_KEY,
@@ -49,17 +50,18 @@ use serde_json::Value;
 #[cfg(feature = "cugraph")]
 use super::footers::FooterScope;
 use super::{
-    footers::object_parquet_footer,
+    footers::{object_parquet_footer, planned_local_identity},
     literal::{NativeLiteralContext, native_literal_value},
     pruning::{
         coalesced_local_parquet_scan_files, local_object_path_to_filesystem, metadata_row_group_selections,
         scan_predicate_is_dynamic_filter_hint, validate_pruning_only_parquet_predicate,
     },
 };
-use crate::capability::CapabilityReason;
+use crate::{capability::CapabilityReason, native_exec::ImmutableFile};
 
 mod columns;
 mod diagnostics;
+mod freshness;
 mod s3_parquet;
 
 pub(super) use columns::{
@@ -67,6 +69,7 @@ pub(super) use columns::{
     parquet_source_has_row_level_predicate, required_parquet_column_requirements_for_scan_columns,
 };
 pub(super) use diagnostics::{SourceRead, local_parquet_source_diagnostics, source_diagnostics_for_normalized_plan};
+pub(crate) use freshness::{PlannedHostParquetFiles, source_files_are_unchanged};
 pub(crate) use s3_parquet::{ParquetReadStrategyConfig, S3_STORAGE_PROFILE_ID, ambient_s3_endpoint};
 use s3_parquet::{ParquetSourceMetadata, resolve_parquet_source_with_metadata};
 
@@ -330,6 +333,9 @@ pub(super) fn local_parquet_files(
     for (file_index, scan_file) in scan_files.iter().enumerate() {
         let file = scan_file.file;
         let mut native_file = native_parquet_file_for_scan(file_scan, file, source_reads)?;
+        if file.extensions.get::<ImmutableFile>().is_some() {
+            native_file = native_file.with_immutable_content();
+        }
         if !column_requirements.partition_column_indices.is_empty() {
             native_file = native_file
                 .with_partition_values(native_partition_values(file, &column_requirements.partition_column_indices)?);
@@ -446,15 +452,14 @@ pub(super) fn native_parquet_file_for_scan(
 ) -> Result<NativeLocalParquetFile, CapabilityReason> {
     if file_scan.object_store_url.as_str().starts_with("file://") {
         let path = local_object_path_to_filesystem(file.object_meta.location.as_ref());
-        let stable_id = format!(
-            "local:{}:{}:mtime={}",
-            path.display(),
-            file.object_meta.size,
-            file.object_meta.last_modified.to_rfc3339()
-        );
-        return Ok(NativeLocalParquetFile::new(path)
-            .with_stable_id(stable_id)
-            .with_file_size_bytes(file.object_meta.size));
+        // Execution reads the file as it is now, not as the scan listed it. A
+        // file that is gone keeps the path as its identity, and its read fails.
+        let identity = planned_local_identity(&path);
+        let native_file = NativeLocalParquetFile::new(path).with_file_size_bytes(file.object_meta.size);
+        return Ok(match identity {
+            Ok(identity) => native_file.with_stable_id(identity),
+            Err(_missing) => native_file,
+        });
     }
 
     if !file_scan.object_store_url.as_str().starts_with("s3://") {
@@ -577,6 +582,9 @@ pub(super) fn attach_row_group_byte_metadata(
         };
         if let Some(bytes) = file_column_bloom_filter_bytes(metadata, *file_index, field.data_type()) {
             native_file = native_file.with_bloom_filter_bytes(*file_index, bytes);
+        }
+        if let Some(elements) = file_column_list_elements(metadata, *file_index, field.data_type()) {
+            native_file = native_file.with_list_elements(*file_index, elements);
         }
     }
     for column_index in read_column_indexes {

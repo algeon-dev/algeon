@@ -106,7 +106,11 @@ pub query_runtime::metrics::BackendMetric::admission_resident_owner_bytes
 pub query_runtime::metrics::BackendMetric::attempts_completed
 pub query_runtime::metrics::BackendMetric::attempts_duration
 pub query_runtime::metrics::BackendMetric::cache_evictable_resident_bytes
+pub query_runtime::metrics::BackendMetric::cache_lookups
 pub query_runtime::metrics::BackendMetric::cache_pinned_in_use_bytes
+pub query_runtime::metrics::BackendMetric::function_calls
+pub query_runtime::metrics::BackendMetric::function_duration
+pub query_runtime::metrics::BackendMetric::function_rows
 pub enum query_runtime::metrics::BackendMetricKind
 pub query_runtime::metrics::BackendMetricKind::Counter
 pub query_runtime::metrics::BackendMetricKind::Gauge
@@ -119,6 +123,8 @@ pub query_runtime::metrics::BackendMetricUnit::Seconds
 impl query_runtime::metrics::BackendMetricUnit
 pub const fn query_runtime::metrics::BackendMetricUnit::as_ucum(self) -> &'static str
 pub enum query_runtime::metrics::BackendMetricUpdatePoint
+pub query_runtime::metrics::BackendMetricUpdatePoint::CacheLookup
+pub query_runtime::metrics::BackendMetricUpdatePoint::FunctionCallEnd
 pub query_runtime::metrics::BackendMetricUpdatePoint::LedgerTransition
 pub query_runtime::metrics::BackendMetricUpdatePoint::ReportReady
 pub enum query_runtime::metrics::MetricAggregation
@@ -146,6 +152,20 @@ pub query_runtime::metrics::MetricUnit::ParquetBytes
 pub query_runtime::metrics::MetricUnit::Rows
 impl query_runtime::metrics::MetricUnit
 pub const fn query_runtime::metrics::MetricUnit::as_str(self) -> &'static str
+pub enum query_runtime::metrics::VectorExactSearch
+pub query_runtime::metrics::VectorExactSearch::ExceedsQueryMemory
+pub query_runtime::metrics::VectorExactSearch::ManyRows
+pub query_runtime::metrics::VectorExactSearch::Used
+impl query_runtime::metrics::VectorExactSearch
+pub const fn query_runtime::metrics::VectorExactSearch::as_str(self) -> &'static str
+pub enum query_runtime::metrics::VectorIndexCacheOutcome
+pub query_runtime::metrics::VectorIndexCacheOutcome::Built
+pub query_runtime::metrics::VectorIndexCacheOutcome::Bypass(query_planning::plan::vector_algorithm::resident_index::VectorIndexCacheBypass)
+pub query_runtime::metrics::VectorIndexCacheOutcome::Hit
+pub query_runtime::metrics::VectorIndexCacheOutcome::Loaded
+impl query_runtime::metrics::VectorIndexCacheOutcome
+pub const fn query_runtime::metrics::VectorIndexCacheOutcome::as_str(self) -> &'static str
+pub const fn query_runtime::metrics::VectorIndexCacheOutcome::bypass_reason(self) -> core::option::Option<query_planning::plan::vector_algorithm::resident_index::VectorIndexCacheBypass>
 pub struct query_runtime::metrics::BackendDurationProjectionError
 pub query_runtime::metrics::BackendDurationProjectionError::metric_name: &'static str
 pub query_runtime::metrics::BackendDurationProjectionError::unit: query_runtime::metrics::BackendMetricUnit
@@ -216,6 +236,7 @@ pub query_runtime::metrics::GraphAlgorithmRuntimeMetrics::output_device_bytes: c
 pub query_runtime::metrics::GraphAlgorithmRuntimeMetrics::output_rows: u64
 pub query_runtime::metrics::GraphAlgorithmRuntimeMetrics::query_id: core::option::Option<query_planning::correlation::QueryId>
 pub query_runtime::metrics::GraphAlgorithmRuntimeMetrics::renumber: bool
+pub query_runtime::metrics::GraphAlgorithmRuntimeMetrics::resident_cache: core::option::Option<query_runtime::runtime::GpuCacheOutcome>
 pub query_runtime::metrics::GraphAlgorithmRuntimeMetrics::runtime_outcome: alloc::string::String
 pub query_runtime::metrics::GraphAlgorithmRuntimeMetrics::source_column: alloc::string::String
 pub query_runtime::metrics::GraphAlgorithmRuntimeMetrics::weight_column: core::option::Option<alloc::string::String>
@@ -364,6 +385,7 @@ pub query_runtime::metrics::QueryMetrics::source_read_time: core::time::Duration
 pub query_runtime::metrics::QueryMetrics::task_operator_metrics: alloc::collections::btree::map::BTreeMap<alloc::string::String, query_runtime::metrics::task::TaskOperatorMetrics>
 pub query_runtime::metrics::QueryMetrics::task_runtime_metrics: alloc::collections::btree::map::BTreeMap<alloc::string::String, query_runtime::metrics::task::TaskRuntimeMetrics>
 pub query_runtime::metrics::QueryMetrics::trace_id: core::option::Option<query_planning::correlation::TraceId>
+pub query_runtime::metrics::QueryMetrics::vector_index_cache_rows: alloc::vec::Vec<query_runtime::metrics::VectorIndexCacheRow>
 impl query_runtime::metrics::QueryMetrics
 pub fn query_runtime::metrics::QueryMetrics::apply_owner_checkpoint(&mut self, &query_runtime::observability::metrics_summary::QueryMetricsCheckpoint)
 pub fn query_runtime::metrics::QueryMetrics::record_input_batch(&mut self, u64)
@@ -490,7 +512,22 @@ impl query_runtime::metrics::SourceReadRuntimeMetrics
 pub fn query_runtime::metrics::SourceReadRuntimeMetrics::to_json(&self) -> serde_json::value::Value
 impl query_runtime::metrics::SourceReadRuntimeMetrics
 pub fn query_runtime::metrics::SourceReadRuntimeMetrics::to_stable_kv_row(&self) -> alloc::string::String
+pub struct query_runtime::metrics::VectorIndexCacheRow
+pub query_runtime::metrics::VectorIndexCacheRow::evicted_bytes: u64
+pub query_runtime::metrics::VectorIndexCacheRow::exact_search: core::option::Option<query_runtime::metrics::VectorExactSearch>
+pub query_runtime::metrics::VectorIndexCacheRow::outcome: query_runtime::metrics::VectorIndexCacheOutcome
+pub query_runtime::metrics::VectorIndexCacheRow::row_filter: core::option::Option<query_runtime::metrics::VectorRowFilterCounts>
+pub query_runtime::metrics::VectorIndexCacheRow::shard: core::option::Option<query_runtime::metrics::VectorShardPosition>
+impl query_runtime::metrics::VectorIndexCacheRow
+pub fn query_runtime::metrics::VectorIndexCacheRow::to_json(&self) -> serde_json::value::Value
+pub struct query_runtime::metrics::VectorRowFilterCounts
+pub query_runtime::metrics::VectorRowFilterCounts::dataset_rows: u64
+pub query_runtime::metrics::VectorRowFilterCounts::matching_rows: u64
+pub struct query_runtime::metrics::VectorShardPosition
+pub query_runtime::metrics::VectorShardPosition::count: u64
+pub query_runtime::metrics::VectorShardPosition::index: u64
 pub const query_runtime::metrics::BACKEND_ATTEMPT_DURATION_BUCKETS_NS: [u64; 7]
+pub const query_runtime::metrics::BACKEND_FUNCTION_DURATION_BUCKETS_NS: [u64; 7]
 pub const query_runtime::metrics::BACKEND_METRIC_DESCRIPTORS: &[query_runtime::metrics::BackendMetricDescriptor]
 pub const query_runtime::metrics::QUERY_METRICS_JSON_SCHEMA: &str
 pub const fn query_runtime::metrics::backend_metric_descriptors() -> &'static [query_runtime::metrics::BackendMetricDescriptor]
@@ -1080,6 +1117,7 @@ pub fn query_runtime::observability::MetricsRecorder::record_source_read_prefetc
 pub fn query_runtime::observability::MetricsRecorder::record_source_read_runtime(&self, query_runtime::metrics::SourceReadRuntimeMetrics)
 pub fn query_runtime::observability::MetricsRecorder::record_task_elapsed(&self, impl alloc::string::ToString, impl core::convert::Into<alloc::string::String>, core::time::Duration)
 pub fn query_runtime::observability::MetricsRecorder::record_unit_shrink(&self)
+pub fn query_runtime::observability::MetricsRecorder::record_vector_index_cache(&self, query_runtime::metrics::VectorIndexCacheRow)
 pub fn query_runtime::observability::MetricsRecorder::take_budget_window(&self, query_runtime::observability::recorder::state::BudgetWindow) -> query_runtime::observability::BudgetWindowPeaks
 pub struct query_runtime::observability::ObservationSequence(_)
 impl query_runtime::observability::ObservationSequence
@@ -1517,11 +1555,22 @@ pub mod query_runtime::runtime::cache
 pub struct query_runtime::runtime::cache::CacheGraphActivity
 pub query_runtime::runtime::cache::CacheGraphActivity::available_entries: usize
 pub query_runtime::runtime::cache::CacheGraphActivity::checked_out_entries: usize
+pub query_runtime::runtime::cache::CacheGraphActivity::evictions: u64
 pub query_runtime::runtime::cache::CacheGraphActivity::insertions: u64
 pub query_runtime::runtime::cache::CacheGraphActivity::lookup_hits: u64
 pub query_runtime::runtime::cache::CacheGraphActivity::preparation_pins: usize
 pub struct query_runtime::runtime::cache::CacheSourceActivity
 pub struct query_runtime::runtime::cache::CacheSourceEventSnapshot
+pub struct query_runtime::runtime::cache::CacheVectorIndexActivity
+pub query_runtime::runtime::cache::CacheVectorIndexActivity::builds_in_progress: usize
+pub query_runtime::runtime::cache::CacheVectorIndexActivity::coalesced_builds: u64
+pub query_runtime::runtime::cache::CacheVectorIndexActivity::entries: usize
+pub query_runtime::runtime::cache::CacheVectorIndexActivity::evictions: u64
+pub query_runtime::runtime::cache::CacheVectorIndexActivity::insertions: u64
+pub query_runtime::runtime::cache::CacheVectorIndexActivity::loads: u64
+pub query_runtime::runtime::cache::CacheVectorIndexActivity::lookup_hits: u64
+pub query_runtime::runtime::cache::CacheVectorIndexActivity::lookup_misses: u64
+pub query_runtime::runtime::cache::CacheVectorIndexActivity::pinned_entries: usize
 pub struct query_runtime::runtime::cache::DeviceCacheReport
 pub query_runtime::runtime::cache::DeviceCacheReport::allocation_domain_id: u64
 pub query_runtime::runtime::cache::DeviceCacheReport::cache_cap_bytes: u64
@@ -1532,6 +1581,15 @@ pub query_runtime::runtime::cache::DeviceCacheReport::ledger_pinned_in_use_bytes
 pub query_runtime::runtime::cache::DeviceCacheReport::ledger_sequence: u64
 pub query_runtime::runtime::cache::DeviceCacheReport::physical_current_bytes: u64
 pub query_runtime::runtime::cache::DeviceCacheReport::physical_peak_bytes: u64
+pub query_runtime::runtime::cache::DeviceCacheReport::vector_index: query_runtime::runtime::cache::CacheVectorIndexActivity
+pub struct query_runtime::runtime::cache::VectorIndexStoreConfig
+pub query_runtime::runtime::cache::VectorIndexStoreConfig::directory: std::path::PathBuf
+pub query_runtime::runtime::cache::VectorIndexStoreConfig::limit_bytes: u64
+impl query_runtime::runtime::VectorIndexStoreConfig
+pub const query_runtime::runtime::VectorIndexStoreConfig::DEFAULT_LIMIT_BYTES: u64
+pub fn query_runtime::runtime::VectorIndexStoreConfig::new(impl core::convert::Into<std::path::PathBuf>) -> Self
+pub fn query_runtime::runtime::VectorIndexStoreConfig::validate(&self) -> query_planning::error::Result<()>
+pub const fn query_runtime::runtime::VectorIndexStoreConfig::with_limit_bytes(self, u64) -> Self
 pub fn query_runtime::runtime::cache::cache_observation_fingerprint(&str) -> alloc::string::String
 pub mod query_runtime::runtime::resident
 pub struct query_runtime::runtime::resident::GpuDataFrame
@@ -1645,6 +1703,14 @@ pub query_runtime::runtime::DeviceTelemetryStatus::FeatureDisabled
 pub query_runtime::runtime::DeviceTelemetryStatus::Unavailable
 impl query_runtime::runtime::DeviceTelemetryStatus
 pub const fn query_runtime::runtime::DeviceTelemetryStatus::as_str(self) -> &'static str
+pub enum query_runtime::runtime::GpuCacheOutcome
+pub query_runtime::runtime::GpuCacheOutcome::Built
+pub query_runtime::runtime::GpuCacheOutcome::Bypass
+pub query_runtime::runtime::GpuCacheOutcome::Hit
+pub query_runtime::runtime::GpuCacheOutcome::Loaded
+pub query_runtime::runtime::GpuCacheOutcome::Miss
+impl query_runtime::runtime::GpuCacheOutcome
+pub const fn query_runtime::runtime::GpuCacheOutcome::as_str(self) -> &'static str
 #[non_exhaustive] pub enum query_runtime::runtime::GpuDeviceMemoryLimit
 pub query_runtime::runtime::GpuDeviceMemoryLimit::Automatic
 pub query_runtime::runtime::GpuDeviceMemoryLimit::Automatic::fallback_bytes: u64
@@ -1661,6 +1727,21 @@ pub query_runtime::runtime::GpuExecutionJobKind::ContextSetup
 pub query_runtime::runtime::GpuExecutionJobKind::QueryExecution
 impl query_runtime::runtime::GpuExecutionJobKind
 pub const fn query_runtime::runtime::GpuExecutionJobKind::as_str(self) -> &'static str
+pub enum query_runtime::runtime::GpuFunctionCache
+pub query_runtime::runtime::GpuFunctionCache::ForestModel
+pub query_runtime::runtime::GpuFunctionCache::ResidentGraph
+pub query_runtime::runtime::GpuFunctionCache::VectorIndex
+impl query_runtime::runtime::GpuFunctionCache
+pub const query_runtime::runtime::GpuFunctionCache::ALL: [Self; 3]
+pub const fn query_runtime::runtime::GpuFunctionCache::as_str(self) -> &'static str
+pub const fn query_runtime::runtime::GpuFunctionCache::outcomes(self) -> &'static [query_runtime::runtime::GpuCacheOutcome]
+pub enum query_runtime::runtime::GpuFunctionCallOutcome
+pub query_runtime::runtime::GpuFunctionCallOutcome::Cancelled
+pub query_runtime::runtime::GpuFunctionCallOutcome::Error(&'static str)
+pub query_runtime::runtime::GpuFunctionCallOutcome::Ok
+impl query_runtime::runtime::GpuFunctionCallOutcome
+pub const fn query_runtime::runtime::GpuFunctionCallOutcome::as_str(self) -> &'static str
+pub const fn query_runtime::runtime::GpuFunctionCallOutcome::error_code(self) -> &'static str
 #[non_exhaustive] pub enum query_runtime::runtime::GpuMemoryOwnership
 pub query_runtime::runtime::GpuMemoryOwnership::StaticPartition
 pub query_runtime::runtime::GpuMemoryOwnership::StaticPartition::allocation_limit_bytes: u64
@@ -1725,6 +1806,7 @@ pub struct query_runtime::runtime::BackendMetricsSnapshot
 pub query_runtime::runtime::BackendMetricsSnapshot::attempts: query_runtime::runtime::BackendAttemptMetricsSnapshot
 pub query_runtime::runtime::BackendMetricsSnapshot::backend_generation: u64
 pub query_runtime::runtime::BackendMetricsSnapshot::devices: [core::option::Option<query_runtime::runtime::BackendDeviceMetricsSnapshot>; 64]
+pub query_runtime::runtime::BackendMetricsSnapshot::functions: alloc::collections::btree::map::BTreeMap<&'static str, query_runtime::runtime::GpuFunctionMetricsSnapshot>
 pub query_runtime::runtime::BackendMetricsSnapshot::generation: u64
 impl query_runtime::runtime::BackendMetricsSnapshot
 pub const fn query_runtime::runtime::BackendMetricsSnapshot::device(&self, usize) -> core::option::Option<query_runtime::runtime::BackendDeviceMetricsSnapshot>
@@ -1738,11 +1820,22 @@ pub fn query_runtime::runtime::CacheFillBytePermit::drop(&mut self)
 pub struct query_runtime::runtime::CacheGraphActivity
 pub query_runtime::runtime::CacheGraphActivity::available_entries: usize
 pub query_runtime::runtime::CacheGraphActivity::checked_out_entries: usize
+pub query_runtime::runtime::CacheGraphActivity::evictions: u64
 pub query_runtime::runtime::CacheGraphActivity::insertions: u64
 pub query_runtime::runtime::CacheGraphActivity::lookup_hits: u64
 pub query_runtime::runtime::CacheGraphActivity::preparation_pins: usize
 pub struct query_runtime::runtime::CacheSourceActivity
 pub struct query_runtime::runtime::CacheSourceEventSnapshot
+pub struct query_runtime::runtime::CacheVectorIndexActivity
+pub query_runtime::runtime::CacheVectorIndexActivity::builds_in_progress: usize
+pub query_runtime::runtime::CacheVectorIndexActivity::coalesced_builds: u64
+pub query_runtime::runtime::CacheVectorIndexActivity::entries: usize
+pub query_runtime::runtime::CacheVectorIndexActivity::evictions: u64
+pub query_runtime::runtime::CacheVectorIndexActivity::insertions: u64
+pub query_runtime::runtime::CacheVectorIndexActivity::loads: u64
+pub query_runtime::runtime::CacheVectorIndexActivity::lookup_hits: u64
+pub query_runtime::runtime::CacheVectorIndexActivity::lookup_misses: u64
+pub query_runtime::runtime::CacheVectorIndexActivity::pinned_entries: usize
 pub struct query_runtime::runtime::DeviceCacheReport
 pub query_runtime::runtime::DeviceCacheReport::allocation_domain_id: u64
 pub query_runtime::runtime::DeviceCacheReport::cache_cap_bytes: u64
@@ -1753,6 +1846,7 @@ pub query_runtime::runtime::DeviceCacheReport::ledger_pinned_in_use_bytes: u64
 pub query_runtime::runtime::DeviceCacheReport::ledger_sequence: u64
 pub query_runtime::runtime::DeviceCacheReport::physical_current_bytes: u64
 pub query_runtime::runtime::DeviceCacheReport::physical_peak_bytes: u64
+pub query_runtime::runtime::DeviceCacheReport::vector_index: query_runtime::runtime::cache::CacheVectorIndexActivity
 pub struct query_runtime::runtime::DeviceCapabilities
 impl query_runtime::runtime::DeviceCapabilities
 pub fn query_runtime::runtime::DeviceCapabilities::only(impl core::iter::traits::collect::IntoIterator<Item = query_runtime::runtime::DeviceCapability>) -> Self
@@ -1899,6 +1993,7 @@ impl query_runtime::runtime::GpuBackendConfig
 pub fn query_runtime::runtime::GpuBackendConfig::new(alloc::vec::Vec<query_runtime::runtime::GpuBackendDeviceConfig>, query_runtime::runtime::QueryExecutionConfig, query_runtime::runtime::QueueBounds) -> Self
 pub fn query_runtime::runtime::GpuBackendConfig::validate(self) -> query_planning::error::Result<query_runtime::runtime::ValidatedGpuBackendConfig>
 pub fn query_runtime::runtime::GpuBackendConfig::with_attempt_completion_queue_capacity(self, usize) -> Self
+pub fn query_runtime::runtime::GpuBackendConfig::with_vector_index_store(self, query_runtime::runtime::VectorIndexStoreConfig) -> Self
 pub struct query_runtime::runtime::GpuBackendCore
 impl query_runtime::runtime::GpuBackendCore
 pub fn query_runtime::runtime::GpuBackendCore::backend_metrics_snapshot(&self) -> query_runtime::runtime::BackendMetricsSnapshot
@@ -1913,6 +2008,8 @@ pub fn query_runtime::runtime::GpuBackendCore::fault_injector(&self) -> query_ru
 pub fn query_runtime::runtime::GpuBackendCore::identity(&self) -> query_runtime::runtime::backend_core::GpuBackendCoreIdentity
 pub fn query_runtime::runtime::GpuBackendCore::kvikio_process_config(&self) -> core::option::Option<cudf::io::KvikioProcessConfig>
 pub fn query_runtime::runtime::GpuBackendCore::session_capability(&self) -> query_runtime::runtime::GpuBackendSession
+pub fn query_runtime::runtime::GpuBackendCore::unrecoverable_fault(&self) -> core::option::Option<query_runtime::runtime::GpuBackendFault>
+pub async fn query_runtime::runtime::GpuBackendCore::wait_for_unrecoverable_fault(&self) -> query_runtime::runtime::GpuBackendFault
 impl query_runtime::runtime::GpuBackendCore
 pub fn query_runtime::runtime::GpuBackendCore::new(query_runtime::runtime::ValidatedGpuBackendConfig) -> query_planning::error::Result<Self>
 impl core::clone::Clone for query_runtime::runtime::GpuBackendCore
@@ -1984,6 +2081,11 @@ pub query_runtime::runtime::GpuBackendDeviceStartupRecord::resource_profile: que
 pub query_runtime::runtime::GpuBackendDeviceStartupRecord::stream_pool_size: usize
 pub query_runtime::runtime::GpuBackendDeviceStartupRecord::uuid: core::option::Option<alloc::string::String>
 pub query_runtime::runtime::GpuBackendDeviceStartupRecord::worker_count: usize
+pub struct query_runtime::runtime::GpuBackendFault
+impl query_runtime::runtime::GpuBackendFault
+pub fn query_runtime::runtime::GpuBackendFault::closures(&self) -> &[query_runtime::runtime::GpuDeviceClosure]
+impl core::fmt::Display for query_runtime::runtime::GpuBackendFault
+pub fn query_runtime::runtime::GpuBackendFault::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct query_runtime::runtime::GpuBackendFaultInjector
 impl query_runtime::runtime::GpuBackendFaultInjector
 pub fn query_runtime::runtime::GpuBackendFaultInjector::quarantine_device(&self, usize) -> query_planning::error::Result<query_runtime::runtime::DeviceQuarantineInjection>
@@ -2005,6 +2107,9 @@ pub query_runtime::runtime::GpuDeviceCapacityProbe::cuda_total_bytes: u64
 pub query_runtime::runtime::GpuDeviceCapacityProbe::max_declarable_limit_bytes: u64
 pub query_runtime::runtime::GpuDeviceCapacityProbe::max_managed_capacity_bytes: u64
 pub query_runtime::runtime::GpuDeviceCapacityProbe::owned_capacity_bytes: u64
+#[non_exhaustive] pub struct query_runtime::runtime::GpuDeviceClosure
+pub query_runtime::runtime::GpuDeviceClosure::device_ordinal: usize
+pub query_runtime::runtime::GpuDeviceClosure::reason: alloc::string::String
 pub struct query_runtime::runtime::GpuExecutionPoolSnapshot
 pub query_runtime::runtime::GpuExecutionPoolSnapshot::active_jobs: usize
 pub query_runtime::runtime::GpuExecutionPoolSnapshot::active_query_jobs: usize
@@ -2022,6 +2127,15 @@ pub fn query_runtime::runtime::GpuExecutorLease::run_observed_scoped<B, F, T>(&s
 pub fn query_runtime::runtime::GpuExecutorLease::submit_blocking<F, T>(&self, query_runtime::runtime::GpuExecutionJobKind, query_runtime::observability::RuntimeObservationHandle, F) -> query_planning::error::Result<query_runtime::runtime::gpu_execution_pool::lease::PoolBlockingWork<T>> where F: core::ops::function::FnOnce() -> T + core::marker::Send + 'static, T: core::marker::Send + 'static
 impl core::fmt::Debug for query_runtime::runtime::GpuExecutorLease
 pub fn query_runtime::runtime::GpuExecutorLease::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct query_runtime::runtime::GpuFunctionMetricsSnapshot
+pub query_runtime::runtime::GpuFunctionMetricsSnapshot::cancelled_calls: u64
+pub query_runtime::runtime::GpuFunctionMetricsSnapshot::failed_calls: alloc::collections::btree::map::BTreeMap<&'static str, u64>
+pub query_runtime::runtime::GpuFunctionMetricsSnapshot::input_rows: u64
+pub query_runtime::runtime::GpuFunctionMetricsSnapshot::ok_calls: u64
+pub query_runtime::runtime::GpuFunctionMetricsSnapshot::output_rows: u64
+impl query_runtime::runtime::GpuFunctionMetricsSnapshot
+pub fn query_runtime::runtime::GpuFunctionMetricsSnapshot::cache_lookups(&self, query_runtime::runtime::GpuFunctionCache, query_runtime::runtime::GpuCacheOutcome) -> u64
+pub fn query_runtime::runtime::GpuFunctionMetricsSnapshot::durations(&self, query_runtime::runtime::GpuFunctionCallOutcome) -> query_runtime::runtime::BackendHistogramSnapshot
 pub struct query_runtime::runtime::GpuMemoryFraction(_)
 impl query_runtime::runtime::GpuMemoryFraction
 pub fn query_runtime::runtime::GpuMemoryFraction::new(f64) -> query_planning::error::Result<Self>
@@ -2097,6 +2211,11 @@ pub query_runtime::runtime::QueueBounds::max_wait: core::time::Duration
 pub query_runtime::runtime::QueueBounds::max_waiters: usize
 impl core::default::Default for query_runtime::runtime::QueueBounds
 pub fn query_runtime::runtime::QueueBounds::default() -> Self
+pub struct query_runtime::runtime::S3CreateOnlyStore
+impl query_runtime::runtime::S3CreateOnlyStore
+pub async fn query_runtime::runtime::S3CreateOnlyStore::exists(&self, &object_store::path::Path) -> object_store::Result<bool>
+pub async fn query_runtime::runtime::S3CreateOnlyStore::put(&self, &object_store::path::Path, object_store::payload::PutPayload) -> object_store::Result<object_store::PutResult>
+pub async fn query_runtime::runtime::S3CreateOnlyStore::put_multipart(&self, &object_store::path::Path) -> object_store::Result<alloc::boxed::Box<dyn object_store::upload::MultipartUpload>>
 pub struct query_runtime::runtime::S3SourceStorageProfile
 pub query_runtime::runtime::S3SourceStorageProfile::credential: query_runtime::runtime::S3SourceStorageCredential
 pub query_runtime::runtime::S3SourceStorageProfile::endpoint: core::option::Option<alloc::string::String>
@@ -2128,6 +2247,7 @@ impl core::default::Default for query_runtime::runtime::SourceSchedulerPolicy
 pub fn query_runtime::runtime::SourceSchedulerPolicy::default() -> Self
 pub struct query_runtime::runtime::SourceStorageProfile
 impl query_runtime::runtime::SourceStorageProfile
+pub fn query_runtime::runtime::SourceStorageProfile::build_s3_create_only_store(&self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> query_planning::error::Result<query_runtime::runtime::S3CreateOnlyStore>
 pub fn query_runtime::runtime::SourceStorageProfile::build_s3_object_store(&self, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> query_planning::error::Result<alloc::sync::Arc<dyn object_store::ObjectStore>>
 pub fn query_runtime::runtime::SourceStorageProfile::id(&self) -> &str
 pub fn query_runtime::runtime::SourceStorageProfile::requires_scoped_remote_direct_profile(&self) -> bool
@@ -2138,7 +2258,15 @@ pub fn query_runtime::runtime::SourceStorageProfile::fmt(&self, &mut core::fmt::
 pub struct query_runtime::runtime::ValidatedGpuBackendConfig
 impl query_runtime::runtime::ValidatedGpuBackendConfig
 pub fn query_runtime::runtime::ValidatedGpuBackendConfig::devices(&self) -> impl core::iter::traits::exact_size::ExactSizeIterator<Item = &query_runtime::runtime::GpuBackendDeviceConfig> + '_
-pub const query_runtime::runtime::BACKEND_ATTEMPT_DURATION_BUCKET_COUNT: usize
+pub struct query_runtime::runtime::VectorIndexStoreConfig
+pub query_runtime::runtime::VectorIndexStoreConfig::directory: std::path::PathBuf
+pub query_runtime::runtime::VectorIndexStoreConfig::limit_bytes: u64
+impl query_runtime::runtime::VectorIndexStoreConfig
+pub const query_runtime::runtime::VectorIndexStoreConfig::DEFAULT_LIMIT_BYTES: u64
+pub fn query_runtime::runtime::VectorIndexStoreConfig::new(impl core::convert::Into<std::path::PathBuf>) -> Self
+pub fn query_runtime::runtime::VectorIndexStoreConfig::validate(&self) -> query_planning::error::Result<()>
+pub const fn query_runtime::runtime::VectorIndexStoreConfig::with_limit_bytes(self, u64) -> Self
+pub const query_runtime::runtime::BACKEND_DURATION_BUCKET_COUNT: usize
 pub const query_runtime::runtime::BACKEND_METRIC_DEVICE_CAPACITY: usize
 pub fn query_runtime::runtime::cache_observation_fingerprint(&str) -> alloc::string::String
 pub fn query_runtime::runtime::probe_device_capacity(usize, query_runtime::runtime::GpuMemoryOwnership, u64) -> query_planning::error::Result<query_runtime::runtime::GpuDeviceCapacityProbe>

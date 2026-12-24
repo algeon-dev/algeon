@@ -301,14 +301,14 @@ impl ExecutionContext {
 }
 
 /// Whether an input's facts are those of the producer occurrence the attempt
-/// admitted: written by the admitted producer scope, or by a plan equivalent
+/// admitted: written by an admitted producer scope, or by a plan equivalent
 /// to it, with the admitted output schema.
 fn facts_match_occurrence(
     facts: &DeferredResidentFacts,
     input: &GpuResultHandle,
     expected: &AttemptProducerOccurrence,
 ) -> bool {
-    (facts.producer_execution_scope_fingerprint() == expected.execution_scope_fingerprint()
+    (expected.admits_execution_scope(facts.producer_execution_scope_fingerprint())
         || input.producer_execution_plan().is_some_and(|plan| expected.matches_execution_plan(plan)))
         && SchemaFingerprint::of(facts.schema()) == expected.output_schema_fingerprint()
 }

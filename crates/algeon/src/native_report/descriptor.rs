@@ -98,6 +98,7 @@ const NATIVE_REPORT_DESCRIPTOR_NAMES: &[&str] = &[
     "native_candidate_shape_family",
     "native_dynamic_filter_runtime_rows",
     "native_graph_claim_calibration_rows",
+    "native_gpu_function_rows",
     "native_graph_runtime_rows",
     "native_join_strategy_rows",
     "native_lakehouse_cache_fill_event_snapshot_rows",
@@ -117,6 +118,7 @@ const NATIVE_REPORT_DESCRIPTOR_NAMES: &[&str] = &[
     "native_task_operator_rows",
     "native_task_runtime_rows",
     "native_unsupported_category",
+    "native_vector_index_cache_rows",
     "one_shot_join_count",
     "one_shot_join_index_bytes",
     "one_shot_join_materialization_bytes",
@@ -175,6 +177,8 @@ const NATIVE_REPORT_DESCRIPTOR_NAMES: &[&str] = &[
     "task_operator_rows",
     "task_runtime_rows",
     "unsupported_category",
+    "vector_index_cache_rows",
+    "gpu_function_rows",
 ];
 
 /// Returns descriptors for every native report TSV column and public DataFusion metric name.
@@ -339,6 +343,8 @@ fn is_nested_row_cell(name: &str) -> bool {
             | "join_diagnostics"
             | "source_diagnostics"
             | "graph_runtime_rows"
+            | "vector_index_cache_rows"
+            | "gpu_function_rows"
             | "task_operator_rows"
             | "task_runtime_rows"
             | "dynamic_filter_runtime_rows"
@@ -354,6 +360,8 @@ fn is_nested_row_count_metric(name: &str) -> bool {
         name,
         "native_graph_claim_calibration_rows"
             | "native_graph_runtime_rows"
+            | "native_vector_index_cache_rows"
+            | "native_gpu_function_rows"
             | "native_task_operator_rows"
             | "native_task_runtime_rows"
             | "native_dynamic_filter_runtime_rows"

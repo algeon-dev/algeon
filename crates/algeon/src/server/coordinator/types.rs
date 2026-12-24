@@ -18,6 +18,7 @@ use crate::server::{
     config::ServerObservabilityConfig,
     flight::ParameterBinding,
     observability::CapturedError,
+    shutdown_token::ShutdownCause,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -101,7 +102,8 @@ pub(crate) enum QueryCoordinatorErrorKind {
     InvalidTransition,
     TicketExpired,
     GenerationExhausted,
-    Shutdown,
+    /// The drain stopped the query before its next step.
+    Shutdown(ShutdownCause),
     ArtifactEgressCapacity,
     ArtifactRenderFailed,
 }
@@ -117,7 +119,7 @@ impl QueryCoordinatorErrorKind {
             Self::InvalidTransition => "invalid_transition",
             Self::TicketExpired => "ticket_expired",
             Self::GenerationExhausted => "generation_exhausted",
-            Self::Shutdown => "shutdown",
+            Self::Shutdown(_) => "shutdown",
             Self::ArtifactEgressCapacity => "artifact_egress_capacity",
             Self::ArtifactRenderFailed => "artifact_render_failed",
         }
@@ -134,6 +136,10 @@ pub(crate) struct QueryCoordinatorError {
 impl QueryCoordinatorError {
     pub(crate) fn new(kind: QueryCoordinatorErrorKind, message: impl Into<String>) -> Self {
         Self { kind, message: message.into(), query_id: None }
+    }
+
+    pub(crate) fn shutdown(cause: ShutdownCause) -> Self {
+        Self::new(QueryCoordinatorErrorKind::Shutdown(cause), cause.error_message())
     }
 
     pub(crate) fn with_query_id(mut self, query_id: impl Into<String>) -> Self {
@@ -164,7 +170,7 @@ impl QueryCoordinatorError {
             QueryCoordinatorErrorKind::GenerationExhausted | QueryCoordinatorErrorKind::ArtifactRenderFailed => {
                 ErrorCode::Internal
             },
-            QueryCoordinatorErrorKind::Shutdown => ErrorCode::Cancelled,
+            QueryCoordinatorErrorKind::Shutdown(cause) => cause.error_code(),
         };
         Error::new(code, operation, self.message.clone())
             .with_log_safe_fact("query_coordinator_error", self.kind.as_str())
@@ -189,6 +195,14 @@ pub(crate) enum QueryTerminal {
 }
 
 impl QueryTerminal {
+    /// The outcome of a query that the drain stopped.
+    pub(crate) fn stopped_by_shutdown(cause: ShutdownCause, error: Arc<CapturedError>) -> Self {
+        match cause {
+            ShutdownCause::Requested => Self::Cancelled { stage: "server_shutdown", error },
+            ShutdownCause::GpuFault => Self::Failed { stage: "gpu_fault", error },
+        }
+    }
+
     pub(crate) fn failed(stage: &'static str, error: CapturedError) -> Self {
         Self::Failed { stage, error: Arc::new(error) }
     }

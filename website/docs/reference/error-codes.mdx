@@ -57,7 +57,7 @@ apply.
 | `planning`, `invalid_input` | `INVALID_ARGUMENT` | The error message and native message. |
 | `unsupported` | `UNIMPLEMENTED` | The error message and native message. |
 | `resource_exhausted` | `RESOURCE_EXHAUSTED` | Text naming the change the request needs, or pointing to the sealed attempt report for device memory failures. |
-| `execution`, `dependency_failure`, `invariant_violation`, `internal` | `INTERNAL` | Static text pointing at `GetQueryStats`. |
+| `execution`, `dependency_failure`, `invariant_violation`, `internal` | `INTERNAL`, except for the codes below | Static text pointing at `GetQueryStats`. |
 
 - When the native engine reported the failure, `: ` and the native message
   (the `x-algeon-native-message` value) follow the error message, as in
@@ -68,8 +68,17 @@ apply.
 - `query_timeout` has kind `cancelled` and returns `DEADLINE_EXCEEDED`. The
   server's [query timeout](./server-configuration.mdx#query-timeout) stopped
   the statement. A client cancel is `cancelled` with `CANCELLED`.
+- `source_changed` has kind `dependency_failure` and returns `ABORTED` with the
+  error message. A file or object that a vector search read
+  [changed after planning](../integration/handling-errors.mdx#changed-source).
 - `statement_not_permitted` has kind `permission_denied`. The server
-  [does not allow DDL from clients](./server-configuration.mdx#client-ddl).
+  [does not allow DDL from clients](./server-configuration.mdx#client-ddl), or
+  a `COPY` target is outside the
+  [allowed locations](./server-configuration.mdx#copy-targets).
+- [`COPY`](../integration/flight-sql-server.mdx#copy) reports an existing
+  target, a malformed one or an unsupported option as `invalid_request`.
+  Storage that fails during the write has the same `source_*` codes as a
+  failed read.
 - A query that names an unknown table or column fails in DataFusion's planner,
   so the server classifies it as `datafusion_planning` or `field_not_found` and
   returns DataFusion's text. `DROP` of a missing object and an unknown GPU

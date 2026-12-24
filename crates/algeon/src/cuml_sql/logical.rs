@@ -25,8 +25,9 @@ use super::{
 use crate::{
     error::{ClientDetail, Result},
     gpu_functions::{
-        GpuFunctionInvocation, dense_relation::known_row_count, fmt_input_orderings, input_ordering_expressions,
-        input_orderings_with_expressions,
+        GpuFunctionInvocation,
+        dense_relation::{RelationPassthrough, known_row_count, passthrough_names},
+        fmt_input_orderings, input_ordering_expressions, input_orderings_with_expressions,
     },
 };
 
@@ -105,7 +106,7 @@ impl CumlLogicalNode {
                 format!("{} does not accept a bound model", operation.descriptor().sql_function_name),
             ));
         }
-        let facts = relation_facts(operation, inputs, options.bindings())?;
+        let facts = relation_facts(operation, inputs, options.bindings(), options.passthrough())?;
         validate_known_cardinalities(operation, inputs, &options)?;
         if let (Some(model), Some(Some(dimension))) = (model, facts.dimensions.first())
             && *dimension != model.num_features()
@@ -119,6 +120,8 @@ impl CumlLogicalNode {
             .with_log_safe_fact("actual", dimension));
         }
         let output = output_schema(operation, &facts, options.value_options(), model)?;
+        let output =
+            dense_relation_function(operation).schema_with_passthrough(output, inputs, options.passthrough())?;
         Ok((options, output))
     }
 
@@ -176,6 +179,7 @@ pub(super) fn relation_facts(
     operation: CumlOperation,
     inputs: &[LogicalPlan],
     bindings: &[CumlRelationBinding],
+    passthrough: &[RelationPassthrough],
 ) -> Result<RelationFacts> {
     let mut id_types = Vec::with_capacity(inputs.len());
     let mut dimensions = Vec::with_capacity(inputs.len());
@@ -214,9 +218,9 @@ pub(super) fn relation_facts(
                 ));
             }
         }
-        if role == "predict"
-            && (binding.label().is_some() || input.schema().field_with_unqualified_name("label").is_ok())
-        {
+        let has_label = input.schema().field_with_unqualified_name("label").is_ok()
+            && !passthrough_names(passthrough, role).any(|name| name == "label");
+        if role == "predict" && (binding.label().is_some() || has_label) {
             return Err(invalid_call(operation, "predict_relation_has_label", "cuML predict relation must omit label"));
         }
         let dimension = feature_dimension(operation, input, role, binding.features())?;
@@ -438,8 +442,8 @@ fn resolve_feature<'a>(
 }
 
 /// Accepts a wide feature column, or a list column's element field, of an
-/// element type the operation declares. Execution narrows Float64 features to
-/// Float32, the only element type cuML trains and predicts on.
+/// element type the operation declares. The descriptor's `feature_conversion`
+/// says how execution converts these features for the native call.
 fn require_feature_element(operation: CumlOperation, role: &'static str, name: &str, field: &FieldRef) -> Result<()> {
     let supported = operation.descriptor().vector_element_support;
     if VectorElementType::from_data_type(field.data_type()).is_none_or(|element| !supported.contains(&element)) {

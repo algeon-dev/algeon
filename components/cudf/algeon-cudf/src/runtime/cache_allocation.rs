@@ -218,11 +218,28 @@ impl CacheAllocationDomain {
     /// runtime and graph outputs have been torn down, so insertion churn cannot
     /// grow the domain's retirement-stream registry or fence unrelated scopes.
     pub fn allocation_scope(&self) -> Result<CacheAllocationScope> {
+        self.create_scope(self.inner.capacity_bytes_usize)
+    }
+
+    /// Like [`Self::allocation_scope`], with a live-byte limit of
+    /// `limit_bytes`. A caller that reserved those bytes in an external ledger
+    /// cannot allocate beyond its reservation.
+    pub fn allocation_scope_with_limit(&self, limit_bytes: u64) -> Result<CacheAllocationScope> {
+        match usize::try_from(limit_bytes) {
+            Ok(limit) if (1..=self.inner.capacity_bytes_usize).contains(&limit) => self.create_scope(limit),
+            _ => Err(Error::new_with(
+                ErrorCode::ValueOutOfRange,
+                "runtime::cache_allocation::CacheAllocationDomain::allocation_scope_with_limit",
+                "a cache allocation scope limit must be positive and within its domain's capacity",
+            )
+            .with_detail("limit_bytes", limit_bytes.to_string())
+            .with_detail("capacity_bytes", self.inner.capacity_bytes.to_string())),
+        }
+    }
+
+    fn create_scope(&self, limit_bytes: usize) -> Result<CacheAllocationScope> {
         let scope_stream = CudaStream::new_on(self.device())?;
-        let memory_resource = self
-            .inner
-            .memory_resource
-            .budget_tracking_limit_for_scope(self.inner.capacity_bytes_usize, &scope_stream)?;
+        let memory_resource = self.inner.memory_resource.budget_tracking_limit_for_scope(limit_bytes, &scope_stream)?;
         let runtime = Runtime::builder()
             .with_device(self.device())
             .with_stream(scope_stream)
@@ -346,7 +363,7 @@ impl CacheAllocationScope {
 
     /// Snapshot allocations routed through this scope only.
     ///
-    /// The returned limit equals the parent domain capacity, but this counter
+    /// The returned limit is the scope's own, but this counter
     /// never includes allocations from sibling scopes or ordinary runtime
     /// leases. Use [`CacheAllocationDomain::usage`] for the aggregate domain
     /// view.

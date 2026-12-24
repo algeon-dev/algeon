@@ -15,13 +15,14 @@ use datafusion::{
     physical_plan::metrics::{BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricType, MetricsSet},
 };
 use query_engine::exec::output::{PlanMetrics, QueryExecutionOutcome, QueryOutput};
-use query_planning::error::QueryError;
+use query_planning::{error::QueryError, plan::VectorIndexCacheBypass};
 use query_runtime::{
-    metrics::{JoinOperatorMetrics, QueryMetrics},
+    metrics::{JoinOperatorMetrics, QueryMetrics, VectorExactSearch, VectorIndexCacheRow},
     observability::{
         AttemptId, QueryAttemptReport, RuntimeObservationConfig,
         graph_observation::{GraphClaimExecutionState, GraphMeasuredPeakRow},
     },
+    runtime::{GpuCacheOutcome, GpuFunctionCallOutcome},
 };
 
 use super::{
@@ -472,7 +473,7 @@ macro_rules! record_query_metric {
     ($target:ident, $metrics:ident, $field:ident: bytes(optional $($observed:ident)?)) => {
         if let Some(value) = $metrics.$field {
             $($target.registry.$observed.add(1);)?
-            $target.registry.$field.add(count(value));
+            raise_to(&$target.registry.$field, count(value));
         }
     };
     ($target:ident, $metrics:ident, $field:ident: rows(len $source:ident)) => {
@@ -484,6 +485,12 @@ macro_rules! record_query_metric {
     ($target:ident, $metrics:ident, $field:ident: rows(observed)) => {};
     ($target:ident, $metrics:ident, $field:ident: $kind:ident(admission)) => {};
     ($target:ident, $metrics:ident, $field:ident: rows(attempt)) => {};
+    ($target:ident, $metrics:ident, $field:ident: rows(call)) => {};
+}
+
+/// Records a peak. One operator can run several plans, whose peaks don't add up.
+fn raise_to(peak: &Count, value: usize) {
+    peak.add(value.saturating_sub(peak.value()));
 }
 
 macro_rules! define_query_recorder {
@@ -581,6 +588,31 @@ impl AlgeonNativeMetrics {
 
     for_each_native_algeon_metric!(define_query_recorder);
 
+    /// Records the row of one GPU table function call, which no query metric
+    /// carries.
+    pub(crate) fn record_gpu_function_row(
+        &self,
+        function: &'static str,
+        outcome: GpuFunctionCallOutcome,
+        elapsed_ns: u64,
+        input_rows: u64,
+        output_rows: u64,
+    ) {
+        if !self.admit_metric_row(&(function, outcome, elapsed_ns, input_rows, output_rows)) {
+            return;
+        }
+        MetricBuilder::new(&self.metrics_set)
+            .with_type(MetricType::Summary)
+            .with_new_label("function", function)
+            .with_new_label("outcome", outcome.as_str())
+            .with_new_label("error_code", outcome.error_code())
+            .with_new_label("elapsed_ns", elapsed_ns.to_string())
+            .with_new_label("input_rows", input_rows.to_string())
+            .with_new_label("output_rows", output_rows.to_string())
+            .global_counter(metric_name::native_gpu_function_rows())
+            .add(1);
+    }
+
     pub(crate) fn record_query_metrics(&self, metrics: &QueryMetrics) {
         if metrics.projection.as_ref().is_some_and(|projection| projection.completeness.truncated) {
             self.report_row_capture_loss();
@@ -650,6 +682,39 @@ impl AlgeonNativeMetrics {
         }
     }
 
+    fn record_vector_index_cache_rows(&self, metrics: &QueryMetrics) {
+        metrics.vector_index_cache_rows.iter().for_each(|row| self.record_vector_index_cache_row(row));
+    }
+
+    /// Records one index cache row. A call that ends between two plans has no
+    /// query metrics that could carry it.
+    pub(crate) fn record_vector_index_cache_row(&self, row: &VectorIndexCacheRow) {
+        if !self.admit_metric_row(row) {
+            return;
+        }
+        MetricBuilder::new(&self.metrics_set)
+            .with_type(MetricType::Summary)
+            .with_new_label("outcome", row.outcome.as_str())
+            .with_new_label("bypass_reason", row.outcome.bypass_reason().map_or("none", VectorIndexCacheBypass::as_str))
+            .with_new_label("shard", row.shard.map_or_else(|| "none".to_string(), |shard| shard.index.to_string()))
+            .with_new_label(
+                "shard_count",
+                row.shard.map_or_else(|| "none".to_string(), |shard| shard.count.to_string()),
+            )
+            .with_new_label(
+                "matching_rows",
+                row.row_filter.map_or_else(|| "none".to_string(), |rows| rows.matching_rows.to_string()),
+            )
+            .with_new_label(
+                "dataset_rows",
+                row.row_filter.map_or_else(|| "none".to_string(), |rows| rows.dataset_rows.to_string()),
+            )
+            .with_new_label("exact_search", row.exact_search.map_or("none", VectorExactSearch::as_str))
+            .with_new_label("evicted_bytes", row.evicted_bytes.to_string())
+            .global_counter(metric_name::native_vector_index_cache_rows())
+            .add(1);
+    }
+
     fn record_graph_runtime_rows(&self, metrics: &QueryMetrics) {
         for row in &metrics.graph_algorithm_runtime_rows {
             if !self.admit_metric_row(row) {
@@ -689,6 +754,7 @@ impl AlgeonNativeMetrics {
                 .with_new_label("gpu_resident_input_handoffs", row.gpu_resident_input_handoffs.to_string())
                 .with_new_label("host_to_device_uploads", row.host_to_device_uploads.to_string())
                 .with_new_label("device_to_host_materializations", row.device_to_host_materializations.to_string())
+                .with_new_label("resident_cache", row.resident_cache.map_or("none", GpuCacheOutcome::as_str))
                 .global_counter(metric_name::native_graph_runtime_rows())
                 .add(1);
         }

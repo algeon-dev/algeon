@@ -20,8 +20,9 @@ use super::{
 use crate::{
     error::Result,
     gpu_functions::{
-        GpuFunctionInvocation, dense_relation::known_row_count, fmt_input_orderings, input_ordering_expressions,
-        input_orderings_with_expressions,
+        GpuFunctionInvocation,
+        dense_relation::{RelationPassthrough, known_row_count},
+        fmt_input_orderings, input_ordering_expressions, input_orderings_with_expressions,
     },
 };
 
@@ -74,7 +75,7 @@ impl CuvsLogicalNode {
         let facts = relation_facts(operation, &inputs, options.bindings())?;
         validate_options_for_relations(operation, &facts, &options)?;
         validate_known_cardinalities(operation, &inputs, &options)?;
-        let schema = output_schema(operation, &facts, options.value_options())?;
+        let schema = output_schema(operation, &inputs, &facts, options.value_options(), options.passthrough())?;
         let input_orderings = vec![Vec::new(); inputs.len()];
         Ok(Self { operation, inputs, input_orderings, options, invocation, schema })
     }
@@ -418,18 +419,12 @@ fn validate_known_cardinalities(
         return Ok(());
     };
     match options.params() {
+        // A search over no rows finds no neighbors, whatever the index settings are.
         VectorAlgorithmParams::BruteForceKnn(_)
         | VectorAlgorithmParams::IvfFlat(_)
         | VectorAlgorithmParams::IvfPq(_)
         | VectorAlgorithmParams::Cagra(_)
-            if input_rows == 0 =>
-        {
-            return Err(invalid_call(
-                operation,
-                "empty_dataset",
-                format!("{} requires a non-empty dataset relation", operation.descriptor().sql_function_name),
-            ));
-        },
+            if input_rows == 0 => {},
         VectorAlgorithmParams::BruteForceKnn(_) => {},
         VectorAlgorithmParams::IvfFlat(VectorIvfFlatParams { n_lists, .. })
         | VectorAlgorithmParams::IvfPq(VectorIvfPqParams { n_lists, .. }) => {
@@ -455,7 +450,10 @@ fn validate_known_cardinalities(
                 ));
             }
         },
-        VectorAlgorithmParams::PairwiseDistance(_) | VectorAlgorithmParams::TopK(_) => {},
+        VectorAlgorithmParams::ResidentIndexSearch(_)
+        | VectorAlgorithmParams::ExactSearch(_)
+        | VectorAlgorithmParams::PairwiseDistance(_)
+        | VectorAlgorithmParams::TopK(_) => {},
         VectorAlgorithmParams::KMeans(params) => {
             if input_rows == 0 {
                 return Err(invalid_call(operation, "empty_input", "cuvs_kmeans requires a non-empty input relation"));
@@ -486,8 +484,10 @@ fn validate_known_cardinalities(
 /// option that decides result columns or has a default for them.
 pub(super) fn output_schema(
     operation: CuvsOperation,
+    inputs: &[LogicalPlan],
     facts: &RelationFacts,
     values: &Map<String, Value>,
+    passthrough: &[RelationPassthrough],
 ) -> DataFusionResult<DFSchemaRef> {
     let id_type = |ordinal: usize| facts.id_types[ordinal].clone();
     let schema = match operation {
@@ -518,5 +518,6 @@ pub(super) fn output_schema(
             vector_pca_output_schema(id_type(0), n_components)
         },
     };
+    let schema = dense_relation_function(operation).schema_with_passthrough(schema, inputs, passthrough)?;
     Ok(Arc::new(DFSchema::try_from(schema.as_ref().clone())?))
 }

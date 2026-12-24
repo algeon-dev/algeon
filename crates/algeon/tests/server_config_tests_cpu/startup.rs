@@ -10,6 +10,7 @@ fn derived_environment_overrides_reach_leaves_in_every_section() {
         ("ALGEON_SERVER_CUGRAPH_MAX_OUTPUT_STAGING_BYTES", "4096".to_string()),
         ("ALGEON_SERVER_MODELS_ROOT", models.path().to_string_lossy().into_owned()),
         ("ALGEON_SERVER_MODELS_MAX_MODEL_BYTES", "8192".to_string()),
+        ("ALGEON_SERVER_MODELS_CACHE_LIMIT_BYTES", "0".to_string()),
         // A blank value counts as unset.
         ("ALGEON_SERVER_BIND", " ".to_string()),
     ]);
@@ -21,6 +22,7 @@ fn derived_environment_overrides_reach_leaves_in_every_section() {
     assert_eq!(config.observability.sealed_ttl, Duration::from_secs(60));
     assert_eq!(config.cugraph.as_ref().unwrap().host_boundary_config.max_output_staging_bytes(), 4096);
     assert_eq!(config.models.as_ref().unwrap().max_model_bytes, 8192);
+    assert_eq!(config.models.as_ref().unwrap().cache_limit_bytes, 0);
     assert_eq!(config.bind_addr.to_string(), "127.0.0.1:50051");
     assert_eq!(
         loaded.source("models.max_model_bytes"),
@@ -194,6 +196,19 @@ fn client_ddl_is_allowed_by_default_and_takes_file_and_environment_values() {
     env.insert("ALGEON_SERVER_ALLOW_CLIENT_DDL", "maybe".to_string());
     let error = LoadedServerConfig::from_vars(env).unwrap_err();
     assert_eq!(error.fact_value("config_env"), Some("ALGEON_SERVER_ALLOW_CLIENT_DDL"), "{error}");
+}
+
+#[test]
+fn exit_on_gpu_fault_is_on_by_default_and_takes_file_and_environment_values() {
+    let loaded = LoadedServerConfig::from_vars(BTreeMap::<&str, String>::new()).unwrap();
+    assert!(loaded.config.exit_on_gpu_fault);
+    assert!(loaded.effective_toml().contains("exit_on_gpu_fault = true  # source: default"));
+
+    let (_dir, mut env) = env_with_server_toml("exit_on_gpu_fault = false\n");
+    assert!(!LoadedServerConfig::from_vars(env.clone()).unwrap().config.exit_on_gpu_fault);
+
+    env.insert("ALGEON_SERVER_EXIT_ON_GPU_FAULT", "true".to_string());
+    assert!(LoadedServerConfig::from_vars(env).unwrap().config.exit_on_gpu_fault);
 }
 
 /// The binary reads these before the configuration loads.

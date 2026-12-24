@@ -16,7 +16,14 @@ use crate::exec::{
 const ASSEMBLY_OPERATION: &str = "query_engine.vector_algorithm.assemble";
 
 pub(in crate::exec) struct KnnAssemblyParams<'a> {
-    pub(in crate::exec) dataset: &'a VectorRelationBinding,
+    /// Dataset row identifiers, selected by neighbor ordinal.
+    pub(in crate::exec) dataset_ids: &'a Series,
+    /// Dataset columns that the output repeats, selected like the identifiers.
+    pub(in crate::exec) dataset_columns: &'a [(String, Series)],
+    /// Output ordinal of each dataset row; `None` keeps the dataset position.
+    pub(in crate::exec) dataset_ordinals: Option<&'a Series>,
+    /// Added to every output ordinal: the dataset rows before the searched ones.
+    pub(in crate::exec) first_ordinal: u64,
     pub(in crate::exec) queries: &'a VectorRelationBinding,
     pub(in crate::exec) k: usize,
     pub(in crate::exec) metric: VectorDistanceMetric,
@@ -32,16 +39,19 @@ pub(in crate::exec) fn assemble_brute_force_knn_output(
     neighbor_ordinals_i64: Series,
     distances_f32: Series,
 ) -> Result<GpuDataFrame> {
+    let dataset_ids = relation_id_series_for(&VECTOR_OPERATIONS, &params.dataset.row_id, dataset, "dataset")?;
     assemble_knn_output(
         context,
         KnnAssemblyParams {
-            dataset: &params.dataset,
+            dataset_ids: &dataset_ids,
+            dataset_columns: &[],
+            dataset_ordinals: None,
+            first_ordinal: 0,
             queries: &params.queries,
             k: params.k,
             metric: params.metric,
             missing_neighbor: None,
         },
-        dataset,
         queries,
         neighbor_ordinals_i64,
         distances_f32,
@@ -51,7 +61,6 @@ pub(in crate::exec) fn assemble_brute_force_knn_output(
 pub(in crate::exec) fn assemble_knn_output(
     context: &ExecutionContext,
     params: KnnAssemblyParams<'_>,
-    dataset: &GpuDataFrame,
     queries: &GpuDataFrame,
     neighbor_ordinals_i64: Series,
     distances_f32: Series,
@@ -78,7 +87,8 @@ pub(in crate::exec) fn assemble_knn_output(
 
     let runtime = context.runtime()?;
     let execution = runtime.exec();
-    let k_u64 = u64::try_from(params.k).map_err(|_| {
+    // A search without neighbors has no rows to number, but cuDF rejects a zero divisor.
+    let k_u64 = u64::try_from(params.k.max(1)).map_err(|_| {
         QueryError::new(
             QueryErrorCode::SizeOverflow,
             ASSEMBLY_OPERATION,
@@ -173,14 +183,25 @@ pub(in crate::exec) fn assemble_knn_output(
     let neighbor_gather_map = neighbor_ordinals_i64.on(execution).astype(TypeId::Int32).map_err(|error| {
         cudf_query_error(ASSEMBLY_OPERATION, "failed to construct kNN neighbor gather map on device", error)
     })?;
-    let neighbor_id = relation_id_series_for(&VECTOR_OPERATIONS, &params.dataset.row_id, dataset, "dataset")?
-        .on(execution)
-        .gather(&neighbor_gather_map)
-        .map_err(|error| cudf_query_error(ASSEMBLY_OPERATION, "failed to gather kNN neighbor ids on device", error))?;
-    let neighbor_ordinal = neighbor_ordinals_i64.on(execution).astype(TypeId::UInt64).map_err(|error| {
+    let neighbor_id =
+        params.dataset_ids.on(execution).gather(&neighbor_gather_map).map_err(|error| {
+            cudf_query_error(ASSEMBLY_OPERATION, "failed to gather kNN neighbor ids on device", error)
+        })?;
+    let neighbor_ordinals = match params.dataset_ordinals {
+        Some(ordinals) => ordinals.on(execution).gather(&neighbor_gather_map).map_err(|error| {
+            cudf_query_error(ASSEMBLY_OPERATION, "failed to number kNN neighbors among the kept rows", error)
+        })?,
+        None => neighbor_ordinals_i64,
+    };
+    let mut neighbor_ordinal = neighbor_ordinals.on(execution).astype(TypeId::UInt64).map_err(|error| {
         cudf_query_error(ASSEMBLY_OPERATION, "failed to cast kNN neighbor ordinals on device", error)
     })?;
-    let output = filtered
+    if params.first_ordinal != 0 {
+        neighbor_ordinal = neighbor_ordinal.on(execution).add_scalar(params.first_ordinal).map_err(|error| {
+            cudf_query_error(ASSEMBLY_OPERATION, "failed to number kNN neighbors in the whole dataset", error)
+        })?;
+    }
+    let mut output = filtered
         .with_column("neighbor_ordinal", neighbor_ordinal)
         .and_then(|output| output.with_column("neighbor_id", neighbor_id))
         .and_then(|output| {
@@ -189,6 +210,15 @@ pub(in crate::exec) fn assemble_knn_output(
         .map_err(|error| {
             cudf_query_error(ASSEMBLY_OPERATION, "failed to finalize kNN relational output schema", error)
         })?;
+    for (name, column) in params.dataset_columns {
+        output = column
+            .on(execution)
+            .gather(&neighbor_gather_map)
+            .and_then(|gathered| output.with_column(name, gathered))
+            .map_err(|error| {
+                cudf_query_error(ASSEMBLY_OPERATION, "failed to gather dataset columns by kNN neighbor", error)
+            })?;
+    }
     Ok(GpuDataFrame::new(output))
 }
 
@@ -460,24 +490,23 @@ mod tests {
     fn knn_assembly_omits_native_sentinels_and_ranks_valid_neighbors() {
         let context = ExecutionContext::standalone(StandaloneConfig::default()).expect("execution context");
         let runtime = context.runtime().expect("runtime");
-        let dataset = GpuDataFrame::new(
-            runtime.empty_dataframe().assign([("id", runtime.series(&[10_i64, 20]).unwrap())]).unwrap(),
-        );
+        let dataset_ids = runtime.series(&[10_i64, 20]).unwrap();
         let queries = GpuDataFrame::new(
             runtime.empty_dataframe().assign([("id", runtime.series(&[7_i64, 8]).unwrap())]).unwrap(),
         );
-        let dataset_binding = VectorRelationBinding::new(0, VectorRowIdBinding::column("id"), ["x"]);
         let queries_binding = VectorRelationBinding::new(1, VectorRowIdBinding::column("id"), ["x"]);
         let output = assemble_knn_output(
             &context,
             KnnAssemblyParams {
-                dataset: &dataset_binding,
+                dataset_ids: &dataset_ids,
+                dataset_columns: &[],
+                dataset_ordinals: None,
+                first_ordinal: 0,
                 queries: &queries_binding,
                 k: 2,
                 metric: VectorDistanceMetric::SqEuclidean,
                 missing_neighbor: Some(i64::MAX),
             },
-            &dataset,
             &queries,
             runtime.series(&[i64::MAX, 1, 0, i64::MAX]).unwrap(),
             runtime.series(&[f32::MAX, 2.0, 1.0, f32::MAX]).unwrap(),

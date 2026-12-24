@@ -78,15 +78,21 @@ async fn health_needs_no_credentials_on_an_authenticated_server() {
 /// `qualification` provides the only way to close a device without a CUDA fault.
 #[cfg(feature = "qualification")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn health_is_not_serving_once_every_device_is_closed() {
-    let (backend, mut client, _shutdown, server) = health_test_server().await;
+async fn an_embedded_server_reports_a_closed_backend_and_leaves_shutdown_to_its_owner() {
+    let (backend, mut client, shutdown, server) = health_test_server().await;
     let mut watch = client.watch(request(FLIGHT_SERVICE)).await.unwrap().into_inner();
     assert_eq!(next_status(&mut watch).await, Some(ServingStatus::Serving));
+    assert_eq!(backend.unrecoverable_fault(), None);
 
     backend.quarantine_device_for_qualification(0).unwrap();
     assert_eq!(next_status(&mut watch).await, Some(ServingStatus::NotServing));
+    let fault = timeout(Duration::from_secs(10), backend.wait_for_unrecoverable_fault()).await.unwrap();
+    assert_eq!(fault.closures().iter().map(|closure| closure.device_ordinal).collect::<Vec<_>>(), [0]);
+    // The answer also proves that the server still serves after the fault.
     assert_eq!(client.check(request("")).await.unwrap().into_inner().status(), ServingStatus::NotServing);
-    server.abort();
+
+    shutdown.cancel();
+    timeout(Duration::from_secs(30), server).await.expect("the server drains").unwrap().unwrap();
 }
 
 /// A watch that outlived the shutdown would hold the drain for the whole grace.

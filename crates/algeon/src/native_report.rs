@@ -68,9 +68,10 @@ use diagnostics::{physical_plan_shape, summarize_source_diagnostics, unsupported
 pub use metrics::{
     NativeAggregateStrategyMetricRow, NativeDataFusionExecutionMetrics, NativeDynamicFilterMeasuredReductionStatus,
     NativeDynamicFilterPostDecodeReductionStage, NativeDynamicFilterRuntimeMetricRow,
-    NativeDynamicFilterWorkAvoidanceStatus, NativeGraphRuntimeMetricRow, NativeJoinStrategyMetricRow,
-    NativeLakehouseCacheFillEventMetricRow, NativePlanTaskMappingMetricRow, NativeSourceReadRuntimeMetricRow,
-    NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow,
+    NativeDynamicFilterWorkAvoidanceStatus, NativeGpuFunctionMetricRow, NativeGraphRuntimeMetricRow,
+    NativeJoinStrategyMetricRow, NativeLakehouseCacheFillEventMetricRow, NativePlanTaskMappingMetricRow,
+    NativeSourceReadRuntimeMetricRow, NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow,
+    NativeVectorIndexCacheMetricRow,
 };
 pub use reports::{
     NativeDataFusionExecutionReport, NativeDataFusionExecutionTsvTemplate, NativeDataFusionPlanningReport,

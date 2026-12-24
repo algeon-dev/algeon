@@ -7,9 +7,9 @@ use std::{
 };
 
 use super::{
-    DatafusionAlgeonFlightSqlService, Error, ErrorCode, LogicalPlan, MlForestModelDigest, ParameterBinding,
-    StatementExecutionDomain, StatementParameters, explained_statement, ownership::Owner,
-    verify_sql_statement_namespace, verify_update_ddl,
+    DatafusionAlgeonFlightSqlService, LogicalPlan, MlForestModelDigest, PREPARED_DATA_WRITE_UNSUPPORTED,
+    ParameterBinding, StatementExecutionDomain, StatementParameters, explained_statement, ownership::Owner,
+    verify_no_data_write, verify_sql_statement_namespace, verify_update_ddl,
 };
 use crate::server::adapter_error::Result;
 
@@ -230,13 +230,9 @@ impl DatafusionAlgeonFlightSqlService {
     pub(super) fn verify_prepared_statement_plan(&self, plan: &LogicalPlan) -> Result<()> {
         const OPERATION: &str = "algeon_datafusion.server.flight.do_action_create_prepared_statement.verify_plan";
         self.verify_client_ddl(plan, OPERATION)?;
+        verify_no_data_write(plan, self.copy_outputs.enabled(), OPERATION, PREPARED_DATA_WRITE_UNSUPPORTED)?;
         match explained_statement(plan) {
             LogicalPlan::Ddl(ddl) => verify_update_ddl(ddl, OPERATION),
-            LogicalPlan::Dml(_) | LogicalPlan::Copy(_) => Err(Error::new(
-                ErrorCode::UnsupportedOperator,
-                OPERATION,
-                "Flight SQL prepared DML and COPY statements are not supported",
-            )),
             LogicalPlan::Statement(statement) => verify_sql_statement_namespace(statement, OPERATION),
             _ => Ok(()),
         }

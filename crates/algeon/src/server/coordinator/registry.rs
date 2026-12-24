@@ -28,7 +28,7 @@ use super::{
 };
 #[cfg(test)]
 use crate::attempt::QueryAttempt;
-use crate::native_report::NativeDataFusionExecutionMetrics;
+use crate::{native_report::NativeDataFusionExecutionMetrics, server::shutdown_token::ShutdownCause};
 
 #[derive(Debug)]
 pub(crate) struct QueryRecord {
@@ -84,7 +84,9 @@ pub(crate) struct QueryRegistryState {
     pub(crate) next_generation: u64,
     pub(crate) current: HashMap<String, QueryKey>,
     pub(crate) records: BTreeMap<QueryKey, QueryRecord>,
-    pub(crate) accepting: bool,
+    /// What started the drain. Once set, no query registers, and none that has
+    /// not started executing starts.
+    pub(crate) shutdown: Option<ShutdownCause>,
     pub(crate) active_logical_capture_bytes: u64,
     pub(crate) ticketed_count: usize,
     pub(crate) retained_count: usize,
@@ -172,7 +174,7 @@ impl QueryCoordinator {
         observation_config: RuntimeObservationConfig,
         attempt_owned: bool,
     ) -> Result<QueryPlanningLease, QueryCoordinatorError> {
-        if !state.accepting {
+        if state.shutdown.is_some() {
             return Err(QueryCoordinatorError::new(
                 QueryCoordinatorErrorKind::RegistrationCapacity,
                 "query registration is closed",

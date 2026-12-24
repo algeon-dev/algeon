@@ -14,7 +14,7 @@ use crate::{
 
 /// Element type of a cuVS device buffer or tensor.
 ///
-/// Implemented for `f32`, `f64`, `i8`, `u8`, `i32`, and `i64`. The sealed supertrait
+/// Implemented for `f32`, `f64`, `i8`, `u8`, `i32`, `u32`, and `i64`. The sealed supertrait
 /// [`CudfType`] restricts implementations to this crate.
 pub trait DeviceElement: CudfType + Copy + 'static {
     /// DLPack type code used, with [`DLPACK_BITS`](Self::DLPACK_BITS) and one
@@ -84,6 +84,12 @@ impl DeviceElement for i32 {
     const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLInt.0 as u8;
     const DLPACK_BITS: u8 = 32;
     const INTEROP_TYPE: InteropTypeId = InteropTypeId::Int32;
+}
+
+impl DeviceElement for u32 {
+    const DLPACK_CODE: u8 = cuvs_sys::DLDataTypeCode::kDLUInt.0 as u8;
+    const DLPACK_BITS: u8 = 32;
+    const INTEROP_TYPE: InteropTypeId = InteropTypeId::UInt32;
 }
 
 impl DeviceElement for i64 {

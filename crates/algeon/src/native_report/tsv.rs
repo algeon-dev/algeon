@@ -12,9 +12,9 @@ use query_planning::{contract_report::CapabilityDecisionRow, optimizer::NativeOp
 
 use super::{
     NativeAggregateStrategyMetricRow, NativeDataFusionExecutionRow, NativeDynamicFilterRuntimeMetricRow,
-    NativeGraphRuntimeMetricRow, NativeJoinDiagnosticSummary, NativeJoinStrategyMetricRow,
+    NativeGpuFunctionMetricRow, NativeGraphRuntimeMetricRow, NativeJoinDiagnosticSummary, NativeJoinStrategyMetricRow,
     NativeLakehouseCacheFillEventMetricRow, NativeSourceDiagnosticSummary, NativeSourceReadRuntimeMetricRow,
-    NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow, WorkloadDatasetMetadata,
+    NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow, NativeVectorIndexCacheMetricRow, WorkloadDatasetMetadata,
     metrics::NativePlanTaskMappingMetricRow,
 };
 use crate::planner::NativeCapabilityCompiledGraphDiagnostics;
@@ -198,6 +198,14 @@ pub(super) fn format_graph_runtime_rows(rows: &[NativeGraphRuntimeMetricRow]) ->
     format_stable_nested_metric_rows(rows, NativeGraphRuntimeMetricRow::to_stable_kv_row)
 }
 
+pub(super) fn format_vector_index_cache_rows(rows: &[NativeVectorIndexCacheMetricRow]) -> String {
+    format_stable_nested_metric_rows(rows, NativeVectorIndexCacheMetricRow::to_stable_kv_row)
+}
+
+pub(super) fn format_gpu_function_rows(rows: &[NativeGpuFunctionMetricRow]) -> String {
+    format_stable_nested_metric_rows(rows, NativeGpuFunctionMetricRow::to_stable_kv_row)
+}
+
 pub(super) fn format_task_operator_rows(rows: &[NativeTaskOperatorMetricRow]) -> String {
     format_stable_nested_metric_rows(rows, NativeTaskOperatorMetricRow::to_stable_kv_row)
 }
@@ -281,6 +289,13 @@ pub(super) fn optional_observed_metric_count(metrics: &MetricsSet, name: &str) -
     (observed > 0).then(|| metric_count(metrics, name))
 }
 
+/// The largest value of a peak metric. Each plan execution of an operator can
+/// register the metric again.
+pub(super) fn optional_observed_metric_peak(metrics: &MetricsSet, name: &str) -> Option<usize> {
+    optional_observed_metric_count(metrics, name)?;
+    metrics.iter().filter(|metric| metric.value().name() == name).map(|metric| metric.value().as_usize()).max()
+}
+
 pub(super) fn metric_duration_nanos(metrics: &MetricsSet, name: &str) -> usize {
     metrics.sum_by_name(name).map(|value| value.as_usize()).unwrap_or(0)
 }
@@ -325,6 +340,8 @@ mod tests {
     #[test]
     fn nested_metric_row_formatters_escape_delimiters_sort_rows_and_cover_empty_rows() {
         assert_eq!(format_graph_runtime_rows(&[]), "none");
+        assert_eq!(format_vector_index_cache_rows(&[]), "none");
+        assert_eq!(format_gpu_function_rows(&[]), "none");
         assert_eq!(format_task_operator_rows(&[]), "none");
         assert_eq!(format_task_runtime_rows(&[]), "none");
         assert_eq!(format_dynamic_filter_runtime_rows(&[]), "none");

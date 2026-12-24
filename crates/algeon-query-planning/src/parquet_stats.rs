@@ -286,6 +286,29 @@ pub fn file_column_bloom_filter_bytes(
         .collect()
 }
 
+/// Elements that each row group stores for a variable-width list column.
+///
+/// `None` for any other column type, and for a list of nested values. A null
+/// or empty list counts as one element, so the counts are upper bounds.
+pub fn file_column_list_elements(
+    metadata: &ParquetMetaData,
+    file_column_index: usize,
+    data_type: &DataType,
+) -> Option<Vec<u64>> {
+    if !matches!(data_type, DataType::List(_) | DataType::LargeList(_)) {
+        return None;
+    }
+    let leaves = file_column_leaf_indices(metadata.file_metadata().schema_descr(), file_column_index);
+    let [leaf] = leaves.as_slice() else {
+        return None;
+    };
+    metadata
+        .row_groups()
+        .iter()
+        .map(|row_group| u64::try_from(row_group.columns().get(*leaf)?.num_values()).ok())
+        .collect()
+}
+
 fn stores_integer_or_string(column: &ColumnDescriptor, data_type: &DataType) -> bool {
     let unannotated = column.logical_type_ref().is_none() && column.converted_type() == ConvertedType::NONE;
     match (data_type, column.physical_type()) {

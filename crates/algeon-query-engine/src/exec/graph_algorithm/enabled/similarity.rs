@@ -230,6 +230,7 @@ pub(super) fn execute_similarity(
                 cugraph_params.use_weight,
             ),
             cache_scope_peak_bytes: None,
+            resident_cache: None,
         })
     };
 

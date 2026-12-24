@@ -1,6 +1,6 @@
 //! Native cuML algorithm IR and operation contracts.
 
-use super::{NodeId, SchemaRef};
+use super::{NodeId, PassthroughColumns, SchemaRef};
 
 mod clustering;
 mod common;
@@ -16,8 +16,8 @@ pub use decomposition::{MlDecompositionSolver, MlTsvdParams};
 pub use definition::{
     CUML_FOREST_PREDICT_FUNCTION, CUML_HDBSCAN_FUNCTION, CUML_LOGISTIC_REGRESSION_FUNCTION, CUML_OPERATION_REGISTRY,
     CUML_RANDOM_FOREST_CLASSIFIER_FUNCTION, CUML_RANDOM_FOREST_REGRESSOR_FUNCTION, CUML_TSVD_FUNCTION,
-    CUML_UMAP_FUNCTION, CumlOperation, CumlOperationDescriptor, CumlOutputContract, MlAlgorithm, MlRelationRole,
-    canonicalize_cuml_options,
+    CUML_UMAP_FUNCTION, CumlFeatureConversion, CumlOperation, CumlOperationDescriptor, CumlOutputContract, MlAlgorithm,
+    MlRelationRole, canonicalize_cuml_options,
 };
 pub use forest::MlForestPredictParams;
 pub use output::{
@@ -98,6 +98,8 @@ pub struct MlAlgorithmSpec {
     /// Bindings and tuning values whose variant must match `algorithm`.
     pub params: MlAlgorithmParams,
     pub(crate) output_schema: SchemaRef,
+    /// Input columns that the result repeats after the algorithm's own columns.
+    pub passthrough: Vec<PassthroughColumns>,
 }
 
 impl MlAlgorithmSpec {
@@ -109,7 +111,13 @@ impl MlAlgorithmSpec {
     /// compatibility are checked by planning and execution.
     pub fn new(algorithm: MlAlgorithm, params: MlAlgorithmParams, output_schema: SchemaRef) -> Self {
         assert!(params.supports_algorithm(algorithm), "ML algorithm and parameters must match");
-        Self { algorithm, params, output_schema }
+        Self { algorithm, params, output_schema, passthrough: Vec::new() }
+    }
+
+    /// Repeats `passthrough` in the result, whose schema already has the columns.
+    pub fn with_passthrough(mut self, passthrough: Vec<PassthroughColumns>) -> Self {
+        self.passthrough = passthrough;
+        self
     }
 }
 

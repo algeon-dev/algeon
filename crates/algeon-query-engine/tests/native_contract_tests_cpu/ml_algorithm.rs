@@ -11,11 +11,11 @@ use query_planning::{
     optimizer::{NativeOptimizerOptions, optimize_query_plan},
     pipeline::{PipelineTaskKind, compile_pipeline},
     plan::{
-        CumlOperation, MlAlgorithm, MlAlgorithmParams, MlAlgorithmSpec, MlForestModelFacts, MlForestModelFormat,
-        MlForestModelSnapshot, MlForestOutputContract, MlForestPrecision, MlForestPredictParams, MlHdbscanParams,
-        MlLogisticRegressionParams, MlRandomForestParams, MlRelationBinding, MlRelationRole, MlTsvdParams,
-        MlUmapParams, PlanNode, ProjectionOutput, QueryPlan, QueryPlanBuilder, VectorRowIdBinding,
-        canonicalize_cuml_options, ml_classification_output_schema, ml_embedding_output_schema,
+        CumlOperation, MlAlgorithm, MlAlgorithmParams, MlAlgorithmSpec, MlForestModelCacheOutcome, MlForestModelDigest,
+        MlForestModelFacts, MlForestModelFormat, MlForestModelSnapshot, MlForestOutputContract, MlForestPrecision,
+        MlForestPredictParams, MlHdbscanParams, MlLogisticRegressionParams, MlRandomForestParams, MlRelationBinding,
+        MlRelationRole, MlTsvdParams, MlUmapParams, PlanNode, ProjectionOutput, QueryPlan, QueryPlanBuilder,
+        VectorRowIdBinding, canonicalize_cuml_options, ml_classification_output_schema, ml_embedding_output_schema,
         ml_forest_output_schema, ml_hdbscan_output_schema, ml_regression_output_schema, vector_pca_output_schema,
     },
     policy::PlanningPolicy,
@@ -595,11 +595,12 @@ const FOREST_FACTS: MlForestModelFacts =
 
 fn forest_snapshot(source: &[u8], stride: usize, output: MlForestOutputContract) -> MlForestModelSnapshot {
     MlForestModelSnapshot::new(
-        source,
-        b"checkpoint".to_vec(),
+        MlForestModelDigest::of(source),
+        b"checkpoint".as_slice().into(),
         MlForestModelFormat::XgboostJson,
         MlForestModelFacts { native_output_stride: stride, ..FOREST_FACTS },
         output,
+        MlForestModelCacheOutcome::Miss,
     )
     .unwrap()
 }

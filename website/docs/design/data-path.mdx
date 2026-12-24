@@ -96,7 +96,7 @@ The reader can fetch missing metadata during execution.
 | --- | --- |
 | OS page cache | Repeated storage reads for buffered local files. |
 | Session metadata | Parsing or fetching Parquet footers again. |
-| GPU cache | Decoding local Parquet data or rebuilding eligible graphs. Off by default. |
+| GPU cache | Decoding local Parquet data or rebuilding eligible graphs and [vector indexes](./gpu-table-functions.mdx#vector-index-reuse). Off by default. |
 | Memory pools | Allocating new buffers. The query still reads its own data. |
 
 Within an attempt, repeated reads of part of the same file can also reuse a

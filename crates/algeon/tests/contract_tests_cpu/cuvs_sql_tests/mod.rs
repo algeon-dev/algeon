@@ -904,10 +904,7 @@ async fn knn_plans_with_k_above_a_known_dataset_row_count() {
         (CUVS_CAGRA_FUNCTION, ", graph_degree => 1, intermediate_graph_degree => 2"),
     ] {
         logical_plan(&ctx, &call(three_rows, function, options)).await;
-        let empty = format!("{three_rows} LIMIT 0");
-        let error = ctx.state().create_logical_plan(&call(&empty, function, options)).await.expect_err(function);
-        let typed = error.find_algeon_error().expect("structured empty dataset error");
-        assert_eq!(typed.facts().get("reason"), Some("empty_dataset"), "{function}");
+        logical_plan(&ctx, &call(&format!("{three_rows} LIMIT 0"), function, options)).await;
     }
 }
 
@@ -1298,6 +1295,146 @@ async fn local_validation_rejects_schema_dimension_option_and_empty_input_contra
         if let Some(reason) = expected_reason {
             assert_eq!(typed.facts().get("reason"), Some(reason), "{sql}");
         }
+    }
+}
+
+/// Each option adds the columns of its own relation, in option order, with the
+/// types and nullability that they have there.
+#[tokio::test]
+async fn passthrough_columns_follow_the_function_columns_and_are_no_features() {
+    let ctx = cuvs_context();
+    register_table(
+        &ctx,
+        "products",
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("vector", DataType::new_fixed_size_list(DataType::Float32, 2, false), false),
+            Field::new("title", DataType::Utf8, true),
+            Field::new("price", DataType::Decimal128(12, 2), false),
+            Field::new("tags", DataType::new_list(DataType::Utf8, true), true),
+            Field::new("rank", DataType::Int16, true),
+            Field::new("place", DataType::Struct(vec![Field::new("city", DataType::Utf8, true)].into()), true),
+        ])),
+    );
+    let knn = |dataset: &str, queries: &str, options: &str| {
+        format!(
+            "SELECT * FROM {CUVS_BRUTE_FORCE_KNN_FUNCTION}(dataset => (SELECT id, vector{dataset} FROM products), \
+             queries => (SELECT id, vector{queries} FROM products), k => 1, metric => 'cosine'{options})"
+        )
+    };
+    let sql = knn(
+        ", price, title",
+        ", title AS query_title, tags",
+        ", queries_columns => ['tags', 'query_title'], dataset_columns => ['title', 'price']",
+    );
+    let plan = logical_plan(&ctx, &sql).await;
+    let node = find_cuvs_node(&plan).expect("cuVS node");
+    let added = node.output_schema().fields()[6..].iter().map(|field| field.as_ref().clone()).collect::<Vec<_>>();
+    assert_eq!(
+        added,
+        [
+            Field::new("title", DataType::Utf8, true),
+            Field::new("price", DataType::Decimal128(12, 2), false),
+            Field::new("tags", DataType::new_list(DataType::Utf8, true), true),
+            Field::new("query_title", DataType::Utf8, true),
+        ]
+    );
+    let physical = ctx.state().create_physical_plan(&plan).await.expect("physical plan");
+    let rendered = displayable(find_cuvs_exec(physical.as_ref()).expect("CuvsAlgoExec")).one_line().to_string();
+    assert!(
+        rendered.contains("passthrough_columns=[dataset.title, dataset.price, queries.tags, queries.query_title]"),
+        "{rendered}"
+    );
+
+    for (sql, code, reason, message) in [
+        (knn(", title", "", ""), ErrorCode::InvalidRequest, "list_vector_with_additional_features", "dataset_columns"),
+        (
+            knn(", rank", "", ", dataset_columns => ['rank']"),
+            ErrorCode::InvalidRequest,
+            "passthrough_column_name_collision",
+            "alias",
+        ),
+        (
+            knn(", title", ", title", ", dataset_columns => ['title'], queries_columns => ['title']"),
+            ErrorCode::InvalidRequest,
+            "passthrough_column_name_collision",
+            "alias",
+        ),
+        (knn("", "", ", dataset_columns => ['id']"), ErrorCode::InvalidRequest, "passthrough_column_is_id", "already"),
+        (
+            knn("", "", ", dataset_columns => ['vector']"),
+            ErrorCode::InvalidRequest,
+            "missing_vector_features",
+            "feature",
+        ),
+        (knn("", "", ", dataset_columns => ['title']"), ErrorCode::FieldNotFound, "", "dataset"),
+        (knn(", place", "", ", dataset_columns => ['place']"), ErrorCode::UnsupportedType, "", "lists of Booleans"),
+        (
+            knn(", title", "", ", dataset_columns => ['title', 'title']"),
+            ErrorCode::InvalidRequest,
+            "missing_or_invalid_option",
+            "distinct column names of 'dataset'",
+        ),
+        (
+            knn(", title", "", ", dataset_columns => 'title'"),
+            ErrorCode::InvalidRequest,
+            "missing_or_invalid_option",
+            "array",
+        ),
+        (
+            knn(", title", "", ", dataset_columns => $1"),
+            ErrorCode::InvalidRequest,
+            "option_requires_literal",
+            "cannot be a parameter",
+        ),
+    ] {
+        let error = ctx.state().create_logical_plan(&sql).await.expect_err(&sql);
+        let typed = error.find_algeon_error().unwrap_or_else(|| panic!("missing typed error for {sql}: {error:?}"));
+        assert_eq!(typed.code(), code, "{sql}: {typed}");
+        assert_eq!(typed.facts().get("reason").unwrap_or_default(), reason, "{sql}");
+        assert!(typed.message().contains(message), "{sql}: {typed}");
+        if reason == "passthrough_column_name_collision" {
+            let detail = typed.client_detail().expect("the two columns");
+            let columns = (detail.value("first_column"), detail.value("second_column"));
+            let expected = if sql.contains("rank") {
+                ("rank of cuvs_brute_force_knn", "rank of dataset")
+            } else {
+                ("title of dataset", "title of queries")
+            };
+            assert_eq!(columns, (Some(expected.0), Some(expected.1)));
+        }
+    }
+
+    // Another option can be a parameter, and validation reports the same columns.
+    let plan = logical_plan(&ctx, &sql.replace("k => 1", "k => $1")).await;
+    assert_eq!(plan.schema().fields().len(), 10);
+    let call = r#"{"relations": {"input": {"table": "products"}},
+        "options": {"n_clusters": 1, "metric": "sqeuclidean", "input_columns": ["title", "price", "tags", "rank"]}}"#;
+    for (call, code) in [
+        (call.replace("products", "plain_products"), "valid"),
+        (call.replace(r#"["title""#, r#"["titel""#).replace("products", "plain_products"), "column_not_found"),
+        (call.replace(r#"["title", "price", "tags", "rank"]"#, "[]"), "missing_or_invalid_option"),
+    ] {
+        let fields = ["title", "price", "tags", "rank"].map(|name| match name {
+            "price" => Field::new(name, DataType::Decimal128(12, 2), false),
+            "tags" => Field::new(name, DataType::new_list(DataType::Utf8, true), true),
+            _ => Field::new(name, DataType::Utf8, true),
+        });
+        let vector = Field::new("vector", DataType::new_fixed_size_list(DataType::Float32, 2, false), false);
+        let schema = [Field::new("id", DataType::Int64, false), vector].into_iter().chain(fields).collect::<Vec<_>>();
+        let _previous = ctx.deregister_table("plain_products").expect("deregister");
+        register_table(&ctx, "plain_products", Arc::new(Schema::new(schema)));
+        let sql = format!(
+            "SELECT coalesce(error_code, 'valid'), output_schema_json \
+             FROM gpu_validate_call('{CUVS_KMEANS_FUNCTION}', '{}')",
+            sql_literal(&call)
+        );
+        let batches = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        let text = |column: usize| {
+            batches[0].column(column).as_any().downcast_ref::<StringArray>().unwrap().value(0).to_string()
+        };
+        assert_eq!(text(0), code, "{call}");
+        assert_eq!(text(1).contains("Decimal128(12, 2)"), code == "valid", "{}", text(1));
     }
 }
 
@@ -1848,7 +1985,7 @@ async fn list_vector_fields_bind_by_type_under_any_name() {
     assert_eq!(typed.fact_value("reason"), Some("list_vector_with_additional_features"));
     assert_eq!(
         typed.message(),
-        "cuVS input relation has a list field beside other feature fields; project either the list field alone or only scalar feature fields"
+        "cuVS input relation has a list field beside other feature fields; project either the list field alone or only scalar feature fields, or name the other fields in input_columns to add them to the result"
     );
     assert_eq!(typed.client_detail().and_then(|detail| detail.value("field")), Some("embedding"));
 }

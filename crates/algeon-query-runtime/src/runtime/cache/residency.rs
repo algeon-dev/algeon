@@ -69,8 +69,9 @@ impl CacheResidencyInner {
 /// Linear pre-retention cache charge.
 ///
 /// It represents the `AttemptOwned` stage and is intentionally non-cloneable.
-/// Its `Drop` path returns the exact pre-reserved evictable charge once unless
-/// it has been consumed by [`Self::commit_evictable`].
+/// The ledger holds the bytes as reserved, so no cache takes them for evictable.
+/// Its `Drop` path returns the exact reservation once unless it has been
+/// consumed by [`Self::commit_evictable`].
 #[must_use = "dropping a cache charge transaction rolls its reservation back; commit it only after retention succeeds"]
 pub(crate) struct CacheResidencyChargeTransaction {
     ledger: DeviceLedger,
@@ -104,16 +105,17 @@ impl CacheResidencyChargeTransaction {
             return Ok(false);
         }
         let released_bytes = self.bytes - retained_bytes;
-        self.ledger.release_cache_residency_precharge_excess(released_bytes)?;
+        self.ledger.release_cache_reservation(released_bytes)?;
         self.bytes = retained_bytes;
         Ok(true)
     }
 
     /// Consumes this linear transaction after the cache has safely retained
     /// the concrete GPU object.
-    pub(crate) fn commit_evictable(mut self) -> CacheResidency {
+    pub(crate) fn commit_evictable(mut self) -> Result<CacheResidency> {
+        self.ledger.commit_cache_reservation(self.bytes)?;
         self.charged = false;
-        CacheResidency {
+        Ok(CacheResidency {
             inner: Arc::new(CacheResidencyInner {
                 ledger: self.ledger.clone(),
                 bytes: self.bytes,
@@ -124,7 +126,7 @@ impl CacheResidencyChargeTransaction {
                     eviction_in_progress: false,
                 }),
             }),
-        }
+        })
     }
 
     /// Explicitly rolls this prospective charge back before cache retention.
@@ -136,7 +138,6 @@ impl CacheResidencyChargeTransaction {
     /// precharge.  The caller must close admission before returning.  Concrete
     /// allocations may still survive native destruction, so automatic rollback
     /// would create an unowned physical-allocation window.
-    #[cfg(feature = "cugraph")]
     pub(crate) fn retain_charge_after_unsafe_teardown(mut self) {
         self.charged = false;
     }
@@ -147,12 +148,11 @@ impl CacheResidencyChargeTransaction {
     /// retry. Callers close admission in that case, because a later release
     /// without a new teardown proof could drop the charge while allocations
     /// remain.
-    #[cfg(feature = "cugraph")]
     pub(crate) fn release_after_proven_empty(mut self) -> Result<()> {
         if !self.charged {
             return Ok(());
         }
-        let result = self.ledger.release_cache_residency_charge_after_destroy(self.bytes);
+        let result = self.ledger.release_cache_reservation(self.bytes);
         self.charged = false;
         result
     }
@@ -161,7 +161,7 @@ impl CacheResidencyChargeTransaction {
         if !self.charged {
             return Ok(());
         }
-        self.ledger.release_cache_residency_charge_after_destroy(self.bytes)?;
+        self.ledger.release_cache_reservation(self.bytes)?;
         self.charged = false;
         Ok(())
     }
@@ -188,14 +188,14 @@ pub(crate) struct CacheResidency {
 }
 
 impl CacheResidency {
-    /// Pre-reserves an evictable charge before a cache copies or adopts bytes
+    /// Reserves the charge of an entry before a cache copies or adopts bytes
     /// from an attempt domain. A failed reservation returns `Ok(None)` and
     /// leaves the ledger untouched.
     pub(crate) fn begin_attempt_owned(
         ledger: DeviceLedger,
         bytes: u64,
     ) -> Result<Option<CacheResidencyChargeTransaction>> {
-        if !ledger.try_reserve_evictable_bytes(bytes)? {
+        if !ledger.try_reserve_cache_bytes(bytes)? {
             return Ok(None);
         }
         Ok(Some(CacheResidencyChargeTransaction { ledger, bytes, charged: true }))
@@ -284,7 +284,7 @@ impl CacheExecutionReservation {
         let Some(transaction) = CacheResidency::begin_attempt_owned(ledger, bytes)? else {
             return Ok(None);
         };
-        let residency = transaction.commit_evictable();
+        let residency = transaction.commit_evictable()?;
         let pin = residency.try_pin()?.ok_or_else(|| {
             QueryError::new(
                 QueryErrorCode::Internal,
@@ -476,9 +476,11 @@ mod tests {
         let ledger = ledger(500);
         let transaction = CacheResidency::begin_attempt_owned(ledger.clone(), 200).unwrap().expect("charge fits");
         assert_eq!(transaction.state(), CacheResidencyState::AttemptOwned);
-        assert_eq!(ledger.snapshot().unwrap().cache_evictable_resident_bytes, 200);
+        let reserved = ledger.snapshot().unwrap();
+        assert_eq!((reserved.cache_evictable_resident_bytes, reserved.cache_pinned_in_use_bytes), (0, 200));
 
-        let residency = transaction.commit_evictable();
+        let residency = transaction.commit_evictable().unwrap();
+        assert_eq!(ledger.snapshot().unwrap().cache_evictable_resident_bytes, 200);
         assert_eq!(residency.state().unwrap(), CacheResidencyState::Evictable);
         let first_pin = residency.try_pin().unwrap().expect("evictable entry pins");
         let second_pin = residency.try_pin().unwrap().expect("pinned entry accepts another lease");
@@ -511,7 +513,7 @@ mod tests {
         let ledger = ledger(500);
         let before = ledger.snapshot().unwrap().sequence;
         let transaction = CacheResidency::begin_attempt_owned(ledger.clone(), 150).unwrap().expect("charge fits");
-        assert_eq!(ledger.snapshot().unwrap().cache_evictable_resident_bytes, 150);
+        assert_eq!(ledger.snapshot().unwrap().cache_pinned_in_use_bytes, 150);
         drop(transaction);
         let after = ledger.snapshot().unwrap();
         assert_eq!(after.cache_evictable_resident_bytes, 0);
@@ -523,7 +525,7 @@ mod tests {
     fn quarantined_resident_entry_keeps_its_charge_and_closes_admission() {
         let ledger = ledger(500);
         let transaction = CacheResidency::begin_attempt_owned(ledger.clone(), 200).unwrap().expect("charge fits");
-        let residency = transaction.commit_evictable();
+        let residency = transaction.commit_evictable().unwrap();
 
         let destruction = residency.begin_eviction().unwrap().expect("evictable entry begins destruction");
         destruction.retain_charge_after_failed_destruction().unwrap();
@@ -588,7 +590,7 @@ mod tests {
                             }
                             thread::yield_now();
                         };
-                        let residency = transaction.commit_evictable();
+                        let residency = transaction.commit_evictable().unwrap();
                         {
                             let mut bytes = physical.lock().unwrap();
                             *bytes += BYTES;

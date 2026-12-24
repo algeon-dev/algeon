@@ -8,7 +8,7 @@ use query_runtime::{attempt::AttemptCancellation, observability::AttemptOutcome}
 
 use super::{
     CancellationToken, CapturedError, ExplainGpuOutputMode, Notify, QueryCancellation, QueryCoordinatorError,
-    QueryExecutionLease, QueryPlanningLease, QueryPlanningReportDeliveryTerminal, Status,
+    QueryExecutionLease, QueryPlanningLease, QueryPlanningReportDeliveryTerminal, ServerShutdownToken, Status,
     adapter_error_to_status_and_capture, cancellation_error, log_statement_status, status_with_query_id,
     status_with_query_id_and_correlation_id,
 };
@@ -166,7 +166,7 @@ pub(super) struct QueryExecutionGuard {
     pub(super) cancellations: Arc<QueryCancellation>,
     pub(super) flight_token: CancellationToken,
     pub(super) attempt_cancellation: Option<AttemptCancellation>,
-    pub(super) shutdown_token: CancellationToken,
+    pub(super) shutdown_token: ServerShutdownToken,
     /// Set only after Flight has polled the execution body and therefore
     /// started response delivery beyond its schema frame.
     pub(super) delivery_started: Arc<std::sync::atomic::AtomicBool>,

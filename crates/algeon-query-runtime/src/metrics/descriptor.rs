@@ -270,6 +270,14 @@ pub(crate) const QUERY_METRIC_DESCRIPTORS: &[MetricDescriptor] = &[
         None,
     ),
     metric(
+        "native_vector_index_cache_rows",
+        MetricUnit::Count,
+        MetricAggregation::RowCount,
+        "Nested resident index cache outcomes of vector searches.",
+        None,
+        None,
+    ),
+    metric(
         "native_task_operator_rows",
         MetricUnit::Count,
         MetricAggregation::RowCount,

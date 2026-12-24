@@ -8,6 +8,11 @@ use std::{
 use super::diagnostics::{object_store_diagnostic_id, redacted_debug_value, redacted_stable_id_diagnostic};
 use crate::util::fnv1a64;
 
+/// Whether `stable_id` records the local file metadata required for reuse.
+pub(crate) fn is_local_content_identity(stable_id: &str) -> bool {
+    stable_id.starts_with("local:") && [":mtime=", ":ctime=", ":inode="].iter().all(|part| stable_id.contains(part))
+}
+
 /// Explicit location/read-capability model for native Parquet sources.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum ParquetSourceLocation {

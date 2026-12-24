@@ -17,13 +17,16 @@ pub(super) struct ServerFile {
     pub(super) http2_keepalive_timeout_secs: Option<u64>,
     pub(super) init_sql: Option<PathBuf>,
     pub(super) allow_client_ddl: Option<bool>,
+    pub(super) exit_on_gpu_fault: Option<bool>,
     pub(super) metadata_cache_limit_bytes: Option<usize>,
     pub(super) admission: ServerAdmissionFileConfig,
     pub(super) native: ServerNativeFileConfig,
     pub(super) observability: ServerObservabilityFileConfig,
     pub(super) cugraph: ServerCugraphFileConfig,
     pub(super) models: ServerModelsFileConfig,
+    pub(super) vector_indexes: ServerVectorIndexesFileConfig,
     pub(super) data: ServerDataFileConfig,
+    pub(super) copy: ServerCopyFileConfig,
     pub(super) s3: Option<ServerS3FileConfig>,
     pub(super) iceberg: ServerIcebergFileConfig,
     pub(super) auth: AuthConfig,
@@ -51,12 +54,23 @@ pub(super) struct ServerTlsFileConfig {
     pub(super) client_ca_path: Option<PathBuf>,
 }
 
-/// `[models]`: the directory `cuml_forest_predict` reads model files from.
+/// `[models]`: the directory `cuml_forest_predict` reads model files from, and
+/// the host memory that parsed models may use.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, default)]
 pub(super) struct ServerModelsFileConfig {
     pub(super) root: Option<PathBuf>,
     pub(super) max_model_bytes: Option<u64>,
+    pub(super) cache_limit_bytes: Option<u64>,
+}
+
+/// `[vector_indexes]`: the directory that keeps built vector indexes between
+/// server processes, and the bytes that its files may use.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct ServerVectorIndexesFileConfig {
+    pub(super) directory: Option<PathBuf>,
+    pub(super) limit_bytes: Option<u64>,
 }
 
 /// `[data]`: the directory whose Parquet files and dataset directories the
@@ -65,6 +79,14 @@ pub(super) struct ServerModelsFileConfig {
 #[serde(deny_unknown_fields, default)]
 pub(super) struct ServerDataFileConfig {
     pub(super) root: Option<PathBuf>,
+}
+
+/// `[copy]`: the locations `COPY` may write to. An array has no environment
+/// override form.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub(super) struct ServerCopyFileConfig {
+    pub(super) allowed_targets: Vec<String>,
 }
 
 /// `[s3]`: the storage every `s3://` source reads through. Its presence,
@@ -218,6 +240,7 @@ impl ServerFile {
             http2_keepalive_timeout_secs: Some(0),
             init_sql: Some(PathBuf::new()),
             allow_client_ddl: Some(true),
+            exit_on_gpu_fault: Some(true),
             metadata_cache_limit_bytes: Some(0),
             admission: ServerAdmissionFileConfig {
                 max_queued_attempts: Some(0),
@@ -250,8 +273,14 @@ impl ServerFile {
                 max_input_staging_bytes: Some(0),
                 max_output_staging_bytes: Some(0),
             },
-            models: ServerModelsFileConfig { root: Some(PathBuf::new()), max_model_bytes: Some(0) },
+            models: ServerModelsFileConfig {
+                root: Some(PathBuf::new()),
+                max_model_bytes: Some(0),
+                cache_limit_bytes: Some(0),
+            },
+            vector_indexes: ServerVectorIndexesFileConfig { directory: Some(PathBuf::new()), limit_bytes: Some(0) },
             data: ServerDataFileConfig { root: Some(PathBuf::new()) },
+            copy: ServerCopyFileConfig { allowed_targets: Vec::new() },
             s3: Some(ServerS3FileConfig {
                 endpoint: Some(String::new()),
                 region: Some(String::new()),

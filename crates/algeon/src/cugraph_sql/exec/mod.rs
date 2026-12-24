@@ -83,7 +83,7 @@ use query_planning::{
 use query_runtime::{
     metrics::GraphAlgorithmRuntimeMetrics,
     runtime::{
-        ExecutionContext,
+        ExecutionContext, GpuCacheOutcome,
         resident::{GpuDataFrame, GpuResidentInputMap, GpuResultHandle},
     },
 };
@@ -210,6 +210,15 @@ impl<'a> GraphExecutionMetrics<'a> {
 
     pub(super) fn record_graph_algorithm_runtime(&self, row: GraphAlgorithmRuntimeMetrics) {
         self.boundary.recorder().record_graph_algorithm_runtime(row);
+    }
+
+    /// How the resident graph cache served the algorithms that ran.
+    fn resident_cache_outcomes(&self) -> Vec<GpuCacheOutcome> {
+        self.stages
+            .iter()
+            .flat_map(|stage| stage.freeze().graph_algorithm_runtime_rows)
+            .filter_map(|row| row.resident_cache)
+            .collect()
     }
 }
 

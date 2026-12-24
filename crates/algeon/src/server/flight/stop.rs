@@ -7,7 +7,7 @@ use futures::future::OptionFuture;
 use query_planning::error::QueryErrorCode;
 use tokio::time::{Sleep, sleep_until};
 
-use super::{CancellationToken, Error, ErrorCode, cancellation_error};
+use super::{CancellationToken, Error, ErrorCode, ServerShutdownToken, cancellation_error};
 
 /// Races every wait of one statement against its cancellation and deadline.
 ///
@@ -16,15 +16,19 @@ use super::{CancellationToken, Error, ErrorCode, cancellation_error};
 /// cannot be interrupted still runs.
 #[derive(Debug, Clone)]
 pub(super) struct StatementStop {
-    /// Fires on a client cancel and, as a child of `shutdown_token` or that
-    /// token itself, on server shutdown.
+    /// Fires on a client cancel and, as a child of `shutdown_token`, on
+    /// server shutdown.
     token: CancellationToken,
-    shutdown_token: CancellationToken,
+    shutdown_token: ServerShutdownToken,
     deadline: Option<Instant>,
 }
 
 impl StatementStop {
-    pub(super) fn new(token: CancellationToken, shutdown_token: CancellationToken, deadline: Option<Instant>) -> Self {
+    pub(super) fn new(
+        token: CancellationToken,
+        shutdown_token: ServerShutdownToken,
+        deadline: Option<Instant>,
+    ) -> Self {
         Self { token, shutdown_token, deadline }
     }
 

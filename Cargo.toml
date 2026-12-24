@@ -119,6 +119,7 @@ parquet = { version = "60.2", default-features = false, features = ["async", "ob
 prost = "0.14"
 regex-syntax = "0.8"
 roaring = "0.12"
+rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 # The JSON that Algeon emits, such as cuGraph function specs, keeps its written key order.
 serde_json = { version = "1.0", features = ["preserve_order"] }

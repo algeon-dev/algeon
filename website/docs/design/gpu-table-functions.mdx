@@ -76,15 +76,394 @@ can take the device out of service.
   algorithm requires. Prediction keeps the model and input matrix alive
   through the last read.
 
-Both can hand compatible output buffers to cuDF directly. SQL vector indexes
-and models fitted by a function last only for that execution.
+Both can hand compatible output buffers to cuDF directly. Models fitted by a
+function last only for that execution. A vector index can
+[outlive it](#vector-index-reuse).
 
 ## What counts toward the memory limit? {/* #resident-results-and-the-query-memory-cap */}
 
 Input matrices, temporary storage and results share the query's
 [GPU grant](./memory-and-query-lifetime.mdx#device-profiles-and-grants) with the surrounding
-SQL. A [cached graph](../cugraph/overview.mdx#reuse-in-bounded-servers)
-has a separate charge. Running PageRank on it still uses the query's budget.
+SQL. A [cached graph](../cugraph/overview.mdx#reuse-in-bounded-servers) or
+vector index has a separate charge. Running PageRank on the graph or searching
+the index still uses the query's budget. The build of a cached index is charged
+to the cache.
+
+## When is a vector index reused? {/* #vector-index-reuse */}
+
+`cuvs_cagra`, `cuvs_ivf_flat` and `cuvs_ivf_pq` build an index before they
+search. With a GPU cache, a later query searches the retained index. It skips
+the Parquet scan, packing and upload of the indexed vectors.
+
+**Index reuse is off by default.** Set `cache_cap_bytes` on the
+[device profile](../reference/server-configuration.mdx#vector-index-cache-size)
+to turn it on.
+
+The dataset can be one Parquet or Iceberg table, or a `UNION ALL` of several.
+The index covers whole tables, so
+[a `WHERE` on the dataset](#filtered-vector-search) doesn't change it. Two
+calls share an index when all of these match:
+
+- the Parquet files of the dataset, by identity and size, with their selected
+  row groups and deleted rows. Local files use modification time, change time
+  and inode number, so a file replaced by `cp -p` or `rsync -t` counts as new.
+  [Shared writable mappings](#changed-files) need an additional check.
+  Objects use the ETag or version, including Iceberg data files;
+- the ID column, the vector columns and their types, with the values of a
+  partition column that is one of them;
+- the metric and every option that shapes the index, such as `graph_degree`
+  or `n_lists`;
+- the cuVS version.
+
+`k` and search options such as `itopk_size` and `n_probes` aren't part of the
+key. A bound statement parameter counts like the same literal value, so a
+prepared search finds the index too. Changing a data file changes the key. The old index leaves the cache when
+another entry needs its space.
+
+A server can also keep built indexes in a
+[directory](../reference/server-configuration.mdx#vector-index-directory). An
+index that left the cache, or that an earlier server process built, is then
+loaded instead of built.
+
+A table over a directory or object prefix keeps the file list of its first
+query. After you add or remove files there, or overwrite objects, run `CREATE
+OR REPLACE EXTERNAL TABLE` again. Tables over one file and Iceberg tables need
+no such step.
+
+A dataset of more than 2,147,483,647 elements has
+[one index per shard](#dataset-shards), and each of them is reused on its own.
+
+Queries search one index at the same time. When several queries need the same
+missing index, one builds it and the others wait. If that query fails or is
+cancelled, one of the waiting queries builds instead.
+
+### What if a file changes during a search? {/* #changed-files */}
+
+Planning chooses the index, the row groups and the [shards](#dataset-shards) for
+the files as they are at that time. A plan can't answer from a file that changed
+later. The four kNN functions therefore check the identity of the files after
+each read, before they use the rows. This includes Parquet reads that
+DataFusion stages on the host, even when a read fails. If a file of the
+dataset or the queries changed, the query fails with
+[`source_changed`](../integration/handling-errors.mdx#changed-source). Run it
+again to plan the new files. After objects under a prefix were overwritten, create
+the table again first, because it keeps the old file list.
+
+Two writes to the same memory-mapped page can leave the file timestamps
+unchanged. On ext4 and XFS, the identity check syncs dirty data so the next
+write through the mapping updates the timestamps. On other filesystems,
+including tmpfs, the check reads the file to compute a content hash, even
+when planning a cache hit.
+
+For objects, the check is one metadata request per file. Iceberg data files never
+change and aren't checked. A search that finds its index in the cache answers
+from the planned version of the indexed vectors.
+
+### Which outcomes does a search report? {/* #index-outcomes */}
+
+`EXPLAIN` shows `index_cache=eligible` or `index_cache=bypass(<reason>)` on
+`CuvsAlgoExec`. `eligible` describes the plan only. What happened is known
+after execution, in `vector_index_cache_rows` of the
+[query statistics](../integration/observability.mdx#query-stats). The server's
+[cache metrics](../integration/observability.mdx#cache-hit-ratio) count the
+same outcomes.
+
+| Outcome | Meaning |
+| --- | --- |
+| `hit` | The search used an index in the GPU cache. |
+| `loaded` | The search loaded the index from the index directory. |
+| `built` | The search built the index and the cache kept it. |
+| `bypass` | The search ran without the cache, for the reason in `bypass_reason`. |
+
+A dataset in [shards](#dataset-shards) has one row per shard, with `shard`
+counting from 0 and `shard_count`. A row without a shard is about the whole
+search.
+
+For a filtered dataset, `matching_rows` and `dataset_rows` give the rows that
+pass the filter and the rows of the table, and `exact_search` tells how the
+search was chosen:
+
+| `exact_search` | Meaning |
+| --- | --- |
+| `used` | The queries were compared with every row that passes. |
+| `many_rows` | Enough rows pass for an index search. |
+| `exceeds_query_memory` | Few rows pass by the rule, but reading their vectors would exceed the query's memory limit. The search used the index. |
+
+`evicted_bytes` counts the cache entries that made room for the index. When
+queries keep showing `built` with evicted bytes, the indexes in use don't fit
+in the [cache](../reference/server-configuration.mdx#cache-eviction) together.
+
+| Bypass reason | Cause |
+| --- | --- |
+| `host_staged_input` | DataFusion reads or computes the dataset, as in `functions_only` mode. |
+| `non_parquet_source` | The dataset isn't read directly from Parquet. Tables in memory and results of other GPU functions are examples. |
+| `filtered_input` | A `WHERE` selects part of the dataset and can't be evaluated on its own on the GPU. |
+| `transformed_input` | A join, aggregate, sort or limit changes the dataset rows. Iceberg equality deletes are applied with a join. |
+| `computed_column` | An ID or vector column is an expression. |
+| `unstable_source_identity` | A file has no identity that changes with its content. An object with a weak ETag (`W/"..."`) is an example. |
+| `cache_disabled` | The device has no GPU cache. |
+| `source_changed` | A Parquet file [changed](#changed-files) between planning and the end of a read, and the query failed. |
+| `selective_filter` | Few rows pass the filter, so the search compared the queries with all of them. |
+| `incomplete_search` | The index search found too few neighbors for some queries, so an exact search for them followed. |
+| `empty_dataset` | The dataset has no rows. |
+| `small_shard` | The [shard](#dataset-shards) has at most 20,000 rows, so the search compared the queries with all of them. |
+| `unindexable_rows` | A row outside the filter has a null ID, a null, empty or differently sized vector, or a null, NaN or infinite vector value. |
+| `entry_larger_than_cache_share` | The index, or the memory its build needs, exceeds `cache_cap_bytes`. |
+| `cache_share_in_use` | Entries in use and running builds leave too little of the cache. The other shards of the same dataset count as in use. |
+| `dataset_larger_than_query_memory` | The filter keeps part of a table that the query's memory limit can't hold, so the query can't read the table to build its index, or can't read the [columns for the result](#passthrough-index). After a read ran out of memory, later queries read the same columns again only with more free memory, or after an index of the table was built. |
+| `build_exceeded_reservation` | The build needed more cache memory than its estimate. The next build of the same index reserves twice as much. |
+
+`EXPLAIN` can show the reasons above `cache_disabled`, and `cache_disabled` for
+a filtered dataset or a call with `dataset_columns`. When several apply, it shows the one nearest to the
+function. A bypassed query builds its own index over the rows that it selects
+and frees it at the end, except after `selective_filter`, `incomplete_search`
+and `small_shard`, which need no index, and `source_changed`, which ends the
+query.
+
+The first CAGRA build and the first batched search on a machine also compile
+GPU kernels, about 3 s each. In a container,
+[keep the compiled kernels](../build/docker.md#gpu-kernel-cache) so that a
+restart doesn't repeat it.
+
+## How does a filtered vector search run? {/* #filtered-vector-search */}
+
+```sql
+SELECT neighbor_id, distance
+FROM cuvs_cagra(
+  dataset => (SELECT id, embedding FROM items WHERE category = 'shoes'),
+  queries => (SELECT id, embedding FROM new_items),
+  k => 10,
+  metric => 'cosine'
+);
+```
+
+With a GPU cache, the query evaluates the `WHERE` for every row of `items` and
+passes the result to the index search as one bit per row. Different filters
+therefore use the same index, and the filter can read columns that aren't in
+the index, such as `category` or the partition column of a table. Rows for which
+the filter is false or null are never neighbors.
+
+A projected expression can depend on the filter to exclude invalid inputs.
+For example, `100 / quantity` can fail on rows excluded by `WHERE quantity <> 0`.
+In that case the search keeps the filter before the projection and skips the
+whole-table index. Empty or differently sized vectors outside the filter also
+prevent a whole-table build. The search still checks every selected vector.
+
+When the GPU can't evaluate a filter on partition columns, the index covers only
+the partitions that pass, under the same rules. This is the case for a function
+such as `md5`, and for a table created without a column list, whose partition
+columns get a dictionary type. A further condition on other columns then shows
+`filtered_input`. Declare the columns, for example `region VARCHAR`, so that all
+filters use one index.
+
+A search with a filter returns `k` neighbors per query, or all rows that pass
+if there are fewer. An exact search over the rows that pass replaces the index
+search in two cases:
+
+- **Few rows pass.** `EXPLAIN` shows the rule as `exact_search_if`. For
+  `cuvs_cagra` it is `matching_rows<=max(20000, k*dataset_rows/10000)`, and for
+  `cuvs_ivf_flat` and `cuvs_ivf_pq` it is
+  `matching_rows<=max(20000, 32*k*n_lists/n_probes)`. With a reusable index, the
+  rows must also fit in the query's memory (`rows_fit_query_memory`), otherwise
+  the index answers.
+- **The index search comes back short for a query.** This happens when the rows
+  that pass lie far from the query, in lists or parts of the graph that the
+  search doesn't reach. Only these queries are searched again.
+
+An exact search reads the vectors of the rows that pass from the table, which
+takes up to twice their size in the query's memory. If the second search runs
+out of memory, the query fails with
+[`query_memory_limit_exceeded`](../integration/handling-errors.mdx#memory-failures)
+and doesn't return a short result. Raise `n_probes` or `itopk_size` so that the
+index search finds enough neighbors, filter out more rows, or raise the limit.
+
+When the query can't reuse an index, it reads only the rows that pass and builds
+an index over them. The same rules apply to that index. A filter can therefore
+leave fewer rows than `n_lists`.
+
+<details>
+<summary>How was the rule chosen?</summary>
+
+The table shows recall@10 and the latency of a batch of 1,000 queries over one
+million 128-dimensional vectors (SIFT1M), by the fraction of rows that pass a
+random filter. The index was in the GPU cache.
+
+| Rows that pass | Exact | CAGRA | IVF-Flat | IVF-PQ |
+| ---: | ---: | ---: | ---: | ---: |
+| 100% | 1.000, 44 ms | 0.990, 17 ms | 0.996, 30 ms | 0.876, 21 ms |
+| 50% | 1.000, 30 ms | 0.982, 17 ms | 0.994, 27 ms | 0.874, 20 ms |
+| 10% | 1.000, 20 ms | 0.990, 18 ms | 0.989, 20 ms | 0.892, 21 ms |
+| 1% | 1.000, 18 ms | 0.995, 23 ms | 0.970, 17 ms | 0.896, 21 ms |
+| 0.1% | 1.000, 17 ms | 0.980, 50 ms | 0.868, 17 ms | 0.842, 21 ms |
+| 0.01% | 1.000, 17 ms | 0.222, 50 ms | 0.482, 18 ms | 0.476, 21 ms |
+
+CAGRA used `graph_degree => 32, itopk_size => 128`, and the IVF indexes
+`n_lists => 1024, n_probes => 64`.
+
+Below 20,000 rows, the exact search is as fast as every index search. CAGRA
+extends its candidate list as fewer rows pass, which costs time, and cuVS stops
+extending it at one row in a thousand. IVF recall falls when the probed lists
+hold few rows that pass.
+
+With `search_algo => 'auto'`, a filtered CAGRA search always uses `multi_cta`,
+the only algorithm that extends its list.
+
+</details>
+
+## How large can a kNN dataset be? {/* #dataset-shards */}
+
+One GPU matrix holds at most **2,147,483,647 elements** (rows × dimensions).
+At 768 dimensions that is 2,796,202 rows. `cuvs_brute_force_knn`, `cuvs_cagra`,
+`cuvs_ivf_flat` and `cuvs_ivf_pq` search a larger dataset in shards and merge
+the nearest neighbors of all shards.
+
+A shard is a run of consecutive Parquet row groups. Algeon fills each shard up
+to the limit before it starts the next. The dataset has to be a Parquet or
+Iceberg table, or a `UNION ALL` of several, with column selections and filters
+only. After a join, a sort or a limit, a larger dataset fails with
+`size_overflow`. The other cuVS functions don't split their input.
+
+`EXPLAIN` shows `dataset_shards=<count>` on `CuvsAlgoExec`.
+
+- **Neighbors.** `neighbor_ordinal`, `rank`, `k` and ties work as in a single
+  search. Brute-force results are the same.
+- **Search options.** Every shard is searched with the options of the call, one
+  after the other. `n_lists` counts the lists of one shard.
+- **Recall.** With the same options, CAGRA and IVF-Flat recall is at least that
+  of one index. IVF-PQ recall can be a few points lower, because each shard has
+  its own codebooks and rounds distances differently.
+- **Index reuse.** Each shard is built, evicted and
+  [stored](../reference/server-configuration.mdx#vector-index-directory) on
+  its own. After a data file changes, only shards that contain it or follow it
+  can need a new index. A shard with at most 20,000 rows is searched exactly,
+  so a table that has just outgrown a shard needs no index for the rest.
+- **IVF-PQ beside a small shard.** Rows of a small shard have exact distances,
+  and those of the other shards rounded ones, so more rows of the small shard
+  can be in the result. In a test with 16,000 such rows beside 280,000 of 768
+  dimensions and `pq_dim => 192`, their recall was 1.00 instead of 0.67 to 0.82
+  with one index. The recall of the other rows fell by 2 points with
+  `sqeuclidean` and `cosine` and by up to 6 points with `inner_product`. With
+  `pq_dim => 384` it fell by less than one point. A full shard of this width has
+  2.8 million rows, so the small one is a lower share of a real table.
+- **Filters.** The rule in `exact_search_if` counts the rows of the whole table.
+
+The GPU holds the rows of one shard at a time. See
+[memory for large datasets](../reference/server-configuration.mdx#vector-index-cache-size).
+
+<details>
+<summary>How long does a search over two shards take?</summary>
+
+Three million 768-dimensional Float32 vectors fill one shard with 2.7 million
+rows and leave 300,000 rows for the second. The table shows a batch of 100
+queries with `k => 10` on an RTX PRO 6000. The first query reads the table from
+the page cache and builds both indexes. The last column has one index over the
+2.7 million rows of the first shard. The vectors are synthetic, with 32
+independent dimensions and noise.
+
+| Function | First query | Later queries | Recall@10 | One index |
+| --- | ---: | ---: | ---: | ---: |
+| `cuvs_brute_force_knn` | 1,130 ms | 108 ms | 1.000 | |
+| `cuvs_cagra` | 5,010 ms | 18 ms | 0.65 | 0.62, 13 ms |
+| `cuvs_ivf_flat` | 980 ms | 35 ms | 0.79 | 0.78, 29 ms |
+| `cuvs_ivf_pq` | 2,980 ms | 20 ms | 0.73 | 0.75, 14 ms |
+
+CAGRA used `graph_degree => 32, intermediate_graph_degree => 64, itopk_size =>
+128`. With `itopk_size => 1024`, recall is 0.98 at 26 ms. The IVF indexes used
+`n_lists => 2048, n_probes => 64`, and IVF-PQ `pq_dim => 192`.
+
+</details>
+
+## How do titles or prices get into the result? {/* #passthrough-columns */}
+
+A function returns IDs, and the titles or prices are in the table that it read.
+Name those columns in the call instead of joining the result back:
+
+```sql
+SELECT query_id, rank, title, price, distance
+FROM cuvs_cagra(
+  dataset => (SELECT id, embedding, title, price FROM items),
+  queries => (SELECT id, embedding FROM new_items),
+  k => 10,
+  metric => 'cosine',
+  dataset_columns => ['title', 'price']
+)
+ORDER BY query_id, rank;
+```
+
+One rule holds for every cuVS and cuML function. **`<relation>_columns` names columns of that
+relation argument, and each result row has their values from the row that it
+belongs to.** An ordinal column of the result numbers that row.
+
+| Functions | Option | Row |
+| --- | --- | --- |
+| kNN | `dataset_columns` | `neighbor_ordinal` |
+| kNN | `queries_columns` | `query_ordinal` |
+| `cuvs_pairwise_distance` | `x_columns`, `y_columns` | `x_ordinal`, `y_ordinal` |
+| Functions with one `input` | `input_columns` | `row_ordinal` |
+| Classification and regression with `training` | `predict_columns` | `row_ordinal` |
+
+- **Features.** A named column isn't a feature. An extra column that you don't
+  name still is one, or fails the call.
+- **Schema.** The columns follow the function's own columns and keep their name,
+  type and nullability. The option decides the result columns, so it must be a
+  literal.
+- **Names.** Two result columns with one name fail with
+  `passthrough_column_name_collision`, which names both. Rename one with `AS` in
+  the subquery. The `id` is always in the result and can't be named.
+- **Types.** All types that a GPU query can
+  [carry](../reference/data-type-support.md#relational-columns), with strings and
+  lists. Structs, maps, binary values and `Decimal256` fail with
+  `unsupported_type`, because Algeon has no GPU column for them.
+
+The GPU gathers the columns by row number, without a join. IDs can therefore
+repeat in the table.
+
+cuGraph functions have no such option. A vertex isn't a row of `edges`, and most
+vertices are in many rows. An attribute of a vertex is found by its ID, which is
+a join.
+
+### When does an index search read the columns? {/* #passthrough-index */}
+
+An index holds only IDs and vectors, and its key doesn't contain the named
+columns. A search of a [cached index](#vector-index-reuse) reads the named
+columns of the table, but not its vectors. With [shards](#dataset-shards) it reads
+them shard by shard.
+
+If a file [changed](#changed-files) since planning, the query fails, so an index
+never answers with the columns of another version of the file. If a filtered
+search can't hold the columns of the whole table, it reads the rows that pass
+instead and shows `dataset_larger_than_query_memory`. It estimates the size of
+strings and lists from the Parquet footers. Any other search fails with
+[`query_memory_limit_exceeded`](../integration/handling-errors.mdx#memory-failures).
+
+`EXPLAIN` shows `passthrough_columns=[dataset.title, dataset.price]`. For a search
+that can use an index, it also shows the scan that reads them after a hit.
+
+<details>
+<summary>What does this save over a join?</summary>
+
+The table shows `cuvs_cagra` over one million 128-dimensional vectors (SIFT1M) on
+an RTX PRO 6000, with the index in the GPU cache. The result has four more
+columns: a string of about 40 characters, a decimal, a date and a `Float32`. The
+join reads the same columns and matches `neighbor_id` with the table's `id`. Times
+are medians at the client, with the columns in the GPU cache.
+
+| Queries × `k` | Without the columns | Join | `dataset_columns` |
+| ---: | ---: | ---: | ---: |
+| 1 × 10 | 12.5 ms, 5 MiB | 17.3 ms, 104 MiB | 15.7 ms, 69 MiB |
+| 1,000 × 10 | 14.4 ms, 64 MiB | 20.8 ms, 104 MiB | 19.0 ms, 133 MiB |
+| 10,000 × 10 | 27.3 ms, 636 MiB | 50.6 ms, 636 MiB | 48.4 ms, 705 MiB |
+| 10,000 × 100 | 49.5 ms, 646 MiB | 243.6 ms, 646 MiB | 237.8 ms, 715 MiB |
+
+The first query that needs the columns reads them from the page cache. It took
+48 ms, and 78 ms with the join (1 × 10).
+
+For a large result, most of the time goes to sending the columns to the client,
+with or without the join. The second value is the peak of the query's GPU memory.
+The columns stay there during the search, so a search that needs much memory
+itself has a higher peak than with a join, which reads them afterward.
+
+</details>
 
 ## Does a repeated call run twice? {/* #one-evaluation-per-invocation */}
 

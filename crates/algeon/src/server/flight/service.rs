@@ -4,21 +4,24 @@ use std::{
 };
 
 use arrow::record_batch::RecordBatch;
+use datafusion::execution::SessionState;
 #[cfg(test)]
 use datafusion::execution::SessionStateBuilder;
 
 use super::{
-    AuthInterceptor, CancellationToken, CommandGetTables, DataFusionError, DataFusionErrorExt, Error, ErrorCode,
-    ErrorLogDiagnostics, FailedStatement, GetTablesBuilder, GetTablesPrefilters, LogicalPlan, Owner,
-    PreparedStatementStore, QueryAdmission, QueryCancellation, QueryCoordinator, QueryCoordinatorConfig,
-    QueryOwnership, QueryPlanningLease, Request, RuntimeObservationConfig, Schema, SessionContext, Status,
-    adapter_error_status, arrow_flight_error_to_status_for_operation, datafusion_error_to_status_for_operation,
+    AuthInterceptor, CommandGetTables, DataFusionError, DataFusionErrorExt, Error, ErrorCode, ErrorLogDiagnostics,
+    FailedStatement, GetTablesBuilder, GetTablesPrefilters, LogicalPlan, Owner, PreparedStatementStore, QueryAdmission,
+    QueryCancellation, QueryCoordinator, QueryCoordinatorConfig, QueryOwnership, QueryPlanningLease, Request,
+    RuntimeObservationConfig, Schema, ServerShutdownToken, SessionContext, Status, adapter_error_status,
+    arrow_flight_error_to_status_for_operation, attempt_refusal, datafusion_error_to_status_for_operation,
     explained_statement, table_type_to_flight_sql,
 };
 use crate::server::{
     TableListRefresher,
     adapter_error::Result as AdapterResult,
+    attempt::{AttemptOptions, QueryAttempt},
     config::{ServerConfig, ServerObservabilityConfig},
+    copy::{CopyJob, CopyOutputs},
     io_lifecycle::ServerIoLifecycle,
 };
 #[cfg(test)]
@@ -53,11 +56,13 @@ pub struct DatafusionAlgeonFlightSqlService {
     /// statement finishes. `None` sets no limit.
     query_timeout: Option<Duration>,
     allow_client_ddl: bool,
+    /// Where `COPY` may write. Without a location every `COPY` is refused.
+    pub(super) copy_outputs: CopyOutputs,
     /// Parent token that every per-statement token is derived from. Cancelled
-    /// by [`crate::server::serve`] on SIGINT/SIGTERM so statements already
-    /// registered for execution and tickets still waiting for `DoGet` see
-    /// cancellation at the first await.
-    pub(super) shutdown_token: CancellationToken,
+    /// when the server starts to drain, so statements already registered for
+    /// execution and tickets still waiting for `DoGet` see cancellation at the
+    /// first await.
+    pub(super) shutdown_token: ServerShutdownToken,
     /// Flight/application-layer bearer-token validator. The underlying token
     /// store is shared with the handshake path and never reaches GPU control.
     pub(super) auth: AuthInterceptor,
@@ -108,6 +113,11 @@ impl DatafusionAlgeonFlightSqlService {
                 adapter_error_status(error.adapter_error("algeon_datafusion.server.flight.query_coordinator.register"));
             (query_id, status)
         })
+    }
+
+    /// Begins the attempt that owns a registered statement.
+    pub(super) fn begin_attempt(&self, options: AttemptOptions) -> AdapterResult<Option<QueryAttempt>> {
+        self.admission.begin_attempt(options).map_err(|error| attempt_refusal(error, &self.shutdown_token))
     }
 
     #[cfg(test)]
@@ -167,7 +177,8 @@ impl DatafusionAlgeonFlightSqlService {
             statement_ticket_ttl,
             query_timeout: None,
             allow_client_ddl: true,
-            shutdown_token: CancellationToken::new(),
+            copy_outputs: CopyOutputs::default(),
+            shutdown_token: ServerShutdownToken::default(),
             auth,
             table_list_refresher: None,
         }
@@ -175,6 +186,11 @@ impl DatafusionAlgeonFlightSqlService {
 
     pub(crate) fn with_table_list_refresher(mut self, refresher: Option<Arc<dyn TableListRefresher>>) -> Self {
         self.table_list_refresher = refresher;
+        self
+    }
+
+    pub(in crate::server) fn with_copy_outputs(mut self, outputs: CopyOutputs) -> Self {
+        self.copy_outputs = outputs;
         self
     }
 
@@ -210,6 +226,19 @@ impl DatafusionAlgeonFlightSqlService {
             operation,
             "this server does not allow DDL from clients (allow_client_ddl = false)",
         ))
+    }
+
+    /// Checks a `COPY` and prepares its write. `None` for any other plan.
+    pub(super) async fn plan_copy(
+        &self,
+        plan: &LogicalPlan,
+        state: &SessionState,
+        operation: &'static str,
+    ) -> AdapterResult<Option<CopyJob>> {
+        match plan {
+            LogicalPlan::Copy(copy) => self.copy_outputs.plan(copy, state, operation).await.map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// Validate the bearer token on a Flight request and resolve the caller to
@@ -419,7 +448,7 @@ impl DatafusionAlgeonFlightSqlService {
         &self.coordinator
     }
 
-    pub(crate) fn shutdown_token(&self) -> &CancellationToken {
+    pub(crate) fn shutdown_token(&self) -> &ServerShutdownToken {
         &self.shutdown_token
     }
 }

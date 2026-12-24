@@ -10,13 +10,16 @@ use datafusion::{
     physical_optimizer::PhysicalOptimizerRule,
 };
 use parquet::arrow::{ArrowWriter, RowNumber};
-use query_planning::source::CredentialMode;
+use query_planning::{
+    plan::{VectorIndexCacheBypass, VectorRelationBinding, VectorRowIdBinding, vector_dataset_fingerprint},
+    source::CredentialMode,
+};
 use query_runtime::runtime::{S3SourceStorageProfile, SourceStorageProfile};
 
 use super::*;
 use crate::{
     error::DataFusionErrorExt,
-    native::{ParquetReadStrategyConfig, S3_STORAGE_PROFILE_ID},
+    native::{ParquetReadStrategyConfig, S3_STORAGE_PROFILE_ID, footers::local_content_identity},
     native_exec::NativeExecutionConfig,
     planner::{GpuExecutionMode, plan_with_native_diagnostics},
     session::AlgeonSessionStateBuilderExt,
@@ -666,12 +669,18 @@ fn full_file_byte_range_coalesces_to_native_source() {
     let source = native_local_parquet_source(result.selected_plan());
     assert_eq!(source.file_count(), 1);
     assert_eq!(source.files[0].file_size_bytes, Some(fs::metadata(&path).unwrap().len()));
-    let expected_stable_id_prefix = format!("local:{}:{}:mtime=", path.display(), fs::metadata(&path).unwrap().len());
-    assert!(
-        source.files[0].stable_id.starts_with(&expected_stable_id_prefix),
-        "stable id should include local path, size, and mtime: {}",
-        source.files[0].stable_id
-    );
+    assert_eq!(source.files[0].stable_id, local_content_identity(&path).unwrap());
+    // A replacement that keeps the size and the modification time, as `cp -p` does.
+    let replacement = dir.join("replacement");
+    fs::copy(&path, &replacement).unwrap();
+    let times = fs::FileTimes::new().set_modified(fs::metadata(&path).unwrap().modified().unwrap());
+    fs::File::open(&replacement).unwrap().set_times(times).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    let plan = aggregate_sort_limit_plan(parquet_scan_with_byte_range(&path), Operator::Plus);
+    let replaced = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
+    let replaced = native_local_parquet_source(replaced.selected_plan());
+    assert_eq!(replaced.files[0].file_size_bytes, source.files[0].file_size_bytes);
+    assert_ne!(replaced.files[0].stable_id, source.files[0].stable_id);
     assert!(source.diagnostics.direct_device_read);
     assert_eq!(source.diagnostics.ranged_file_count, 1);
     assert_eq!(source.diagnostics.byte_range_disposition.as_str(), "coalesced_full_files");
@@ -1026,6 +1035,29 @@ fn s3_parquet_object_store_scan_lowers_to_remote_native_source() {
     assert_s3_remote_native_source(source, expected_uri);
     assert_eq!(result.source_diagnostics[0].source_read_strategy, source.diagnostics.source_read_strategy);
     assert_eq!(result.source_diagnostics[0].credential_mode, source.diagnostics.credential_mode);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn s3_object_identity_decides_vector_index_reuse() {
+    let dir = unique_temp_dir("algeon-datafusion-native-lowering-s3-vector-identity");
+    let path = dir.join("input.parquet");
+    write_numeric_parquet_file(&path);
+    let dataset = VectorRelationBinding::new(0, VectorRowIdBinding::RowIndex, ["payload"]);
+    let fingerprint = |e_tag: Option<&str>, version: Option<&str>| {
+        let scan = object_scan_with_identity(&path, e_tag, version);
+        let result = lower_physical_plan_to_native(scan, &ParquetReadStrategyConfig::default()).unwrap();
+        vector_dataset_fingerprint(result.selected_plan(), &dataset, |_| None)
+    };
+
+    let first = fingerprint(Some("\"a\""), None).unwrap();
+    assert_eq!(fingerprint(Some("\"a\""), None).unwrap(), first);
+    assert_ne!(fingerprint(Some("\"b\""), None).unwrap(), first);
+    assert_ne!(fingerprint(None, Some("v1")).unwrap(), fingerprint(None, Some("v2")).unwrap());
+    for unstable in [fingerprint(Some("W/\"a\""), None), fingerprint(None, None)] {
+        assert_eq!(unstable, Err(VectorIndexCacheBypass::UnstableSourceIdentity));
+    }
 
     fs::remove_dir_all(dir).unwrap();
 }

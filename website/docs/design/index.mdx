@@ -72,6 +72,10 @@ covers the adapter and the types it exposes.
   pool's blocking threads.
 - **Object storage.** A separate Tokio runtime fetches remote metadata and
   fills caches across the process.
+- **Vector index files.** With an
+  [index directory](../reference/server-configuration.mdx#vector-index-directory)
+  configured, one thread per backend writes built indexes to disk. Queries
+  load them on GPU pool workers.
 
 The admission queue allows a bounded wait. If a
 [GPU pool](https://github.com/algeon-dev/algeon/tree/main/crates/algeon-query-runtime/src/runtime/gpu_execution_pool)

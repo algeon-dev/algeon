@@ -5,8 +5,9 @@ use super::{
     AggregateStrategyDecisionMetrics, BudgetedExecutionEvent, CompiledTaskId, DynamicFilterRuntimeMetrics,
     GraphAlgorithmRuntimeMetrics, JoinOperatorMetrics, JoinStrategyDecisionMetrics, OperatorMetrics, PlanTaskMapping,
     QueryMetrics, SourceReadParquetEvidenceMetrics, SourceReadRuntimeMetrics, TaskOperatorMetrics, TaskRuntimeMetrics,
+    VectorIndexCacheRow,
 };
-use crate::observability::graph_observation::GraphMeasuredPeakRow;
+use crate::{observability::graph_observation::GraphMeasuredPeakRow, runtime::GpuCacheOutcome};
 
 /// Identifies the layout of the JSON document [`QueryMetrics::to_json`] emits.
 pub const QUERY_METRICS_JSON_SCHEMA: &str = "query_engine.query_metrics";
@@ -34,6 +35,7 @@ impl QueryMetrics {
                     .map(GraphMeasuredPeakRow::to_json)
                     .collect::<Vec<_>>(),
                 "graph_runtime": self.graph_algorithm_runtime_rows.iter().map(GraphAlgorithmRuntimeMetrics::to_json).collect::<Vec<_>>(),
+                "vector_index_cache": self.vector_index_cache_rows.iter().map(VectorIndexCacheRow::to_json).collect::<Vec<_>>(),
                 "task_operators": self.task_operator_metrics.values().map(TaskOperatorMetrics::to_json).collect::<Vec<_>>(),
                 "task_runtime": self.task_runtime_metrics.values().map(TaskRuntimeMetrics::to_json).collect::<Vec<_>>(),
                 "plan_task_mappings": self.plan_task_mappings().iter().map(PlanTaskMapping::to_json).collect::<Vec<_>>(),
@@ -103,6 +105,7 @@ impl QueryMetrics {
             "max_task_retained_bytes_observed" => json!(self.max_task_retained_bytes.is_some()),
             "native_graph_claim_calibration_rows" => json!(self.graph_claim_calibration_rows.len()),
             "native_graph_runtime_rows" => json!(self.graph_algorithm_runtime_rows.len()),
+            "native_vector_index_cache_rows" => json!(self.vector_index_cache_rows.len()),
             "native_task_operator_rows" => json!(self.task_operator_metrics.len()),
             "native_task_runtime_rows" => json!(self.task_runtime_metrics.len()),
             "native_plan_task_mapping_rows" => json!(self.plan_task_mappings().len()),
@@ -289,6 +292,7 @@ impl GraphAlgorithmRuntimeMetrics {
             "gpu_resident_input_handoffs": self.gpu_resident_input_handoffs,
             "host_to_device_uploads": self.host_to_device_uploads,
             "device_to_host_materializations": self.device_to_host_materializations,
+            "resident_cache": self.resident_cache.map(GpuCacheOutcome::as_str),
         })
     }
 }

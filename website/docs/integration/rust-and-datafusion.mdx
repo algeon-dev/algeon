@@ -261,8 +261,12 @@ let ctx = backend.session_builder()
 ```
 
 `CumlModelStoreConfig::new` defaults `max_model_bytes` to
-`CumlModelStoreConfig::DEFAULT_MAX_MODEL_BYTES` (256 MiB). Set the field
-directly for a different cap. See [cuVS execution](../cuvs/overview.mdx#execution) and
+`CumlModelStoreConfig::DEFAULT_MAX_MODEL_BYTES` (256 MiB) and
+`cache_limit_bytes`, the host memory for
+[parsed models](../cuml/udtfs/cuml_forest_predict.mdx#model-cache), to
+`CumlModelStoreConfig::DEFAULT_CACHE_LIMIT_BYTES` (1 GiB). Set the fields
+directly for other limits. Sessions built from the same session state share
+the cache. See [cuVS execution](../cuvs/overview.mdx#execution) and
 [cuML execution](../cuml/overview.mdx#execution-and-lifetime).
 
 Register at least one algorithm family to install `gpu_list_functions()`.
@@ -273,6 +277,10 @@ and [validate the full query](./gpu-coverage-validation.mdx) separately.
 
 Keep the backend open between queries. At shutdown, stop accepting requests
 and finish or drop active streams. Idle sessions can stay alive.
+
+After a GPU fault that needs a new process, `GpuBackend` keeps rejecting GPU
+queries and leaves your process running. Await
+`GpuBackend::wait_for_unrecoverable_fault` in a task to stop your service.
 
 Use `close_and_wait_async` on Tokio or `close_and_wait` on a synchronous
 thread. A timeout leaves cleanup running. Check `close_snapshot()` or wait

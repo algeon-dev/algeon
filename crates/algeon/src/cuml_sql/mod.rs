@@ -11,6 +11,8 @@ mod extension_planner;
 mod forest_features;
 mod gpu_family;
 mod logical;
+#[cfg(feature = "cuml")]
+mod model_cache;
 mod model_store;
 mod options;
 mod registry;

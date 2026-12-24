@@ -11,7 +11,7 @@ const MAX_UBJSON_DEPTH: usize = 64;
 
 /// A model file whose feature names cannot be read, although nvForest accepts
 /// the forest.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct UnreadableFeatureNames;
 
 /// The feature names of a model file in feature order, or `None` when the

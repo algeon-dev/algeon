@@ -11,6 +11,7 @@ mod attempt_batches;
 mod attempt_domain;
 mod backend_close;
 mod backend_core;
+mod backend_fault;
 mod backend_lifecycle;
 mod backend_metrics;
 pub mod cache;
@@ -18,6 +19,7 @@ mod cache_fill;
 mod context;
 mod deadline;
 mod execution_policy;
+mod function_metrics;
 pub(crate) mod gpu;
 mod gpu_execution_pool;
 mod io_lifecycle;
@@ -29,6 +31,7 @@ mod query_service;
 mod reservation;
 /// Frontend-neutral GPU-resident data and reusable build handles.
 pub mod resident;
+mod s3_create;
 mod service_stream;
 #[doc(hidden)]
 pub mod source_identity;
@@ -53,18 +56,20 @@ pub use backend_core::{
     probe_device_capacity,
 };
 pub(crate) use backend_core::{GpuBackendConstructionCheckpoint, GpuBackendConstructionProbe};
+pub use backend_fault::{GpuBackendFault, GpuDeviceClosure};
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) use backend_lifecycle::BackendLifecycle;
 pub(crate) use backend_lifecycle::ObservationPermit;
 pub use backend_metrics::{
-    BACKEND_ATTEMPT_DURATION_BUCKET_COUNT, BACKEND_METRIC_DEVICE_CAPACITY, BackendAdmissionHealth,
+    BACKEND_DURATION_BUCKET_COUNT, BACKEND_METRIC_DEVICE_CAPACITY, BackendAdmissionHealth,
     BackendAdmissionMetricsSnapshot, BackendAttemptDisposition, BackendAttemptDuration, BackendAttemptMetricsSnapshot,
     BackendAttemptOutcome, BackendDeviceMetricsSnapshot, BackendHistogramProjection, BackendHistogramSnapshot,
     BackendMetricAttribute, BackendMetricAttributeValue, BackendMetricProjectionError, BackendMetricSample,
     BackendMetricSampleValue, BackendMetricsSnapshot,
 };
 pub use cache::{
-    CacheGraphActivity, CacheSourceActivity, CacheSourceEventSnapshot, DeviceCacheReport, cache_observation_fingerprint,
+    CacheGraphActivity, CacheSourceActivity, CacheSourceEventSnapshot, CacheVectorIndexActivity, DeviceCacheReport,
+    VectorIndexStoreConfig, cache_observation_fingerprint,
 };
 pub(crate) use cache_fill::CacheFillByteBudget;
 pub use cache_fill::{CacheFillBytePermit, LakehouseCacheFillConfig};
@@ -76,6 +81,9 @@ pub use context::{ExecutionCancellation, ExecutionContext};
 pub use context::{RuntimeObservationBuildError, RuntimeObservedExecutionContext, StandaloneConfig};
 pub use cudf::io::{KvikioCompatMode, KvikioProcessConfig};
 pub use execution_policy::{MemoryResourcePolicy, SourceSchedulerPolicy};
+pub use function_metrics::{GpuCacheOutcome, GpuFunctionCache, GpuFunctionCallOutcome, GpuFunctionMetricsSnapshot};
+#[doc(hidden)]
+pub use function_metrics::{GpuFunctionCall, GpuFunctionMetrics};
 pub(crate) use gpu::{AlgeonGpuInventory, DeviceContext, DeviceLedger, DeviceRegistry, MemoryGrant};
 pub use gpu::{
     DeviceCapabilities, DeviceCapability, DeviceFacts, DeviceLedgerGrantRow, DeviceLedgerReport,
@@ -102,6 +110,7 @@ pub use query_service::{
 };
 #[doc(hidden)]
 pub use reservation::RetryFacts;
+pub use s3_create::S3CreateOnlyStore;
 #[doc(hidden)]
 pub use service_stream::AttemptWorkLease;
 pub use service_stream::ServiceStreamPool;

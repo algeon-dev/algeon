@@ -70,7 +70,7 @@ pub(super) fn graph_local_parquet_source_with_file(
 
 pub(super) fn graph_local_parquet_file() -> LocalParquetFile {
     LocalParquetFile::new("/tmp/graph-residency.parquet")
-        .with_stable_id("local:/tmp/graph-residency.parquet:1024:mtime=2026-07-12T00:00:00Z")
+        .with_stable_id("local:/tmp/graph-residency.parquet:1024:mtime=2026-07-12T00:00:00Z:ctime=1:inode=1")
         .with_file_size_bytes(1024)
         .with_row_groups(vec![0, 2])
 }

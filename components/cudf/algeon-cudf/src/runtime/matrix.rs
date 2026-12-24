@@ -1,6 +1,6 @@
 //! Runtime-owned dense matrix packing for supported fixed-width numeric columns.
 
-use std::{ffi::c_void, fmt, sync::Arc};
+use std::{ffi::c_void, fmt, ptr, slice, sync::Arc};
 
 use super::{
     DeviceId, ExecutionBindingId, ExecutionPlacement, Runtime, execution_domain::ExecutionDomain,
@@ -10,6 +10,7 @@ use crate::{
     Exec,
     core::{
         Column,
+        column::ColumnView,
         error::{
             self, Error, ErrorCode, FACT_ACTUAL_ROWS, FACT_COLUMN_INDEX, FACT_EXPECTED_ROWS, FACT_LEFT_TYPE_ID,
             FACT_RIGHT_TYPE_ID, Result,
@@ -18,15 +19,17 @@ use crate::{
     },
     frame::Series,
     ops::{
-        concatenate::concatenate_columns_with_exec, reshape::interleave_columns_with_exec, unary::cast_impl,
-        validation::validate_finite_float64,
+        concatenate::concatenate_columns_with_exec,
+        reshape::interleave_columns_with_exec,
+        unary::cast_impl,
+        validation::{validate_finite_float64, validate_finite_or_nan},
     },
 };
 
 const PACK_OPERATION: &str = "runtime::pack_columns";
+const PACK_NULLS_AS_NAN_OPERATION: &str = "runtime::pack_columns_nulls_as_nan";
 const PACK_FLAT_OPERATION: &str = "runtime::pack_flat_column";
-const WIDEN_OPERATION: &str = "runtime::widen_packed_matrix_to_float64";
-const NARROW_OPERATION: &str = "runtime::narrow_packed_matrix_to_float32";
+const CONVERT_OPERATION: &str = "runtime::convert_packed_matrix_to_float32";
 const UNPACK_OPERATION: &str = "runtime::unpack_dense_matrix";
 
 pub(crate) fn matrix_element_bytes(element: TypeId, operation: &'static str) -> Result<usize> {
@@ -160,13 +163,22 @@ impl PackedMatrix {
         }
         Ok(ValidatedPackedMatrix { matrix: self })
     }
+
+    /// Validates a floating matrix in which NaN marks a missing value: every
+    /// value is finite or NaN. Integer matrices are a `TypeMismatch`.
+    pub fn validate_missing_as_nan(&self) -> Result<MissingAsNanMatrix<'_>> {
+        const OPERATION: &str = "packed_matrix::validate_missing_as_nan";
+        let view = self.values.view().map_err(|error| error.reanchor(OPERATION))?;
+        validate_finite_or_nan(&view).map_err(|error| error.reanchor(OPERATION))?;
+        Ok(MissingAsNanMatrix { matrix: self })
+    }
 }
 
 /// A packed matrix whose floating payload was proven finite on its
 /// retained execution stream. Integer payloads have no finite scan.
 ///
-/// This borrowing gate is the only matrix surface that exposes the device
-/// pointer used by downstream GPU consumers. The borrow keeps the validated
+/// This borrowing gate and [`MissingAsNanMatrix`] are the only matrix surfaces
+/// that expose the device pointer used by downstream GPU consumers. The borrow keeps the validated
 /// allocation alive and prevents the proof from being detached from a
 /// different packed matrix.
 pub struct ValidatedPackedMatrix<'a> {
@@ -252,6 +264,53 @@ impl fmt::Debug for ValidatedPackedMatrix<'_> {
     }
 }
 
+/// A packed Float32 or Float64 matrix proven to hold no infinite value, in
+/// which NaN marks a missing value.
+///
+/// It is a separate type from [`ValidatedPackedMatrix`] so that a consumer
+/// which cannot represent missing values does not accept it.
+pub struct MissingAsNanMatrix<'a> {
+    matrix: &'a PackedMatrix,
+}
+
+impl MissingAsNanMatrix<'_> {
+    /// Number of logical rows.
+    pub fn rows(&self) -> usize {
+        self.matrix.rows()
+    }
+
+    /// Number of logical columns.
+    pub fn columns(&self) -> usize {
+        self.matrix.columns()
+    }
+
+    /// Matrix element type, Float32 or Float64.
+    pub fn element(&self) -> TypeId {
+        self.matrix.element()
+    }
+
+    /// Physical matrix layout.
+    pub fn layout(&self) -> DenseMatrixLayout {
+        self.matrix.layout()
+    }
+
+    /// Read-only pointer to the validated packed device allocation.
+    pub fn as_ptr(&self) -> Result<*const c_void> {
+        self.matrix.values.device_data_ptr().map_err(|error| error.reanchor("missing_as_nan_matrix::as_ptr"))
+    }
+
+    /// Exact retained stream/memory-resource binding.
+    pub fn binding_id(&self) -> ExecutionBindingId {
+        self.matrix.binding_id()
+    }
+}
+
+impl fmt::Debug for MissingAsNanMatrix<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("MissingAsNanMatrix").field("matrix", self.matrix).finish()
+    }
+}
+
 impl fmt::Debug for PackedMatrix {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -292,6 +351,55 @@ fn checked_matrix_element_count_in(rows: usize, columns: usize, operation: &'sta
         .with_detail("remedy", "reduce the matrix row or column count so their product fits within i32::MAX"));
     }
     Ok(elements)
+}
+
+/// Packs equal-length numeric columns into the values of one row-major matrix
+/// of the floating type `element`, with NaN in place of null. The returned
+/// column is the only device allocation, whatever the source types are.
+fn pack_views_nulls_as_nan(
+    columns: &[ColumnView<'_>],
+    element: TypeId,
+    execution: &ResolvedExecution,
+    operation: &'static str,
+) -> Result<Column> {
+    if !element.is_float() {
+        return Err(Error::new_with(
+            ErrorCode::TypeMismatch,
+            operation,
+            "only a floating matrix can represent a null as NaN",
+        )
+        .with_fact(FACT_LEFT_TYPE_ID, element));
+    }
+    for (index, column) in columns.iter().enumerate() {
+        let source = column.data_type()?.id();
+        if !source.is_numeric() {
+            return Err(Error::new_with(ErrorCode::TypeMismatch, operation, "matrix input columns must be numeric")
+                .with_fact(FACT_COLUMN_INDEX, index)
+                .with_fact(FACT_LEFT_TYPE_ID, source)
+                .with_fact(FACT_RIGHT_TYPE_ID, element));
+        }
+    }
+    let handles = columns.iter().map(ColumnView::raw_handle).collect::<Vec<_>>();
+    let handle_count = i32::try_from(handles.len())
+        .map_err(|_| Error::new_with(ErrorCode::ValueOutOfRange, operation, "matrix columns exceed cudf size_type"))?;
+    let mut out = ptr::null_mut();
+    error::check_status_in(
+        // SAFETY: the views outlive the call, and `handles` holds one handle
+        // per view.
+        unsafe {
+            cudf_sys::cudf_pack_columns_nulls_as_nan_ex(
+                handles.as_ptr(),
+                handle_count,
+                element.to_raw() as i32,
+                execution.exec_options(),
+                &mut out,
+            )
+        },
+        operation,
+    )?;
+    // SAFETY: success transfers one owning column allocated on the exact
+    // output execution domain.
+    unsafe { Column::from_raw_with_domain(out, Arc::clone(execution.output_domain())) }
 }
 
 fn validate_columns(columns: &[&Column]) -> Result<(usize, usize, TypeId)> {
@@ -445,7 +553,7 @@ impl Runtime {
         })?;
         let execution =
             ResolvedExecution::with_output_domain(Arc::clone(self.execution_domain()), [input_domain], operation)?;
-        let mut out = std::ptr::null_mut();
+        let mut out = ptr::null_mut();
         error::check_status_in(
             // SAFETY: the caller supplies the documented device pointer,
             // ordering, and lifetime guarantees; shape validation above
@@ -504,54 +612,120 @@ impl Runtime {
         Ok(PackedMatrix { values, element, rows, columns: column_count, layout })
     }
 
-    /// Widen a Float32 packed matrix to Float64 on this runtime's exact
-    /// execution domain, preserving shape and layout. Every Float32 value is
-    /// exactly representable in Float64. Any other source element type is a
-    /// `TypeMismatch`. The source matrix stays valid.
-    pub fn widen_packed_matrix_to_float64(&self, matrix: &PackedMatrix) -> Result<PackedMatrix> {
-        self.cast_packed_matrix(
-            matrix,
-            (TypeId::Float32, TypeId::Float64),
-            WIDEN_OPERATION,
-            "only a Float32 matrix can be widened to Float64",
-        )
+    /// Pack equal-length numeric columns into a row-major matrix of the
+    /// floating type `element`, writing NaN for each null.
+    ///
+    /// Each column converts on its own, so the inputs can have different
+    /// numeric types. A value that `element` cannot hold exactly rounds to the
+    /// nearest one, and a finite value beyond its range becomes infinite, which
+    /// [`PackedMatrix::validate_missing_as_nan`] then rejects. Conversion
+    /// writes into the matrix, which is the only device allocation.
+    pub fn pack_columns_nulls_as_nan(&self, columns: &[&Column], element: TypeId) -> Result<PackedMatrix> {
+        const OPERATION: &str = PACK_NULLS_AS_NAN_OPERATION;
+        let rows = columns
+            .first()
+            .ok_or_else(|| {
+                Error::new_with(ErrorCode::EmptyInput, OPERATION, "matrix packing requires at least one input column")
+            })?
+            .len()
+            .map_err(|error| error.reanchor(OPERATION))?;
+        for (index, column) in columns.iter().enumerate() {
+            let actual = column.len().map_err(|error| error.reanchor(OPERATION))?;
+            if actual != rows {
+                return Err(Error::new_with(
+                    ErrorCode::ColumnLengthMismatch,
+                    OPERATION,
+                    "matrix input columns must have the same row count",
+                )
+                .with_fact(FACT_COLUMN_INDEX, index)
+                .with_fact(FACT_EXPECTED_ROWS, rows)
+                .with_fact(FACT_ACTUAL_ROWS, actual));
+            }
+        }
+        checked_matrix_element_count_in(rows, columns.len(), OPERATION)?;
+        let views = columns
+            .iter()
+            .map(|column| column.view())
+            .collect::<Result<Vec<_>>>()
+            .map_err(|error| error.reanchor(OPERATION))?;
+        let execution = ResolvedExecution::with_output_domain(
+            Arc::clone(self.execution_domain()),
+            columns.iter().map(|column| column.execution_domain()),
+            OPERATION,
+        )?;
+        let values = pack_views_nulls_as_nan(&views, element, &execution, OPERATION)
+            .map_err(|error| error.reanchor(OPERATION))?;
+        Ok(PackedMatrix { values, element, rows, columns: columns.len(), layout: DenseMatrixLayout::RowMajor })
     }
 
-    /// Narrow a Float64 packed matrix to Float32 on this runtime's exact
-    /// execution domain, preserving shape and layout. Each value rounds to the
-    /// nearest Float32; a finite value beyond the Float32 range becomes
+    /// The flat counterpart of [`pack_columns_nulls_as_nan`](Self::pack_columns_nulls_as_nan)
+    /// for `values` already in row-major order.
+    pub(crate) fn pack_row_major_nulls_as_nan(
+        &self,
+        values: &ColumnView<'_>,
+        rows: usize,
+        columns: usize,
+        element: TypeId,
+        operation: &'static str,
+    ) -> Result<PackedMatrix> {
+        let expected = checked_matrix_element_count_in(rows, columns, operation)?;
+        let actual = values.len().map_err(|error| error.reanchor(operation))?;
+        if actual != expected {
+            return Err(Error::new_with(
+                ErrorCode::ColumnLengthMismatch,
+                operation,
+                "row-major matrix values do not match the requested shape",
+            )
+            .with_fact(FACT_EXPECTED_ROWS, expected)
+            .with_fact(FACT_ACTUAL_ROWS, actual));
+        }
+        let execution = ResolvedExecution::with_output_domain(
+            Arc::clone(self.execution_domain()),
+            [values.execution_domain()],
+            operation,
+        )?;
+        // A row-major matrix is its own values packed as a single column.
+        let values = pack_views_nulls_as_nan(slice::from_ref(values), element, &execution, operation)
+            .map_err(|error| error.reanchor(operation))?;
+        Ok(PackedMatrix { values, element, rows, columns, layout: DenseMatrixLayout::RowMajor })
+    }
+
+    /// Convert a Float64, Int8 or UInt8 packed matrix to Float32 on this
+    /// runtime's exact execution domain, preserving shape and layout. Float32
+    /// represents every Int8 and UInt8 value. A Float64 value rounds to the
+    /// nearest Float32; a finite one beyond the Float32 range becomes
     /// infinite, which [`PackedMatrix::validate`] then rejects. Any other
     /// source element type is a `TypeMismatch`. The source matrix stays valid.
-    pub fn narrow_packed_matrix_to_float32(&self, matrix: &PackedMatrix) -> Result<PackedMatrix> {
-        self.cast_packed_matrix(
-            matrix,
-            (TypeId::Float64, TypeId::Float32),
-            NARROW_OPERATION,
-            "only a Float64 matrix can be narrowed to Float32",
-        )
-    }
-
-    fn cast_packed_matrix(
-        &self,
-        matrix: &PackedMatrix,
-        (source, target): (TypeId, TypeId),
-        operation: &'static str,
-        mismatch: &'static str,
-    ) -> Result<PackedMatrix> {
-        if matrix.element != source {
-            return Err(Error::new_with(ErrorCode::TypeMismatch, operation, mismatch)
-                .with_fact(FACT_LEFT_TYPE_ID, matrix.element)
-                .with_fact(FACT_RIGHT_TYPE_ID, target));
+    pub fn convert_packed_matrix_to_float32(&self, matrix: &PackedMatrix) -> Result<PackedMatrix> {
+        if !matches!(matrix.element, TypeId::Float64 | TypeId::Int8 | TypeId::UInt8) {
+            return Err(Error::new_with(
+                ErrorCode::TypeMismatch,
+                CONVERT_OPERATION,
+                "only a Float64, Int8 or UInt8 matrix converts to Float32",
+            )
+            .with_fact(FACT_LEFT_TYPE_ID, matrix.element)
+            .with_fact(FACT_RIGHT_TYPE_ID, TypeId::Float32));
         }
-        let view = matrix.values.view().map_err(|error| error.reanchor(operation))?;
+        let view = matrix.values.view().map_err(|error| error.reanchor(CONVERT_OPERATION))?;
         let execution = ResolvedExecution::with_output_domain(
             Arc::clone(self.execution_domain()),
             [matrix.values.execution_domain()],
-            operation,
+            CONVERT_OPERATION,
         )?;
-        let values =
-            cast_impl(&view, &DataType::new(target), execution.output_domain(), execution.exec_options(), operation)?;
-        Ok(PackedMatrix { values, element: target, rows: matrix.rows, columns: matrix.columns, layout: matrix.layout })
+        let values = cast_impl(
+            &view,
+            &DataType::new(TypeId::Float32),
+            execution.output_domain(),
+            execution.exec_options(),
+            CONVERT_OPERATION,
+        )?;
+        Ok(PackedMatrix {
+            values,
+            element: TypeId::Float32,
+            rows: matrix.rows,
+            columns: matrix.columns,
+            layout: matrix.layout,
+        })
     }
 
     /// Pack one flat, non-null numeric column whose values describe a
@@ -618,7 +792,7 @@ impl Runtime {
         let columns_i32 = i32::try_from(columns).map_err(|_| {
             Error::new_with(ErrorCode::ValueOutOfRange, PACK_FLAT_OPERATION, "matrix columns exceed cudf size_type")
         })?;
-        let mut out = std::ptr::null_mut();
+        let mut out = ptr::null_mut();
         error::check_status_in(
             unsafe {
                 cudf_sys::cudf_pack_flat_matrix_ex(

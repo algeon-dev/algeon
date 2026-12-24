@@ -5,12 +5,17 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
+#include <cuda/std/limits>
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <vector>
 
 namespace {
 template <typename T>
@@ -25,6 +30,62 @@ __global__ void matrix_pack_column_major(T* output,
   auto const column = index / rows;
   auto const row    = index % rows;
   output[index]     = input[row * columns + column];
+}
+
+template <typename Element, typename Source>
+__global__ void matrix_write_column(Element* output,
+                                    Source const* input,
+                                    cudf::bitmask_type const* validity,
+                                    cudf::size_type validity_offset,
+                                    std::uint64_t rows,
+                                    std::uint64_t columns)
+{
+  auto const row = static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (row >= rows) { return; }
+  auto const valid =
+    validity == nullptr || cudf::bit_is_set(validity, validity_offset + static_cast<cudf::size_type>(row));
+  output[row * columns] =
+    valid ? static_cast<Element>(input[row]) : cuda::std::numeric_limits<Element>::quiet_NaN();
+}
+
+// Writes one source column into column `column` of a row-major matrix.
+template <typename Element>
+struct write_matrix_column {
+  template <typename Source>
+  void operator()(cudf::column_view const& input,
+                  Element* matrix,
+                  std::uint64_t column,
+                  std::uint64_t columns,
+                  cuda::stream_ref stream) const
+  {
+    if constexpr (cudf::is_numeric<Source>()) {
+      constexpr std::uint64_t threads = 256;
+      auto const rows                 = static_cast<std::uint64_t>(input.size());
+      auto const blocks               = static_cast<std::uint32_t>((rows + threads - 1) / threads);
+      matrix_write_column<<<blocks, threads, 0, stream.get()>>>(
+        matrix + column, input.data<Source>(), input.null_mask(), input.offset(), rows, columns);
+      CUDF_CUDA_TRY(cudaGetLastError());
+    } else {
+      CUDF_UNREACHABLE("the caller accepts numeric columns only");
+    }
+  }
+};
+
+template <typename Element>
+void write_matrix_columns(cudf::column& output,
+                          std::vector<cudf::column_view> const& columns,
+                          cuda::stream_ref stream)
+{
+  auto* matrix = output.mutable_view().data<Element>();
+  for (std::size_t index = 0; index < columns.size(); ++index) {
+    cudf::type_dispatcher(columns[index].type(),
+                          write_matrix_column<Element>{},
+                          columns[index],
+                          matrix,
+                          static_cast<std::uint64_t>(index),
+                          static_cast<std::uint64_t>(columns.size()),
+                          stream);
+  }
 }
 
 bool supported_matrix_type(cudf::type_id type)
@@ -174,5 +235,68 @@ cudf_status_t cudf_pack_borrowed_matrix_ex(void const* input,
                                            cudf_column_handle* out)
 {
   return pack_borrowed_matrix(input, static_cast<cudf::type_id>(element), rows, columns, column_major, options, out);
+}
+
+cudf_status_t cudf_pack_columns_nulls_as_nan_ex(cudf_column_view_handle const* columns,
+                                                int32_t num_columns,
+                                                int32_t element,
+                                                cudf_exec_options_t const* options,
+                                                cudf_column_handle* out)
+{
+  CUDF_RUST_NULL_CHECK(out, "out is null");
+  *out = nullptr;
+  CUDF_RUST_NULL_CHECK(columns, "columns is null");
+  if (num_columns <= 0) {
+    set_error("num_columns must be > 0");
+    return CUDF_ERROR_INVALID_OPERATION;
+  }
+  auto const element_type = static_cast<cudf::type_id>(element);
+  if (element_type != cudf::type_id::FLOAT32 && element_type != cudf::type_id::FLOAT64) {
+    set_error("a matrix with NaN for null must be FLOAT32 or FLOAT64");
+    return CUDF_ERROR_TYPE;
+  }
+
+  CUDF_RUST_TRY
+  {
+    std::vector<cudf::column_view> views;
+    views.reserve(num_columns);
+    for (int32_t index = 0; index < num_columns; ++index) {
+      CUDF_RUST_NULL_CHECK(columns[index], "column view handle is null");
+      views.push_back(*reinterpret_cast<cudf::column_view const*>(columns[index]));
+      if (!cudf::is_numeric(views.back().type())) {
+        set_error("matrix input columns must be numeric");
+        return CUDF_ERROR_TYPE;
+      }
+      if (views.back().size() != views.front().size()) {
+        set_error("matrix input columns must have the same row count");
+        return CUDF_ERROR_INVALID_OPERATION;
+      }
+    }
+    auto const element_count = static_cast<int64_t>(views.front().size()) * num_columns;
+    if (element_count > static_cast<int64_t>(std::numeric_limits<cudf::size_type>::max())) {
+      set_error("matrix element count must fit cudf size_type");
+      return CUDF_ERROR_INVALID_OPERATION;
+    }
+
+    auto exec                       = std::unique_ptr<cudf_exec_context>{};
+    cudf_status_t const exec_status = cudf_resolve_required_exec_options(options, &exec);
+    if (exec_status != CUDF_SUCCESS) { return exec_status; }
+
+    auto output = cudf::make_fixed_width_column(cudf::data_type{element_type},
+                                                static_cast<cudf::size_type>(element_count),
+                                                cudf::mask_state::UNALLOCATED,
+                                                exec->stream,
+                                                exec_mrs(*exec));
+    if (element_count != 0) {
+      if (element_type == cudf::type_id::FLOAT32) {
+        write_matrix_columns<float>(*output, views, exec->stream);
+      } else {
+        write_matrix_columns<double>(*output, views, exec->stream);
+      }
+    }
+    *out = cudf_release_column_handle(std::move(output), cudf_capture_exec_provenance(*exec));
+    return CUDF_SUCCESS;
+  }
+  CUDF_RUST_CATCH
 }
 }  // extern "C"

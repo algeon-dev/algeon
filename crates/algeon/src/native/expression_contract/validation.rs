@@ -423,7 +423,7 @@ fn is_decimal_division(binary: &BinaryExpr, input_schema: &SchemaRef) -> bool {
 }
 
 /// Whether `expr` or any expression below it has a [`fallible_operand`].
-pub(in crate::native) fn contains_fallible_operation(expr: &Arc<dyn PhysicalExpr>, input_schema: &SchemaRef) -> bool {
+pub(crate) fn contains_fallible_operation(expr: &Arc<dyn PhysicalExpr>, input_schema: &SchemaRef) -> bool {
     if fallible_operand(expr, input_schema).is_some() {
         return true;
     }

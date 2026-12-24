@@ -51,8 +51,10 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
+| `dataset_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of dataset to add to the result, with the values of the neighbor's row. They are not vector elements. The option decides the result columns, so it must be a literal. |
 | `k` | `integer` | yes | No default | minimum 1; maximum 4294967295 | Neighbors returned for each evaluated query row. When the evaluated dataset has fewer rows, every dataset row can be returned and the result holds at most that many rows for each query. |
 | `metric` | `string` | yes | No default | one of `"sqeuclidean"`, `"euclidean"`, `"cosine"`, `"inner_product"` | Distance or score metric. Distance metrics rank lower values first; inner_product ranks higher values first. |
+| `queries_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of queries to add to the result, with the values of the query's row. They are not vector elements. The option decides the result columns, so it must be a literal. |
 
 ## Output
 
@@ -65,6 +67,11 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 | `rank` | `UInt32` | no | One-based neighbor rank within a query. Order consumers explicitly by query_ordinal, rank. |
 | `distance` | `Float32` | no | Metric value; smaller is better for distance metrics, while inner_product prefers larger values. |
 
+Options add input columns after these. They keep their name, type and nullability. See [passthrough columns](../../design/gpu-table-functions.mdx#passthrough-columns).
+
+- `dataset_columns` adds columns of `dataset`, from the row that `neighbor_ordinal` numbers.
+- `queries_columns` adds columns of `queries`, from the row that `query_ordinal` numbers.
+
 ## Examples
 
 import Examples from '../_examples/cuvs_brute_force_knn.mdx';
@@ -73,7 +80,8 @@ import Examples from '../_examples/cuvs_brute_force_knn.mdx';
 
 ## Limits
 
+- A dataset of more than 2147483647 elements (rows times dimensions) is searched in shards of whole Parquet row groups, and the neighbors of all shards are merged. It must be read from Parquet or Iceberg tables with column selections, filters and UNION ALL only.
 - Builds an exact query-local index over the evaluated dataset relation; it does not persist an ANN index or replace a vector database.
-- The evaluated dataset must be non-empty. A dataset with fewer than k rows returns one row per dataset row for each query. An empty query relation may return an empty result with the stable schema.
+- A dataset with fewer than k rows returns one row per dataset row for each query, and an empty dataset returns no rows. An empty query relation may return an empty result with the stable schema.
 - Dataset and query vector dimensions must match after both relation children are evaluated.
 - Distances repeat between runs; neighbors that tie at the k-th distance can differ, because candidate merge order is not fixed.

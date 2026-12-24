@@ -6,7 +6,7 @@ use cudf::{
 };
 
 use crate::{
-    ClassPrediction, DeviceBuffer, DeviceMatrix, MatrixLayout, Result,
+    ClassPrediction, DeviceBuffer, ForestFeatures, MatrixLayout, Result,
     error::{ErrorCode, FailurePhase, check_status, error, from_cudf, invalid_input},
     resources::CumlResources,
 };
@@ -152,10 +152,24 @@ impl ForestModelInfo {
 /// Parses `bytes` on the host and proves nvForest accepts the model, returning
 /// its facts and a Treelite checkpoint for [`ForestInferenceModel::import`].
 /// Host parsing memory is outside any device grant.
+///
+/// A LightGBM text model trained with `zero_as_missing=true` is rejected,
+/// because the Treelite importer drops that rule and the forest would score
+/// zeros on the wrong branch. A Treelite checkpoint made from such a model no
+/// longer has the rule, so it is accepted.
+///
+/// The error's `rejection` detail names a cause this function finds itself.
+/// Its message is then fixed text, whereas an importer message can quote the
+/// file.
 pub fn inspect(bytes: &[u8], format: ForestModelFormat) -> Result<(ForestModelInfo, Vec<u8>)> {
     const OP: &str = "forest_inference::inspect";
     if bytes.is_empty() {
         return Err(error(ErrorCode::EmptyInput, FailurePhase::Preflight, OP, "forest model bytes are empty"));
+    }
+    if format == ForestModelFormat::LightGbm && lightgbm_treats_zero_as_missing(bytes) {
+        return Err(invalid_input(OP, "LightGBM models trained with zero_as_missing=true are not supported")
+            .with_detail("rejection", "zero_as_missing")
+            .with_detail("remedy", "retrain the model with zero_as_missing=false"));
     }
     let mut raw = empty_metadata();
     let mut checkpoint = std::ptr::null_mut();
@@ -178,6 +192,20 @@ pub fn inspect(bytes: &[u8], format: ForestModelFormat) -> Result<(ForestModelIn
     // SAFETY: checkpoint came from cuml_forest_inspect and is freed once.
     unsafe { cuml_sys::cuml_forest_bytes_free(checkpoint) };
     Ok((ForestModelInfo::from_native(raw, OP)?, owned))
+}
+
+/// Whether any numeric split of a LightGBM text model treats zero as missing.
+///
+/// Each tree lists one `decision_type` bit field per split: bit 0 marks a
+/// categorical split, and bits 2 and 3 hold the missing type, where 1 is zero.
+/// Malformed values are left to the importer to report.
+fn lightgbm_treats_zero_as_missing(bytes: &[u8]) -> bool {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.strip_prefix(b"decision_type="))
+        .flat_map(|types| types.split(u8::is_ascii_whitespace))
+        .filter_map(|decision| str::from_utf8(decision).ok()?.parse::<u8>().ok())
+        .any(|decision| decision & 1 == 0 && (decision >> 2) & 3 == 1)
 }
 
 /// nvForest version compiled into the cuML shim from `NVForest_VERSION_*`.
@@ -288,8 +316,14 @@ impl ForestInferenceModel {
 
     /// Enqueues inference over row-major features whose element type matches
     /// the forest precision. The input must stay alive until the returned
-    /// prediction is assembled or its stream completes.
-    pub fn predict(&self, resources: &CumlResources, input: &DeviceMatrix<'_>) -> Result<ForestPrediction> {
+    /// prediction is assembled or its stream completes. A NaN feature takes
+    /// the default branch that the model stores for a missing value.
+    pub fn predict<'a>(
+        &self,
+        resources: &CumlResources,
+        input: impl Into<ForestFeatures<'a>>,
+    ) -> Result<ForestPrediction> {
+        let ForestFeatures(input) = input.into();
         let raw = self
             .native
             .raw

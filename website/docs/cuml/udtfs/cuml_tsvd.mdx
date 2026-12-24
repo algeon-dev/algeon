@@ -47,6 +47,7 @@ Feature values must be `Float32` or `Float64`.
 
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
+| `input_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of input to add to the result, with the values of the input row. They are not features. The option decides the result columns, so it must be a literal. |
 | `max_iterations` | `integer` | no | `15` | minimum 1; maximum 4294967295 | Maximum number of eigensolver iterations. |
 | `n_components` | `integer` | yes | No default | minimum 1; maximum 2147483647 | Number of transformed pc_&lt;index&gt; columns. It decides the result columns, so it must be a literal. |
 | `solver` | `string` | no | `"cov_eig_dq"` | one of `"cov_eig_dq"`, `"cov_eig_jacobi"` | Covariance eigensolver used by the query-local fit. |
@@ -59,6 +60,10 @@ Feature values must be `Float32` or `Float64`.
 | `row_ordinal` | `UInt64` | no | Evaluated input row position, including when IDs repeat. Follows the input's top-level ORDER BY on output columns; unspecified without one. |
 | `id` | `same_as_input.id` | no | Logical input ID. |
 | `pc_<index>` | `Float32` | no | Transformed component value, repeated n_components times. The output contains `n_components` such columns, `pc_0` through `pc_&lt;n_components - 1&gt;`. |
+
+Options add input columns after these. They keep their name, type and nullability. See [passthrough columns](../../design/gpu-table-functions.mdx#passthrough-columns).
+
+- `input_columns` adds columns of `input`, from the row that `row_ordinal` numbers.
 
 ## Examples
 

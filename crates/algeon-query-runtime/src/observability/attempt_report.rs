@@ -1002,7 +1002,8 @@ pub struct AttemptResourceEvidence {
     pub(crate) resident_owner_bytes: AttemptEvidenceField<u64>,
     /// Cached resident bytes eligible for eviction in the device snapshot.
     pub cache_evictable_resident_bytes: AttemptEvidenceField<u64>,
-    /// Cached resident bytes pinned by active use in the device snapshot.
+    /// Cache bytes in the device snapshot that eviction cannot free: entries in
+    /// use and the reservations of running builds and copies.
     pub cache_pinned_in_use_bytes: AttemptEvidenceField<u64>,
     pub(crate) active_attempt_count: AttemptEvidenceField<u64>,
     /// Immutable identity of this attempt's admission grant.

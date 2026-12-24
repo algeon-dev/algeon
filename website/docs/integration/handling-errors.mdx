@@ -33,7 +33,7 @@ Read `recovery()` and `prerequisite()` from Rust's `retry_advice()`, or
 
 | Rust recovery | Prerequisite in Flight SQL | What to do |
 | --- | --- | --- |
-| `RecoverBackend` | `backend_recovered` | Recover the backend before the next request, even after success. Keep successful results. |
+| `RecoverBackend` | `backend_recovered` | Recover the backend before the next request, even after success. Keep successful results. If no GPU can recover, only a new process helps, so `algeon_server` [exits](./server-deployment.mdx#gpu-faults). |
 | `Backoff` | `capacity_available` | Wait for capacity. |
 | `RetryAnotherEligibleDevice` | `quarantined_device_and_eligible_alternate` | Confirm the affected GPU is quarantined and an eligible alternative exists. |
 | `ChangeConfiguration` | `configuration_changed` | Change the request or configuration first. |
@@ -45,6 +45,22 @@ Before resubmitting a failed attempt, satisfy its prerequisite, account
 for batches already delivered and make sure any side effects are idempotent
 or deduplicated. The [runtime derives the advice](../design/error-ownership.mdx#retry-evidence)
 after cleanup. Algeon never resubmits the statement for you.
+
+### A source file changed {/* #changed-source */}
+
+`source_changed` is a temporary condition of the data, not of the GPU. A
+[vector search](../design/gpu-table-functions.mdx#changed-files) found that a
+file it read is not the one it was planned for, and returned no row. Submit the
+statement again so that it is planned for the new file. With Flight SQL, start at
+`GetFlightInfo`. The old ticket can't be used again. The attempt report has no
+evidence about files, so its recovery is `Indeterminate`.
+
+A table over a directory or object prefix keeps its file list. When objects of
+such a table were overwritten, run `CREATE OR REPLACE EXTERNAL TABLE` first,
+otherwise every query fails in the same way.
+
+If the error keeps coming back, something rewrites the files more often than the
+query can read them. Write new files under new names, or use an Iceberg table.
 
 ## Handle an embedded query failure {/* #embedded-failures */}
 
@@ -205,6 +221,7 @@ Either may be a byte string.
 | --- | --- | --- | --- | --- |
 | `SELECT * FROM does_not_exist` | `INVALID_ARGUMENT` | `datafusion_planning` | `planning` | `permanent` |
 | Admission queue full | `RESOURCE_EXHAUSTED` | `service_overloaded` | `resource_exhausted` | `temporary` |
+| A file changed during a vector search | `ABORTED` | `source_changed` | `dependency_failure` | `temporary` |
 
 <details>
 <summary>Python example for reading ADBC errors and looking up retry advice</summary>

@@ -5,7 +5,7 @@ use datafusion::{
         physical_plan::{ParquetFileReaderFactory, parquet::metadata::DFParquetMetadata},
     },
     execution::{cache::cache_manager::FileMetadataCache, runtime_env::RuntimeEnv},
-    object_store::{ObjectStoreExt, memory::InMemory},
+    object_store::{ObjectMeta, ObjectStoreExt, memory::InMemory},
     physical_plan::metrics::ExecutionPlanMetricsSet,
 };
 use futures::executor::block_on;
@@ -929,6 +929,28 @@ pub(super) fn parquet_scan_with_object_store_url_and_location(
     object_store_url: ObjectStoreUrl,
     location: &str,
 ) -> Arc<dyn ExecutionPlan> {
+    object_scan(path, object_store_url, |object| object.location = location.into())
+}
+
+/// Scans `s3://bucket/table/input.parquet` with the entity tag and version
+/// that the store reports.
+pub(super) fn object_scan_with_identity(
+    path: &std::path::Path,
+    e_tag: Option<&str>,
+    version: Option<&str>,
+) -> Arc<dyn ExecutionPlan> {
+    object_scan(path, ObjectStoreUrl::parse("s3://bucket").unwrap(), |object| {
+        object.location = "table/input.parquet".into();
+        object.e_tag = e_tag.map(str::to_string);
+        object.version = version.map(str::to_string);
+    })
+}
+
+fn object_scan(
+    path: &std::path::Path,
+    object_store_url: ObjectStoreUrl,
+    edit: impl Fn(&mut ObjectMeta),
+) -> Arc<dyn ExecutionPlan> {
     let scan = parquet_scan(path);
     let data_source = scan.downcast_ref::<DataSourceExec>().expect("parquet scan should be DataSourceExec");
     let (file_scan, _parquet_source) =
@@ -943,7 +965,7 @@ pub(super) fn parquet_scan_with_object_store_url_and_location(
                     .iter()
                     .cloned()
                     .map(|mut file| {
-                        file.object_meta.location = location.into();
+                        edit(&mut file.object_meta);
                         file
                     })
                     .collect(),

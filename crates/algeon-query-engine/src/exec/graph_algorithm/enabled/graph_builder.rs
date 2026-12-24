@@ -9,6 +9,8 @@ use cugraph::cudf_interop::graph_from_prepared_table_export;
 #[cfg(feature = "cugraph")]
 use query_planning::{error::RAPIDS_LIBRARY_FACT, plan::ResidentGraphKey};
 #[cfg(feature = "cugraph")]
+use query_runtime::runtime::GpuCacheOutcome;
+#[cfg(feature = "cugraph")]
 use query_runtime::runtime::cache::resident_graph::GpuResidentGraphCache;
 #[cfg(feature = "cugraph")]
 use query_runtime::runtime::cache::resident_graph::GpuResidentGraphCacheInsert;
@@ -68,10 +70,16 @@ where
     ) -> Result<GraphAlgorithmExecutionResult>,
 {
     let Some(resident_key) = resident_key else {
-        return run_with_uncached_cugraph_graph(context, edges, options, operation, f);
+        return served_by(
+            run_with_uncached_cugraph_graph(context, edges, options, operation, f),
+            GpuCacheOutcome::Bypass,
+        );
     };
     let Some(cache) = context.resident_graph_cache() else {
-        return run_with_uncached_cugraph_graph(context, edges, options, operation, f);
+        return served_by(
+            run_with_uncached_cugraph_graph(context, edges, options, operation, f),
+            GpuCacheOutcome::Bypass,
+        );
     };
     let attempt_runtime = context.runtime()?;
     if cache.device() != attempt_runtime.device() {
@@ -89,7 +97,10 @@ where
     if let Some(checkout) = cache.checkout::<T>(&resident_key, None)? {
         // A cache hit needs no input edges during algorithm workspace allocation.
         drop(edges);
-        return run_checked_out_resident_graph(context, &attempt_runtime, cache, checkout, operation, f);
+        return served_by(
+            run_checked_out_resident_graph(context, &attempt_runtime, cache, checkout, operation, f),
+            GpuCacheOutcome::Hit,
+        );
     }
 
     // Reservation is derived from the same snapshot projected by sealed
@@ -98,10 +109,16 @@ where
     // post-park graph-scope usage before it can become an evictable entry.
     let reservation_bytes = cache.available_reservation_bytes()?;
     if reservation_bytes == 0 {
-        return run_with_uncached_cugraph_graph(context, edges, options, operation, f);
+        return served_by(
+            run_with_uncached_cugraph_graph(context, edges, options, operation, f),
+            GpuCacheOutcome::Bypass,
+        );
     }
     let Some(mut transaction) = cache.begin_insert(reservation_bytes)? else {
-        return run_with_uncached_cugraph_graph(context, edges, options, operation, f);
+        return served_by(
+            run_with_uncached_cugraph_graph(context, edges, options, operation, f),
+            GpuCacheOutcome::Bypass,
+        );
     };
     // Cache insertion uses a child allocation scope, so its allocator failures
     // are not present in the admitted attempt domain's event ring.
@@ -116,7 +133,10 @@ where
                 correlation.finish();
             }
             transaction.abort_after_candidate_destroyed()?;
-            return run_with_uncached_cugraph_graph(context, edges, options, operation, f);
+            return served_by(
+                run_with_uncached_cugraph_graph(context, edges, options, operation, f),
+                GpuCacheOutcome::Bypass,
+            );
         },
         Err(error) => {
             let primary = cudf_query_error(
@@ -254,10 +274,11 @@ where
         // The runtime can retain a current-resource route, so release it before scope teardown proof.
         drop(cache_runtime);
         transaction.abort_after_candidate_destroyed()?;
-        return outcome.map(|mut outcome| {
+        let outcome = outcome.map(|mut outcome| {
             outcome.cache_scope_peak_bytes = Some(cache_scope_peak_bytes);
             outcome
         });
+        return served_by(outcome, GpuCacheOutcome::Bypass);
     }
     // The entry retains its own scope runtime; this temporary clone must not delay commit/abort ownership.
     drop(cache_runtime);
@@ -266,14 +287,25 @@ where
     if let Some(correlation) = cache_scope_correlation.take() {
         correlation.finish();
     }
-    match transaction.insert_if_absent(resident_key, parked)? {
-        GpuResidentGraphCacheInsert::Inserted
-        | GpuResidentGraphCacheInsert::AlreadyPresent
-        | GpuResidentGraphCacheInsert::Closed => outcome.map(|mut outcome| {
-            outcome.cache_scope_peak_bytes = Some(cache_scope_peak_bytes);
-            outcome
-        }),
-    }
+    let resident_cache = match transaction.insert_if_absent(resident_key, parked)? {
+        GpuResidentGraphCacheInsert::Inserted | GpuResidentGraphCacheInsert::AlreadyPresent => GpuCacheOutcome::Built,
+        GpuResidentGraphCacheInsert::Closed => GpuCacheOutcome::Bypass,
+    };
+    let outcome = outcome.map(|mut outcome| {
+        outcome.cache_scope_peak_bytes = Some(cache_scope_peak_bytes);
+        outcome
+    });
+    served_by(outcome, resident_cache)
+}
+
+/// Records how the resident graph cache served an execution that returned a
+/// result.
+#[cfg(feature = "cugraph")]
+fn served_by(
+    result: Result<GraphAlgorithmExecutionResult>,
+    resident_cache: GpuCacheOutcome,
+) -> Result<GraphAlgorithmExecutionResult> {
+    result.map(|result| GraphAlgorithmExecutionResult { resident_cache: Some(resident_cache), ..result })
 }
 
 #[cfg(feature = "cugraph")]

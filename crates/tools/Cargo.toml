@@ -63,13 +63,13 @@ flight-sql-stress-check = ["dep:algeon", "dep:cudf-sys", "algeon/bench-support"]
 server-runtime-observability-e2e = ["dep:query-runtime"]
 embedded-backend-e2e = ["dep:reqwest"]
 # `s3://` Parquet scans through one S3 configuration for DataFusion and native
-# reads, for a library and a server-configured backend, against real S3 or an
-# S3-compatible service.
-s3-parquet-e2e = ["dep:cudf-sys", "dep:datafusion", "dep:algeon", "algeon/server"]
+# reads, for a library and a server-configured backend, and `COPY` back to S3
+# over Flight SQL, against real S3 or an S3-compatible service.
+s3-parquet-e2e = ["dep:cudf-sys", "dep:cuvs-sys", "dep:datafusion", "dep:algeon", "algeon/server", "algeon/cuvs", "dep:query-runtime", "dep:tokio-util"]
 # Iceberg REST and Glue catalogs served by an in-process Flight SQL server,
 # against the local services of fixtures/iceberg-local.
 iceberg-local-e2e = [
-  "dep:cudf-sys", "dep:datafusion", "dep:algeon", "algeon/server",
+  "dep:cudf-sys", "dep:cuvs-sys", "dep:datafusion", "dep:algeon", "algeon/server", "algeon/cuvs",
   "dep:algeon-iceberg", "dep:iceberg", "dep:tokio-util",
 ]
 embedded-backend-fixture = [

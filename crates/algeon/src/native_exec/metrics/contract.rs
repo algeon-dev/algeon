@@ -31,6 +31,8 @@ macro_rules! for_each_native_algeon_metric {
             max_task_retained_bytes_observed: rows(observed),
             native_graph_claim_calibration_rows: rows(len graph_claim_calibration_rows),
             native_graph_runtime_rows: rows(labelled record_graph_runtime_rows),
+            native_vector_index_cache_rows: rows(labelled record_vector_index_cache_rows),
+            native_gpu_function_rows: rows(call),
             native_task_operator_rows: rows(labelled record_task_operator_rows),
             native_task_runtime_rows: rows(labelled record_task_runtime_rows),
             native_dynamic_filter_runtime_rows: rows(labelled record_dynamic_filter_runtime_rows),
@@ -164,6 +166,7 @@ mod tests {
             "query_grant_bytes",
             "query_grant_bytes_observed",
             "native_lakehouse_cache_fill_event_snapshot_rows",
+            "native_gpu_function_rows",
             "attempt_report_rows",
         ] {
             assert!(names.insert(projection), "duplicate adapter projection: {projection}");

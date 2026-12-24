@@ -1,4 +1,5 @@
 use std::{
+    fmt,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -121,10 +122,31 @@ impl HostReservationEvidence {
     }
 }
 
-#[derive(Debug)]
 pub(super) enum StagedCugraphSource {
-    Native { schema: SchemaRef, plan: Arc<dyn ExecutionPlan> },
-    Host { schema: SchemaRef, batches: Vec<RecordBatch> },
+    Native {
+        schema: SchemaRef,
+        plan: Arc<dyn ExecutionPlan>,
+    },
+    /// A native source that already ran.
+    Resident {
+        schema: SchemaRef,
+        frame: Box<GpuDataFrame>,
+    },
+    Host {
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+    },
+}
+
+impl fmt::Debug for StagedCugraphSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let variant = match self {
+            Self::Native { .. } => "Native",
+            Self::Resident { .. } => "Resident",
+            Self::Host { .. } => "Host",
+        };
+        f.debug_struct(variant).field("schema", &self.schema()).finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -428,6 +450,23 @@ impl StagedCugraphInputs {
         })
     }
 
+    /// Runs the native sources, so that [`Self::upload`] has only host
+    /// sources left to move to the device.
+    pub(super) async fn execute_producers(
+        &mut self,
+        context: &ExecutionContext,
+        task_context: &Arc<TaskContext>,
+    ) -> DataFusionResult<()> {
+        self.validate_admission(context)?;
+        for source in [&mut self.edge].into_iter().chain(&mut self.predicates) {
+            if let StagedCugraphSource::Native { schema, plan } = source {
+                let frame = execute_edge_source_to_gpu(context, Arc::clone(plan), Arc::clone(task_context)).await?;
+                *source = StagedCugraphSource::Resident { schema: Arc::clone(schema), frame: Box::new(frame) };
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn upload(
         self,
         context: &ExecutionContext,
@@ -472,7 +511,9 @@ enum StagedCugraphSourceRole {
 impl StagedCugraphSource {
     pub(super) fn schema(&self) -> SchemaRef {
         match self {
-            Self::Native { schema, .. } | Self::Host { schema, .. } => Arc::clone(schema),
+            Self::Native { schema, .. } | Self::Resident { schema, .. } | Self::Host { schema, .. } => {
+                Arc::clone(schema)
+            },
         }
     }
 
@@ -486,6 +527,7 @@ impl StagedCugraphSource {
                 StagedCugraphSourceRole::Edge => edge_source_output_rows(plan.as_ref(), source_reads),
                 StagedCugraphSourceRole::Predicate(_) => resident_side_input_output_rows(plan.as_ref()),
             },
+            Self::Resident { frame, .. } => Ok(u64::try_from(frame.num_rows()).ok()),
             Self::Host { batches, .. } => {
                 checked_staged_host_rows(batches, role).map(Some).map_err(DataFusionError::from)
             },
@@ -499,6 +541,7 @@ impl StagedCugraphSource {
     ) -> DataFusionResult<GpuDataFrame> {
         match self {
             Self::Native { plan, .. } => execute_edge_source_to_gpu(context, plan, task_context).await,
+            Self::Resident { frame, .. } => Ok(*frame),
             Self::Host { schema, batches } => record_batches_to_gpu(context, schema, &batches),
         }
     }
@@ -542,6 +585,12 @@ pub(super) struct EagerCugraphHostOutput {
 }
 
 impl EagerCugraphHostOutput {
+    pub(super) fn row_count(&self) -> u64 {
+        self.batches
+            .iter()
+            .fold(0, |rows, batch| rows.saturating_add(u64::try_from(batch.num_rows()).unwrap_or(u64::MAX)))
+    }
+
     pub(super) fn into_parts_with_evidence(
         self,
     ) -> (Arc<Vec<RecordBatch>>, Arc<MemoryReservation>, Option<HostReservationEvidence>) {

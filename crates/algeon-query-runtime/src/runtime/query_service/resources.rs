@@ -9,8 +9,9 @@ use crate::runtime::cache::resident_graph::GpuResidentGraphCache;
 use crate::runtime::{
     GpuExecutionPool, GpuExecutionQueryTracker,
     cache::{
-        CacheSourceEventSnapshot, DeviceCacheAllocationFactory, DeviceCacheReport,
-        local_parquet::GpuLocalParquetSourceCache,
+        CacheSourceEventSnapshot, DeviceCacheAllocationFactory, DeviceCacheReport, VectorIndexStoreConfig,
+        local_parquet::GpuLocalParquetSourceCache, resident_vector_index::GpuResidentVectorIndexCache,
+        vector_index_store::VectorIndexStore,
     },
     context::DeviceRuntime,
 };
@@ -25,6 +26,8 @@ use crate::runtime::{
 #[derive(Debug, Clone)]
 pub(super) struct DeviceResidentCaches {
     devices: HashMap<usize, DeviceResidentCache>,
+    /// Index directory that the devices' index caches share.
+    vector_index_store: Option<Arc<VectorIndexStore>>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,6 +35,7 @@ struct DeviceResidentCache {
     source: GpuLocalParquetSourceCache,
     #[cfg(feature = "cugraph")]
     graph: GpuResidentGraphCache,
+    vector_index: GpuResidentVectorIndexCache,
     // Declare this last: every cache lease and cached allocation must be
     // destroyed before the domain owner becomes droppable. The factory is
     // retained only to keep the one physical cuDF allocation domain for the
@@ -40,7 +44,12 @@ struct DeviceResidentCache {
 }
 
 impl DeviceResidentCaches {
-    pub(super) fn install(devices: &super::DeviceRegistry) -> Result<Self> {
+    pub(super) fn install(
+        devices: &super::DeviceRegistry,
+        vector_index_store: Option<&VectorIndexStoreConfig>,
+    ) -> Result<Self> {
+        let vector_index_store =
+            vector_index_store.map(|config| VectorIndexStore::open(config.clone()).map(Arc::new)).transpose()?;
         let mut installed = HashMap::new();
         for context in devices.contexts() {
             let Some(allocation_factory) = DeviceCacheAllocationFactory::new(context.ledger().as_ref().clone())? else {
@@ -49,18 +58,20 @@ impl DeviceResidentCaches {
             let source = allocation_factory.source_cache()?;
             #[cfg(feature = "cugraph")]
             let graph = allocation_factory.graph_cache()?;
+            let vector_index = allocation_factory.vector_index_cache(vector_index_store.clone())?;
             let previous = installed.insert(
                 context.device().ordinal(),
                 DeviceResidentCache {
                     source,
                     #[cfg(feature = "cugraph")]
                     graph,
+                    vector_index,
                     allocation_factory,
                 },
             );
             debug_assert!(previous.is_none(), "a registry installs each CUDA ordinal only once");
         }
-        Ok(Self { devices: installed })
+        Ok(Self { devices: installed, vector_index_store })
     }
 
     pub(super) fn source_for_device(&self, device_ordinal: usize) -> Option<GpuLocalParquetSourceCache> {
@@ -72,8 +83,12 @@ impl DeviceResidentCaches {
         self.devices.get(&device_ordinal).map(|cache| cache.graph.clone())
     }
 
+    pub(super) fn vector_index_for_device(&self, device_ordinal: usize) -> Option<GpuResidentVectorIndexCache> {
+        self.devices.get(&device_ordinal).map(|cache| cache.vector_index.clone())
+    }
+
     /// Samples each enabled device's one physical cache allocator alongside
-    /// activity observed from its two subdomains.  Logical resident bytes stay
+    /// activity observed from its subdomains.  Logical resident bytes stay
     /// in `DeviceLedgerReport`; this is the independent physical comparison
     /// surface used by service operators and cache qualification tools.
     pub(super) fn reports(&self) -> Result<Vec<DeviceCacheReport>> {
@@ -86,6 +101,7 @@ impl DeviceResidentCaches {
                 {
                     report.graph = cache.graph.activity()?;
                 }
+                report.vector_index = cache.vector_index.activity()?;
                 Ok(report)
             })
             .collect()
@@ -107,17 +123,28 @@ impl DeviceResidentCaches {
         Ok(events)
     }
 
-    pub(super) fn close_and_drain_until(&self, _deadline: Instant) -> Result<()> {
-        // Close every graph cache before draining any, so a drain on one
-        // device does not wait while another device still accepts new
-        // resident graphs. Each source cache closes and drains in one call.
+    pub(super) fn close_and_drain_until(&self, deadline: Instant) -> Result<()> {
+        // Close every graph and index cache before draining any, so a drain on
+        // one device does not wait while another device still accepts new
+        // entries. Each source cache closes and drains in one call.
         #[cfg(feature = "cugraph")]
         for cache in self.devices.values() {
             cache.graph.close()?;
         }
+        for cache in self.devices.values() {
+            cache.vector_index.close()?;
+        }
+        // The writer pins the entry that it writes, and the drain below evicts
+        // every unpinned entry, including those that wait to be written.
+        if let Some(store) = &self.vector_index_store {
+            store.finish_until(deadline)?;
+        }
         #[cfg(feature = "cugraph")]
         for cache in self.devices.values() {
-            cache.graph.close_and_drain_until(_deadline)?;
+            cache.graph.close_and_drain_until(deadline)?;
+        }
+        for cache in self.devices.values() {
+            cache.vector_index.close_and_drain_until(deadline)?;
         }
         for cache in self.devices.values() {
             cache.source.close_and_drain()?;
@@ -149,8 +176,11 @@ pub(super) struct QueryServiceResources {
 }
 
 impl QueryServiceResources {
-    pub(super) fn install_resident_caches(devices: &super::DeviceRegistry) -> Result<DeviceResidentCaches> {
-        DeviceResidentCaches::install(devices)
+    pub(super) fn install_resident_caches(
+        devices: &super::DeviceRegistry,
+        vector_index_store: Option<&VectorIndexStoreConfig>,
+    ) -> Result<DeviceResidentCaches> {
+        DeviceResidentCaches::install(devices, vector_index_store)
     }
 
     /// Stops new stream leases on every device without waiting. Visits every

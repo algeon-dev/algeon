@@ -74,7 +74,8 @@ impl GpuFunctionCallSite for CuvsCallSite {
     }
 
     fn shapes_result(&self, option: &str) -> bool {
-        self.operation.descriptor().output_fields.iter().any(|field| field.repeats == Some(option))
+        dense_relation_function(self.operation).names_passthrough_columns(option)
+            || self.operation.descriptor().output_fields.iter().any(|field| field.repeats == Some(option))
     }
 
     fn parameter_type(&self, option: &str, _inputs: &[LogicalPlan]) -> Option<DataType> {
@@ -101,9 +102,11 @@ impl GpuFunctionCallSite for CuvsCallSite {
         _parameters: &[&'static str],
     ) -> DataFusionResult<DFSchemaRef> {
         let function = dense_relation_function(self.operation);
-        let bindings = function.relation_bindings(&relations.inputs).map_err(|mut errors| errors.swap_remove(0))?;
+        let values = function.validated_literal_values(literals)?;
+        let bindings =
+            function.relation_bindings(&relations.inputs, &values).map_err(|mut errors| errors.swap_remove(0))?;
         let bindings = relation_bindings(self.operation, &function.canonical_options(&bindings))?;
         let facts = relation_facts(self.operation, &relations.inputs, &bindings)?;
-        output_schema(self.operation, &facts, &function.validated_literal_values(literals)?)
+        output_schema(self.operation, &relations.inputs, &facts, &values, &function.passthrough(&values)?)
     }
 }

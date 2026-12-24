@@ -235,6 +235,7 @@ export function densePresentation(spec) {
 
 const RENDERED_OPTION_KEYS = new Set([
   'type', 'default', 'enum', 'minimum', 'exclusiveMinimum', 'maximum', 'minLength', 'maxLength', 'minItems',
+  'uniqueItems', 'items',
   'oneOf', 'description', 'additionalProperties', 'properties', 'required',
 ]);
 
@@ -271,6 +272,7 @@ function optionConstraints(option) {
   if ('minLength' in option) constraints.push(`minimum string length ${option.minLength}`);
   if ('maxLength' in option) constraints.push(`maximum string length ${option.maxLength}`);
   if ('minItems' in option) constraints.push(`at least ${option.minItems} item${option.minItems === 1 ? '' : 's'}`);
+  if (option.uniqueItems) constraints.push('no repeated items');
   if (option.oneOf) constraints.push('one of the documented vector-binding shapes');
   return constraints.join('; ');
 }
@@ -346,10 +348,19 @@ export function renderDenseInputs(spec, shape, support) {
 }
 
 export function renderDenseOutputSchema(spec) {
-  return table(['Column', 'Type', 'Nullable', 'Description'], spec.result_schemas.fields.map(field => [
+  const fields = table(['Column', 'Type', 'Nullable', 'Description'], spec.result_schemas.fields.map(field => [
     code(field.name),
     code(field.data_type),
     field.nullable ? 'yes' : 'no',
     cell(field.repeats ? `${field.description} ${repeatedFieldSentence(field)}` : field.description),
   ]));
+  const options = spec.result_schemas.passthrough_columns.map(entry =>
+    `- ${code(entry.option)} adds columns of ${code(entry.relation)}, from the row that ${code(entry.row)} numbers.`);
+  return [
+    fields,
+    '',
+    `Options add input columns after these. They keep their name, type and nullability. See [passthrough columns](../../design/gpu-table-functions.mdx#passthrough-columns).`,
+    '',
+    ...options,
+  ].join('\n');
 }

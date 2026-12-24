@@ -341,7 +341,7 @@ fn fixed_size_list_width_bounds(
     Ok((minimum, maximum))
 }
 
-fn null_vector_row_error(field_index: usize, operation: &'static str) -> Error {
+pub(super) fn null_vector_row_error(field_index: usize, operation: &'static str) -> Error {
     Error::new_with(ErrorCode::NullUnexpected, operation, "List<Float32> vector rows must not contain nulls")
         .with_detail("field_index", field_index.to_string())
         .with_detail("reason", "null_vector_row")

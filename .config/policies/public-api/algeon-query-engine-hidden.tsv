@@ -23,5 +23,7 @@ query_engine::exec::output::QueryOutput::as_host_arrow	test-hooks	query-engine e
 query_engine::exec::sanitize_cache_component	cross-crate	query-engine exec	prod: algeon	narrow to pub(crate) once no other workspace crate names it
 query_engine::exec::set_forest_after_import_hook_for_tests	test-hooks	query-engine exec	tests: algeon-query-engine	delete once no test or tool names it
 query_engine::exec::set_forest_batch_element_limit_for_tests	test-hooks	query-engine exec	tests: algeon-query-engine	delete once no test or tool names it
-query_engine::exec::set_vector_after_index_build_hook_for_tests	test-hooks	query-engine exec	tests: algeon-query-engine	delete once no test or tool names it
+query_engine::exec::set_vector_after_index_build_hook_for_tests	test-hooks	query-engine exec	tests: algeon, algeon-query-engine	delete once no test or tool names it
+query_engine::exec::set_vector_after_row_filter_hook_for_tests	test-hooks	query-engine exec	tests: algeon	delete once no test or tool names it
 query_engine::exec::set_vector_pool_coverage_hook_for_tests	test-hooks	query-engine exec	tests: algeon-query-engine	remove when the standalone pool-accounting regression needs no execution-boundary observation
+query_engine::exec::set_vector_shard_element_limit_for_tests	test-hooks	query-engine exec	tests: algeon, algeon-iceberg	delete once no test or tool names it

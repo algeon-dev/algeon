@@ -4,8 +4,9 @@ use query_planning::{
 };
 
 use super::QueryMetrics;
-use crate::observability::graph_observation::{
-    GraphClaimExecutionState, GraphMeasuredPeakProvenance, GraphMeasuredPeakRow,
+use crate::{
+    observability::graph_observation::{GraphClaimExecutionState, GraphMeasuredPeakProvenance, GraphMeasuredPeakRow},
+    runtime::GpuCacheOutcome,
 };
 
 /// cuGraph algorithm runtime metric row.
@@ -61,6 +62,9 @@ pub struct GraphAlgorithmRuntimeMetrics {
     pub host_to_device_uploads: u64,
     /// Device-to-host materializations performed for this algorithm.
     pub device_to_host_materializations: u64,
+    /// How the resident graph cache served this execution. Absent for an
+    /// algorithm that does not use the cache.
+    pub resident_cache: Option<GpuCacheOutcome>,
 }
 
 impl QueryMetrics {

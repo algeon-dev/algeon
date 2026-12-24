@@ -24,13 +24,14 @@ use crate::{
         JoinOutputColumn, JoinSide, JoinSpec, JoinType, LimitNode, MlAlgorithm, MlAlgorithmNode, MlAlgorithmParams,
         MlAlgorithmSpec, MlClusterSelectionMethod, MlDecompositionSolver, MlForestModelSnapshot, MlForestPredictParams,
         MlHdbscanParams, MlLogisticRegressionParams, MlRandomForestParams, MlRelationBinding, MlSplitCriterion,
-        MlTsvdParams, MlUmapInit, MlUmapParams, NodeId, PlanFacts, PlanNode, ProjectionNode, ProjectionOutput,
-        QueryNode, ShiftDirection, SortNode, UnionNode, UnnestNode, VectorAlgorithm, VectorAlgorithmNode,
-        VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams, VectorCagraBuildAlgo, VectorCagraParams,
-        VectorCagraSearchAlgo, VectorDistanceMetric, VectorIvfFlatParams, VectorIvfPqCodebookKind, VectorIvfPqParams,
-        VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams,
-        VectorPcaSolver, VectorRelationBinding, VectorRowIdBinding, VectorTopKParams, WindowFrame, WindowFunction,
-        WindowNode, WindowSpec,
+        MlTsvdParams, MlUmapInit, MlUmapParams, NodeId, PassthroughColumns, PlanFacts, PlanNode, ProjectionNode,
+        ProjectionOutput, QueryNode, ShiftDirection, SortNode, UnionNode, UnnestNode, VectorAlgorithm,
+        VectorAlgorithmNode, VectorAlgorithmParams, VectorAlgorithmSpec, VectorBruteForceKnnParams,
+        VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo, VectorDistanceMetric, VectorExactSearchParams,
+        VectorIndexSearch, VectorIvfFlatParams, VectorIvfPqCodebookKind, VectorIvfPqParams, VectorKMeansInit,
+        VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver,
+        VectorRelationBinding, VectorResidentIndexSearchParams, VectorRowFilter, VectorRowIdBinding, VectorTopKParams,
+        WindowFrame, WindowFunction, WindowNode, WindowSpec,
     },
     source::{
         ExcludedRows, GpuResidentSource, GraphSimpleDirectedEdgeTopology, LiteralBatchSource, LocalParquetFile,
@@ -563,6 +564,8 @@ stable_hash_fields! {
         graph_simple_directed_edge_topology,
         row_group_null_counts,
         bloom_filter_bytes,
+        list_elements,
+        is_immutable,
         reader_decimal_types,
         partition_values,
         excluded_rows,
@@ -858,6 +861,7 @@ stable_hash_via_hash!(
     DenseVectorBinding,
     VectorCagraBuildAlgo,
     VectorCagraSearchAlgo,
+    VectorIndexSearch,
     VectorIvfPqCodebookKind,
     VectorKMeansInit,
     VectorKMeansMetric,
@@ -866,7 +870,8 @@ stable_hash_via_hash!(
 
 stable_hash_fields! {
     VectorAlgorithmNode { inputs, spec }
-    VectorAlgorithmSpec { algorithm, params, output_schema }
+    VectorAlgorithmSpec { algorithm, params, output_schema, row_filter, passthrough }
+    PassthroughColumns { input, ordinal, columns }
     VectorRelationBinding { input, row_id, vector }
     VectorBruteForceKnnParams { dataset, queries, k, metric }
     VectorCagraParams {
@@ -882,6 +887,7 @@ stable_hash_fields! {
         max_iterations,
         search_algo,
     }
+    VectorExactSearchParams { dataset, queries, k, metric, replaces }
     VectorIvfFlatParams { dataset, queries, k, metric, n_lists, n_probes, kmeans_n_iters, kmeans_trainset_fraction }
     VectorIvfPqParams {
         dataset,
@@ -899,6 +905,8 @@ stable_hash_fields! {
     VectorKMeansParams { input, n_clusters, max_iterations, tolerance, n_init, init, initial_centroids, metric }
     VectorPairwiseDistanceParams { x, y, metric }
     VectorPcaParams { input, n_components, whiten, solver, tolerance, max_iterations, flip_signs_based_on_u }
+    VectorResidentIndexSearchParams { queries, k, metric, search, neighbor_id_type }
+    VectorRowFilter { input, column }
     VectorTopKParams { input, k, select_min }
 }
 
@@ -919,6 +927,14 @@ impl StableHash for VectorAlgorithmParams {
             },
             Self::Cagra(params) => {
                 hasher.tag("cagra");
+                params.stable_hash(hasher);
+            },
+            Self::ResidentIndexSearch(params) => {
+                hasher.tag("resident_index_search");
+                params.stable_hash(hasher);
+            },
+            Self::ExactSearch(params) => {
+                hasher.tag("exact_search");
                 params.stable_hash(hasher);
             },
             Self::PairwiseDistance(params) => {
@@ -952,7 +968,7 @@ stable_hash_via_hash!(
 
 stable_hash_fields! {
     MlAlgorithmNode { inputs, spec }
-    MlAlgorithmSpec { algorithm, params, output_schema }
+    MlAlgorithmSpec { algorithm, params, output_schema, passthrough }
     MlRelationBinding { input, row_id, features, label }
     MlHdbscanParams {
         input,

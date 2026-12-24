@@ -37,6 +37,7 @@ workspace = true
 
 [dependencies]
 arrow = { workspace = true }
+async-trait = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 cudf = { workspace = true }
@@ -55,6 +56,7 @@ tokio-util = { workspace = true }
 cudf = { workspace = true, features = ["test-hooks"] }
 cudf-sys = { workspace = true, features = ["test-hooks"] }
 query-planning = { workspace = true, features = ["test-hooks"] }
+tempfile = { workspace = true }
 # Paused-clock tests prove a wait wakes without a timer.
 tokio = { workspace = true, features = ["test-util"] }
 

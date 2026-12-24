@@ -11,6 +11,9 @@
 # every compose command, to a directory on local NVMe that uid 10001 owns.
 # On a network volume, an EBS root for example, read time follows the volume
 # and not the engine. `down -v` does not delete that directory.
+#
+# To run beside another stack, set ALGEON_S3_LOCAL_PORT and pass another
+# project name (`-p`) on every compose command.
 
 name: algeon-s3-local
 
@@ -21,7 +24,7 @@ services:
       - RUSTFS_ACCESS_KEY=algeon-e2e
       - RUSTFS_SECRET_KEY=algeon-e2e-secret
     ports:
-      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:${ALGEON_S3_LOCAL_PORT:-9000}:9000"
     volumes:
       - ${ALGEON_S3_LOCAL_DATA_DIR:-s3-data}:/data
     healthcheck:

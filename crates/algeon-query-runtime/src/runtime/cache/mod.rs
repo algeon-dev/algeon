@@ -9,15 +9,21 @@ use serde::Serialize;
 pub(crate) mod factory;
 #[doc(hidden)]
 pub mod local_parquet;
+mod reclaim;
 pub(crate) mod residency;
 #[cfg(feature = "cugraph")]
 #[doc(hidden)]
 pub mod resident_graph;
+#[doc(hidden)]
+pub mod resident_vector_index;
+mod scope_teardown;
+pub(crate) mod vector_index_store;
 
 pub(crate) use factory::DeviceCacheAllocationFactory;
 pub(crate) use residency::{
     CacheResidency, CacheResidencyChargeTransaction, CacheResidencyDestruction, CacheResidencyPin, CacheResidencyState,
 };
+pub use vector_index_store::VectorIndexStoreConfig;
 
 /// Bounded, cache-owner event observation for one source-cache operation.
 ///
@@ -70,7 +76,8 @@ pub struct DeviceCacheReport {
     pub ledger_sequence: u64,
     /// Cache-resident bytes eligible for eviction at the paired ledger sequence.
     pub ledger_evictable_resident_bytes: u64,
-    /// Cache-resident bytes pinned by active use at the paired ledger sequence.
+    /// Cache bytes at the paired ledger sequence that eviction cannot free:
+    /// entries in use and the reservations of running builds and copies.
     pub ledger_pinned_in_use_bytes: u64,
     pub(crate) allocation_limit_bytes: u64,
     /// Logical live allocation bytes sampled from the shared cache domain.
@@ -83,6 +90,8 @@ pub struct DeviceCacheReport {
     pub(crate) source: CacheSourceActivity,
     /// Graph-cache activity counters for this device.
     pub graph: CacheGraphActivity,
+    /// Vector-index cache activity counters for this device.
+    pub vector_index: CacheVectorIndexActivity,
 }
 
 /// Cumulative source-cache activity and point-in-time key counts.
@@ -116,4 +125,29 @@ pub struct CacheGraphActivity {
     /// Cumulative graph entries inserted into the cache.
     pub insertions: u64,
     pub(crate) duplicate_inserts: u64,
+    /// Cumulative graphs evicted to make room for other cache entries.
+    pub evictions: u64,
+}
+
+/// Cumulative vector-index cache activity and point-in-time entry counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct CacheVectorIndexActivity {
+    /// Indexes currently retained.
+    pub entries: usize,
+    /// Retained indexes that at least one query is searching.
+    pub pinned_entries: usize,
+    /// Keys whose index a query is building.
+    pub builds_in_progress: usize,
+    /// Cumulative lookups that found a retained index at once.
+    pub lookup_hits: u64,
+    /// Cumulative lookups that found no retained index.
+    pub lookup_misses: u64,
+    /// Cumulative indexes loaded from the index directory instead of built.
+    pub loads: u64,
+    /// Cumulative lookups that waited for another query's build.
+    pub coalesced_builds: u64,
+    /// Cumulative indexes inserted into the cache.
+    pub insertions: u64,
+    /// Cumulative indexes evicted from the cache.
+    pub evictions: u64,
 }

@@ -14,9 +14,9 @@ use crate::{
     plan::{
         CuvsOperation, DenseVectorBinding, GpuOptionKind, NodeId, PlanNode, ProjectionOutput, QueryNode, QueryPlan,
         RelationIdType, VectorAlgorithmNode, VectorAlgorithmParams, VectorCagraBuildAlgo, VectorCagraSearchAlgo,
-        VectorDistanceMetric, VectorElementType, VectorKMeansInit, VectorRelationBinding, VectorRowIdBinding,
-        vector_kmeans_output_schema, vector_knn_output_schema, vector_pairwise_distance_output_schema,
-        vector_pca_output_schema, vector_top_k_output_schema,
+        VectorDistanceMetric, VectorElementType, VectorKMeansInit, VectorRelationBinding, VectorRowFilter,
+        VectorRowIdBinding, is_schema_with_passthrough, vector_kmeans_output_schema, vector_knn_output_schema,
+        vector_pairwise_distance_output_schema, vector_pca_output_schema, vector_top_k_output_schema,
     },
     validation::algorithm_input,
 };
@@ -175,6 +175,10 @@ pub(crate) fn validate_vector_algorithm_node(
             .with_fact("node_id", node_id)
             .with_fact("algorithm", vector.spec.algorithm.as_str())
             .with_fact("reason", "algorithm_parameter_mismatch"));
+    }
+
+    if let Some(row_filter) = &vector.spec.row_filter {
+        validate_row_filter(vector, row_filter, plan, node_id)?;
     }
 
     let expected_output_schema = match &vector.spec.params {
@@ -361,6 +365,51 @@ pub(crate) fn validate_vector_algorithm_node(
             validate_element_metric(CuvsOperation::Cagra, dataset.element_type, params.metric.as_str(), node_id)?;
             vector_knn_output_schema(queries.id_type, dataset.id_type)
         },
+        VectorAlgorithmParams::ResidentIndexSearch(params) => {
+            let operation = params.operation();
+            if params.k == 0 {
+                return Err(vector_algorithm_error("resident-index search requires k greater than zero")
+                    .with_fact("node_id", node_id)
+                    .with_fact("algorithm", vector.spec.algorithm.as_str())
+                    .with_fact("reason", "zero_k"));
+            }
+            validate_registry_maximum(operation, "k", params.k as u64, node_id)?;
+            let queries = validate_vector_relation_binding(
+                operation,
+                "queries",
+                &params.queries,
+                plan,
+                available_columns_by_node,
+                node_id,
+            )?;
+            validate_element_metric(operation, queries.element_type, params.metric.as_str(), node_id)?;
+            vector_knn_output_schema(queries.id_type, params.neighbor_id_type.clone())
+        },
+        VectorAlgorithmParams::ExactSearch(params) => {
+            let operation = params.operation();
+            if params.k == 0 {
+                return Err(vector_algorithm_error("exact search requires k greater than zero")
+                    .with_fact("node_id", node_id)
+                    .with_fact("algorithm", vector.spec.algorithm.as_str())
+                    .with_fact("reason", "zero_k"));
+            }
+            validate_registry_maximum(operation, "k", params.k as u64, node_id)?;
+            let [dataset, queries] =
+                [("dataset", &params.dataset), ("queries", &params.queries)].map(|(role, binding)| {
+                    validate_vector_relation_binding(operation, role, binding, plan, available_columns_by_node, node_id)
+                });
+            let (dataset, queries) = (dataset?, queries?);
+            validate_matching_element_types("dataset", &dataset, "queries", &queries, node_id)?;
+            if let (Some(dataset_dimension), Some(query_dimension)) = (dataset.dimension, queries.dimension)
+                && dataset_dimension != query_dimension
+            {
+                return Err(vector_algorithm_error("exact search dataset and query dimensions must match")
+                    .with_fact("node_id", node_id)
+                    .with_fact("reason", "feature_dimension_mismatch"));
+            }
+            validate_element_metric(operation, dataset.element_type, params.metric.as_str(), node_id)?;
+            vector_knn_output_schema(queries.id_type, dataset.id_type)
+        },
         VectorAlgorithmParams::PairwiseDistance(params) => {
             let x = validate_vector_relation_binding(
                 CuvsOperation::PairwiseDistance,
@@ -534,13 +583,52 @@ pub(crate) fn validate_vector_algorithm_node(
             vector_pca_output_schema(input.id_type, params.n_components)
         },
     };
-    if vector.output_schema().as_ref() != expected_output_schema.as_ref() {
+    let input_schema =
+        |input: usize| vector.inputs.get(input).and_then(|input| plan.node(*input)).map(|input| input.output_schema());
+    if !is_schema_with_passthrough(
+        vector.output_schema(),
+        &expected_output_schema,
+        &vector.spec.passthrough,
+        input_schema,
+    ) {
         return Err(vector_algorithm_error("vector algorithm output schema must match its relational result contract")
             .with_fact("node_id", node_id)
             .with_fact("algorithm", vector.spec.algorithm.as_str())
             .with_fact("reason", "unexpected_output_schema")
             .with_fact("output_fields", vector.output_schema().fields().len())
-            .with_fact("expected_output_fields", expected_output_schema.fields().len()));
+            .with_fact(
+                "expected_output_fields",
+                expected_output_schema.fields().len()
+                    + vector.spec.passthrough.iter().map(|part| part.columns.len()).sum::<usize>(),
+            ));
+    }
+    Ok(())
+}
+
+/// Only an index search takes a row filter: the other searches receive the
+/// rows that they may return as their dataset.
+fn validate_row_filter(
+    vector: &VectorAlgorithmNode,
+    row_filter: &VectorRowFilter,
+    plan: &QueryPlan,
+    node_id: NodeId,
+) -> Result<()> {
+    let invalid = |message, reason| {
+        Err(vector_algorithm_error(message)
+            .with_fact("node_id", node_id)
+            .with_fact("algorithm", vector.spec.algorithm.as_str())
+            .with_fact("reason", reason))
+    };
+    if vector.spec.params.index_dataset().is_none()
+        && !matches!(vector.spec.params, VectorAlgorithmParams::ResidentIndexSearch(_))
+    {
+        return invalid("only an index search accepts a row filter", "unsupported_row_filter");
+    }
+    let field = plan
+        .node(algorithm_input(plan, node_id, row_filter.input))
+        .and_then(|input| input.output_schema().field_with_name(&row_filter.column).ok());
+    if field.is_none_or(|field| field.data_type() != &DataType::Boolean) {
+        return invalid("a row filter must name a Boolean column of its relation", "invalid_row_filter_column");
     }
     Ok(())
 }
@@ -579,6 +667,7 @@ fn validate_registry_maximum(
 pub(crate) struct DenseRelationValidation {
     pub(crate) id_type: DataType,
     pub(crate) dimension: Option<usize>,
+    /// Element type of the list column or the last feature column.
     pub(crate) element_type: VectorElementType,
 }
 
@@ -622,10 +711,10 @@ fn validate_element_metric(
 fn validate_vector_element_support(
     operation: CuvsOperation,
     role: &'static str,
-    relation: &DenseRelationValidation,
+    element: VectorElementType,
     node_id: NodeId,
 ) -> Result<()> {
-    if operation.descriptor().element_support(relation.element_type).is_none() {
+    if operation.descriptor().element_support(element).is_none() {
         return Err(QueryError::new(
             QueryErrorCode::UnsupportedType,
             "query_engine.vector_algorithm.validate",
@@ -634,7 +723,7 @@ fn validate_vector_element_support(
         .with_fact("node_id", node_id)
         .with_fact("relation_role", role)
         .with_fact("reason", "unsupported_feature_type")
-        .with_fact("data_type", relation.element_type.as_str())
+        .with_fact("data_type", element.as_str())
         .with_fact(
             "supported_types",
             operation
@@ -664,9 +753,18 @@ fn validate_vector_relation_binding(
         role,
         plan,
         available_columns_by_node,
-        None,
-        |relation| validate_vector_element_support(operation, role, relation, node_id),
+        RelationElements { supported_types: None, mixed: false },
+        |element| validate_vector_element_support(operation, role, element, node_id),
     )
+}
+
+/// Element types a relation consumer accepts across its feature columns.
+#[derive(Clone, Copy)]
+pub(crate) struct RelationElements<'a> {
+    /// Accepted type names, recorded on type errors.
+    pub(crate) supported_types: Option<&'a str>,
+    /// Whether feature columns can have different element types.
+    pub(crate) mixed: bool,
 }
 
 fn with_supported_types(error: QueryError, supported_types: Option<&str>) -> QueryError {
@@ -687,10 +785,11 @@ pub(crate) fn validate_dense_relation_binding(
     role: &'static str,
     plan: &QueryPlan,
     available_columns_by_node: &[BTreeSet<String>],
-    supported_types: Option<&str>,
-    validate_element: impl FnOnce(&DenseRelationValidation) -> Result<()>,
+    elements: RelationElements<'_>,
+    validate_element: impl Fn(VectorElementType) -> Result<()>,
 ) -> Result<DenseRelationValidation> {
     let node_id = consumer_id;
+    let RelationElements { supported_types, mixed } = elements;
     let (vector, row_id) = binding;
     let input = input_node(plan, input_id, consumer_id)?;
     let available = available_columns(available_columns_by_node, input_id)?;
@@ -743,7 +842,8 @@ pub(crate) fn validate_dense_relation_binding(
                     ));
                 }
                 let current_type = current_type.expect("validated vector element type");
-                if element_type.is_some_and(|element| element != current_type) {
+                validate_element(current_type)?;
+                if !mixed && element_type.is_some_and(|element| element != current_type) {
                     return Err(vector_algorithm_error("vector feature columns must have the same element type")
                         .with_fact("node_id", node_id)
                         .with_fact("relation_role", role)
@@ -799,11 +899,11 @@ pub(crate) fn validate_dense_relation_binding(
                     supported_types,
                 )
             })?;
+            validate_element(element_type)?;
             (dimension, element_type)
         },
     };
     let relation = DenseRelationValidation { id_type: DataType::Int64, dimension, element_type };
-    validate_element(&relation)?;
     match row_id {
         VectorRowIdBinding::RowIndex if role == "initial_centroids" => Ok(relation),
         VectorRowIdBinding::RowIndex => {

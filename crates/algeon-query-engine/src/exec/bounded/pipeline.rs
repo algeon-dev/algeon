@@ -7,7 +7,7 @@ use query_runtime::{
 };
 
 use super::compiled::execute_compiled_pipeline;
-use crate::exec::{ExecutionMetrics, output::QueryOutput};
+use crate::exec::{ExecutionMetrics, VectorSearchInputs, output::QueryOutput};
 
 /// Executes an admitted plan's compiled pipeline. Blocking; the caller is the
 /// attempt's root pool job, and the admitted artifact supplies plan, policy
@@ -17,16 +17,9 @@ pub(in crate::exec) fn execute_bounded_pipeline(
     context: &ExecutionContext,
     admitted: &AdmittedPlan,
     gpu_inputs: GpuResidentInputMap,
+    vector_search: VectorSearchInputs,
     metrics: &ExecutionMetrics,
     observation_scope: Option<&RuntimeExecutionObservationScope>,
 ) -> Result<QueryOutput> {
-    execute_compiled_pipeline(
-        context,
-        admitted.plan(),
-        admitted.policy(),
-        admitted.pipeline(),
-        gpu_inputs,
-        metrics,
-        observation_scope,
-    )
+    execute_compiled_pipeline(context, admitted, gpu_inputs, vector_search, metrics, observation_scope)
 }

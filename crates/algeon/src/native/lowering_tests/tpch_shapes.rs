@@ -55,12 +55,16 @@ async fn tpch_native_optimizer_rule_rows_match_golden() {
 }
 
 /// Replaces the run-specific parts of a rule row: the temporary dataset
-/// directory, file modification times, and hashes and byte lengths of file
+/// directory, file times and inode numbers, and hashes and byte lengths of file
 /// locations. A location's length follows its hash and varies with the
 /// temporary directory name, which embeds the process id.
 fn normalized_rule_row(row: &str, dataset: &str) -> String {
-    let mut row = row.replace(dataset, "<dataset>");
-    row = replace_after(&row, "mtime=", usize::MAX, |c| c.is_ascii_digit() || matches!(c, '-' | 'T' | ':' | '.' | '+'));
+    let row = row.replace(dataset, "<dataset>");
+    // Filesystems without writeback tracking also include a content digest.
+    let mut row = replace_after(&row, ":blake3=", 64, |c| c.is_ascii_hexdigit()).replace(":blake3=<run>", "");
+    for prefix in ["mtime=", "ctime=", "inode="] {
+        row = replace_after(&row, prefix, usize::MAX, |c| c.is_ascii_digit() || c == '.');
+    }
     for prefix in ["fnv64:", "fnv64-", "fnv1a64:"] {
         row = replace_after(&row, prefix, 16, |c| c.is_ascii_hexdigit());
     }

@@ -43,14 +43,16 @@ pub use super::backend_close::GpuBackendCloseSnapshot;
 pub(crate) use super::observation_completion::ObservationCompletionDispatcher;
 use super::{
     BackendDiagnostics, DeviceCapabilities, DeviceFacts, DeviceResourceProfile, DeviceTelemetrySnapshot,
-    QueryAdmissionRequest, QueryExecutionConfig, QueryHandle, QueueBounds,
+    QueryAdmissionRequest, QueryExecutionConfig, QueryHandle, QueueBounds, VectorIndexStoreConfig,
     backend_close::{CloseCoordinator, ConstructionRollback, reject_reentrant_observation_close},
+    backend_fault::{BackendFaultSignal, GpuBackendFault},
     backend_lifecycle::{
         BackendLifecycle, GpuLifecyclePermit, ObservationPermit, PublicHandleLease, PublicHandleTracker,
     },
     backend_metrics::{
         BACKEND_METRIC_DEVICE_CAPACITY, BackendAttemptDurations, BackendMetricsSnapshot, BackendMetricsStore,
     },
+    function_metrics::GpuFunctionMetrics,
     gpu::{AlgeonGpuInventory, GpuInventory, LiveBackendLease, claim_live_backend, normalize_device_ordinals},
     gpu_execution_pool::RESERVED_LIFECYCLE_WORKERS,
     observation_completion::ObservationCompletionExecutor,
@@ -633,6 +635,7 @@ pub struct GpuBackendConfig {
     execution_config: QueryExecutionConfig,
     queue_bounds: QueueBounds,
     attempt_completion_queue_capacity: Option<usize>,
+    vector_index_store: Option<VectorIndexStoreConfig>,
 }
 
 impl GpuBackendConfig {
@@ -641,7 +644,13 @@ impl GpuBackendConfig {
         execution_config: QueryExecutionConfig,
         queue_bounds: QueueBounds,
     ) -> Self {
-        Self { devices, execution_config, queue_bounds, attempt_completion_queue_capacity: None }
+        Self {
+            devices,
+            execution_config,
+            queue_bounds,
+            attempt_completion_queue_capacity: None,
+            vector_index_store: None,
+        }
     }
 
     pub fn with_attempt_completion_queue_capacity(mut self, capacity: usize) -> Self {
@@ -649,10 +658,17 @@ impl GpuBackendConfig {
         self
     }
 
+    /// Keeps built vector indexes in a directory between processes.
+    pub fn with_vector_index_store(mut self, store: VectorIndexStoreConfig) -> Self {
+        self.vector_index_store = Some(store);
+        self
+    }
+
     /// Resolves each device's installation bounds and checks every device,
     /// execution, and queue rule. Devices are ordered by ordinal.
     pub fn validate(self) -> Result<ValidatedGpuBackendConfig> {
-        let Self { mut devices, execution_config, queue_bounds, attempt_completion_queue_capacity } = self;
+        let Self { mut devices, execution_config, queue_bounds, attempt_completion_queue_capacity, vector_index_store } =
+            self;
         let ordinals = devices.iter().map(GpuBackendDeviceConfig::device_ordinal).collect::<Vec<_>>();
         normalize_device_ordinals(&ordinals)?;
         devices.sort_by_key(GpuBackendDeviceConfig::device_ordinal);
@@ -678,7 +694,23 @@ impl GpuBackendConfig {
         }
         execution_config.validate()?;
         queue_bounds.validate()?;
-        Ok(ValidatedGpuBackendConfig { devices, execution_config, queue_bounds, attempt_completion_queue_capacity })
+        if let Some(store) = &vector_index_store {
+            store.validate()?;
+            if devices.iter().all(|device| device.config.profile.cache_cap_bytes == 0) {
+                return Err(invalid_config(
+                    "vector_index_store",
+                    "a vector index directory requires a device profile with a nonzero cache_cap_bytes",
+                )
+                .with_fact("reason", "vector_index_store_without_cache_share"));
+            }
+        }
+        Ok(ValidatedGpuBackendConfig {
+            devices,
+            execution_config,
+            queue_bounds,
+            attempt_completion_queue_capacity,
+            vector_index_store,
+        })
     }
 }
 
@@ -690,9 +722,14 @@ pub struct ValidatedGpuBackendConfig {
     execution_config: QueryExecutionConfig,
     queue_bounds: QueueBounds,
     attempt_completion_queue_capacity: Option<usize>,
+    vector_index_store: Option<VectorIndexStoreConfig>,
 }
 
 impl ValidatedGpuBackendConfig {
+    pub(crate) fn vector_index_store(&self) -> Option<&VectorIndexStoreConfig> {
+        self.vector_index_store.as_ref()
+    }
+
     /// The validated device configs, ordered by ordinal.
     pub fn devices(&self) -> impl ExactSizeIterator<Item = &GpuBackendDeviceConfig> + '_ {
         self.devices.iter().map(|device| &device.config)
@@ -1051,7 +1088,9 @@ impl GpuBackendCore {
                 .and_then(AttemptCompletionQueue::new)
                 .map(Arc::new),
             backend_metrics: backend_metrics.clone(),
+            fault: BackendFaultSignal::new(ordinals.len()),
             completion_executor: spawn_completion_executor()?,
+            has_resident_cache: config.devices().any(|device| device.profile.cache_cap_bytes > 0),
         });
 
         probe.checkpoint(GpuBackendConstructionCheckpoint::BeforeCleanupWorker)?;
@@ -1062,6 +1101,7 @@ impl GpuBackendCore {
             probe.checkpoint(GpuBackendConstructionCheckpoint::AfterCleanupWorker)?;
             let token = generation.owner_lease.token();
             let service = QueryService::install_for_backend(&config, &token, probe, &journal, &backend_metrics)?;
+            service.observe_admission_closures(&observation_core.fault)?;
             generation.service.set(service).map_err(|_service| {
                 QueryError::new(
                     QueryErrorCode::Internal,
@@ -1401,6 +1441,18 @@ impl GpuBackendCore {
         self.observation_core.backend_metrics.snapshot()
     }
 
+    /// The fault that ended GPU work on this backend, or `None` while at least
+    /// one device admits work. Readable after close.
+    pub fn unrecoverable_fault(&self) -> Option<GpuBackendFault> {
+        self.observation_core.fault.fault()
+    }
+
+    /// Resolves once every device has permanently closed admission, and at
+    /// once if that has already happened. Close does not resolve it.
+    pub async fn wait_for_unrecoverable_fault(&self) -> GpuBackendFault {
+        self.observation_core.fault.wait().await
+    }
+
     /// Signals close without waiting. Returns `true` only for the caller that
     /// won the lifecycle gate; later calls, and a last-handle drop after an
     /// explicit close, return `false` and change nothing.
@@ -1513,6 +1565,19 @@ impl GpuBackendSession {
     /// backend core without requiring access to live GPU resources.
     pub fn backend_metrics_snapshot(&self) -> BackendMetricsSnapshot {
         self.observation_core.backend_metrics.snapshot()
+    }
+
+    /// The recorder of GPU table function calls and cache lookups that
+    /// [`Self::backend_metrics_snapshot`] reports.
+    #[doc(hidden)]
+    pub fn function_metrics(&self) -> GpuFunctionMetrics {
+        GpuFunctionMetrics::new(self.observation_core.backend_metrics.clone(), self.observation_core.fault.clone())
+    }
+
+    /// Whether a device of this backend has a nonzero `cache_cap_bytes`.
+    #[doc(hidden)]
+    pub fn has_resident_cache(&self) -> bool {
+        self.observation_core.has_resident_cache
     }
 
     /// Drains up to `max` reports of attempts whose completion receiver was
@@ -1681,8 +1746,8 @@ pub(crate) struct ResourceCore {
 }
 
 /// State that outlives the GPU resources: the lifecycle gate, attempt
-/// counters, the abandoned-report queue, metrics, and the observation
-/// delivery executor.
+/// counters, the abandoned-report queue, metrics, the backend fault signal,
+/// and the observation delivery executor.
 ///
 /// Sessions hold this strongly so attempt begin and report delivery keep
 /// working after GPU quiescence. The `lifecycle` clone is shared with the
@@ -1694,7 +1759,10 @@ pub(crate) struct ObservationCore {
     attempt_counters: Arc<AttemptBackendCounters>,
     attempt_completion_queue: Option<Arc<AttemptCompletionQueue>>,
     backend_metrics: BackendMetricsStore,
+    fault: BackendFaultSignal,
     completion_executor: ObservationCompletionExecutor,
+    /// Whether a configured device has a share for resident caches.
+    has_resident_cache: bool,
 }
 
 /// Everything one backend generation owns on the devices, plus the lease
@@ -1959,7 +2027,9 @@ mod tests {
             attempt_completion_queue: None,
             backend_metrics: BackendMetricsStore::new(generation_id, &[])
                 .expect("test backend metrics store accepts the inert generation"),
+            fault: BackendFaultSignal::new(1),
             completion_executor: ObservationCompletionExecutor::spawn().expect("test creates observation executor"),
+            has_resident_cache: false,
         });
         let coordinator = CloseCoordinator::spawn(Arc::clone(&resource_core), Arc::clone(&observation_core))
             .expect("test creates close coordinator");
@@ -2621,7 +2691,9 @@ mod tests {
             attempt_completion_queue: None,
             backend_metrics: BackendMetricsStore::new(next_backend_identity(), &[])
                 .expect("test backend metrics store accepts an empty device set"),
+            fault: BackendFaultSignal::new(1),
             completion_executor: ObservationCompletionExecutor::spawn().unwrap(),
+            has_resident_cache: false,
         });
         let coordinator = CloseCoordinator::spawn(Arc::clone(&resource_core), Arc::clone(&observation_core)).unwrap();
 
@@ -2672,7 +2744,9 @@ mod tests {
             attempt_completion_queue: None,
             backend_metrics: BackendMetricsStore::new(next_backend_identity(), &[])
                 .expect("test backend metrics store accepts an empty device set"),
+            fault: BackendFaultSignal::new(1),
             completion_executor: ObservationCompletionExecutor::spawn().expect("test observation executor"),
+            has_resident_cache: false,
         });
         let coordinator = CloseCoordinator::spawn(Arc::clone(&resource_core), Arc::clone(&observation_core))
             .expect("cleanup coordinator");

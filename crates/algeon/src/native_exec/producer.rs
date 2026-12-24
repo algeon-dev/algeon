@@ -51,6 +51,22 @@ pub(crate) trait GpuResidentProducer: Send + Sync {
         Ok(None)
     }
 
+    /// Scopes of the plans that can replace this producer's plan at execution.
+    ///
+    /// A vector search selects its plan after admission, by the state of the
+    /// index cache and the number of rows that pass the dataset's filter.
+    fn alternative_gpu_result_scopes(&self) -> Vec<PlanFingerprint> {
+        Vec::new()
+    }
+
+    /// Returns this producer without the inputs that it cannot use as they
+    /// are planned, or `None` when it keeps every input.
+    ///
+    /// Called once per producer, after its relation inputs were lowered.
+    fn without_unusable_inputs(&self) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        Ok(None)
+    }
+
     /// Capability evidence for this producer's output.
     ///
     /// Composed admission aggregates it with the consumer's evidence and binds

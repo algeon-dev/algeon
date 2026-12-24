@@ -17,7 +17,9 @@ use super::{
 };
 use crate::{
     error::Result,
-    gpu_functions::dense_relation::{CanonicalOptions, DenseRelationArgument, DenseRelationFunction, LabelColumn},
+    gpu_functions::dense_relation::{
+        CanonicalOptions, DenseRelationArgument, DenseRelationFunction, LabelColumn, RelationPassthrough,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,6 +59,7 @@ pub struct CumlValidatedOptions {
     value_options: Map<String, Value>,
     bindings: Vec<CumlRelationBinding>,
     params: CumlParams,
+    passthrough: Vec<RelationPassthrough>,
 }
 
 /// The typed parameters of a cuML call.
@@ -107,6 +110,11 @@ impl CumlValidatedOptions {
         &self.params
     }
 
+    /// Input columns that the result repeats, in result order.
+    pub(crate) fn passthrough(&self) -> &[RelationPassthrough] {
+        &self.passthrough
+    }
+
     /// The value options by name, without relation bindings.
     pub(super) fn value_options(&self) -> &Map<String, Value> {
         &self.value_options
@@ -151,11 +159,19 @@ impl Ord for CumlValidatedOptions {
 pub(super) fn validate_options(operation: CumlOperation, raw: &str) -> Result<CumlValidatedOptions> {
     let canonical = canonicalize_cuml_options(operation, raw)
         .map_err(|error| invalid_option(operation, error.code(), error.argument(), error.message()))?;
-    let options = dense_relation_function(operation).canonical_options(&canonical);
+    let function = dense_relation_function(operation);
+    let options = function.canonical_options(&canonical);
+    let passthrough = function.passthrough(&canonical)?;
     let bindings = relation_bindings(operation, &options)?;
     let params = algorithm_params(operation, &options, &bindings)?;
     let value_options = options.value_options(operation.descriptor().options);
-    Ok(CumlValidatedOptions { canonical_json: Value::Object(canonical).to_string(), value_options, bindings, params })
+    Ok(CumlValidatedOptions {
+        canonical_json: Value::Object(canonical).to_string(),
+        value_options,
+        bindings,
+        params,
+        passthrough,
+    })
 }
 
 /// The relation bindings in `options`, in relation-role order.

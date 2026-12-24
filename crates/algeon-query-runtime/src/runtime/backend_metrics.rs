@@ -1,10 +1,12 @@
-//! Fixed-cardinality backend metrics state.
+//! Bounded-cardinality backend metrics state.
 //!
 //! This module owns one bounded, backend-generation-scoped projection of
-//! ledger and finalization transitions. It deliberately stores no
-//! query correlations, report payloads, or application-provided labels.
+//! ledger and finalization transitions and of GPU table function calls. It
+//! deliberately stores no query correlations, report payloads, or
+//! application-provided labels.
 
 use std::{
+    collections::BTreeMap,
     error::Error,
     fmt, sync,
     sync::{Arc, Mutex},
@@ -19,7 +21,10 @@ use crate::{
         project_backend_duration_histogram,
     },
     observability::{AttemptDisposition, AttemptOutcome, SealedAttemptProjection},
-    runtime::gpu::{DeviceAdmissionHealth, LedgerTransition},
+    runtime::{
+        function_metrics::{FunctionState, GpuFunctionCache, GpuFunctionCallOutcome, GpuFunctionMetricsSnapshot},
+        gpu::{DeviceAdmissionHealth, LedgerTransition},
+    },
 };
 
 const OPERATION: &str = "query_engine.backend_metrics";
@@ -33,7 +38,7 @@ pub const BACKEND_METRIC_DEVICE_CAPACITY: usize = 64;
 
 /// Number of cumulative histogram buckets, including the final `+Inf`
 /// bucket.
-pub const BACKEND_ATTEMPT_DURATION_BUCKET_COUNT: usize = BACKEND_ATTEMPT_DURATION_BUCKETS_NS.len() + 1;
+pub const BACKEND_DURATION_BUCKET_COUNT: usize = BACKEND_ATTEMPT_DURATION_BUCKETS_NS.len() + 1;
 
 /// Closed disposition dimension of terminal backend-attempt metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -199,19 +204,19 @@ pub enum BackendAdmissionHealth {
     Closed,
 }
 
-/// A fixed cumulative histogram snapshot. `bucket_counts` follows
-/// [`BACKEND_ATTEMPT_DURATION_BUCKETS_NS`] and ends with its `+Inf` bucket.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// A fixed cumulative histogram snapshot. `bucket_counts` follows the bounds
+/// of its metric's descriptor and ends with the `+Inf` bucket.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct BackendHistogramSnapshot {
     /// Cumulative counts at each finite nanosecond bound and the final `+Inf` bound.
-    pub bucket_counts: [u64; BACKEND_ATTEMPT_DURATION_BUCKET_COUNT],
+    pub bucket_counts: [u64; BACKEND_DURATION_BUCKET_COUNT],
     /// Total duration samples represented by the final cumulative bucket.
     pub count: u64,
     pub(crate) sum: u64,
 }
 
 impl BackendHistogramSnapshot {
-    const EMPTY: Self = Self { bucket_counts: [0; BACKEND_ATTEMPT_DURATION_BUCKET_COUNT], count: 0, sum: 0 };
+    const EMPTY: Self = Self { bucket_counts: [0; BACKEND_DURATION_BUCKET_COUNT], count: 0, sum: 0 };
 }
 
 /// Terminal counters and duration histograms for the complete backend.
@@ -254,7 +259,8 @@ pub struct BackendAdmissionMetricsSnapshot {
     pub max_resident_owner_bytes: u64,
     /// Evictable cache residency from the device ledger's current snapshot.
     pub cache_evictable_resident_bytes: u64,
-    /// Pinned cache residency from the device ledger's current snapshot.
+    /// Cache bytes that eviction cannot free, from the device ledger's current
+    /// snapshot: entries in use and the reservations of running builds and copies.
     pub cache_pinned_in_use_bytes: u64,
     /// Ledger admission health at the recorded transition.
     pub health: BackendAdmissionHealth,
@@ -284,7 +290,7 @@ pub struct BackendDeviceMetricsSnapshot {
     pub admission: BackendAdmissionMetricsSnapshot,
 }
 
-/// Coherent fixed-cardinality snapshot of one backend metrics generation.
+/// Coherent bounded-cardinality snapshot of one backend metrics generation.
 ///
 /// `generation` advances after each accepted store update. Consumers that
 /// combine this snapshot with another read can compare the two generations;
@@ -302,6 +308,9 @@ pub struct BackendMetricsSnapshot {
     pub devices: [Option<BackendDeviceMetricsSnapshot>; BACKEND_METRIC_DEVICE_CAPACITY],
     /// Terminal counters and duration histograms accumulated at report readiness.
     pub attempts: BackendAttemptMetricsSnapshot,
+    /// GPU table function counters by catalog name. A function appears after
+    /// its first call or cache lookup.
+    pub functions: BTreeMap<&'static str, GpuFunctionMetricsSnapshot>,
 }
 
 fn serialize_backend_metric_devices<S>(
@@ -430,6 +439,83 @@ impl BackendMetricsSnapshot {
                     );
                 }
             },
+            BackendMetric::function_calls => {
+                for (&function, counters) in &self.functions {
+                    if !counters.has_calls() {
+                        continue;
+                    }
+                    for (outcome, calls) in [
+                        (GpuFunctionCallOutcome::Ok, counters.ok_calls),
+                        (GpuFunctionCallOutcome::Cancelled, counters.cancelled_calls),
+                    ]
+                    .into_iter()
+                    .chain(
+                        counters.failed_calls.iter().map(|(code, calls)| (GpuFunctionCallOutcome::Error(code), *calls)),
+                    ) {
+                        push_scalar_sample(
+                            &mut samples,
+                            descriptor,
+                            string_attributes(descriptor, &[function, outcome.as_str(), outcome.error_code()]),
+                            calls,
+                        );
+                    }
+                }
+            },
+            BackendMetric::function_duration => {
+                for (&function, counters) in &self.functions {
+                    for outcome in [
+                        GpuFunctionCallOutcome::Ok,
+                        GpuFunctionCallOutcome::Error(""),
+                        GpuFunctionCallOutcome::Cancelled,
+                    ] {
+                        let durations = counters.durations(outcome);
+                        if durations.count == 0 {
+                            continue;
+                        }
+                        samples.push(BackendMetricSample {
+                            attributes: string_attributes(descriptor, &[function, outcome.as_str()]),
+                            value: BackendMetricSampleValue::Histogram(project_backend_histogram(
+                                descriptor, durations,
+                            )?),
+                        });
+                    }
+                }
+            },
+            BackendMetric::function_rows => {
+                for (&function, counters) in &self.functions {
+                    if !counters.has_calls() {
+                        continue;
+                    }
+                    for (direction, rows) in [("input", counters.input_rows), ("output", counters.output_rows)] {
+                        push_scalar_sample(
+                            &mut samples,
+                            descriptor,
+                            string_attributes(descriptor, &[function, direction]),
+                            rows,
+                        );
+                    }
+                }
+            },
+            BackendMetric::cache_lookups => {
+                // Every outcome of a cache the function uses is exported, so
+                // that a hit ratio reads zero and not "no data" before the
+                // first hit.
+                for (&function, counters) in &self.functions {
+                    for cache in GpuFunctionCache::ALL {
+                        if !counters.uses_cache(cache) {
+                            continue;
+                        }
+                        for &outcome in cache.outcomes() {
+                            push_scalar_sample(
+                                &mut samples,
+                                descriptor,
+                                string_attributes(descriptor, &[function, cache.as_str(), outcome.as_str()]),
+                                counters.cache_lookups(cache, outcome),
+                            );
+                        }
+                    }
+                }
+            },
         }
         Ok(samples)
     }
@@ -461,7 +547,7 @@ pub struct BackendHistogramProjection {
     /// Finite increasing bounds in the descriptor's declared unit.
     pub explicit_bounds: Vec<f64>,
     /// Disjoint counts for each finite interval and the final `+Inf` interval.
-    pub bucket_counts: [u64; BACKEND_ATTEMPT_DURATION_BUCKET_COUNT],
+    pub bucket_counts: [u64; BACKEND_DURATION_BUCKET_COUNT],
     /// Total samples represented by the disjoint bucket counts.
     pub count: u64,
     /// Total observed duration in the descriptor's declared unit.
@@ -594,6 +680,11 @@ fn duration_attributes(
     )
 }
 
+fn string_attributes(descriptor: &BackendMetricDescriptor, values: &[&'static str]) -> Vec<BackendMetricAttribute> {
+    let values = values.iter().map(|value| BackendMetricAttributeValue::Str(value)).collect::<Vec<_>>();
+    descriptor_attributes(descriptor, &values)
+}
+
 fn descriptor_attributes(
     descriptor: &BackendMetricDescriptor,
     values: &[BackendMetricAttributeValue],
@@ -619,7 +710,7 @@ pub(crate) fn project_backend_histogram(
     snapshot: BackendHistogramSnapshot,
 ) -> std::result::Result<BackendHistogramProjection, BackendMetricProjectionError> {
     let duration = project_backend_duration_histogram(descriptor, snapshot.sum)?;
-    let mut bucket_counts = [0; BACKEND_ATTEMPT_DURATION_BUCKET_COUNT];
+    let mut bucket_counts = [0; BACKEND_DURATION_BUCKET_COUNT];
     let mut previous = 0;
     for (bucket_index, cumulative) in snapshot.bucket_counts.iter().copied().enumerate() {
         if cumulative < previous {
@@ -656,20 +747,30 @@ pub(crate) fn project_backend_histogram(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct HistogramState {
+pub(super) struct HistogramState {
     snapshot: BackendHistogramSnapshot,
+}
+
+impl Default for HistogramState {
+    fn default() -> Self {
+        Self::EMPTY
+    }
 }
 
 impl HistogramState {
     const EMPTY: Self = Self { snapshot: BackendHistogramSnapshot::EMPTY };
 
-    fn record(&mut self, value: u64) {
-        for (index, upper_bound) in BACKEND_ATTEMPT_DURATION_BUCKETS_NS.iter().enumerate() {
+    pub(super) const fn snapshot(self) -> BackendHistogramSnapshot {
+        self.snapshot
+    }
+
+    pub(super) fn record(&mut self, value: u64, bounds: &[u64; BACKEND_DURATION_BUCKET_COUNT - 1]) {
+        for (index, upper_bound) in bounds.iter().enumerate() {
             if value <= *upper_bound {
                 self.snapshot.bucket_counts[index] = self.snapshot.bucket_counts[index].saturating_add(1);
             }
         }
-        let infinity_bucket = BACKEND_ATTEMPT_DURATION_BUCKET_COUNT - 1;
+        let infinity_bucket = BACKEND_DURATION_BUCKET_COUNT - 1;
         self.snapshot.bucket_counts[infinity_bucket] = self.snapshot.bucket_counts[infinity_bucket].saturating_add(1);
         self.snapshot.count = self.snapshot.count.saturating_add(1);
         self.snapshot.sum = self.snapshot.sum.saturating_add(value);
@@ -702,7 +803,8 @@ impl AttemptMetricsState {
             BackendAttemptDuration::PhysicalExecution,
         ] {
             if let Some(value) = durations.value(duration) {
-                self.durations[disposition.index()][outcome.index()][duration.index()].record(value);
+                self.durations[disposition.index()][outcome.index()][duration.index()]
+                    .record(value, &BACKEND_ATTEMPT_DURATION_BUCKETS_NS);
             }
         }
     }
@@ -780,6 +882,7 @@ struct BackendMetricsState {
     generation: u64,
     devices: [DeviceMetricsState; BACKEND_METRIC_DEVICE_CAPACITY],
     attempts: AttemptMetricsState,
+    functions: BTreeMap<&'static str, FunctionState>,
 }
 
 impl BackendMetricsState {
@@ -788,11 +891,11 @@ impl BackendMetricsState {
     }
 }
 
-/// One backend-owned fixed-cardinality metrics store.
+/// One backend-owned bounded-cardinality metrics store.
 ///
 /// The store is created once for the backend's resource generation. All update
-/// methods are crate-private so only the owning ledger observer and the
-/// sealed-report sink can feed it.
+/// methods are crate-private so only the owning ledger observer, the
+/// sealed-report sink and [`GpuFunctionMetrics`] can feed it.
 #[derive(Clone, Debug)]
 pub(crate) struct BackendMetricsStore {
     backend_generation: u64,
@@ -839,6 +942,7 @@ impl BackendMetricsStore {
                 generation: 0,
                 devices,
                 attempts: AttemptMetricsState::EMPTY,
+                functions: BTreeMap::new(),
             })),
         })
     }
@@ -872,6 +976,13 @@ impl BackendMetricsStore {
         state.advance_generation();
     }
 
+    /// Applies one update to the counters of `function`.
+    pub(super) fn record_function(&self, function: &'static str, update: impl FnOnce(&mut FunctionState)) {
+        let mut state = self.state.lock().unwrap_or_else(sync::PoisonError::into_inner);
+        update(state.functions.entry(function).or_default());
+        state.advance_generation();
+    }
+
     /// Returns one coherent pull snapshot without exposing the mutable store.
     pub(crate) fn snapshot(&self) -> BackendMetricsSnapshot {
         let state = self.state.lock().unwrap_or_else(sync::PoisonError::into_inner);
@@ -880,6 +991,7 @@ impl BackendMetricsStore {
             generation: state.generation,
             devices: state.devices.map(|device| device.configured.then(|| device.snapshot())),
             attempts: state.attempts.snapshot(),
+            functions: state.functions.iter().map(|(&name, function)| (name, function.snapshot())).collect(),
         }
     }
 
@@ -898,6 +1010,8 @@ impl BackendMetricsStore {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
     use super::*;
     use crate::{
         metrics::{BackendMetric, backend_metric_descriptors},
@@ -905,7 +1019,11 @@ mod tests {
             AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptId, AttemptRetryAdvice,
             SEALED_ATTEMPT_PROJECTION_SCHEMA,
         },
-        runtime::gpu::{LedgerTransitionKind, ledger::LedgerSnapshot},
+        runtime::{
+            backend_fault::BackendFaultSignal,
+            function_metrics::{GpuCacheOutcome, GpuFunctionMetrics},
+            gpu::{LedgerTransitionKind, ledger::LedgerSnapshot},
+        },
     };
 
     fn ledger_transition(
@@ -971,7 +1089,7 @@ mod tests {
         assert_eq!(snapshot.device(3).unwrap().device_ordinal, 3);
         assert_eq!(snapshot.device(17).unwrap().device_ordinal, 17);
         assert_eq!(snapshot.device(2), None);
-        assert!(!std::mem::needs_drop::<BackendMetricsSnapshot>());
+        assert!(snapshot.functions.is_empty());
         assert!(!std::mem::needs_drop::<BackendDeviceMetricsSnapshot>());
         assert!(!std::mem::needs_drop::<BackendAttemptMetricsSnapshot>());
         assert!(BackendMetricsStore::new(41, &[BACKEND_METRIC_DEVICE_CAPACITY]).is_err());
@@ -1019,7 +1137,7 @@ mod tests {
         );
         assert_eq!(total.count, 1);
         assert_eq!(total.sum, 1_000);
-        assert_eq!(total.bucket_counts, [1; BACKEND_ATTEMPT_DURATION_BUCKET_COUNT]);
+        assert_eq!(total.bucket_counts, [1; BACKEND_DURATION_BUCKET_COUNT]);
         let planning = attempts.duration(
             BackendAttemptDisposition::Native,
             BackendAttemptOutcome::Succeeded,
@@ -1093,7 +1211,7 @@ mod tests {
 
         let mismatched_count = project_backend_histogram(
             descriptor,
-            BackendHistogramSnapshot { bucket_counts: [0; BACKEND_ATTEMPT_DURATION_BUCKET_COUNT], count: 1, sum: 0 },
+            BackendHistogramSnapshot { bucket_counts: [0; BACKEND_DURATION_BUCKET_COUNT], count: 1, sum: 0 },
         );
         assert_eq!(
             mismatched_count,
@@ -1110,7 +1228,15 @@ mod tests {
         let snapshot = BackendMetricsStore::new(49, &[3]).unwrap().snapshot();
         for descriptor in backend_metric_descriptors() {
             let samples = snapshot.project_backend_metric(descriptor).expect("canonical descriptor projects");
-            assert!(!samples.is_empty(), "{} has a dashboard projection", descriptor.name);
+            // A function has series from its first call or lookup.
+            let per_function = matches!(
+                descriptor.metric,
+                BackendMetric::function_calls
+                    | BackendMetric::function_duration
+                    | BackendMetric::function_rows
+                    | BackendMetric::cache_lookups
+            );
+            assert_eq!(samples.is_empty(), per_function, "{}", descriptor.name);
             for sample in &samples {
                 assert_eq!(sample.attributes.len(), descriptor.labels.len());
                 for (attribute, label) in sample.attributes.iter().zip(descriptor.labels) {
@@ -1124,5 +1250,67 @@ mod tests {
                 assert!(samples.iter().all(|sample| sample.value == BackendMetricSampleValue::Scalar(0)));
             }
         }
+    }
+
+    /// `<attribute values>=<value or histogram count>` for every sample.
+    fn series(store: &BackendMetricsStore, name: &str) -> Vec<String> {
+        let descriptor = backend_metric_descriptors().iter().find(|descriptor| descriptor.name == name).unwrap();
+        store
+            .snapshot()
+            .project_backend_metric(descriptor)
+            .unwrap()
+            .into_iter()
+            .map(|sample| {
+                let attributes = sample
+                    .attributes
+                    .iter()
+                    .map(|attribute| match attribute.value {
+                        BackendMetricAttributeValue::Str(value) => value,
+                        BackendMetricAttributeValue::I64(value) => panic!("{value}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                match sample.value {
+                    BackendMetricSampleValue::Scalar(value) => format!("{attributes}={value}"),
+                    BackendMetricSampleValue::Histogram(histogram) => format!("{attributes}={}", histogram.count),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn function_series_count_calls_rows_and_cache_lookups_by_catalog_name() {
+        let store = BackendMetricsStore::new(50, &[0]).unwrap();
+        let functions = GpuFunctionMetrics::new(store.clone(), BackendFaultSignal::new(1));
+        functions.start_call("cuvs_cagra").finish(GpuFunctionCallOutcome::Ok, 513, 2);
+        functions.start_call("cuvs_cagra").finish(GpuFunctionCallOutcome::Error("device_fault"), 1, 0);
+        drop(functions.start_call("cuvs_cagra"));
+        functions.start_call("cuvs_cagra").discard();
+        let unwound = catch_unwind(AssertUnwindSafe(|| {
+            let _call = functions.start_call("cuvs_cagra");
+            panic!("the call unwinds");
+        }));
+        assert!(unwound.is_err());
+        functions.record_cache_lookup("cuml_forest_predict", GpuFunctionCache::ForestModel, GpuCacheOutcome::Miss);
+
+        assert_eq!(
+            series(&store, "algeon.gpu.function.calls"),
+            [
+                "cuvs_cagra ok none=1",
+                "cuvs_cagra cancelled none=1",
+                "cuvs_cagra error device_fault=1",
+                "cuvs_cagra error internal=1",
+            ]
+        );
+        assert_eq!(
+            series(&store, "algeon.gpu.function.duration"),
+            ["cuvs_cagra ok=1", "cuvs_cagra error=2", "cuvs_cagra cancelled=1"]
+        );
+        assert_eq!(series(&store, "algeon.gpu.function.rows"), ["cuvs_cagra input=514", "cuvs_cagra output=2"]);
+        // A lookup alone adds no call series, and an unused outcome reads zero.
+        assert_eq!(
+            series(&store, "algeon.gpu.cache.lookups"),
+            ["cuml_forest_predict forest_model hit=0", "cuml_forest_predict forest_model miss=1"]
+        );
     }
 }

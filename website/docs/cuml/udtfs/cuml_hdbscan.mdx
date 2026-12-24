@@ -51,6 +51,7 @@ Feature values must be `Float32` or `Float64`.
 | `alpha` | `number` | no | `1` | greater than 0 | Positive mutual-reachability distance scale. |
 | `cluster_selection_epsilon` | `number` | no | `0` | minimum 0 | Nonnegative threshold for cluster selection. |
 | `cluster_selection_method` | `string` | no | `"eom"` | one of `"eom"`, `"leaf"` | Select clusters by excess of mass or leaf nodes. |
+| `input_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of input to add to the result, with the values of the input row. They are not features. The option decides the result columns, so it must be a literal. |
 | `max_cluster_size` | `integer` | no | `0` | minimum 0; maximum 2147483647 | Maximum cluster size; zero disables the bound. |
 | `min_cluster_size` | `integer` | no | `5` | minimum 2; maximum 2147483647 | Minimum size of a selected cluster. |
 | `min_samples` | `integer` | no | `5` | minimum 1; maximum 2147483647 | Minimum samples in a core-distance neighborhood. |
@@ -63,6 +64,10 @@ Feature values must be `Float32` or `Float64`.
 | `id` | `same_as_input.id` | no | Logical input ID. |
 | `cluster_id` | `Int64` | no | Selected cluster ID; -1 indicates noise. |
 | `probability` | `Float32` | no | Membership probability for the selected cluster. |
+
+Options add input columns after these. They keep their name, type and nullability. See [passthrough columns](../../design/gpu-table-functions.mdx#passthrough-columns).
+
+- `input_columns` adds columns of `input`, from the row that `row_ordinal` numbers.
 
 ## Examples
 

@@ -53,6 +53,8 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
 | `metric` | `string` | yes | No default | one of `"sqeuclidean"`, `"euclidean"`, `"cosine"`, `"inner_product"` | Distance metric; inner_product is a similarity where larger is closer. |
+| `x_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of x to add to the result, with the values of the x row of the pair. They are not vector elements. The option decides the result columns, so it must be a literal. |
+| `y_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of y to add to the result, with the values of the y row of the pair. They are not vector elements. The option decides the result columns, so it must be a literal. |
 
 ## Output
 
@@ -63,6 +65,11 @@ Select `id` and either ordered feature columns or one list column. See [vector i
 | `y_ordinal` | `UInt64` | no | Zero-based physical ordinal of the evaluated y row; it disambiguates duplicate y IDs. |
 | `y_id` | `same_as_y.id` | no | Logical ID copied from the y relation. |
 | `distance` | `same_as_x.vector_element` | no | Float32 for Float32 input, Float64 for Float64 input. Smaller is closer for distance metrics; inner_product prefers larger values. |
+
+Options add input columns after these. They keep their name, type and nullability. See [passthrough columns](../../design/gpu-table-functions.mdx#passthrough-columns).
+
+- `x_columns` adds columns of `x`, from the row that `x_ordinal` numbers.
+- `y_columns` adds columns of `y`, from the row that `y_ordinal` numbers.
 
 ## Limits
 

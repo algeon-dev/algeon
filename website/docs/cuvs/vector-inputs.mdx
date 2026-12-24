@@ -20,7 +20,8 @@ With `LIMIT`, `OFFSET` or `FETCH`, sorting can use other keys to select rows.
 ## Dense-vector binding shapes
 
 Choose one layout per input. Mixing list and scalar features fails with
-`list_vector_with_additional_features`.
+`list_vector_with_additional_features`. Columns that you
+[add to the result](#passthrough-columns) are not features.
 
 ### Wide columns
 
@@ -41,6 +42,24 @@ SELECT paper_id AS id, embedding FROM papers;
 Use a single `FixedSizeList`, `List` or `LargeList` with the same positive
 length in every row. The corresponding validation binding is
 `{"id":"paper_id","vector":{"column":"embedding"}}`.
+
+## Add input columns to the result {/* #passthrough-columns */}
+
+Name them in `dataset_columns`, `queries_columns`, `input_columns`, `x_columns`
+or `y_columns`, after the relation that has them:
+
+```sql
+SELECT id, title, cluster_id
+FROM cuvs_kmeans(
+  input => (SELECT id, embedding, title FROM papers),
+  n_clusters => 8,
+  metric => 'sqeuclidean',
+  input_columns => ['title']
+);
+```
+
+Each result row has the values of
+[its own input row](../design/gpu-table-functions.mdx#passthrough-columns).
 
 ## Relation size
 
@@ -83,9 +102,9 @@ can check known sizes. Execution checks the rest.
 | Operation | Evaluated-relation requirements |
 | --- | --- |
 | Brute-force kNN | Dataset must be non-empty. A `k` above the dataset rows returns every row as a neighbor. Dataset and query dimensions must match. Empty queries may produce an empty result with the declared schema. |
-| IVF-Flat | Dataset must be non-empty. `n_lists` cannot exceed dataset rows. Cosine requires at least two dimensions. A query returns fewer than `k` neighbors when the dataset or the probed lists hold fewer. |
-| IVF-PQ | Dataset must be non-empty. `n_lists` cannot exceed dataset rows. Cosine requires at least two dimensions. Compression can omit neighbors even when all lists are probed. |
-| CAGRA | Dataset must be non-empty. `intermediate_graph_degree` must be less than dataset rows. A query returns fewer than `k` neighbors when the dataset holds fewer or the search misses some. |
+| IVF-Flat | Dataset must be non-empty. `n_lists` cannot exceed the rows of a dataset without a `WHERE`. Cosine requires at least two dimensions. A query returns fewer than `k` neighbors when the dataset or the probed lists hold fewer. |
+| IVF-PQ | Dataset must be non-empty. `n_lists` cannot exceed the rows of a dataset without a `WHERE`. Cosine requires at least two dimensions. Compression can omit neighbors even when all lists are probed. |
+| CAGRA | Dataset must be non-empty. `intermediate_graph_degree` must be less than the rows of a dataset without a `WHERE`. A query returns fewer than `k` neighbors when the dataset holds fewer or the search misses some. |
 | Pairwise distance | Empty `x` or `y` returns an empty result with the declared schema. Output rows equal `x` rows multiplied by `y` rows and are bounded by the query allocation cap. |
 | Vector Top-K | `k` cannot exceed vector dimension. For variable-width lists, that dimension is checked after evaluation. Empty input returns an empty result. |
 | KMeans | Input must be non-empty. `n_clusters` cannot exceed evaluated input rows. |
@@ -97,5 +116,10 @@ Scalar checks do not require evaluated rows: IVF search requires
 `intermediate_graph_degree > graph_degree`. CAGRA also rejects cosine with
 `nn_descent`, and `single_cta` requires `itopk_size <= 1024`. A nonzero IVF-PQ
 `pq_dim * pq_bits` must be divisible by 8.
+
+A kNN dataset can have more elements than
+[one GPU matrix holds](../design/gpu-table-functions.mdx#dataset-shards). The
+queries, and the inputs of the other functions, are limited to 2,147,483,647
+elements (rows × dimensions).
 
 Keep the result within the [query memory limit](../integration/memory-and-concurrency.mdx).

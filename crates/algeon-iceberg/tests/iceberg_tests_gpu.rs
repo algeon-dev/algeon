@@ -17,9 +17,9 @@ use algeon::{
 };
 use datafusion::{
     arrow::{
-        array::{Int64Array, RecordBatch},
+        array::{ArrayRef, Float32Array, Int64Array, RecordBatch},
         compute::concat_batches,
-        datatypes::DataType,
+        datatypes::{DataType, Schema as ArrowSchema},
         util::pretty::pretty_format_batches,
     },
     datasource::{
@@ -31,14 +31,15 @@ use datafusion::{
     prelude::{SessionConfig, SessionContext},
 };
 use futures::TryStreamExt;
-use iceberg::spec::{NestedField, PrimitiveType, Type};
+use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+use query_engine::exec::set_vector_shard_element_limit_for_tests;
 use query_runtime::observability::{
     AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptDisposition, AttemptOutcome,
 };
 
 use crate::support::{
-    STREAMED_GROUPS, STREAMED_ROWS_PER_GROUP, Warehouse, delete_cases, people_schema, streamed_row_is_deleted,
-    write_people,
+    STREAMED_GROUPS, STREAMED_ROWS_PER_GROUP, Warehouse, data_file, delete_cases, field_with_id, people_schema,
+    streamed_row_is_deleted, write_parquet, write_people,
 };
 
 const SQL: &str = "SELECT name, year, SUM(id) AS total FROM {table} WHERE id > 1 GROUP BY name, year ORDER BY name";
@@ -589,5 +590,101 @@ async fn source_cache_hits_apply_the_current_snapshot_deletes() {
         let count = batches[0].column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
         assert_eq!((sum, count), expected, "{sql}");
     }
+    backend.close_and_wait(Duration::from_secs(10)).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vector_index_reuse_follows_the_snapshot_files_and_deletes() {
+    let float = Type::Primitive(PrimitiveType::Float);
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::required(2, "d0", float.clone()).into(),
+            NestedField::required(3, "d1", float).into(),
+            NestedField::required(4, "label", Type::Primitive(PrimitiveType::Long)).into(),
+        ])
+        .build()
+        .unwrap();
+    let warehouse = Warehouse::new().await;
+    let write = |name: &str, ids: Vec<i64>, d0: Vec<f32>| {
+        let fields = vec![
+            field_with_id("id", DataType::Int64, false, 1),
+            field_with_id("d0", DataType::Float32, false, 2),
+            field_with_id("d1", DataType::Float32, false, 3),
+            field_with_id("label", DataType::Int64, false, 4),
+        ];
+        let rows = ids.len();
+        let labels = Int64Array::from_iter_values(ids.iter().map(|id| 5_000_000 + id));
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Float32Array::from(d0)),
+            Arc::new(Float32Array::from(vec![0.0; rows])),
+            Arc::new(labels),
+        ];
+        let batch = RecordBatch::try_new(Arc::new(ArrowSchema::new(fields)), columns).unwrap();
+        let path = warehouse.local_path(name);
+        let size = write_parquet(path.as_ref(), &batch);
+        data_file(&format!("file://{path}"), size, rows as u64).build().unwrap()
+    };
+    let table = warehouse.create_table("vectors", schema, None, HashMap::new()).await;
+    let grid = write("grid.parquet", (0..32_768).collect(), (0..32_768_u16).map(f32::from).collect());
+    let grid_path = grid.file_path().to_string();
+    let table = warehouse.append(&table, vec![grid]).await;
+
+    let profile = GpuDeviceProfile::new(0).with_cache_cap_bytes(512 * 1024 * 1024);
+    let device = GpuDeviceConfig::new(profile, GpuMemoryOwnership::WholeDeviceExclusive);
+    let backend = GpuBackend::builder()
+        .with_devices([device])
+        .with_execution_mode(GpuExecutionMode::NativePreferred)
+        .build()
+        .expect("the Iceberg GPU test requires CUDA device 0");
+    let ctx = backend.session_builder().with_cuvs_sql().build().unwrap();
+    warehouse.register(&ctx).await;
+    // One list searched whole makes the nearest neighbor exact.
+    let nearest = async |table: &str| {
+        let sql = format!(
+            "SELECT neighbor_id, label FROM cuvs_ivf_flat(dataset => (SELECT id, d0, d1, label FROM iceberg.ns.{table}), \
+                 queries => (SELECT 0 AS id, CAST(10.25 AS REAL) AS d0, CAST(0 AS REAL) AS d1), \
+                 dataset_columns => ['label'], k => 1, metric => 'sqeuclidean', n_lists => 1, n_probes => 1)"
+        );
+        let attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
+        let plan = attempt.plan_sql(&ctx, &sql).await.unwrap();
+        let batches = attempt.execute_physical_plan(plan, &ctx).unwrap().try_collect::<Vec<_>>().await.unwrap();
+        assert_eq!(attempt.completion().await.cleanup_disposition, AttemptCleanupDisposition::Completed);
+        let value = |column: usize| batches[0].column(column).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        let neighbor = value(0);
+        // Deleted rows shift the row numbers of the index and of the label column alike.
+        assert_eq!(value(1), 5_000_000 + neighbor, "{table}");
+        let metrics = attempt.sealed_native_execution_snapshot().unwrap().metrics;
+        let outcomes = metrics
+            .vector_index_cache_rows
+            .iter()
+            .map(|row| row.bypass_reason.clone().unwrap_or_else(|| row.outcome.clone()))
+            .collect::<Vec<_>>();
+        (neighbor, outcomes.join(","))
+    };
+
+    assert_eq!(nearest("vectors").await, (10, "built".to_string()));
+    assert_eq!(nearest("vectors").await, (10, "hit".to_string()));
+    let closer = write("closer.parquet", vec![1_000_000], vec![10.25]);
+    let closer_path = closer.file_path().to_string();
+    let table = warehouse.append(&table, vec![closer]).await;
+    assert_eq!(nearest("vectors").await, (1_000_000, "built".to_string()), "an append adds a data file");
+    let deletes = warehouse.write_position_deletes("closer-deletes.parquet", &[(&closer_path, 0)]);
+    warehouse.commit_deletes(&table, "vectors_deleted", vec![deletes]).await;
+    assert_eq!(nearest("vectors_deleted").await, (10, "built".to_string()), "a delete keeps the data files");
+    assert_eq!(nearest("vectors_deleted").await, (10, "hit".to_string()));
+    assert_eq!(nearest("vectors").await, (1_000_000, "hit".to_string()));
+    // Each data file is one shard. A search fails when a shard does not have
+    // the rows that its footer and deletes leave.
+    let deletes = warehouse.write_position_deletes("grid-deletes.parquet", &[(&grid_path, 10), (&grid_path, 4_000)]);
+    warehouse.commit_deletes(&table, "vectors_split", vec![deletes]).await;
+    set_vector_shard_element_limit_for_tests(Some(32_768 * 2));
+    assert_eq!(nearest("vectors_split").await, (1_000_000, "built,small_shard".to_string()));
+    assert_eq!(nearest("vectors_split WHERE id < 1000000").await, (11, "small_shard,hit".to_string()));
+    set_vector_shard_element_limit_for_tests(None);
+    // The predicate is evaluated over the undeleted rows of the same snapshot.
+    assert_eq!(nearest("vectors WHERE id < 1000000").await, (10, "hit".to_string()));
+    assert_eq!(nearest("vectors_deleted WHERE id <> 10").await, (11, "hit".to_string()));
     backend.close_and_wait(Duration::from_secs(10)).unwrap();
 }

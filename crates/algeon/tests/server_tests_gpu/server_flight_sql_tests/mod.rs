@@ -87,9 +87,12 @@ use tonic::{
 };
 
 mod admission;
+mod copy;
 mod ddl;
 mod errors;
 mod explain_gpu;
+#[cfg(all(feature = "cugraph", feature = "cuml", feature = "cuvs"))]
+mod function_metrics;
 mod metadata;
 mod metrics_export;
 mod parameters;

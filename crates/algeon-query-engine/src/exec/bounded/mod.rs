@@ -13,7 +13,7 @@ use super::{
     GpuResidentSource, JoinNode, JoinOutputColumn, JoinSide, JoinType, LimitNode, LimitSpec, LocalParquetSource,
     MemoryControlPolicy, NodeId, NullAwareAntiProbe, ProjectionNode, QueryError, QueryErrorCode, QueryOutput,
     QueryPlan, Result, RetryFacts, SortNode, SourceChunk, SourceChunkBatch, SourceChunkPlanningPolicy,
-    SourceTaskMemoryModel, aggregate_spec_has_avg, aggregate_spec_requires_whole_input,
+    SourceTaskMemoryModel, VectorSearchInputs, aggregate_spec_has_avg, aggregate_spec_requires_whole_input,
     annotate_source_chunk_batching_reasons, attach_budget_token_failure_facts, bounded_invariant_violation,
     budgeted_value, cast_count_output_columns_with_budget, cudf_query_error, dataframe_cross_join_options,
     dataframe_mixed_join_options, dataframe_predicate_join_options, datafusion_order_columns,
@@ -111,11 +111,12 @@ pub(super) fn execute_bounded_query_plan(
     context: &ExecutionContext,
     admitted: &AdmittedPlan,
     gpu_inputs: GpuResidentInputMap,
+    vector_search: VectorSearchInputs,
     metrics: &ExecutionMetrics,
     observation_scope: Option<&RuntimeExecutionObservationScope>,
 ) -> Result<QueryOutput> {
     context.check_cancellation("query_engine.exec.bounded.execute_query_plan")?;
-    execute_bounded_pipeline(context, admitted, gpu_inputs, metrics, observation_scope)
+    execute_bounded_pipeline(context, admitted, gpu_inputs, vector_search, metrics, observation_scope)
 }
 
 /// Decides once whether `plan` runs as a compiled pipeline and returns the

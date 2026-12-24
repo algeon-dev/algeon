@@ -7,10 +7,12 @@ use datafusion::physical_plan::metrics::MetricsSet;
 
 use super::tsv::{
     metric_count, metric_duration_nanos, optional_observed_metric_count, optional_observed_metric_duration_nanos,
+    optional_observed_metric_peak,
 };
 use crate::native_exec::SERVER_CAPTURE_LOSS_METRIC_NAME;
 
 mod dynamic_filter;
+mod gpu_function;
 mod graph;
 mod labels;
 mod lakehouse_cache;
@@ -18,12 +20,15 @@ mod plan_task;
 mod source_read;
 mod strategy;
 mod task;
+mod vector_index;
 
 use dynamic_filter::dynamic_filter_runtime_rows;
 pub use dynamic_filter::{
     NativeDynamicFilterMeasuredReductionStatus, NativeDynamicFilterPostDecodeReductionStage,
     NativeDynamicFilterRuntimeMetricRow, NativeDynamicFilterWorkAvoidanceStatus,
 };
+pub use gpu_function::NativeGpuFunctionMetricRow;
+use gpu_function::gpu_function_rows;
 pub use graph::NativeGraphRuntimeMetricRow;
 use graph::graph_runtime_rows;
 pub use lakehouse_cache::NativeLakehouseCacheFillEventMetricRow;
@@ -36,6 +41,8 @@ pub use strategy::{NativeAggregateStrategyMetricRow, NativeJoinStrategyMetricRow
 use strategy::{aggregate_strategy_rows, join_strategy_rows};
 pub use task::{NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow};
 use task::{task_operator_rows, task_runtime_rows};
+pub use vector_index::NativeVectorIndexCacheMetricRow;
+use vector_index::vector_index_cache_rows;
 
 /// Native metrics projected from DataFusion `MetricsSet` into report rows.
 ///
@@ -89,6 +96,10 @@ pub struct NativeDataFusionExecutionMetrics {
     pub max_task_retained_bytes: Option<usize>,
     /// Stable nested graph runtime metric rows.
     pub graph_runtime_rows: Vec<NativeGraphRuntimeMetricRow>,
+    /// Nested resident index cache outcomes of vector searches.
+    pub vector_index_cache_rows: Vec<NativeVectorIndexCacheMetricRow>,
+    /// Nested GPU table function calls.
+    pub gpu_function_rows: Vec<NativeGpuFunctionMetricRow>,
     /// Stable nested task metrics aggregated by operator kind.
     pub task_operator_rows: Vec<NativeTaskOperatorMetricRow>,
     /// Stable nested task runtime metric rows keyed by compiled task id.
@@ -246,11 +257,13 @@ impl NativeDataFusionExecutionMetrics {
             admission_wait_time_ns: optional_observed_metric_duration_nanos(metrics, "admission_wait_time"),
             device_ordinal: optional_observed_metric_count(metrics, "device_ordinal"),
             query_grant_bytes: optional_observed_metric_count(metrics, "query_grant_bytes"),
-            resident_dataframe_peak_bytes: optional_observed_metric_count(metrics, "resident_dataframe_peak_bytes"),
-            allocator_high_water_bytes: optional_observed_metric_count(metrics, "allocator_high_water_bytes"),
-            max_task_observed_peak_bytes: optional_observed_metric_count(metrics, "max_task_observed_peak_bytes"),
-            max_task_retained_bytes: optional_observed_metric_count(metrics, "max_task_retained_bytes"),
+            resident_dataframe_peak_bytes: optional_observed_metric_peak(metrics, "resident_dataframe_peak_bytes"),
+            allocator_high_water_bytes: optional_observed_metric_peak(metrics, "allocator_high_water_bytes"),
+            max_task_observed_peak_bytes: optional_observed_metric_peak(metrics, "max_task_observed_peak_bytes"),
+            max_task_retained_bytes: optional_observed_metric_peak(metrics, "max_task_retained_bytes"),
             graph_runtime_rows: graph_runtime_rows(metrics),
+            vector_index_cache_rows: vector_index_cache_rows(metrics),
+            gpu_function_rows: gpu_function_rows(metrics),
             task_operator_rows: task_operator_rows(metrics),
             task_runtime_rows: task_runtime_rows(metrics),
             plan_task_mapping_rows: plan_task_mapping_rows(metrics),
@@ -361,6 +374,8 @@ impl NativeDataFusionExecutionMetrics {
             max_task_observed_peak_bytes,
             max_task_retained_bytes,
             graph_runtime_rows,
+            vector_index_cache_rows,
+            gpu_function_rows,
             task_operator_rows,
             task_runtime_rows,
             plan_task_mapping_rows,
@@ -456,6 +471,10 @@ impl NativeDataFusionExecutionMetrics {
         self.max_task_observed_peak_bytes = self.max_task_observed_peak_bytes.max(max_task_observed_peak_bytes);
         self.max_task_retained_bytes = self.max_task_retained_bytes.max(max_task_retained_bytes);
         self.merge_graph_runtime_rows(graph_runtime_rows);
+        self.vector_index_cache_rows.extend(vector_index_cache_rows);
+        self.vector_index_cache_rows.sort();
+        self.gpu_function_rows.extend(gpu_function_rows);
+        self.gpu_function_rows.sort();
         self.merge_task_operator_rows(task_operator_rows);
         self.merge_task_runtime_rows(task_runtime_rows);
         self.plan_task_mapping_rows.extend(plan_task_mapping_rows);

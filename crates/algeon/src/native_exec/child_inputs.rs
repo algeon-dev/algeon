@@ -5,9 +5,13 @@
 //! executed once in deterministic partition/batch order and staged in the
 //! DataFusion memory pool until one shared native context is available.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    collections::BTreeMap,
+    fmt, mem,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use arrow::{array::new_empty_array, datatypes::SchemaRef, record_batch::RecordBatch};
@@ -61,10 +65,41 @@ impl std::fmt::Debug for NativeChildInputSpec {
     }
 }
 
-#[derive(Debug)]
 enum StagedNativeChild {
-    Producer { spec: NativeChildInputSpec, prepared_plan: Arc<dyn ExecutionPlan> },
-    Host { spec: NativeChildInputSpec, schema: SchemaRef, batches: Vec<RecordBatch> },
+    Producer {
+        spec: NativeChildInputSpec,
+        prepared_plan: Arc<dyn ExecutionPlan>,
+    },
+    /// A producer that ran and whose result is not bound to the call yet.
+    Resident {
+        spec: NativeChildInputSpec,
+        handle: GpuResultHandle,
+    },
+    /// A producer whose output is read in parts, one prepared plan for each.
+    Shards {
+        spec: NativeChildInputSpec,
+        prepared_plans: Vec<Arc<dyn ExecutionPlan>>,
+    },
+    Host {
+        spec: NativeChildInputSpec,
+        schema: SchemaRef,
+        batches: Vec<RecordBatch>,
+    },
+    /// The child was handed to the device.
+    Uploaded,
+}
+
+impl fmt::Debug for StagedNativeChild {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (variant, spec) = match self {
+            Self::Producer { spec, .. } => ("Producer", spec),
+            Self::Resident { spec, .. } => ("Resident", spec),
+            Self::Shards { spec, .. } => ("Shards", spec),
+            Self::Host { spec, .. } => ("Host", spec),
+            Self::Uploaded => return f.write_str("Uploaded"),
+        };
+        f.debug_struct(variant).field("spec", spec).finish_non_exhaustive()
+    }
 }
 
 /// Children ready for upload. `reservation` charges every retained Arrow batch
@@ -87,12 +122,63 @@ pub(crate) struct NativeChildBinding {
     pub(crate) projection: Vec<usize>,
 }
 
+#[derive(Default)]
 pub(crate) struct UploadedNativeChildren {
     pub(crate) inputs: GpuResidentInputMap,
-    pub(crate) bindings: Vec<NativeChildBinding>,
+    /// Bindings by child position.
+    bindings: BTreeMap<usize, NativeChildBinding>,
+    /// Rows of every relation that was bound, released ones included.
+    pub(crate) relation_rows: u64,
     /// One Arrow-to-cuDF upload boundary for every ordinary child that was
     /// staged on the host before entering the shared native context.
     pub(crate) host_to_device_uploads: Vec<HostToDeviceUpload>,
+}
+
+impl UploadedNativeChildren {
+    /// Bindings of the children at `positions`, in that order. Children that
+    /// are not on the device are absent.
+    pub(crate) fn bindings(&self, positions: &[usize]) -> Vec<NativeChildBinding> {
+        positions.iter().filter_map(|position| self.bindings.get(position)).cloned().collect()
+    }
+
+    /// Releases the device relations of all children except those at `positions`.
+    pub(crate) fn retain(&mut self, positions: &[usize]) {
+        self.bindings.retain(|position, _binding| positions.contains(position));
+        let bindings = &self.bindings;
+        self.inputs.retain(|name, _handle| bindings.values().any(|binding| binding.input_name == *name));
+    }
+
+    /// Releases the device relation of the child at `position`.
+    pub(crate) fn release(&mut self, position: usize) {
+        if let Some(binding) = self.bindings.remove(&position) {
+            self.inputs.remove(&binding.input_name);
+        }
+    }
+
+    /// Replaces the device relation of the child at `position` by `handle`,
+    /// which has the same columns.
+    pub(crate) fn replace(&mut self, position: usize, handle: GpuResultHandle) {
+        if let Some(binding) = self.bindings.get(&position) {
+            self.inputs.insert(binding.input_name.clone(), handle);
+        }
+    }
+
+    /// The device relation of the child at `position`.
+    pub(crate) fn handle(&self, position: usize) -> Option<&GpuResultHandle> {
+        self.bindings.get(&position).and_then(|binding| self.inputs.get(&binding.input_name))
+    }
+
+    fn bind_producer(&mut self, spec: NativeChildInputSpec, handle: GpuResultHandle) -> NativeChildBinding {
+        let binding = NativeChildBinding {
+            input_name: spec.input_name,
+            role: spec.role,
+            schema: Arc::clone(handle.schema()),
+            projection: spec.projection,
+        };
+        self.relation_rows = self.relation_rows.saturating_add(u64::try_from(handle.num_rows()).unwrap_or(u64::MAX));
+        self.inputs.insert(binding.input_name.clone(), handle);
+        binding
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,13 +194,18 @@ pub(crate) struct HostToDeviceUpload {
 /// (metadata, bounded host inputs) and executed later inside the shared
 /// context. A child that holds a producer under DataFusion operators is
 /// validated against the final-plan occurrence manifest before it runs as host
-/// Arrow.
-pub(crate) async fn stage_native_children(
+/// Arrow. `check_host_read` receives the result of each completed or failed
+/// host read before another child runs.
+pub(crate) async fn stage_native_children<F>(
     specs: Vec<NativeChildInputSpec>,
     task_context: Arc<TaskContext>,
     cancellation: &ExecutionCancellation,
     max_staging_bytes: usize,
-) -> Result<StagedNativeChildren> {
+    check_host_read: impl Fn(usize, Result<Vec<RecordBatch>>) -> F,
+) -> Result<StagedNativeChildren>
+where
+    F: Future<Output = Result<Vec<RecordBatch>>> + Send,
+{
     check_cancellation(cancellation)?;
     let reservation = MemoryConsumer::new(MULTI_CHILD_HOST_INPUT_MEMORY_CONSUMER)
         .with_can_spill(false)
@@ -125,7 +216,7 @@ pub(crate) async fn stage_native_children(
     let staged_bytes = AtomicUsize::new(0);
     let mut children = Vec::with_capacity(specs.len());
 
-    for spec in specs {
+    for (position, spec) in specs.into_iter().enumerate() {
         validate_projection(&spec)?;
         if gpu_resident_producer(spec.plan.as_ref()).is_some() {
             let prepared_plan =
@@ -157,7 +248,8 @@ pub(crate) async fn stage_native_children(
             &staged_bytes,
             &reservation,
         )
-        .await?;
+        .await;
+        let batches = check_host_read(position, batches).await?;
         children.push(StagedNativeChild::Host { spec, schema, batches });
     }
 
@@ -165,36 +257,86 @@ pub(crate) async fn stage_native_children(
 }
 
 impl StagedNativeChildren {
-    pub(crate) async fn upload(
-        self,
+    /// Runs the producer children at `positions`. [`Self::upload`] binds their
+    /// results without running them again. A split child is left to run part
+    /// by part.
+    pub(crate) async fn execute_producers(
+        &mut self,
+        positions: &[usize],
         context: &ExecutionContext,
-        task_context: Arc<TaskContext>,
-    ) -> Result<UploadedNativeChildren> {
-        let Self { children, reservation } = self;
-        let mut inputs = GpuResidentInputMap::new();
-        let mut bindings = Vec::with_capacity(children.len());
-        let mut host_to_device_uploads = Vec::new();
+        task_context: &Arc<TaskContext>,
+    ) -> Result<()> {
+        for position in positions {
+            let Some(child) = self.children.get_mut(*position) else { continue };
+            if let StagedNativeChild::Producer { spec, prepared_plan } = child {
+                let handle =
+                    execute_producer_child(spec, prepared_plan.as_ref(), context, Arc::clone(task_context)).await?;
+                *child = StagedNativeChild::Resident { spec: spec.clone(), handle };
+            }
+        }
+        Ok(())
+    }
 
-        for child in children {
-            match child {
-                StagedNativeChild::Producer { spec, prepared_plan } => {
-                    let (_producer_name, handle) = execute_gpu_resident_producer_with_context(
-                        prepared_plan.as_ref(),
-                        context,
-                        0,
-                        Arc::clone(&task_context),
+    /// Replaces the producer at `position` by `shards`, whose outputs follow
+    /// each other in the output of that producer.
+    pub(crate) async fn split(
+        &mut self,
+        position: usize,
+        shards: Vec<Arc<dyn ExecutionPlan>>,
+        task_context: &Arc<TaskContext>,
+    ) -> Result<()> {
+        let Some(child) = self.children.get_mut(position) else {
+            return Ok(());
+        };
+        let StagedNativeChild::Producer { spec, .. } = child else {
+            return Ok(());
+        };
+        let mut prepared_plans = Vec::with_capacity(shards.len());
+        for shard in shards {
+            prepared_plans.push(prepare_gpu_resident_producer_for_execution(shard, Arc::clone(task_context)).await?);
+        }
+        *child = StagedNativeChild::Shards { spec: spec.clone(), prepared_plans };
+        Ok(())
+    }
+
+    /// Puts the children at `positions` on the device and records them in
+    /// `uploaded`. A child that is already there stays as it is, so a caller
+    /// can run the other producers later or not at all.
+    ///
+    /// Of a split child, only the part at `shard` is put on the device, in
+    /// place of the part that `uploaded` holds. It can be read again.
+    pub(crate) async fn upload(
+        &mut self,
+        positions: &[usize],
+        shard: Option<usize>,
+        context: &ExecutionContext,
+        task_context: &Arc<TaskContext>,
+        uploaded: &mut UploadedNativeChildren,
+    ) -> Result<()> {
+        for position in positions {
+            let Some(child) = self.children.get_mut(*position) else { continue };
+            if let StagedNativeChild::Shards { spec, prepared_plans } = child {
+                let prepared_plan = shard.and_then(|shard| prepared_plans.get(shard)).ok_or_else(|| {
+                    Error::new(
+                        ErrorCode::InvalidExecutionPlan,
+                        "algeon_datafusion.native_multi_child.upload",
+                        "a split native child was read without one of its parts",
                     )
-                    .await?;
-                    let schema = Arc::clone(handle.schema());
-                    validate_projection_for_schema(&spec, &schema)?;
-                    inputs.insert(spec.input_name.clone(), handle);
-                    bindings.push(NativeChildBinding {
-                        input_name: spec.input_name,
-                        role: spec.role,
-                        schema,
-                        projection: spec.projection,
-                    });
+                    .with_fact("input_role", spec.role)
+                    .with_fact("part_count", prepared_plans.len())
+                })?;
+                uploaded.release(*position);
+                let binding =
+                    upload_producer(spec.clone(), prepared_plan.as_ref(), context, task_context, uploaded).await?;
+                uploaded.bindings.insert(*position, binding);
+                continue;
+            }
+            let binding = match mem::replace(child, StagedNativeChild::Uploaded) {
+                StagedNativeChild::Uploaded | StagedNativeChild::Shards { .. } => continue,
+                StagedNativeChild::Producer { spec, prepared_plan } => {
+                    upload_producer(spec, prepared_plan.as_ref(), context, task_context, uploaded).await?
                 },
+                StagedNativeChild::Resident { spec, handle } => uploaded.bind_producer(spec, handle),
                 StagedNativeChild::Host { spec, schema, batches } => {
                     let rows = batches.iter().fold(0u64, |rows, batch| {
                         rows.saturating_add(u64::try_from(batch.num_rows()).unwrap_or(u64::MAX))
@@ -210,22 +352,50 @@ impl StagedNativeChildren {
                             error,
                         ))
                     })?;
-                    inputs.insert(spec.input_name.clone(), handle);
-                    bindings.push(NativeChildBinding {
+                    uploaded.inputs.insert(spec.input_name.clone(), handle);
+                    uploaded.relation_rows = uploaded.relation_rows.saturating_add(rows);
+                    uploaded.host_to_device_uploads.push(HostToDeviceUpload { rows, bytes });
+                    NativeChildBinding {
                         input_name: spec.input_name,
                         role: spec.role,
                         projection: (0..schema.fields().len()).collect(),
                         schema,
-                    });
-                    host_to_device_uploads.push(HostToDeviceUpload { rows, bytes });
+                    }
                 },
-            }
+            };
+            uploaded.bindings.insert(*position, binding);
         }
-        // Uploads own their device buffers, so the completed host staging quota
-        // can be released before native compute.
-        drop(reservation);
-        Ok(UploadedNativeChildren { inputs, bindings, host_to_device_uploads })
+        // Uploads own their device buffers, so the host staging quota can be
+        // released before native compute.
+        if !self.children.iter().any(|child| matches!(child, StagedNativeChild::Host { .. })) {
+            self.reservation.free();
+        }
+        Ok(())
     }
+}
+
+/// Runs a prepared producer and binds its output for `spec`.
+async fn upload_producer(
+    spec: NativeChildInputSpec,
+    prepared_plan: &dyn ExecutionPlan,
+    context: &ExecutionContext,
+    task_context: &Arc<TaskContext>,
+    uploaded: &mut UploadedNativeChildren,
+) -> Result<NativeChildBinding> {
+    let handle = execute_producer_child(&spec, prepared_plan, context, Arc::clone(task_context)).await?;
+    Ok(uploaded.bind_producer(spec, handle))
+}
+
+async fn execute_producer_child(
+    spec: &NativeChildInputSpec,
+    prepared_plan: &dyn ExecutionPlan,
+    context: &ExecutionContext,
+    task_context: Arc<TaskContext>,
+) -> Result<GpuResultHandle> {
+    let (_producer_name, handle) =
+        execute_gpu_resident_producer_with_context(prepared_plan, context, 0, task_context).await?;
+    validate_projection_for_schema(spec, handle.schema())?;
+    Ok(handle)
 }
 
 fn validate_projection(spec: &NativeChildInputSpec) -> Result<()> {
@@ -438,6 +608,7 @@ fn record_batches_to_gpu(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::{
+        future::ready,
         sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
@@ -470,6 +641,15 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{error::DataFusionErrorExt, native_exec::GpuResidentProducer};
+
+    async fn stage_test_children(
+        specs: Vec<NativeChildInputSpec>,
+        task_context: Arc<TaskContext>,
+        cancellation: &ExecutionCancellation,
+        max_staging_bytes: usize,
+    ) -> Result<StagedNativeChildren> {
+        stage_native_children(specs, task_context, cancellation, max_staging_bytes, |_, read| ready(read)).await
+    }
 
     #[derive(Debug)]
     struct CountingExec {
@@ -887,7 +1067,7 @@ pub(crate) mod tests {
         let plan =
             Arc::new(CountingExec::new(vec![batch(10, 1.0, 100), batch(20, 2.0, 200)], Arc::clone(&execute_count)))
                 as Arc<dyn ExecutionPlan>;
-        let staged = stage_native_children(
+        let staged = stage_test_children(
             vec![NativeChildInputSpec { input_name: "input".to_string(), role: "input", plan, projection: vec![0, 1] }],
             Arc::new(TaskContext::default()),
             &ExecutionCancellation::new(),
@@ -916,7 +1096,7 @@ pub(crate) mod tests {
             inner: CountingExec::new(vec![batch(10, 1.0, 100)], Arc::clone(&execute_count)),
             prepare_count: Arc::clone(&prepare_count),
         }) as Arc<dyn ExecutionPlan>;
-        let staged = stage_native_children(
+        let staged = stage_test_children(
             vec![NativeChildInputSpec { input_name: "input".to_string(), role: "input", plan, projection: vec![0, 1] }],
             Arc::new(TaskContext::default()),
             &ExecutionCancellation::new(),
@@ -937,7 +1117,7 @@ pub(crate) mod tests {
             prepare_count: Arc::new(AtomicUsize::new(0)),
         }) as Arc<dyn ExecutionPlan>;
         let wrapped = Arc::new(HostWrapperExec { child: producer }) as Arc<dyn ExecutionPlan>;
-        let error = stage_native_children(
+        let error = stage_test_children(
             vec![NativeChildInputSpec {
                 input_name: "input".to_string(),
                 role: "input",
@@ -968,7 +1148,7 @@ pub(crate) mod tests {
         // Partition 0 opens slowly and partition 1 instantly: ready order is inverted, but
         // staged order must stay ordinal so ordered output and exact statistics never shift.
         let (plan, execute_count, _max_live) = delayed_child(vec![(10, 1.0, 100), (20, 2.0, 200)], vec![150, 0]);
-        let staged = stage_native_children(
+        let staged = stage_test_children(
             vec![NativeChildInputSpec { input_name: "input".to_string(), role: "input", plan, projection: vec![0, 1] }],
             Arc::new(TaskContext::default()),
             &ExecutionCancellation::new(),
@@ -995,7 +1175,7 @@ pub(crate) mod tests {
         let values = (1..=8).map(|id| (id, id as f32, id)).collect();
         let (plan, execute_count, max_live) = delayed_child(values, vec![100; 8]);
         let started = Instant::now();
-        let staged = stage_native_children(
+        let staged = stage_test_children(
             vec![NativeChildInputSpec { input_name: "input".to_string(), role: "input", plan, projection: vec![0] }],
             Arc::new(TaskContext::default()),
             &ExecutionCancellation::new(),
@@ -1028,7 +1208,7 @@ pub(crate) mod tests {
         let projected_bytes = get_record_batch_memory_size(&projected);
         let plan =
             Arc::new(SlowDripExec::wrap(vec![batch(10, 1.0, 100), batch(20, 2.0, 200)], 0)) as Arc<dyn ExecutionPlan>;
-        let error = stage_native_children(
+        let error = stage_test_children(
             vec![NativeChildInputSpec { input_name: "input".to_string(), role: "input", plan, projection: vec![0, 1] }],
             Arc::clone(&task_context),
             &ExecutionCancellation::new(),
@@ -1058,7 +1238,7 @@ pub(crate) mod tests {
             let task_context = Arc::clone(&task_context);
             let cancellation = cancellation.clone();
             async move {
-                stage_native_children(
+                stage_test_children(
                     vec![NativeChildInputSpec {
                         input_name: "input".to_string(),
                         role: "input",
@@ -1093,7 +1273,7 @@ pub(crate) mod tests {
             let task_context = Arc::clone(&task_context);
             let cancellation = cancellation.clone();
             async move {
-                stage_native_children(
+                stage_test_children(
                     vec![NativeChildInputSpec {
                         input_name: "input".to_string(),
                         role: "input",

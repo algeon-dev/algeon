@@ -1,8 +1,9 @@
 //! DataFusion contracts shared by dense-relation SQL families.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::{DataType, Schema, SchemaRef};
+use cudf::interop::arrow_host::is_supported_arrow_type;
 use datafusion::{
     catalog::Session,
     common::{DFSchema, DataFusionError, Result as DataFusionResult, TableReference},
@@ -11,7 +12,7 @@ use datafusion::{
     logical_expr::{FetchType, LogicalPlan, LogicalPlanBuilder, SkipType, planner::RelationPlannerContext},
     sql::sqlparser::ast::{TableAlias, TableFactor},
 };
-use query_planning::plan::{DenseVectorBinding, GpuOptionDefinition, GpuOptionKind};
+use query_planning::plan::{DenseVectorBinding, GpuOptionDefinition, GpuOptionKind, PassthroughColumns};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -19,7 +20,7 @@ use super::{
     argument_of, bind_named_arguments,
     dense_relation_errors::DenseRelationErrorContext,
     resolve_input_ordering,
-    scalar_arguments::{scalar_json, scalar_literal},
+    scalar_arguments::{literal_json, scalar_json, scalar_literal},
 };
 use crate::error::{ClientDetail, DataFusionErrorExt, Error, ErrorCode, Result, datafusion_error_human_message};
 
@@ -138,6 +139,52 @@ impl<'a> CanonicalOptions<'a> {
         .with_log_safe_fact(self.errors.operation_fact, self.sql_function_name)
         .with_log_safe_fact("argument", name)
     }
+}
+
+/// Columns of one relation argument that the result of a call repeats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RelationPassthrough {
+    /// The option that names the columns.
+    option: &'static str,
+    pub(crate) role: &'static str,
+    /// The columns, with the position of the relation argument as input.
+    pub(crate) columns: PassthroughColumns,
+}
+
+/// Names the columns of the relation argument `role` that `passthrough` repeats.
+pub(crate) fn passthrough_names<'a>(
+    passthrough: &'a [RelationPassthrough],
+    role: &'a str,
+) -> impl Iterator<Item = &'a String> + Clone {
+    passthrough.iter().filter(move |part| part.role == role).flat_map(|part| &part.columns.columns)
+}
+
+/// `passthrough` of a plan whose inputs are the relation arguments.
+pub(crate) fn argument_passthrough(passthrough: &[RelationPassthrough]) -> Vec<PassthroughColumns> {
+    passthrough.iter().map(|part| part.columns.clone()).collect()
+}
+
+/// `passthrough` as `EXPLAIN` shows it.
+pub(crate) fn passthrough_display(passthrough: &[RelationPassthrough]) -> Option<String> {
+    let columns = passthrough
+        .iter()
+        .flat_map(|part| part.columns.columns.iter().map(move |column| format!("{}.{column}", part.role)))
+        .collect::<Vec<_>>();
+    (!columns.is_empty()).then(|| format!("[{}]", columns.join(", ")))
+}
+
+/// Which options add relation columns to the result, for the result schema of a
+/// function descriptor.
+pub(crate) fn passthrough_schema(options: &[GpuOptionDefinition]) -> Value {
+    options
+        .iter()
+        .filter_map(|option| match option.kind {
+            GpuOptionKind::PassthroughColumns { relation, ordinal } => {
+                Some(json!({"option": option.name, "relation": relation, "row": ordinal}))
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 /// How a relation argument reads a column named `label`.
@@ -284,7 +331,10 @@ impl DenseRelationFunction {
                         format!("{} option '{name}' has an unsupported value; expected {accepted}", self.errors.family),
                     )
                 };
-                let value = scalar_json(&invalid, scalar_literal(&invalid, expression.clone())?)?;
+                let value = match self.option(name).map(|option| option.kind) {
+                    Some(GpuOptionKind::PassthroughColumns { .. }) => literal_json(&invalid, expression.clone())?,
+                    _ => scalar_json(&invalid, scalar_literal(&invalid, expression.clone())?)?,
+                };
                 Ok((name.to_string(), value))
             })
             .collect()
@@ -316,7 +366,7 @@ impl DenseRelationFunction {
     /// The type of a parameter that supplies `option`.
     pub(crate) fn parameter_type(&self, option: &str) -> Option<DataType> {
         Some(match self.option(option)?.kind {
-            GpuOptionKind::RelationBinding => return None,
+            GpuOptionKind::RelationBinding | GpuOptionKind::PassthroughColumns { .. } => return None,
             GpuOptionKind::Integer { maximum, .. } => {
                 if i64::try_from(maximum).is_ok() {
                     DataType::Int64
@@ -347,6 +397,95 @@ impl DenseRelationFunction {
             .ok_or_else(|| self.canonical_options(values).mismatch(option))
     }
 
+    /// Whether `option` names input columns that the result repeats.
+    pub(crate) fn names_passthrough_columns(&self, option: &str) -> bool {
+        self.option(option).is_some_and(|option| matches!(option.kind, GpuOptionKind::PassthroughColumns { .. }))
+    }
+
+    /// The input columns that a call with `values` repeats in its result, in
+    /// result order.
+    pub(crate) fn passthrough(&self, values: &Map<String, Value>) -> Result<Vec<RelationPassthrough>> {
+        let mut passthrough = Vec::new();
+        for option in self.options {
+            let GpuOptionKind::PassthroughColumns { relation, ordinal } = option.kind else { continue };
+            let Some(value) = values.get(option.name) else { continue };
+            option.validate_value(self.errors.family, value).map_err(|error| {
+                self.errors.invalid_option(self.sql_function_name, error.code(), error.argument(), error.message())
+            })?;
+            let columns = value.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+            let input = self
+                .relations
+                .iter()
+                .position(|argument| argument.role == relation)
+                .ok_or_else(|| self.canonical_options(values).mismatch(option.name))?;
+            passthrough.push(RelationPassthrough {
+                option: option.name,
+                role: relation,
+                columns: PassthroughColumns { input, ordinal, columns },
+            });
+        }
+        Ok(passthrough)
+    }
+
+    /// `function`, the schema of the function's own columns, followed by the
+    /// `passthrough` columns as `inputs` declare them.
+    pub(crate) fn schema_with_passthrough(
+        &self,
+        function: SchemaRef,
+        inputs: &[LogicalPlan],
+        passthrough: &[RelationPassthrough],
+    ) -> Result<SchemaRef> {
+        if passthrough.is_empty() {
+            return Ok(function);
+        }
+        let mut origins = function
+            .fields()
+            .iter()
+            .map(|field| (field.name().clone(), format!("{} of {}", field.name(), self.sql_function_name)))
+            .collect::<BTreeMap<_, _>>();
+        let mut fields = function.fields().to_vec();
+        for part in passthrough {
+            for column in &part.columns.columns {
+                if column == "id" {
+                    return Err(self.invalid_option(
+                        part.option,
+                        "passthrough_column_is_id",
+                        format!("{} result already has the 'id' of '{}'", self.sql_function_name, part.role),
+                    ));
+                }
+                let field = inputs[part.columns.input]
+                    .schema()
+                    .field_with_unqualified_name(column)
+                    .map_err(|_| self.errors.field_not_found(self.sql_function_name, part.role, column))?;
+                if !is_supported_arrow_type(field.data_type()) {
+                    return Err(self.errors.unsupported_type(
+                        self.sql_function_name,
+                        part.role,
+                        column,
+                        field.data_type(),
+                        PASSTHROUGH_TYPES,
+                    ));
+                }
+                let origin = format!("{column} of {}", part.role);
+                if let Some(first) = origins.insert(column.clone(), origin.clone()) {
+                    return Err(self
+                        .invalid_option(
+                            part.option,
+                            "passthrough_column_name_collision",
+                            format!(
+                                "{} result would have two columns with the same name; rename the '{}' column with an \
+                                 alias in its subquery",
+                                self.sql_function_name, part.role
+                            ),
+                        )
+                        .with_client_detail(ClientDetail::ResultColumns { first, second: origin }));
+                }
+                fields.push(Arc::clone(field));
+            }
+        }
+        Ok(Arc::new(Schema::new_with_metadata(fields, function.metadata().clone())))
+    }
+
     fn option(&self, name: &str) -> Option<&'static GpuOptionDefinition> {
         self.options.iter().find(|option| option.name == name)
     }
@@ -355,15 +494,16 @@ impl DenseRelationFunction {
     /// `values`: the values plus each relation's binding, inferred from its
     /// schema.
     pub(crate) fn options_json(&self, inputs: &[LogicalPlan], values: Map<String, Value>) -> Result<String> {
-        let bindings = self.relation_bindings(inputs).map_err(|mut errors| errors.swap_remove(0))?;
+        let bindings = self.relation_bindings(inputs, &values).map_err(|mut errors| errors.swap_remove(0))?;
         self.options_json_with_bindings(&bindings, values)
     }
 
-    /// The binding of each relation in `inputs`, inferred from its schema, or
-    /// every relation's binding error.
+    /// The binding of each relation in `inputs`, inferred from its schema and
+    /// the columns that `values` pass through, or every relation's binding error.
     pub(crate) fn relation_bindings(
         &self,
         inputs: &[LogicalPlan],
+        values: &Map<String, Value>,
     ) -> std::result::Result<Map<String, Value>, Vec<Error>> {
         if inputs.len() != self.relations.len() {
             return Err(vec![self.invalid_call(
@@ -371,10 +511,11 @@ impl DenseRelationFunction {
                 format!("{} requires {} relation argument(s)", self.sql_function_name, self.relations.len()),
             )]);
         }
+        let passthrough = self.passthrough(values).map_err(|error| vec![error])?;
         let mut bindings = Map::new();
         let mut errors = Vec::new();
         for (relation, input) in self.relations.iter().zip(inputs) {
-            match self.relation_binding(input, *relation) {
+            match self.relation_binding(input, *relation, &passthrough) {
                 Ok(binding) => {
                     bindings.insert(relation.role.to_string(), binding);
                 },
@@ -436,16 +577,39 @@ impl DenseRelationFunction {
         })
     }
 
+    /// How a call keeps a column of `role` that is no feature.
+    fn passthrough_hint(&self, role: &str) -> String {
+        self.options
+            .iter()
+            .find(
+                |option| matches!(option.kind, GpuOptionKind::PassthroughColumns { relation, .. } if relation == role),
+            )
+            .map_or_else(String::new, |option| {
+                format!(", or name the other fields in {} to add them to the result", option.name)
+            })
+    }
+
     /// The binding of `input`: its `id`, its feature fields, and its `label`
-    /// when the relation trains on one.
-    fn relation_binding(&self, input: &LogicalPlan, relation: DenseRelationArgument) -> Result<Value> {
+    /// when the relation trains on one. A passthrough column is none of these.
+    fn relation_binding(
+        &self,
+        input: &LogicalPlan,
+        relation: DenseRelationArgument,
+        passthrough: &[RelationPassthrough],
+    ) -> Result<Value> {
         let schema = input.schema();
         let role = relation.role;
         let family = self.errors.family;
         schema
             .field_with_unqualified_name("id")
             .map_err(|_| self.errors.field_not_found(self.sql_function_name, role, "id"))?;
-        let has_label = schema.field_with_unqualified_name("label").is_ok();
+        for column in passthrough_names(passthrough, role) {
+            schema
+                .field_with_unqualified_name(column)
+                .map_err(|_| self.errors.field_not_found(self.sql_function_name, role, column))?;
+        }
+        let passes_through = |column: &str| passthrough_names(passthrough, role).any(|name| name == column);
+        let has_label = schema.field_with_unqualified_name("label").is_ok() && !passes_through("label");
         match relation.label {
             LabelColumn::Required if !has_label => {
                 return Err(
@@ -465,7 +629,7 @@ impl DenseRelationFunction {
             .iter()
             .filter(|field| {
                 let name = field.name().as_str();
-                name != "id" && (relation.label == LabelColumn::Feature || name != "label")
+                name != "id" && (relation.label == LabelColumn::Feature || name != "label") && !passes_through(name)
             })
             .collect::<Vec<_>>();
         if features.is_empty() {
@@ -485,7 +649,8 @@ impl DenseRelationFunction {
                         .invalid_call(
                             "list_vector_with_additional_features",
                             format!(
-                                "{family} {role} relation has a list field beside other feature fields; project either the list field alone or only scalar feature fields"
+                                "{family} {role} relation has a list field beside other feature fields; project either the list field alone or only scalar feature fields{}",
+                                self.passthrough_hint(role)
                             ),
                         )
                         .with_log_safe_fact("relation_role", role)
@@ -501,6 +666,9 @@ impl DenseRelationFunction {
         })
     }
 }
+
+/// Types that GPU operators keep unchanged, as the data type reference lists them.
+const PASSTHROUGH_TYPES: &str = "Boolean, integers, Float32, Float64, Decimal32, Decimal64, Decimal128, strings, dates, times, timestamps, durations, and lists of Booleans, numbers or strings";
 
 pub(crate) struct ResolvedSchemaOnlyInput {
     pub(crate) plan: LogicalPlan,

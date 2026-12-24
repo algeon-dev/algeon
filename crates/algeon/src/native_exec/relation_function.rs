@@ -1,6 +1,6 @@
 //! Shared relation-function execution over DataFusion physical children.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use arrow::datatypes::SchemaRef;
 use cudf::frame::dataframe::HostBatchCursorConfig;
@@ -17,7 +17,6 @@ use datafusion::{
 };
 use futures::future::BoxFuture;
 use query_engine::exec::{
-    QueryExecutionRequest, admit_query_plan, execute_query_plan,
     output::{QueryExecutionOutcome, QueryOutput},
     preflight_query_plan,
 };
@@ -28,13 +27,14 @@ use query_planning::{
     plan::{NodeId, PlanFingerprint, ProjectionOutput, QueryPlan, QueryPlanBuilder},
     source::{GpuResidentSource, SourceNode},
 };
-use query_runtime::runtime::{ExecutionContext, resident::GpuResultHandle};
+use query_runtime::runtime::{ExecutionCancellation, ExecutionContext, resident::GpuResultHandle};
 
 use crate::{
-    error::{Error, ErrorCode, Result},
+    error::{DataFusionErrorExt, Error, ErrorCode, Result},
+    native::PlannedHostParquetFiles,
     native_exec::{
-        AlgeonNativeMetrics, GpuResidentProducer, NativeExecutionConfig, NativeExecutionMetricsCapture,
-        NativeHostOutputCursor,
+        AlgeonNativeMetrics, GpuResidentProducer, GpuTableFunctionCall, NativeExecutionConfig,
+        NativeExecutionMetricsCapture, NativeHostOutputCursor,
         admission::QueryAdmissionTicket,
         child_inputs::{
             DEFAULT_MULTI_CHILD_HOST_STAGING_BYTES, NativeChildBinding, NativeChildInputSpec, StagedNativeChildren,
@@ -43,6 +43,13 @@ use crate::{
         gpu_function_occurrence_from_task_context, gpu_resident_producer, native_host_output_stream,
         prepared_gpu_resident_producer_admission_tickets, producer_bound_capability_evidence, run_gpu_execution_task,
     },
+};
+
+mod neighbor_search;
+
+use neighbor_search::{CallExecution, DatasetShards, RepeatedSearchMerge, index_call_host_plan};
+pub(crate) use neighbor_search::{
+    ExactSearchCall, FilteredIndexCall, IndexCallPlan, ResidentIndexCall, SplittableSearch,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -85,21 +92,57 @@ pub(crate) trait RelationFunctionSpec: Clone + std::fmt::Debug + Send + Sync + '
     const EXEC_NAME: &'static str;
     const HOST_OUTPUT_MEMORY_CONSUMER: &'static str;
     fn operation_name(&self) -> &'static str;
+    /// Number of relation arguments, which are the first children.
     fn binding_count(&self) -> usize;
-    /// Roles follow child order and contain exactly `binding_count()` entries.
+    /// Number of children that the planner derived from the arguments and
+    /// appended to them.
+    fn derived_input_count(&self) -> usize {
+        0
+    }
+    /// Returns this specification without the derived children that `inputs`, as
+    /// lowered, do not support, and the positions of the remaining children.
+    fn without_unusable_inputs(&self, _inputs: &[Arc<dyn ExecutionPlan>]) -> Option<(Self, Vec<usize>)> {
+        None
+    }
+    /// Roles follow child order and contain one entry per child.
     fn roles(&self) -> Vec<&'static str>;
     /// Returns unique schema indices in ID, feature, and target order.
     ///
-    /// The caller must provide `index < binding_count()`. A child schema that
-    /// does not satisfy its binding contract returns an error.
+    /// `index` must name a child. A child schema that does not satisfy its
+    /// binding contract returns an error.
     fn required_projection(&self, index: usize, schema: SchemaRef) -> Result<Vec<usize>>;
-    /// Lowers the function into a native plan with a host Arrow sink; every
-    /// other sink is derived from that plan.
+    /// Lowers the function over its relation arguments into a native plan with
+    /// a host Arrow sink; every other sink is derived from that plan.
     fn lower(&self, bindings: &[NativeChildBinding], schema: SchemaRef) -> Result<QueryPlan>;
+    /// The reusable index that this call builds over one of `inputs`, or
+    /// `None` for a call that builds none.
+    fn resident_index(
+        &self,
+        _inputs: &[Arc<dyn ExecutionPlan>],
+        _output_schema: &SchemaRef,
+    ) -> Option<ResidentIndexCall> {
+        None
+    }
+    /// The nearest-neighbor call that this specification describes, or `None`
+    /// for a function whose inputs are never split.
+    fn splittable_search(&self) -> Option<SplittableSearch> {
+        None
+    }
+    /// The input columns that the result repeats, as EXPLAIN shows them.
+    fn passthrough_display(&self) -> Option<String> {
+        None
+    }
     fn feature_available(&self) -> bool;
     fn feature_disabled(&self) -> Error;
     fn invalid_child_count(&self) -> Error;
     const TEXT: RelationFunctionText;
+}
+
+/// A plan that execution can choose instead of the call as planned.
+#[derive(Clone, Debug)]
+struct AlternativePlan {
+    host_plan: QueryPlan,
+    inputs: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +161,13 @@ pub struct RelationFunctionExec<S> {
     input_orderings: Vec<Option<LexOrdering>>,
     output_schema: SchemaRef,
     native_host_plan: QueryPlan,
+    alternatives: Vec<AlternativePlan>,
+    host_parquet_files: PlannedHostParquetFiles,
+    /// Shards of the dataset children that exceed one device matrix, by child
+    /// position.
+    dataset_shards: BTreeMap<usize, DatasetShards>,
+    /// Merge of a search over a filtered dataset that ran again for some queries.
+    repeated_search_merge: Option<RepeatedSearchMerge>,
     native_execution_config: NativeExecutionConfig,
     gpu_result_input_name: String,
     prepared_staged_inputs: Option<Arc<std::sync::Mutex<Option<StagedNativeChildren>>>>,
@@ -137,7 +187,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         input_orderings: Vec<Option<LexOrdering>>,
         gpu_result_input_name: String,
     ) -> DataFusionResult<Self> {
-        if inputs.len() != spec.binding_count()
+        if inputs.len() != spec.binding_count() + spec.derived_input_count()
             || input_names.len() != inputs.len()
             || input_orderings.len() != inputs.len()
         {
@@ -149,10 +199,45 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             .map(|(index, input)| spec.required_projection(index, input.schema()))
             .collect::<Result<Vec<_>>>()?;
         let bindings = planned_bindings(&spec, &inputs, &input_names, &input_projections)?;
-        let native_host_plan = spec.lower(&bindings, Arc::clone(&output_schema))?;
+        let native_host_plan = spec.lower(&bindings[..spec.binding_count()], Arc::clone(&output_schema))?;
         preflight_query_plan(&native_host_plan).map_err(|error| {
             Error::from_native(S::TEXT.operations.preflight, S::TEXT.messages.preflight_failed, error)
         })?;
+        let index_call = spec.resident_index(&inputs, &output_schema);
+        let alternatives = index_call
+            .iter()
+            .flat_map(ResidentIndexCall::alternatives)
+            .map(|plan| {
+                let bindings = plan.inputs.iter().map(|input| bindings[*input].clone()).collect::<Vec<_>>();
+                index_call_host_plan(&spec, &plan.spec, &bindings, &output_schema)
+                    .map(|host_plan| AlternativePlan { host_plan, inputs: plan.inputs.clone() })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let repeated_search_merge = match &index_call {
+            Some(call) if call.exact.is_some() => {
+                RepeatedSearchMerge::plan(&call.build_params, &gpu_result_input_name, &output_schema)?
+            },
+            _ => None,
+        };
+        let mut dataset_shards = BTreeMap::new();
+        let mut host_parquet_files = PlannedHostParquetFiles::default();
+        if let Some(search) = spec.splittable_search() {
+            host_parquet_files = PlannedHostParquetFiles::capture(&inputs);
+            for input in search.dataset_inputs {
+                let shards = DatasetShards::plan(
+                    inputs[input].as_ref(),
+                    &search.params,
+                    &gpu_result_input_name,
+                    &output_schema,
+                )?;
+                dataset_shards.extend(shards.map(|shards| (input, shards)));
+            }
+            for (columns, dataset) in search.dataset_columns {
+                let Some(shards) = dataset_shards.get(&dataset) else { continue };
+                let shards = shards.of_columns(inputs[columns].as_ref(), inputs[dataset].as_ref(), &search.params)?;
+                dataset_shards.extend(shards.map(|shards| (columns, shards)));
+            }
+        }
         let cache = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(Arc::clone(&output_schema)),
             Partitioning::UnknownPartitioning(1),
@@ -168,6 +253,10 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             input_orderings,
             output_schema,
             native_host_plan,
+            alternatives,
+            host_parquet_files,
+            dataset_shards,
+            repeated_search_merge,
             native_execution_config,
             gpu_result_input_name,
             prepared_staged_inputs: None,
@@ -185,23 +274,66 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         &self.native_host_plan
     }
 
+    fn planned_inputs(&self) -> Vec<usize> {
+        (0..self.spec.binding_count()).collect()
+    }
+
     /// Host-staged children are uploaded inside this function's own scope, so
     /// only GPU-resident producer children contribute evidence and occurrences.
+    /// Execution selects a plan after admission, so the evidence admits every
+    /// alternative and the call itself. Readers take the last scope as the
+    /// scope of the output.
+    ///
+    /// A plan over a split dataset has one scope per shard, because each scope
+    /// names the producer of its inputs, and the scope of the merge.
     fn capability_evidence_for_sink(&self, sink: RelationFunctionSink) -> Result<AttemptCapabilityEvidence> {
-        let plan = plan_for_sink(&self.native_host_plan, sink);
-        let producer_inputs = self
-            .input_names
+        let bound = |plan: &QueryPlan, inputs: &[usize], part: Option<(usize, &Arc<dyn ExecutionPlan>)>| {
+            let producer_inputs = inputs
+                .iter()
+                .map(|input| match part {
+                    Some((dataset, producer)) if dataset == *input => (&self.input_names[*input], producer.as_ref()),
+                    _ => (&self.input_names[*input], self.inputs[*input].as_ref()),
+                })
+                .filter(|(_, input)| gpu_resident_producer(*input).is_some())
+                .map(|(input_name, input)| (input_name.clone(), input));
+            producer_bound_capability_evidence(plan, producer_inputs)
+        };
+        let evidence = |host_plan: &QueryPlan, inputs: &[usize]| {
+            let split = inputs.iter().find_map(|input| Some((*input, self.dataset_shards.get(input)?)));
+            let Some((dataset_input, dataset)) = split else {
+                return vec![bound(&plan_for_sink(host_plan, sink), inputs, None)];
+            };
+            let shard_plan = plan_for_sink(host_plan, RelationFunctionSink::GpuResident);
+            dataset
+                .shards
+                .iter()
+                .map(|shard| bound(&shard_plan, inputs, Some((dataset_input, &shard.producer))))
+                .chain([Ok(AttemptCapabilityEvidence::for_query_plan(&plan_for_sink(&dataset.merge_plan, sink)))])
+                .collect()
+        };
+        // Another plan can follow: the next shard, or the merge of a repeated search.
+        let intermediate_searches = self
+            .alternatives
             .iter()
-            .zip(&self.inputs)
-            .filter(|(_, input)| gpu_resident_producer(input.as_ref()).is_some())
-            .map(|(input_name, input)| (input_name.clone(), input.as_ref()));
-        producer_bound_capability_evidence(&plan, producer_inputs).map_err(|error| {
-            Error::from_native(
-                "algeon_datafusion.relation_function.admission_evidence",
-                "failed to derive capability evidence for a relation function and its GPU-resident inputs",
-                error,
-            )
-        })
+            .filter(|_| !self.dataset_shards.is_empty() || self.repeated_search_merge.is_some())
+            .map(|plan| bound(&plan_for_sink(&plan.host_plan, RelationFunctionSink::GpuResident), &plan.inputs, None));
+        let repeated_search_merge = self
+            .repeated_search_merge
+            .iter()
+            .map(|merge| Ok(AttemptCapabilityEvidence::for_query_plan(&plan_for_sink(&merge.plan, sink))));
+        intermediate_searches
+            .chain(repeated_search_merge)
+            .chain(self.alternatives.iter().flat_map(|plan| evidence(&plan.host_plan, &plan.inputs)))
+            .chain(evidence(&self.native_host_plan, &self.planned_inputs()))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .and_then(AttemptCapabilityEvidence::aggregate)
+            .map_err(|error| {
+                Error::from_native(
+                    "algeon_datafusion.relation_function.admission_evidence",
+                    "failed to derive capability evidence for a relation function and its GPU-resident inputs",
+                    error,
+                )
+            })
     }
 
     fn child_specs(&self) -> Vec<NativeChildInputSpec> {
@@ -255,37 +387,128 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             })
     }
 
-    /// Uploads the staged inputs and runs the relation plan. The uploads are
-    /// recorded into the plan's metrics; the caller finalizes the outcome for
-    /// its sink.
+    /// Prepares the inputs, and each shard of a split dataset, before the
+    /// caller acquires the native context.
+    async fn stage_inputs(
+        &self,
+        task_context: Arc<TaskContext>,
+        cancellation: &ExecutionCancellation,
+    ) -> DataFusionResult<StagedNativeChildren> {
+        let read_context = task_context.as_ref();
+        let mut staged = stage_native_children(
+            self.child_specs(),
+            Arc::clone(&task_context),
+            cancellation,
+            DEFAULT_MULTI_CHILD_HOST_STAGING_BYTES,
+            move |input, read| self.check_host_read(read_context, input, read),
+        )
+        .await?;
+        for (input, dataset) in &self.dataset_shards {
+            staged.split(*input, dataset.producers(), &task_context).await?;
+        }
+        Ok(staged)
+    }
+
+    /// Children that every plan of this execution reads. Their producers run
+    /// before the call starts, except those of a split dataset; what only some
+    /// plans read is read inside the call.
+    fn inputs_of_every_plan(
+        &self,
+        native_context: &ExecutionContext,
+        index_call: Option<&ResidentIndexCall>,
+    ) -> Vec<usize> {
+        match index_call {
+            Some(call) if call.uses_cache(native_context) => call.inputs_before_lookup(),
+            _ => self.planned_inputs(),
+        }
+    }
+
+    /// Runs the producer inputs that every plan reads, then this function's
+    /// call. Its failures finish the call; on success the caller finishes it
+    /// once it has finalized the outcome for its sink.
     async fn execute_staged(
         &self,
         native_context: &ExecutionContext,
         task_context: Arc<TaskContext>,
-        staged: StagedNativeChildren,
+        mut staged: StagedNativeChildren,
         sink: RelationFunctionSink,
-    ) -> DataFusionResult<QueryExecutionOutcome> {
+        metrics: &AlgeonNativeMetrics,
+    ) -> DataFusionResult<(QueryExecutionOutcome, GpuTableFunctionCall)> {
         self.reject_unavailable_execution()?;
-        let uploaded = staged.upload(native_context, task_context).await?;
-        let host_to_device_uploads = uploaded.host_to_device_uploads.clone();
-        let plan = plan_for_sink(&self.spec.lower(&uploaded.bindings, Arc::clone(&self.output_schema))?, sink);
-        // The relation plan exists only after its inputs are uploaded, so it is
-        // admitted here, once; a refusal is a typed error, never a CPU rerun.
-        let admitted = admit_query_plan(
-            &plan,
-            native_context.statistical_aggregate_execution_mode(),
-            native_context.planning_policy(),
-        )
-        .map_err(|error| relation_execution_error(&self.spec, error))?;
-        let outcome = execute_query_plan(
-            native_context,
-            QueryExecutionRequest::admitted(&admitted).with_gpu_inputs(&uploaded.inputs),
-        );
-        let recorder = outcome.metrics().recorder();
-        for upload in &host_to_device_uploads {
-            recorder.record_host_to_device_upload(upload.rows, upload.bytes);
+        let index_call = self.spec.resident_index(&self.inputs, &self.output_schema);
+        let shared_inputs = self.inputs_of_every_plan(native_context, index_call.as_ref());
+        let mut prepared = staged.execute_producers(&shared_inputs, native_context, &task_context).await;
+        if let Err(error) = prepared {
+            if is_source_change(&error) {
+                return Err(error);
+            }
+            let inputs = shared_inputs
+                .iter()
+                .copied()
+                .filter(|input| self.is_producer_input(*input))
+                .map(|input| (input, None))
+                .collect::<Vec<_>>();
+            let error = self.read_error(&task_context, &inputs, error).await;
+            if !is_source_change(&error) {
+                return Err(error);
+            }
+            // The call ends like one that finds the change after its reads.
+            prepared = Err(error);
         }
-        Ok(outcome)
+        let mut function_call =
+            GpuTableFunctionCall::start(&self.native_execution_config, self.spec.operation_name(), metrics.clone());
+        let result = match prepared {
+            Ok(()) => {
+                let index_call = index_call.as_ref();
+                let mut execution =
+                    CallExecution::new(native_context, task_context, staged, index_call, metrics, &mut function_call);
+                self.search(&mut execution, index_call, sink).await
+            },
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(outcome) => Ok((outcome, function_call)),
+            Err(error) => {
+                if is_source_change(&error) && index_call.is_some_and(|call| call.uses_cache(native_context)) {
+                    let row = ResidentIndexCall::source_changed_row();
+                    metrics.record_vector_index_cache_row(&row);
+                    function_call.record_vector_index_lookups(&[row]);
+                }
+                function_call.finish(Err(&error));
+                Err(error)
+            },
+        }
+    }
+
+    /// Plan-time index reuse as EXPLAIN shows it, with the condition under
+    /// which a search over a filtered dataset compares all rows that pass.
+    fn index_cache_display(&self, index_call: &ResidentIndexCall) -> String {
+        let (index_cache, memory) = match index_call.dataset {
+            Ok(_) => ("eligible".to_string(), " AND rows_fit_query_memory"),
+            // The rows are on the device before the choice.
+            Err(reason) => (format!("bypass({reason})"), ""),
+        };
+        match index_call.build_params.exact_search_rule().filter(|_| index_call.exact.is_some()) {
+            Some(rule) => format!("{index_cache}, exact_search_if={rule}{memory}"),
+            None => index_cache,
+        }
+    }
+
+    /// Fields that EXPLAIN shows for some calls: repeated input columns, index
+    /// reuse, and the number of shards of a split dataset.
+    fn call_display(&self) -> Vec<(&'static str, String)> {
+        let index_call = self.spec.resident_index(&self.inputs, &self.output_schema);
+        let dataset = match &index_call {
+            Some(call) if call.dataset.is_ok() => self.dataset_shards.get(&call.dataset_input),
+            _ => self.planned_inputs().iter().find_map(|input| self.dataset_shards.get(input)),
+        };
+        self.spec
+            .passthrough_display()
+            .into_iter()
+            .map(|columns| ("passthrough_columns", columns))
+            .chain(index_call.iter().map(|call| ("index_cache", self.index_cache_display(call))))
+            .chain(dataset.map(|dataset| ("dataset_shards", dataset.shards.len().to_string())))
+            .collect()
     }
 
     async fn execute_gpu_result_with_context_impl(
@@ -306,21 +529,33 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         let staged = self.take_prepared_staged_inputs()?;
         let metrics = AlgeonNativeMetrics::new_with_capture(&self.metrics, partition, self.metrics_capture.clone());
         let _elapsed_compute = metrics.baseline.elapsed_compute().timer();
-        let outcome =
-            self.execute_staged(native_context, task_context, staged, RelationFunctionSink::GpuResident).await?;
-        let output =
-            metrics.finalize_query_outcome(outcome).map_err(|error| relation_execution_error(&self.spec, error))?;
-        let QueryOutput::GpuResident(handle) = output else {
-            return Err(Error::new(
-                ErrorCode::InvalidExecutionPlan,
-                S::TEXT.operations.execute_gpu,
-                S::TEXT.messages.unexpected_host_result,
-            )
-            .with_log_safe_fact("result_sink", "host_arrow")
-            .into());
-        };
-        Ok((self.gpu_result_input_name.clone(), handle))
+        let (outcome, call) = self
+            .execute_staged(native_context, task_context, staged, RelationFunctionSink::GpuResident, &metrics)
+            .await?;
+        let handle = metrics
+            .finalize_query_outcome(outcome)
+            .map_err(|error| DataFusionError::from(relation_execution_error(&self.spec, error)))
+            .and_then(|output| match output {
+                QueryOutput::GpuResident(handle) => Ok(handle),
+                _ => Err(Error::new(
+                    ErrorCode::InvalidExecutionPlan,
+                    S::TEXT.operations.execute_gpu,
+                    S::TEXT.messages.unexpected_host_result,
+                )
+                .with_log_safe_fact("result_sink", "host_arrow")
+                .into()),
+            });
+        call.finish(handle.as_ref().map(|handle| row_count(handle.num_rows())));
+        Ok((self.gpu_result_input_name.clone(), handle?))
     }
+}
+
+fn is_source_change(error: &DataFusionError) -> bool {
+    error.find_algeon_error().is_some_and(|error| error.code() == ErrorCode::SourceChanged)
+}
+
+fn row_count(rows: usize) -> u64 {
+    u64::try_from(rows).unwrap_or(u64::MAX)
 }
 
 impl<S: RelationFunctionSpec> GpuResidentProducer for RelationFunctionExec<S> {
@@ -338,6 +573,41 @@ impl<S: RelationFunctionSpec> GpuResidentProducer for RelationFunctionExec<S> {
 
     fn reusable_gpu_result_scope(&self) -> Result<Option<PlanFingerprint>> {
         Ok(Some(plan_for_sink(&self.native_host_plan, RelationFunctionSink::GpuResident).execution_fingerprint()))
+    }
+
+    fn alternative_gpu_result_scopes(&self) -> Vec<PlanFingerprint> {
+        self.alternatives
+            .iter()
+            .map(|plan| &plan.host_plan)
+            .chain(self.dataset_shards.values().map(|dataset| &dataset.merge_plan))
+            .chain(self.repeated_search_merge.iter().map(|merge| &merge.plan))
+            .map(|plan| plan_for_sink(plan, RelationFunctionSink::GpuResident).execution_fingerprint())
+            .collect()
+    }
+
+    fn without_unusable_inputs(&self) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        let Some((spec, inputs)) = self.spec.without_unusable_inputs(&self.inputs) else {
+            return Ok(None);
+        };
+        let mut reduced = Self::try_new_with_names(
+            spec,
+            inputs.iter().map(|input| Arc::clone(&self.inputs[*input])).collect(),
+            Arc::clone(&self.output_schema),
+            self.native_execution_config.clone(),
+            inputs.iter().map(|input| self.input_names[*input].clone()).collect(),
+            inputs.iter().map(|input| self.input_orderings[*input].clone()).collect(),
+            self.gpu_result_input_name.clone(),
+        )
+        .map_err(|error| {
+            Error::new(
+                ErrorCode::InvalidExecutionPlan,
+                S::TEXT.operations.with_new_children,
+                "a relation function does not plan without its derived inputs",
+            )
+            .with_source(error)
+        })?;
+        reduced.host_parquet_files.preserve(&self.host_parquet_files);
+        Ok(Some(Arc::new(reduced)))
     }
 
     fn native_relation_input_names(&self) -> Option<&[String]> {
@@ -373,13 +643,7 @@ impl<S: RelationFunctionSpec> GpuResidentProducer for RelationFunctionExec<S> {
             self.reject_unavailable_execution()?;
             let cancellation =
                 self.native_execution_config.attempt_cancellation(&task_context, S::TEXT.operations.execute)?;
-            let staged = stage_native_children(
-                self.child_specs(),
-                task_context,
-                &cancellation,
-                DEFAULT_MULTI_CHILD_HOST_STAGING_BYTES,
-            )
-            .await?;
+            let staged = self.stage_inputs(task_context, &cancellation).await?;
             let mut prepared = self.clone();
             prepared.prepared_staged_inputs = Some(Arc::new(std::sync::Mutex::new(Some(staged))));
             Ok(Arc::new(prepared) as Arc<dyn ExecutionPlan>)
@@ -400,21 +664,26 @@ impl<S: RelationFunctionSpec> GpuResidentProducer for RelationFunctionExec<S> {
 
 impl<S: RelationFunctionSpec> DisplayAs for RelationFunctionExec<S> {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fields = self.call_display();
         match t {
-            DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
-                f,
-                "{}: operation={}, input_count={}, input_boundary=gpu_resident_or_host_staged, output_boundary=device_resident_or_device_to_host, gpu_result_input={}",
-                S::EXEC_NAME,
-                self.spec.operation_name(),
-                self.inputs.len(),
-                self.gpu_result_input_name,
-            ),
+            DisplayFormatType::Default | DisplayFormatType::Verbose => {
+                write!(
+                    f,
+                    "{}: operation={}, input_count={}, input_boundary=gpu_resident_or_host_staged, output_boundary=device_resident_or_device_to_host, gpu_result_input={}",
+                    S::EXEC_NAME,
+                    self.spec.operation_name(),
+                    self.inputs.len(),
+                    self.gpu_result_input_name,
+                )?;
+                fields.iter().try_for_each(|(name, value)| write!(f, ", {name}={value}"))
+            },
             DisplayFormatType::TreeRender => {
                 writeln!(f, "operation={}", self.spec.operation_name())?;
                 writeln!(f, "input_count={}", self.inputs.len())?;
                 writeln!(f, "input_boundary=gpu_resident_or_host_staged")?;
                 writeln!(f, "output_boundary=device_resident_or_device_to_host")?;
-                writeln!(f, "gpu_result_input={}", self.gpu_result_input_name)
+                writeln!(f, "gpu_result_input={}", self.gpu_result_input_name)?;
+                fields.iter().try_for_each(|(name, value)| writeln!(f, "{name}={value}"))
             },
         }
     }
@@ -478,7 +747,7 @@ impl<S: RelationFunctionSpec> ExecutionPlan for RelationFunctionExec<S> {
             .with_fact("actual_child_count", children.len())
             .into());
         }
-        Ok(Arc::new(Self::try_new_with_names(
+        let mut rebuilt = Self::try_new_with_names(
             self.spec.clone(),
             children,
             Arc::clone(&self.output_schema),
@@ -486,7 +755,9 @@ impl<S: RelationFunctionSpec> ExecutionPlan for RelationFunctionExec<S> {
             self.input_names.clone(),
             self.input_orderings.clone(),
             self.gpu_result_input_name.clone(),
-        )?))
+        )?;
+        rebuilt.host_parquet_files.preserve(&self.host_parquet_files);
+        Ok(Arc::new(rebuilt))
     }
 
     fn execute(&self, partition: usize, task_context: Arc<TaskContext>) -> DataFusionResult<SendableRecordBatchStream> {
@@ -514,13 +785,7 @@ impl<S: RelationFunctionSpec> ExecutionPlan for RelationFunctionExec<S> {
             account_memory_pool,
             async move {
                 let cancellation = execution_config.attempt_cancellation(&task_context, S::TEXT.operations.execute)?;
-                let staged = stage_native_children(
-                    exec.child_specs(),
-                    Arc::clone(&task_context),
-                    &cancellation,
-                    DEFAULT_MULTI_CHILD_HOST_STAGING_BYTES,
-                )
-                .await?;
+                let staged = exec.stage_inputs(Arc::clone(&task_context), &cancellation).await?;
                 let host_occurrence = match execution_config.query_admission_ticket_for_task_context(&task_context) {
                     Some(ticket) => {
                         let occurrence_id =
@@ -558,26 +823,30 @@ impl<S: RelationFunctionSpec> ExecutionPlan for RelationFunctionExec<S> {
                         let execution_task_context =
                             context_lease.task_context().map(Arc::clone).unwrap_or_else(|| Arc::clone(&task_context));
                         let _elapsed_compute = metrics.baseline.elapsed_compute().timer();
-                        let outcome = exec
+                        let (outcome, call) = exec
                             .execute_staged(
                                 &context,
                                 execution_task_context,
                                 staged,
                                 RelationFunctionSink::DeferredHostArrow,
+                                &metrics,
                             )
                             .await?;
-                        let (output, deferred_metrics) = metrics
+                        let result = metrics
                             .finalize_query_outcome_for_deferred_host(outcome, context_lease)
-                            .map_err(|error| relation_execution_error(exec.spec(), error))?;
-                        let QueryOutput::GpuResident(handle) = output else {
-                            return Err(Error::new(
-                                ErrorCode::InvalidExecutionPlan,
-                                S::TEXT.operations.execute,
-                                S::TEXT.messages.deferred_result,
-                            )
-                            .with_log_safe_fact("result_sink", "host_arrow")
-                            .into());
-                        };
+                            .map_err(|error| DataFusionError::from(relation_execution_error(exec.spec(), error)))
+                            .and_then(|(output, deferred_metrics)| match output {
+                                QueryOutput::GpuResident(handle) => Ok((handle, deferred_metrics)),
+                                _ => Err(Error::new(
+                                    ErrorCode::InvalidExecutionPlan,
+                                    S::TEXT.operations.execute,
+                                    S::TEXT.messages.deferred_result,
+                                )
+                                .with_log_safe_fact("result_sink", "host_arrow")
+                                .into()),
+                            });
+                        call.finish(result.as_ref().map(|(handle, _)| row_count(handle.num_rows())));
+                        let (handle, deferred_metrics) = result?;
                         let cursor = handle
                             .into_host_batch_cursor_with_host_schema(
                                 output_schema,

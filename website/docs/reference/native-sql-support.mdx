@@ -244,6 +244,9 @@ execution, and a scan that fails either check keeps the DataFusion baseline.
 Iceberg tables from REST and Glue catalogs scan as Parquet; see
 [Iceberg support](../integration/data-sources.mdx#iceberg-support) for the table
 features that are rejected.
+The query inside a Flight SQL [`COPY`](../integration/flight-sql-server.mdx#copy)
+follows the rules on this page. The server encodes the Parquet file on the CPU.
+
 Validate ad-hoc SQL with `algeon_explain_coverage`, or `EXPLAIN GPU` over
 Flight SQL, against the catalog and server configuration that will execute
 it. The [coverage page](../integration/gpu-coverage-validation.mdx) shows

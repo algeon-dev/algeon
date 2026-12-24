@@ -10,7 +10,11 @@ use crate::{
             FACT_LEFT_TYPE_ID, FACT_RIGHT_TYPE_ID, FACT_VALIDATION_DEVICE, FACT_VALIDATION_REASON,
             FACT_VALIDATION_STREAM, Result,
         },
-        types::TypeId,
+        types::{DataType, TypeId},
+    },
+    ops::{
+        reduction::{ReduceAgg, reduce_impl},
+        unary::is_nan_impl,
     },
     runtime::{
         ExecutionBindingId, ExecutionPlacement, execution_context::Exec, execution_domain::ExecutionDomain,
@@ -502,13 +506,13 @@ pub(crate) fn validate_finite_float32(input: &ColumnView<'_>) -> Result<FiniteVa
     )
 }
 
-fn validate_finite_with_exec(
+/// Counts null, NaN and infinite values with one device reduction.
+fn non_finite_count(
     input: &ColumnView<'_>,
-    output_domain: &Arc<ExecutionDomain>,
     exec_options: &cudf_sys::cudf_exec_options_t,
     operation: &'static str,
     element: TypeId,
-) -> Result<FiniteValidationProof> {
+) -> Result<usize> {
     let validated_values = input.len().map_err(|error| error.reanchor(operation))?;
     let mut non_finite_count = 0i32;
     error::check_status_in_with_details(
@@ -530,17 +534,27 @@ fn validate_finite_with_exec(
         ],
     )?;
 
-    let control_scalar_bytes = mem::size_of::<i32>();
-    let placement = output_domain.placement();
-
-    let non_finite_count = usize::try_from(non_finite_count).map_err(|_| {
+    usize::try_from(non_finite_count).map_err(|_| {
         Error::new_with(
             ErrorCode::ForeignInvariantViolation,
             operation,
             "finite-value validation returned a negative invalid-value count",
         )
         .with_detail("raw_non_finite_count", non_finite_count.to_string())
-    })?;
+    })
+}
+
+fn validate_finite_with_exec(
+    input: &ColumnView<'_>,
+    output_domain: &Arc<ExecutionDomain>,
+    exec_options: &cudf_sys::cudf_exec_options_t,
+    operation: &'static str,
+    element: TypeId,
+) -> Result<FiniteValidationProof> {
+    let validated_values = input.len().map_err(|error| error.reanchor(operation))?;
+    let non_finite_count = non_finite_count(input, exec_options, operation, element)?;
+    let control_scalar_bytes = mem::size_of::<i32>();
+    let placement = output_domain.placement();
     if non_finite_count != 0 {
         return Err(Error::new_with(
             ErrorCode::ValueOutOfRange,
@@ -581,6 +595,52 @@ pub(crate) fn validate_finite_float64(input: &ColumnView<'_>) -> Result<FiniteVa
         FINITE_FLOAT64_OPERATION,
         TypeId::Float64,
     )
+}
+
+/// Validates that a null-free Float32 or Float64 column holds no infinite
+/// value. NaN values pass.
+///
+/// A column without NaN needs one reduction. Only a column that has a
+/// non-finite value pays for a second one that counts its NaN values.
+pub(crate) fn validate_finite_or_nan(input: &ColumnView<'_>) -> Result<()> {
+    const OPERATION: &str = "validation::validate_finite_or_nan";
+    let element = input.data_type().map_err(|error| error.reanchor(OPERATION))?.id();
+    if !element.is_float() {
+        return Err(Error::new_with(
+            ErrorCode::TypeMismatch,
+            OPERATION,
+            "infinite-value validation requires a Float32 or Float64 column",
+        )
+        .with_fact(FACT_LEFT_TYPE_ID, element));
+    }
+    let execution = ResolvedExecution::unary(input.execution_domain(), Exec::RETAINED, OPERATION)?;
+    let non_finite = non_finite_count(input, execution.exec_options(), OPERATION, element)?;
+    if non_finite == 0 {
+        return Ok(());
+    }
+    let nan_mask = is_nan_impl(input, execution.output_domain(), execution.exec_options(), OPERATION)?;
+    let nan = reduce_impl(
+        &nan_mask.view().map_err(|error| error.reanchor(OPERATION))?,
+        &ReduceAgg::Sum,
+        &DataType::new(TypeId::Int64),
+        execution.output_domain(),
+        execution.exec_options(),
+        OPERATION,
+    )?
+    .value::<i64>()
+    .map_err(|error| error.reanchor(OPERATION))?;
+    let infinite = non_finite.saturating_sub(usize::try_from(nan).unwrap_or(0));
+    if infinite != 0 {
+        return Err(Error::new_with(
+            ErrorCode::ValueOutOfRange,
+            OPERATION,
+            format!("{element} input contains infinite values, or finite values beyond the {element} range"),
+        )
+        .with_fact(FACT_VALIDATION_REASON, "infinite_feature_value")
+        .with_detail("infinite_count", infinite.to_string())
+        .with_detail("remedy", "replace infinite and out-of-range values before GPU consumer execution"));
+    }
+    Ok(())
 }
 
 impl Column {

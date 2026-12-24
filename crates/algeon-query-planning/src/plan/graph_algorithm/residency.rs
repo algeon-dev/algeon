@@ -3,14 +3,16 @@ use std::fmt;
 
 use arrow::datatypes::DataType as ArrowDataType;
 
-use super::{
-    EdgeNormalizeSpec, Expr, Field, GraphAlgorithmSpec, GraphDuplicateEdges, NodeId, PlanNode, ProjectionNode,
-    QueryPlan,
-};
+use super::{EdgeNormalizeSpec, Field, GraphAlgorithmSpec, GraphDuplicateEdges, NodeId, PlanNode, QueryPlan};
 use crate::{
     error::{QueryError, QueryErrorCode, Result},
-    source::{ExcludedRows, LocalParquetFile, LocalParquetSource, ParquetSourceLocation, SourceColumnRef, SourceNode},
-    util::{StableFnv1a64, escape_kv_delimited},
+    plan::{
+        SourceRowsetFingerprint,
+        rowset_fingerprint::{
+            has_stable_file_identities, projection_source_column, push_rowset, push_source_column, push_token,
+        },
+    },
+    source::{LocalParquetSource, SourceNode},
 };
 
 /// Concrete graph orientation used for resident graph cache keys.
@@ -38,37 +40,6 @@ impl GraphResidencyOrientation {
 impl fmt::Display for GraphResidencyOrientation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
-    }
-}
-
-/// Diagnostic-safe fingerprint for a graph edge source rowset.
-///
-/// The private fingerprint contains source identities and rowset-affecting scan
-/// contracts. [`Self::as_str`] returns a redacted stable hash for reports and
-/// tests.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub struct GraphSourceFingerprint {
-    fingerprint: String,
-    diagnostic_fingerprint: String,
-}
-
-impl fmt::Debug for GraphSourceFingerprint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GraphSourceFingerprint").field("fingerprint", &self.diagnostic_fingerprint).finish()
-    }
-}
-
-impl GraphSourceFingerprint {
-    fn new(fingerprint: String) -> Self {
-        let mut hasher = StableFnv1a64::new();
-        hasher.update_field(&fingerprint);
-        let diagnostic_fingerprint = format!("graph-source-v1-fnv64-{:016x}", hasher.finish());
-        Self { fingerprint, diagnostic_fingerprint }
-    }
-
-    /// Redacted textual fingerprint for diagnostics and tests.
-    pub fn as_str(&self) -> &str {
-        &self.diagnostic_fingerprint
     }
 }
 
@@ -139,7 +110,7 @@ impl GraphResidencyPlanAnalysis {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct GraphResidencyDescriptor {
     /// Stable source rowset fingerprint.
-    pub source_fingerprint: GraphSourceFingerprint,
+    pub source_fingerprint: SourceRowsetFingerprint,
     /// Footer-proven upper bound on graph vertices for this exact source
     /// rowset. This is intentionally absent for caller-provided content
     /// identities and every source whose row selection is not complete.
@@ -201,9 +172,10 @@ impl GraphResidencyDescriptor {
             .with_fact("reason", "missing_content_identity"));
         }
         Ok(Self {
-            source_fingerprint: GraphSourceFingerprint::new(format!(
-                "mode=external_content_identity_graph_edges_v1;content_identity={content_identity}"
-            )),
+            source_fingerprint: SourceRowsetFingerprint::new(
+                "graph-source-v1",
+                format!("mode=external_content_identity_graph_edges_v1;content_identity={content_identity}"),
+            ),
             graph_vertex_upper_bound: None,
             graph_raw_edge_row_count: None,
             vertex_data_type,
@@ -235,7 +207,7 @@ impl GraphResidencyDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResidentGraphKey {
     /// Stable source rowset fingerprint.
-    pub(crate) source_fingerprint: GraphSourceFingerprint,
+    pub(crate) source_fingerprint: SourceRowsetFingerprint,
     /// Source-vertex binding at the graph operator boundary.
     pub(crate) source_column: String,
     /// Destination-vertex binding at the graph operator boundary.
@@ -481,20 +453,6 @@ fn graph_residency_descriptor_for_edge_node(
     }
 }
 
-fn projection_source_column(projection: &ProjectionNode, output_column: &str) -> Option<String> {
-    let output = projection.outputs.iter().find(|output| output.field.name() == output_column)?;
-    match &output.expr {
-        Expr::Column(column) => Some(column.name().to_string()),
-        Expr::Alias { expr, alias } if alias == output_column => {
-            let Expr::Column(column) = expr.as_ref() else {
-                return None;
-            };
-            Some(column.name().to_string())
-        },
-        _ => None,
-    }
-}
-
 fn graph_residency_descriptor_for_local_parquet_source_with_bindings(
     source: &LocalParquetSource,
     bindings: &EffectiveGraphEdgeBindings,
@@ -502,7 +460,7 @@ fn graph_residency_descriptor_for_local_parquet_source_with_bindings(
     if source.scan_limit.is_some() {
         return Err(GraphSourceFingerprintBypassReason::UnsupportedTransformedInput);
     }
-    if source.files.iter().any(|file| !local_parquet_file_identity_is_graph_stable(file)) {
+    if !has_stable_file_identities(source) {
         return Err(GraphSourceFingerprintBypassReason::UnstableSourceIdentity);
     }
 
@@ -515,49 +473,15 @@ fn graph_residency_descriptor_for_local_parquet_source_with_bindings(
     let edge_id_field = bindings.edge_id.as_deref().map(|column| graph_source_field(source, column)).transpose()?;
 
     let mut fingerprint = String::new();
-    push_graph_fingerprint_token(&mut fingerprint, "mode", "local_parquet_graph_edges_v1");
-    push_graph_fingerprint_token(
-        &mut fingerprint,
-        "reader_predicate",
-        source
-            .reader_predicate
-            .as_ref()
-            .map_or_else(|| "none".to_string(), |predicate| format!("display={predicate};debug={predicate:?}")),
-    );
-    push_graph_fingerprint_token(
-        &mut fingerprint,
-        "scan_limit",
-        source.scan_limit.map_or_else(|| "none".to_string(), |limit| limit.to_string()),
-    );
-    push_graph_fingerprint_token(&mut fingerprint, "file_count", source.files.len().to_string());
-    for (index, file) in source.files.iter().enumerate() {
-        push_graph_fingerprint_token(&mut fingerprint, format!("file.{index}.stable_id"), &file.stable_id);
-        push_graph_fingerprint_token(
-            &mut fingerprint,
-            format!("file.{index}.content_identity"),
-            file.resolved_source.content_identity.as_deref().unwrap_or("none"),
-        );
-        push_graph_fingerprint_token(
-            &mut fingerprint,
-            format!("file.{index}.size"),
-            file.file_size_bytes.map_or_else(|| "unknown".to_string(), |bytes| bytes.to_string()),
-        );
-        push_graph_optional_usize_vec(&mut fingerprint, format!("file.{index}.row_groups"), file.row_groups.as_deref());
-        // A table format's deletes change the edges a file contributes.
-        push_graph_fingerprint_token(
-            &mut fingerprint,
-            format!("file.{index}.excluded_rows"),
-            file.excluded_rows.as_ref().map_or_else(|| "none".to_string(), ExcludedRows::digest_hex),
-        );
-        let partition_values = file.partition_values.iter().map(ToString::to_string).collect::<Vec<_>>();
-        push_graph_string_vec(&mut fingerprint, format!("file.{index}.partition_values"), &partition_values);
-    }
+    push_token(&mut fingerprint, "mode", "local_parquet_graph_edges_v1");
+    push_rowset(&mut fingerprint, source);
     for (role, column) in bindings.columns() {
-        push_graph_source_column(&mut fingerprint, role, source, column)?;
+        push_source_column(&mut fingerprint, &format!("edge.{role}"), source, column)
+            .ok_or(GraphSourceFingerprintBypassReason::MissingEdgeColumn)?;
     }
 
     Ok(GraphResidencyDescriptor {
-        source_fingerprint: GraphSourceFingerprint::new(fingerprint),
+        source_fingerprint: SourceRowsetFingerprint::new("graph-source-v1", fingerprint),
         graph_vertex_upper_bound: source.graph_vertex_upper_bound(),
         graph_raw_edge_row_count: source.graph_raw_edge_row_count(),
         vertex_data_type: source_field.data_type().clone(),
@@ -571,71 +495,4 @@ fn graph_source_field<'a>(
     column: &str,
 ) -> std::result::Result<&'a Field, GraphSourceFingerprintBypassReason> {
     source.output_schema().field_with_name(column).map_err(|_| GraphSourceFingerprintBypassReason::MissingEdgeColumn)
-}
-
-fn local_parquet_file_identity_is_graph_stable(file: &LocalParquetFile) -> bool {
-    match &file.location {
-        ParquetSourceLocation::LocalPath(_) => {
-            file.file_size_bytes.is_some() && file.stable_id.starts_with("local:") && file.stable_id.contains(":mtime=")
-        },
-        ParquetSourceLocation::ObjectStoreUri { .. } => {
-            file.resolved_source.content_identity.as_deref().is_some_and(graph_content_identity_is_strong)
-        },
-    }
-}
-
-fn graph_content_identity_is_strong(identity: &str) -> bool {
-    let identity = identity.trim();
-    !identity.is_empty()
-        && !identity.starts_with("weak_")
-        && !identity.get(..2).is_some_and(|prefix| prefix.eq_ignore_ascii_case("w/"))
-}
-
-fn push_graph_source_column(
-    output: &mut String,
-    role: &str,
-    source: &LocalParquetSource,
-    column: &str,
-) -> std::result::Result<(), GraphSourceFingerprintBypassReason> {
-    let field = graph_source_field(source, column)?;
-    let source_ref = source.source_column_ref(column).ok_or(GraphSourceFingerprintBypassReason::MissingEdgeColumn)?;
-    push_graph_fingerprint_token(output, format!("edge.{role}.column"), column);
-    push_graph_fingerprint_token(output, format!("edge.{role}.source_ref"), graph_source_ref_label(source_ref));
-    push_graph_fingerprint_token(output, format!("edge.{role}.data_type"), format!("{:?}", field.data_type()));
-    push_graph_fingerprint_token(output, format!("edge.{role}.nullable"), field.is_nullable().to_string());
-    Ok(())
-}
-
-fn graph_source_ref_label(source_ref: SourceColumnRef) -> String {
-    match source_ref {
-        SourceColumnRef::File(index) => format!("file:{index}"),
-        SourceColumnRef::Partition(index) => format!("partition:{index}"),
-        SourceColumnRef::MissingNull(index) => format!("missing_null:{index}"),
-    }
-}
-
-fn push_graph_optional_usize_vec(output: &mut String, key: impl AsRef<str>, values: Option<&[usize]>) {
-    match values {
-        Some(values) => {
-            push_graph_fingerprint_token(output, format!("{}.len", key.as_ref()), values.len().to_string());
-            for (index, value) in values.iter().enumerate() {
-                push_graph_fingerprint_token(output, format!("{}.{}", key.as_ref(), index), value.to_string());
-            }
-        },
-        None => push_graph_fingerprint_token(output, key, "all"),
-    }
-}
-
-fn push_graph_string_vec(output: &mut String, key: impl AsRef<str>, values: &[String]) {
-    push_graph_fingerprint_token(output, format!("{}.len", key.as_ref()), values.len().to_string());
-    for (index, value) in values.iter().enumerate() {
-        push_graph_fingerprint_token(output, format!("{}.{}", key.as_ref(), index), value);
-    }
-}
-
-fn push_graph_fingerprint_token(output: &mut String, key: impl AsRef<str>, value: impl ToString) {
-    output.push_str(&escape_kv_delimited(key.as_ref()));
-    output.push('=');
-    output.push_str(&escape_kv_delimited(value.to_string().as_str()));
-    output.push(';');
 }

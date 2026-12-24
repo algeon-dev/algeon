@@ -667,6 +667,39 @@ unsafe extern "C" {
         metric_arg: f32,
     ) -> cuvsError_t;
 }
+impl cuvsFilterType {
+    pub const NO_FILTER: cuvsFilterType = cuvsFilterType(0);
+    pub const BITSET: cuvsFilterType = cuvsFilterType(1);
+    pub const BITMAP: cuvsFilterType = cuvsFilterType(2);
+}
+#[repr(transparent)]
+#[doc = " @brief Enum to denote filter type."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct cuvsFilterType(pub ::std::os::raw::c_uint);
+#[doc = " @brief Struct to hold address of cuvs::neighbors::prefilter and its type\n\n `addr` points to a filter object owned by the caller; the library performs no caching of the\n underlying bitset across search calls. Allocating and populating the device bitset may be more\n expensive than a single filtered search, so callers that issue repeated searches against the same\n filter (e.g. many queries over one index) should build the bitset once and reuse the same\n cuvsFilter across those calls rather than rebuild it per search. Reusing the bitset is essential\n for realizing the full throughput of filtered search."]
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct cuvsFilter {
+    pub addr: usize,
+    pub type_: cuvsFilterType,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of cuvsFilter"][::std::mem::size_of::<cuvsFilter>() - 16usize];
+    ["Alignment of cuvsFilter"][::std::mem::align_of::<cuvsFilter>() - 8usize];
+    ["Offset of field: cuvsFilter::addr"][::std::mem::offset_of!(cuvsFilter, addr) - 0usize];
+    ["Offset of field: cuvsFilter::type_"][::std::mem::offset_of!(cuvsFilter, type_) - 8usize];
+};
+impl cuvsMergeStrategy {
+    #[doc = "< Merge indices physically"]
+    pub const MERGE_STRATEGY_PHYSICAL: cuvsMergeStrategy = cuvsMergeStrategy(0);
+    #[doc = "< Merge indices logically"]
+    pub const MERGE_STRATEGY_LOGICAL: cuvsMergeStrategy = cuvsMergeStrategy(1);
+}
+#[repr(transparent)]
+#[doc = " @brief Strategy for merging indices."]
+#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
+pub struct cuvsMergeStrategy(pub ::std::os::raw::c_uint);
 impl cuvsIvfPqCodebookGen {
     pub const CUVS_IVF_PQ_CODEBOOK_GEN_PER_SUBSPACE: cuvsIvfPqCodebookGen = cuvsIvfPqCodebookGen(0);
     pub const CUVS_IVF_PQ_CODEBOOK_GEN_PER_CLUSTER: cuvsIvfPqCodebookGen = cuvsIvfPqCodebookGen(1);
@@ -942,6 +975,19 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     #[must_use]
+    #[doc = " @brief Search an IVF-PQ index for the nearest rows that a filter keeps.\n\n The tensors follow `cuvsIvfPqSearch`. A query for which the probed lists hold fewer than `k`\n kept rows receives placeholder neighbors with an infinite distance in the remaining slots.\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] search_params cuvsIvfPqSearchParams_t used to search IVF-PQ index\n @param[in] index cuvsIvfPqIndex which has been returned by `cuvsIvfPqBuild`\n @param[in] queries DLManagedTensor* queries dataset to search\n @param[out] neighbors DLManagedTensor* output `k` neighbors for queries\n @param[out] distances DLManagedTensor* output `k` distances for queries\n @param[in] filter cuvsFilter of type NO_FILTER, or BITSET with one bit per indexed row, where a\n set bit keeps the row"]
+    pub fn cuvsIvfPqSearchWithFilter(
+        res: cuvsResources_t,
+        search_params: cuvsIvfPqSearchParams_t,
+        index: cuvsIvfPqIndex_t,
+        queries: *mut DLManagedTensor,
+        neighbors: *mut DLManagedTensor,
+        distances: *mut DLManagedTensor,
+        filter: cuvsFilter,
+    ) -> cuvsError_t;
+}
+unsafe extern "C" {
+    #[must_use]
     #[doc = " @defgroup ivf_pq_c_index_serialize IVF-PQ C-API serialize functions\n @{\n/\n/**\n Save the index to file.\n\n Experimental, both the API and the serialization format are subject to change.\n\n @code{.cpp}\n #include <cuvs/neighbors/ivf_pq.h>\n\n // Create cuvsResources_t\n cuvsResources_t res;\n cuvsError_t res_create_status = cuvsResourcesCreate(&res);\n\n // create an index with `cuvsIvfPqBuild`\n cuvsIvfPqSerialize(res, \"/path/to/index\", index, true);\n @endcode\n\n @param[in] res cuvsResources_t opaque C handle\n @param[in] filename the file name for saving the index\n @param[in] index IVF-PQ index"]
     pub fn cuvsIvfPqSerialize(
         res: cuvsResources_t,
@@ -1157,39 +1203,6 @@ unsafe extern "C" {
         alpha: f32,
     ) -> cuvsError_t;
 }
-impl cuvsFilterType {
-    pub const NO_FILTER: cuvsFilterType = cuvsFilterType(0);
-    pub const BITSET: cuvsFilterType = cuvsFilterType(1);
-    pub const BITMAP: cuvsFilterType = cuvsFilterType(2);
-}
-#[repr(transparent)]
-#[doc = " @brief Enum to denote filter type."]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub struct cuvsFilterType(pub ::std::os::raw::c_uint);
-#[doc = " @brief Struct to hold address of cuvs::neighbors::prefilter and its type\n\n `addr` points to a filter object owned by the caller; the library performs no caching of the\n underlying bitset across search calls. Allocating and populating the device bitset may be more\n expensive than a single filtered search, so callers that issue repeated searches against the same\n filter (e.g. many queries over one index) should build the bitset once and reuse the same\n cuvsFilter across those calls rather than rebuild it per search. Reusing the bitset is essential\n for realizing the full throughput of filtered search."]
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct cuvsFilter {
-    pub addr: usize,
-    pub type_: cuvsFilterType,
-}
-#[allow(clippy::unnecessary_operation, clippy::identity_op)]
-const _: () = {
-    ["Size of cuvsFilter"][::std::mem::size_of::<cuvsFilter>() - 16usize];
-    ["Alignment of cuvsFilter"][::std::mem::align_of::<cuvsFilter>() - 8usize];
-    ["Offset of field: cuvsFilter::addr"][::std::mem::offset_of!(cuvsFilter, addr) - 0usize];
-    ["Offset of field: cuvsFilter::type_"][::std::mem::offset_of!(cuvsFilter, type_) - 8usize];
-};
-impl cuvsMergeStrategy {
-    #[doc = "< Merge indices physically"]
-    pub const MERGE_STRATEGY_PHYSICAL: cuvsMergeStrategy = cuvsMergeStrategy(0);
-    #[doc = "< Merge indices logically"]
-    pub const MERGE_STRATEGY_LOGICAL: cuvsMergeStrategy = cuvsMergeStrategy(1);
-}
-#[repr(transparent)]
-#[doc = " @brief Strategy for merging indices."]
-#[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
-pub struct cuvsMergeStrategy(pub ::std::os::raw::c_uint);
 #[doc = " @defgroup bruteforce_c_index Bruteforce index\n @{\n/\n/**\n @brief Struct to hold address of cuvs::neighbors::brute_force::index and its active trained dtype\n"]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

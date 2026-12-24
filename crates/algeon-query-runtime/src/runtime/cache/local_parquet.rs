@@ -9,7 +9,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt, mem,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
     time::Duration,
 };
 
@@ -22,6 +22,10 @@ use crate::runtime::{
     cache::{
         CacheResidency, CacheResidencyChargeTransaction, CacheResidencyDestruction, CacheResidencyPin,
         CacheResidencyState, CacheSourceActivity, CacheSourceEventSnapshot, cache_observation_fingerprint,
+        reclaim::{
+            CacheAccess, CacheEntryClass, CacheReclaimer, CacheReservationRequest, ReclaimableCache,
+            ReservedCacheMemory,
+        },
     },
     gpu::DeviceLedger,
     resident::{GpuLocalParquetCachedResult, GpuResultHandle},
@@ -84,11 +88,11 @@ impl GpuLocalParquetSourceCachePromotionResult {
         }
     }
 
-    fn capacity_skipped(evicted_device_bytes: u64) -> Self {
+    fn capacity_skipped() -> Self {
         Self {
             outcome: GpuLocalParquetSourceCachePromotion::CapacitySkipped,
             retained_device_bytes: 0,
-            evicted_device_bytes,
+            evicted_device_bytes: 0,
             allocation_failure_code: None,
         }
     }
@@ -106,7 +110,7 @@ impl GpuLocalParquetSourceCachePromotionResult {
 struct GpuLocalParquetSourceCacheEntry {
     value: Arc<GpuLocalParquetCachedResult>,
     residency: CacheResidency,
-    last_access_epoch: u64,
+    last_access: CacheAccess,
 }
 
 #[derive(Default)]
@@ -118,7 +122,6 @@ struct GpuLocalParquetSourceCacheState {
     /// entry at promotion time.
     loads: HashMap<GpuLocalParquetSourceCacheKey, u64>,
     promotions: HashSet<GpuLocalParquetSourceCacheKey>,
-    next_access_epoch: u64,
     next_load_id: u64,
     lookup_hits: u64,
     lookup_misses: u64,
@@ -135,10 +138,16 @@ struct GpuLocalParquetSourceCacheState {
 }
 
 impl GpuLocalParquetSourceCacheState {
-    fn next_epoch(&mut self) -> u64 {
-        let epoch = self.next_access_epoch;
-        self.next_access_epoch = self.next_access_epoch.saturating_add(1);
-        epoch
+    fn oldest_evictable_key(&self) -> Result<Option<GpuLocalParquetSourceCacheKey>> {
+        let mut oldest: Option<(&GpuLocalParquetSourceCacheKey, CacheAccess)> = None;
+        for (key, entry) in &self.entries {
+            if entry.residency.state()? == CacheResidencyState::Evictable
+                && oldest.is_none_or(|(_key, access)| entry.last_access.is_before(access))
+            {
+                oldest = Some((key, entry.last_access));
+            }
+        }
+        Ok(oldest.map(|(key, _access)| key.clone()))
     }
 
     fn record_event(
@@ -170,8 +179,31 @@ impl GpuLocalParquetSourceCacheState {
 struct GpuLocalParquetSourceCacheInner {
     allocation_lease: Arc<cudf::CacheAllocationLease>,
     ledger: DeviceLedger,
+    reclaimer: CacheReclaimer,
     state: Mutex<GpuLocalParquetSourceCacheState>,
     load_complete: Condvar,
+}
+
+impl ReclaimableCache for GpuLocalParquetSourceCacheInner {
+    fn entry_class(&self) -> CacheEntryClass {
+        CacheEntryClass::ColumnCopy
+    }
+
+    fn unpinned_entries(self: Arc<Self>) -> Result<Vec<(CacheAccess, u64)>> {
+        let cache = GpuLocalParquetSourceCache { inner: self };
+        let state = cache.lock("unpinned_entries")?;
+        let mut unpinned = Vec::new();
+        for entry in state.entries.values() {
+            if entry.residency.state()? == CacheResidencyState::Evictable {
+                unpinned.push((entry.last_access, entry.residency.bytes()));
+            }
+        }
+        Ok(unpinned)
+    }
+
+    fn evict_one_lru(self: Arc<Self>) -> Result<Option<u64>> {
+        GpuLocalParquetSourceCache { inner: self }.evict_one_lru()
+    }
 }
 
 /// The result of claiming one cache-key read before decoded source work
@@ -276,7 +308,11 @@ impl fmt::Debug for GpuLocalParquetSourceCache {
 impl GpuLocalParquetSourceCache {
     /// Creates one accounted source-cache subdomain on an already-created
     /// cache allocation domain.
-    pub(crate) fn new(allocation_lease: cudf::CacheAllocationLease, ledger: DeviceLedger) -> Result<Self> {
+    pub(crate) fn new(
+        allocation_lease: cudf::CacheAllocationLease,
+        ledger: DeviceLedger,
+        reclaimer: CacheReclaimer,
+    ) -> Result<Self> {
         let domain = allocation_lease.domain();
         if domain.device().ordinal() != ledger.device_ordinal() {
             return Err(QueryError::new(
@@ -304,14 +340,16 @@ impl GpuLocalParquetSourceCache {
             )
             .with_fact("reason", "zero_cache_capacity"));
         }
-        Ok(Self {
-            inner: Arc::new(GpuLocalParquetSourceCacheInner {
-                allocation_lease: Arc::new(allocation_lease),
-                ledger,
-                state: Mutex::new(GpuLocalParquetSourceCacheState::default()),
-                load_complete: Condvar::new(),
-            }),
-        })
+        let inner = Arc::new(GpuLocalParquetSourceCacheInner {
+            allocation_lease: Arc::new(allocation_lease),
+            ledger,
+            reclaimer,
+            state: Mutex::new(GpuLocalParquetSourceCacheState::default()),
+            load_complete: Condvar::new(),
+        });
+        let cache: Weak<GpuLocalParquetSourceCacheInner> = Arc::downgrade(&inner);
+        inner.reclaimer.register(cache)?;
+        Ok(Self { inner })
     }
 
     /// Stable allocation-domain identity used by this cache.
@@ -392,7 +430,7 @@ impl GpuLocalParquetSourceCache {
             if state.closed {
                 return Err(source_cache_closed(OPERATION));
             }
-            let access_epoch = state.next_epoch();
+            let last_access = self.inner.reclaimer.record_access();
             if state.entries.contains_key(&key) {
                 let hit = {
                     let entry = state.entries.get_mut(&key).expect("entry existence was checked above");
@@ -408,7 +446,7 @@ impl GpuLocalParquetSourceCache {
                     }
                     match entry.residency.try_pin()? {
                         Some(pin) => {
-                            entry.last_access_epoch = access_epoch;
+                            entry.last_access = last_access;
                             Some((GpuLocalParquetSourceCachePin::new(pin), Arc::clone(&entry.value)))
                         },
                         None => None,
@@ -531,7 +569,7 @@ impl GpuLocalParquetSourceCache {
             if state.closed {
                 return Err(source_cache_closed("query_engine.gpu_local_parquet_source_cache.get"));
             }
-            let access_epoch = state.next_epoch();
+            let last_access = self.inner.reclaimer.record_access();
             let lookup = {
                 let Some(entry) = state.entries.get_mut(key) else {
                     state.lookup_misses = state.lookup_misses.saturating_add(1);
@@ -551,7 +589,7 @@ impl GpuLocalParquetSourceCache {
                     state.lookup_misses = state.lookup_misses.saturating_add(1);
                     return Ok(None);
                 };
-                entry.last_access_epoch = access_epoch;
+                entry.last_access = last_access;
                 (pin, Arc::clone(&entry.value), entry.residency.bytes())
             };
             state.lookup_hits = state.lookup_hits.saturating_add(1);
@@ -731,26 +769,16 @@ impl GpuLocalParquetSourceCache {
         copy: impl FnOnce() -> Result<GpuLocalParquetCachedResult>,
     ) -> Result<GpuLocalParquetSourceCachePromotionResult> {
         const PROMOTION_OPERATION: &str = "query_engine.gpu_local_parquet_source_cache.promote";
-        let mut evicted_device_bytes = 0u64;
-        let mut transaction = loop {
-            if let Some(transaction) =
-                CacheResidency::begin_attempt_owned(self.inner.ledger.clone(), reservation_bytes)?
-            {
-                break transaction;
-            }
-            let Some(evicted) = self.evict_one_lru()? else {
-                self.clear_promotion(&key)?;
-                return Ok(GpuLocalParquetSourceCachePromotionResult::capacity_skipped(evicted_device_bytes));
-            };
-            evicted_device_bytes = evicted_device_bytes.checked_add(evicted).ok_or_else(|| {
-                QueryError::new(
-                    QueryErrorCode::Internal,
-                    PROMOTION_OPERATION,
-                    "source-cache eviction byte total overflowed",
-                )
-                .with_fact("reason", "source_cache_evicted_bytes_overflow")
-            })?;
+        let request = CacheReservationRequest {
+            class: CacheEntryClass::ColumnCopy,
+            minimum_bytes: reservation_bytes,
+            wanted_bytes: reservation_bytes,
         };
+        let Some(reserved) = self.inner.reclaimer.reserve(&self.inner.ledger, request)? else {
+            self.clear_promotion(&key)?;
+            return Ok(GpuLocalParquetSourceCachePromotionResult::capacity_skipped());
+        };
+        let ReservedCacheMemory { charge: mut transaction, evicted_bytes: evicted_device_bytes, .. } = reserved;
 
         if let Err(error) = context.check_cancellation(PROMOTION_OPERATION) {
             self.clear_promotion(&key)?;
@@ -801,7 +829,7 @@ impl GpuLocalParquetSourceCache {
             return Ok(GpuLocalParquetSourceCachePromotionResult::allocation_failed(evicted_device_bytes, None));
         }
 
-        let residency = transaction.commit_evictable();
+        let residency = transaction.commit_evictable()?;
         let mut state = match self.lock("promote.commit") {
             Ok(state) => state,
             Err(error) => {
@@ -829,11 +857,8 @@ impl GpuLocalParquetSourceCache {
             )
             .with_fact("reason", "source_cache_promotion_lost"));
         }
-        let access_epoch = state.next_epoch();
-        state.entries.insert(
-            key,
-            GpuLocalParquetSourceCacheEntry { value: Arc::new(value), residency, last_access_epoch: access_epoch },
-        );
+        let last_access = self.inner.reclaimer.record_access();
+        state.entries.insert(key, GpuLocalParquetSourceCacheEntry { value: Arc::new(value), residency, last_access });
         Ok(GpuLocalParquetSourceCachePromotionResult::inserted(copied_device_bytes, evicted_device_bytes))
     }
 
@@ -881,18 +906,7 @@ impl GpuLocalParquetSourceCache {
     fn evict_one_lru(&self) -> Result<Option<u64>> {
         let (entry, destruction) = {
             let mut state = self.lock("evict_one_lru")?;
-            let mut candidate = None;
-            for (key, entry) in &state.entries {
-                if entry.residency.state()? == CacheResidencyState::Evictable
-                    && candidate.as_ref().is_none_or(|(_key, oldest_epoch): &(GpuLocalParquetSourceCacheKey, u64)| {
-                        entry.last_access_epoch < *oldest_epoch
-                    })
-                {
-                    candidate = Some((key.clone(), entry.last_access_epoch));
-                }
-            }
-            let candidate = candidate.map(|(key, _epoch)| key);
-            let Some(key) = candidate else {
+            let Some(key) = state.oldest_evictable_key()? else {
                 return Ok(None);
             };
             let entry = state.entries.remove(&key).ok_or_else(|| {
@@ -959,12 +973,7 @@ impl GpuLocalParquetSourceCache {
         transaction: CacheResidencyChargeTransaction,
         error: QueryError,
     ) -> Result<()> {
-        let residency = transaction.commit_evictable();
-        let destruction = residency.begin_eviction()?.ok_or_else(|| {
-            QueryError::new(QueryErrorCode::Internal, OPERATION, "uncommitted source cache value could not be sealed")
-                .with_fact("reason", "source_cache_uncommitted_destruction_lost")
-        })?;
-        destruction.retain_charge_after_failed_destruction()?;
+        transaction.retain_charge_after_unsafe_teardown();
         self.inner.ledger.close_admission_if_open("source_cache_destruction_sync_failed")?;
         Err(error)
     }
@@ -989,7 +998,7 @@ fn source_cache_closed(operation: &'static str) -> QueryError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         sync::{Arc, Barrier},
         thread,
@@ -1011,7 +1020,8 @@ mod tests {
         resident::GpuDataFrame,
     };
 
-    fn source_fixture() -> (Arc<ExecutionContext>, GpuResultHandle, SchemaRef, GpuLocalParquetSourceCacheKey, u64) {
+    pub(in crate::runtime::cache) fn source_fixture()
+    -> (Arc<ExecutionContext>, GpuResultHandle, SchemaRef, GpuLocalParquetSourceCacheKey, u64) {
         let runtime = Arc::new(cudf::Runtime::new().expect("test CUDA runtime"));
         let context = Arc::new(
             ExecutionContext::standalone(StandaloneConfig {
@@ -1031,7 +1041,7 @@ mod tests {
         (context, handle, batch.schema(), GpuLocalParquetSourceCacheKey::from_source(&source), bytes)
     }
 
-    fn ledger(device_ordinal: usize, cache_cap_bytes: u64) -> DeviceLedger {
+    pub(in crate::runtime::cache) fn ledger(device_ordinal: usize, cache_cap_bytes: u64) -> DeviceLedger {
         let managed_capacity_bytes = cache_cap_bytes.saturating_mul(4).saturating_add(1024);
         let profile = DeviceResourceProfile::resolve(DeviceResourceEnvelope {
             device_ordinal,
@@ -1073,7 +1083,12 @@ mod tests {
             }))
             .expect("register metrics projection observer");
         let cache = Arc::new(
-            GpuLocalParquetSourceCache::new(domain.lease_runtime().expect("source lease"), ledger.clone()).unwrap(),
+            GpuLocalParquetSourceCache::new(
+                domain.lease_runtime().expect("source lease"),
+                ledger.clone(),
+                CacheReclaimer::default(),
+            )
+            .unwrap(),
         );
         let start = Arc::new(Barrier::new(3));
         let mut workers = Vec::new();
@@ -1118,7 +1133,12 @@ mod tests {
         let domain = CacheAllocationDomain::new(source.runtime().device(), cache_cap_bytes).expect("cache domain");
         let ledger = ledger(source.runtime().device().ordinal(), cache_cap_bytes);
         let cache = Arc::new(
-            GpuLocalParquetSourceCache::new(domain.lease_runtime().expect("source lease"), ledger.clone()).unwrap(),
+            GpuLocalParquetSourceCache::new(
+                domain.lease_runtime().expect("source lease"),
+                ledger.clone(),
+                CacheReclaimer::default(),
+            )
+            .unwrap(),
         );
         let claim = match cache.checkout_or_claim(key.clone(), context.as_ref(), &schema).expect("cold load claim") {
             GpuLocalParquetSourceCacheLoad::Leader(claim) => claim,
@@ -1161,8 +1181,14 @@ mod tests {
         let cache_cap_bytes = bytes.saturating_mul(2).saturating_add(1024);
         let domain = CacheAllocationDomain::new(source.runtime().device(), cache_cap_bytes).expect("cache domain");
         let ledger = ledger(source.runtime().device().ordinal(), cache_cap_bytes);
-        let cache =
-            Arc::new(GpuLocalParquetSourceCache::new(domain.lease_runtime().expect("source lease"), ledger).unwrap());
+        let cache = Arc::new(
+            GpuLocalParquetSourceCache::new(
+                domain.lease_runtime().expect("source lease"),
+                ledger,
+                CacheReclaimer::default(),
+            )
+            .unwrap(),
+        );
         let claim = match cache.checkout_or_claim(key.clone(), context.as_ref(), &schema).expect("cold load claim") {
             GpuLocalParquetSourceCacheLoad::Leader(claim) => claim,
             GpuLocalParquetSourceCacheLoad::Hit(_) => panic!("fresh cache must elect a load leader"),
@@ -1202,8 +1228,12 @@ mod tests {
         let occupancy_lease = domain.lease_runtime().expect("occupancy lease");
         let occupied = source.frame().copy_into_runtime(occupancy_lease.runtime()).expect("occupy cache domain");
         let ledger = ledger(source.runtime().device().ordinal(), cache_cap_bytes);
-        let cache =
-            GpuLocalParquetSourceCache::new(domain.lease_runtime().expect("source lease"), ledger.clone()).unwrap();
+        let cache = GpuLocalParquetSourceCache::new(
+            domain.lease_runtime().expect("source lease"),
+            ledger.clone(),
+            CacheReclaimer::default(),
+        )
+        .unwrap();
 
         let outcome = cache.promote(key, context.as_ref(), &source).expect("allocation failure is a cache outcome");
         assert_eq!(outcome.outcome, GpuLocalParquetSourceCachePromotion::AllocationFailed);
@@ -1221,8 +1251,12 @@ mod tests {
         let cache_cap_bytes = bytes.saturating_mul(2).saturating_add(1024);
         let domain = CacheAllocationDomain::new(source.runtime().device(), cache_cap_bytes).expect("cache domain");
         let ledger = ledger(source.runtime().device().ordinal(), cache_cap_bytes);
-        let cache =
-            GpuLocalParquetSourceCache::new(domain.lease_runtime().expect("source lease"), ledger.clone()).unwrap();
+        let cache = GpuLocalParquetSourceCache::new(
+            domain.lease_runtime().expect("source lease"),
+            ledger.clone(),
+            CacheReclaimer::default(),
+        )
+        .unwrap();
 
         context.cancellation().cancel();
         let error = cache.promote(key, context.as_ref(), &source).unwrap_err();
@@ -1240,8 +1274,12 @@ mod tests {
         let cache_cap_bytes = bytes.saturating_mul(2).saturating_add(1024);
         let domain = CacheAllocationDomain::new(source.runtime().device(), cache_cap_bytes).expect("cache domain");
         let ledger = ledger(source.runtime().device().ordinal(), cache_cap_bytes);
-        let cache =
-            GpuLocalParquetSourceCache::new(domain.lease_runtime().expect("source lease"), ledger.clone()).unwrap();
+        let cache = GpuLocalParquetSourceCache::new(
+            domain.lease_runtime().expect("source lease"),
+            ledger.clone(),
+            CacheReclaimer::default(),
+        )
+        .unwrap();
         cache.lock("test promotion claim").unwrap().promotions.insert(key.clone());
 
         let error = cache

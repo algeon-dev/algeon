@@ -26,6 +26,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import xgboost as xgb
 import lightgbm as lgb
 import treelite
@@ -566,6 +567,179 @@ def build_corrupt(binary_logistic_model_path):
     return name, model_path.name, "xgboost_json", 0, 0, 0, "first half of xgb_binary_logistic.json bytes, for parse-error tests"
 
 
+# Fixtures 11 & 12: xgb_missing_values / lgb_missing_values, lgb_zero_as_missing
+
+
+# Column types of missing_values.input.csv.
+MISSING_VALUES_TYPES = [pa.float32(), pa.int32(), pa.int64(), pa.float64(), pa.float64()]
+MISSING_VALUES_NAMES = ["f0", "f1", "f2", "f3", "f4"]
+# Integers above 2**24 are not all exact in Float32.
+LARGE_INTEGER = 2**25
+
+
+def _missing_values_columns(rng, rows, missing):
+    """Typed columns with a null where `missing` (rows, features) is true."""
+    values = [
+        rng.uniform(-3.0, 3.0, rows).astype(np.float32),
+        rng.integers(0, 8, rows).astype(np.int32),
+        LARGE_INTEGER + rng.integers(-400, 400, rows),
+        rng.uniform(-3.0, 3.0, rows),
+        rng.uniform(-3.0, 3.0, rows),
+    ]
+    return [
+        pa.array(column, type=data_type, mask=missing[:, index])
+        for index, (column, data_type) in enumerate(zip(values, MISSING_VALUES_TYPES))
+    ]
+
+
+def _as_matrix(columns, dtype):
+    """Converts each column to `dtype` on its own, with NaN for null."""
+    matrix = np.full((len(columns[0]), len(columns)), np.nan, dtype=dtype)
+    for index, column in enumerate(columns):
+        valid = np.flatnonzero(np.asarray(column.is_valid()))
+        matrix[valid, index] = column.drop_null().to_numpy().astype(dtype)
+    return matrix
+
+
+def _missing_values_training_data():
+    """Missingness carries part of the target, so learned default branches go
+    both ways. The last feature is never missing in training.
+    """
+    rng = np.random.default_rng(701)
+    rows = 600
+    missing = rng.random((rows, 5)) < 0.25
+    missing[:, 4] = False
+    columns = _missing_values_columns(rng, rows, missing)
+    X = _as_matrix(columns, np.float64)
+    known = np.nan_to_num(X)
+    y = (
+        np.where(missing[:, 0], 2.0, known[:, 0])
+        + np.where(missing[:, 1], -1.5, np.isin(known[:, 1], [1, 4, 6]) * 2.0)
+        + np.where(missing[:, 2], 1.0, (known[:, 2] - LARGE_INTEGER) / 200.0)
+        + np.where(missing[:, 3], -2.0, known[:, 3])
+        + 0.5 * known[:, 4]
+    )
+    return columns, X, y
+
+
+def _tree_thresholds(model):
+    """Numeric thresholds per feature, from the model as treelite reads it."""
+    thresholds = {}
+    for tree in json.loads(model.dump_as_json())["trees"]:
+        for node in tree["nodes"]:
+            if "threshold" in node:
+                thresholds.setdefault(node["split_feature_id"], []).append(node["threshold"])
+    return thresholds
+
+
+def build_missing_values():
+    columns, X, y = _missing_values_training_data()
+    params = dict(XGB_BASE_PARAMS, objective="reg:squarederror", max_depth=4, eta=0.5)
+    training = xgb.DMatrix(X, label=y, feature_types=["q", "c", "q", "q", "q"], enable_categorical=True)
+    xgb_bst = xgb.train(params, training, num_boost_round=6)
+    params = {"objective": "regression", "num_leaves": 16, "max_depth": 4, "min_data_in_leaf": 5, "verbosity": -1}
+    params.update({"learning_rate": 0.5, "min_data_per_group": 5, "cat_smooth": 1.0, "num_threads": 1})
+    lgb_bst = lgb.train(params, lgb.Dataset(X, label=y, categorical_feature=[1]), num_boost_round=6)
+
+    xgb_path = HERE / "xgb_missing_values.json"
+    lgb_path = HERE / "lgb_missing_values.txt"
+    xgb_bst.save_model(str(xgb_path))
+    lgb_bst.save_model(str(lgb_path))
+    xgb_model = treelite.frontend.load_xgboost_model(str(xgb_path))
+    lgb_model = treelite.frontend.load_lightgbm_model(str(lgb_path))
+
+    rng = np.random.default_rng(702)
+    rows = 64
+    missing = rng.random((rows, 5)) < 0.3
+    missing[0] = True
+    missing[1] = False
+    values = [column.to_pylist() for column in _missing_values_columns(rng, rows, missing)]
+    # The Float64 neighbours of a threshold collapse onto it in Float32, and so
+    # do the large integers around one, so a conversion to the wrong type takes
+    # another branch on these rows.
+    row = 2
+    for model in [xgb_model, lgb_model]:
+        thresholds = _tree_thresholds(model)
+        for feature in [3, 4]:
+            for threshold in thresholds[feature][:3]:
+                for value in [np.nextafter(threshold, -np.inf), np.nextafter(threshold, np.inf)]:
+                    values[feature][row] = float(value)
+                    row += 1
+        for threshold in thresholds[2][:3]:
+            for value in [int(np.floor(threshold)), int(np.floor(threshold)) + 1]:
+                values[2][row] = value
+                row += 1
+    assert row <= rows, row
+    # A floating column can also hold NaN itself, which means the same as null.
+    for feature, row in [(0, 0), (3, 0), (0, 5), (3, 6), (4, 7)]:
+        values[feature][row] = float("nan")
+    columns = [pa.array(column, type=data_type) for column, data_type in zip(values, MISSING_VALUES_TYPES)]
+
+    input_path = HERE / "missing_values.input.csv"
+    formats = [fmt_f32, str, str, fmt_f64, fmt_f64]
+    with open(input_path, "w") as f:
+        for row in zip(*values):
+            f.write(",".join("" if v is None else fmt(v) for fmt, v in zip(formats, row)) + "\n")
+    record(input_path)
+
+    table = pa.table(columns, names=MISSING_VALUES_NAMES)
+    single, double = _as_matrix(columns, np.float32), _as_matrix(columns, np.float64)
+    rows_out = []
+    for name, path, fmt, model, matrix, predict in [
+        (
+            "xgb_missing_values",
+            xgb_path,
+            "xgboost_json",
+            xgb_model,
+            single,
+            lambda X: xgb_bst.predict(xgb.DMatrix(X, feature_types=["q", "c", "q", "q", "q"], enable_categorical=True)),
+        ),
+        ("lgb_missing_values", lgb_path, "lightgbm", lgb_model, double, lgb_bst.predict),
+    ]:
+        record(path)
+        # The library converts the typed Arrow columns itself.
+        expected = predict(table)
+        print(f"{name}:")
+        assert_exact(f"{name} library conversion", expected, predict(matrix))
+        assert_close(name, expected, gtil.predict(model, matrix).reshape(rows))
+        zero = np.abs(predict(np.nan_to_num(matrix)) - expected) > 1e-3
+        assert zero.sum() >= rows // 4, "a missing value must not score like zero"
+        directions = {
+            node["default_left"]
+            for tree in json.loads(model.dump_as_json())["trees"]
+            for node in tree["nodes"]
+            if "default_left" in node
+        }
+        assert directions == {False, True}, directions
+        expected_path = HERE / f"{name}.expected.csv"
+        write_output(expected_path, expected)
+        record(expected_path)
+        notes = "missing values in every feature and mixed column types; input is missing_values.input.csv"
+        rows_out.append((name, path.name, fmt, rows, 5, 1, notes))
+    narrowed = np.abs(lgb_bst.predict(single.astype(np.float64)) - lgb_bst.predict(double)) > 1e-3
+    assert narrowed.sum() >= 3, "Float32 conversion must change LightGBM scores"
+    print(f"  [ok] Float32 conversion changes {narrowed.sum()} LightGBM rows")
+    return rows_out
+
+
+def build_lgb_zero_as_missing():
+    name = "lgb_zero_as_missing"
+    _, X, y = _missing_values_training_data()
+    params = {"objective": "regression", "num_leaves": 4, "verbosity": -1, "zero_as_missing": True, "num_threads": 1}
+    bst = lgb.train(params, lgb.Dataset(X, label=y), num_boost_round=2)
+    model_path = HERE / f"{name}.txt"
+    bst.save_model(str(model_path))
+    record(model_path)
+
+    X = np.nan_to_num(X)
+    model = treelite.frontend.load_lightgbm_model(str(model_path))
+    different = np.abs(gtil.predict(model, X).reshape(len(X)) - bst.predict(X)) > 1e-3
+    assert different.any(), "treelite reads this model correctly; drop the rejection"
+    print(f"{name}: [ok] treelite scores {different.mean():.0%} of rows without missing values differently")
+    notes = "trained with zero_as_missing; rejection fixture; no input/expected/gtil files"
+    return name, model_path.name, "lightgbm", 0, 5, 0, notes
+
+
 def write_versions():
     versions = {
         "python": platform.python_version(),
@@ -573,6 +747,7 @@ def write_versions():
         "lightgbm": importlib.metadata.version("lightgbm"),
         "treelite": importlib.metadata.version("treelite"),
         "numpy": importlib.metadata.version("numpy"),
+        "pyarrow": importlib.metadata.version("pyarrow"),
     }
     path = HERE / "versions.txt"
     with open(path, "w") as f:
@@ -617,6 +792,8 @@ def main():
     manifest_rows.append(build_lgb_threshold_boundary())
     manifest_rows.append(build_xgb_multi_target())
     manifest_rows.append(build_corrupt(model1_path))
+    manifest_rows.extend(build_missing_values())
+    manifest_rows.append(build_lgb_zero_as_missing())
 
     versions = write_versions()
     write_manifest(manifest_rows)

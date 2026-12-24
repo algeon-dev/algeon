@@ -22,6 +22,7 @@ fn inspect_reports_importer_facts_for_each_source_format() {
         ("xgb_multiclass_softprob_ubj.ubj", ForestModelFormat::XgboostUbjson, 4, 3, ForestPrecision::Single),
         ("lgb_regression_double.txt", ForestModelFormat::LightGbm, 4, 1, ForestPrecision::Double),
         ("lgb_threshold_boundary.txt", ForestModelFormat::LightGbm, 1, 1, ForestPrecision::Double),
+        ("lgb_missing_values.txt", ForestModelFormat::LightGbm, 5, 1, ForestPrecision::Double),
     ];
     for (name, format, features, stride, precision) in cases {
         let (inspected, checkpoint) = inspect_forest_model(&fixture(name), format).expect(name);
@@ -68,6 +69,14 @@ fn inspect_rejects_multi_target_malformed_and_mislabeled_models() {
     let wrong_format = inspect_forest_model(&fixture("xgb_binary_logistic.json"), ForestModelFormat::LightGbm)
         .expect_err("format is not inferred from content");
     assert_eq!(wrong_format.code(), ErrorCode::ForeignInvalidArgument);
+
+    // Treelite loads this model but does not score it like LightGBM.
+    let zero_as_missing = inspect_forest_model(&fixture("lgb_zero_as_missing.txt"), ForestModelFormat::LightGbm)
+        .expect_err("a model that treats zero as missing is rejected");
+    assert_eq!(zero_as_missing.code(), ErrorCode::ForeignInvalidArgument);
+    assert!(zero_as_missing.message().contains("zero_as_missing"), "{zero_as_missing}");
+    assert_eq!(zero_as_missing.detail_value("rejection"), Some("zero_as_missing"));
+    assert_eq!(corrupt.detail_value("rejection"), None, "an importer message can quote the file");
 
     assert_eq!(inspect_forest_model(&[], ForestModelFormat::XgboostJson).unwrap_err().code(), ErrorCode::EmptyInput);
 }

@@ -17,34 +17,46 @@ use query_planning::{
     capability::VectorInputRole,
     error::RAPIDS_LIBRARY_FACT,
     plan::{
-        DenseVectorBinding, QueryPlan, VectorAlgorithm, VectorAlgorithmNode, VectorAlgorithmParams,
-        VectorCagraBuildAlgo, VectorCagraSearchAlgo, VectorDistanceMetric, VectorIvfPqCodebookKind, VectorKMeansInit,
-        VectorKMeansMetric, VectorKMeansParams, VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver,
-        VectorRelationBinding, VectorTopKParams,
+        DenseVectorBinding, NEIGHBOR_ORDINAL_COLUMN, PassthroughColumns, QueryPlan, VectorAlgorithm,
+        VectorAlgorithmNode, VectorAlgorithmParams, VectorCagraBuildAlgo, VectorCagraParams, VectorCagraSearchAlgo,
+        VectorDistanceMetric, VectorExactSearchParams, VectorIndexCacheBypass, VectorIndexSearch, VectorIvfFlatParams,
+        VectorIvfPqCodebookKind, VectorIvfPqParams, VectorKMeansInit, VectorKMeansMetric, VectorKMeansParams,
+        VectorPairwiseDistanceParams, VectorPcaParams, VectorPcaSolver, VectorRelationBinding, VectorTopKParams,
+        vector_shard_prefers_exact_search,
     },
 };
-use query_runtime::observability::{
-    RuntimeOperatorStageGuard, RuntimeOperatorStageIdentity, RuntimeOperatorStageKind, stage_context_from_execution,
+use query_runtime::{
+    metrics::{VectorExactSearch, VectorIndexCacheOutcome, VectorIndexCacheRow},
+    observability::{
+        RuntimeOperatorStageGuard, RuntimeOperatorStageIdentity, RuntimeOperatorStageKind, stage_context_from_execution,
+    },
+    runtime::cache::resident_vector_index::{ResidentVectorIndexBuildClaim, ResidentVectorIndexLease},
 };
 
-use super::assembly::{
-    KnnAssemblyParams, assemble_kmeans_output, assemble_knn_output, assemble_pairwise_distance_output,
-    assemble_pca_output, assemble_top_k_output,
+use super::{
+    assembly::{
+        KnnAssemblyParams, assemble_kmeans_output, assemble_knn_output, assemble_pairwise_distance_output,
+        assemble_pca_output, assemble_top_k_output,
+    },
+    resident_index::{ResidentIndexBuild, resident_index},
+    row_filter::KeptRows,
 };
 use crate::exec::{
-    ExecutionContext, GpuDataFrame, NodeId, QueryError, QueryErrorCode, Result, cudf_interop_query_error,
-    cudf_query_error, cuvs_query_error,
+    ExecutionContext, ExecutionMetrics, GpuDataFrame, NodeId, QueryError, QueryErrorCode, ResidentVectorIndexUse,
+    Result, VectorSearchInputs, VectorSearchShard, cudf_interop_query_error, cudf_query_error, cuvs_query_error,
     dense_relation::{
-        DenseRelationInputs, RelationColumns, VECTOR_OPERATIONS, checked_output_rows, list_export_error,
-        locate_non_finite_input, matrix_bytes_for, pack_dense_relation_for, relation_dimension,
-        relation_element_type_for, relation_input_for, require_null_free_relation, size_overflow_for,
+        DenseRelationInputs, FeatureRule, RelationColumns, VECTOR_OPERATIONS, checked_output_rows, list_export_error,
+        locate_rejected_input, matrix_bytes_for, pack_dense_relation_for, rejects_relation_rows, relation_dimension,
+        relation_element_type_for, relation_id_series_for, relation_input_for, require_null_free_relation,
+        size_overflow_for,
     },
     invalid_node_reference,
+    passthrough::{append_passthrough_columns, passthrough_series},
 };
 
-const EXECUTE_OPERATION: &str = "query_engine.vector_algorithm.execute";
+pub(super) const EXECUTE_OPERATION: &str = "query_engine.vector_algorithm.execute";
 const PACK_OPERATION: &str = "query_engine.vector_algorithm.pack";
-const NATIVE_OPERATION: &str = "query_engine.vector_algorithm.native";
+pub(super) const NATIVE_OPERATION: &str = "query_engine.vector_algorithm.native";
 
 macro_rules! dispatch_element {
     ($element:expr, $node_id:expr, $algorithm:expr, [$($id:pat => $ty:ty),+ $(,)?], |$type_name:ident| $body:block) => {
@@ -110,25 +122,38 @@ fn require_matching_elements(left: TypeId, right: TypeId, node_id: NodeId, algor
     Ok(())
 }
 
+/// Version of the loaded cuVS library, checked against the bindings.
+pub(super) fn native_cuvs_version() -> Result<(u16, u16, u16)> {
+    cuvs_sys::validate_runtime_version().map_err(|error| {
+        QueryError::new(
+            QueryErrorCode::RapidsDependencyFailure,
+            EXECUTE_OPERATION,
+            "failed to validate the native cuVS runtime version",
+        )
+        .with_fact(RAPIDS_LIBRARY_FACT, "cuvs")
+        .with_source(error)
+    })
+}
+
 pub(in crate::exec) fn execute_vector_algorithm(
     context: &ExecutionContext,
     plan: &QueryPlan,
     node_id: NodeId,
     node: &VectorAlgorithmNode,
     inputs: &BTreeMap<NodeId, GpuDataFrame>,
+    vector_search: VectorSearchInputs,
+    metrics: &ExecutionMetrics,
 ) -> Result<GpuDataFrame> {
     context.check_cancellation(EXECUTE_OPERATION)?;
-    let inputs = DenseRelationInputs::new(&node.inputs, inputs);
-    let relations = || {
-        node.spec.params.relation_bindings().map(|binding| RelationColumns {
-            role: VectorInputRole::for_vector_input(node, binding.input).as_str(),
-            input: binding.input,
-            row_id: &binding.row_id,
-            vector: &binding.vector,
-            label: None,
-        })
-    };
-    for relation in relations() {
+    let VectorSearchInputs { index: vector_index, shard, exact_search } = vector_search;
+    let mut inputs = DenseRelationInputs::new(&node.inputs, inputs);
+    let relations = || node.spec.params.relation_bindings().map(|binding| relation_columns(node, binding));
+    // A rejected value outside the filter does not concern the query, so the
+    // dataset of a filtered call is checked where its rows are read.
+    let filtered_dataset = node.spec.row_filter.as_ref().and_then(|_| node.spec.params.index_dataset());
+    for relation in
+        relations().filter(|relation| filtered_dataset.is_none_or(|dataset| dataset.input != relation.input))
+    {
         require_null_free_relation(&VECTOR_OPERATIONS, inputs, node_id, node.spec.algorithm.as_str(), relation)?;
     }
     // Vector operators do not have an independent workspace estimate. Use
@@ -158,19 +183,113 @@ pub(in crate::exec) fn execute_vector_algorithm(
             .with_fact("node_id", node_id)
             .with_fact("algorithm", node.spec.algorithm.as_str())
     })?;
-    let native_version = cuvs_sys::validate_runtime_version().map_err(|error| {
-        QueryError::new(
-            QueryErrorCode::RapidsDependencyFailure,
-            EXECUTE_OPERATION,
-            "failed to validate the native cuVS runtime version",
-        )
-        .with_fact(RAPIDS_LIBRARY_FACT, "cuvs")
-        .with_fact("node_id", node_id)
-        .with_fact("algorithm", node.spec.algorithm.as_str())
-        .with_source(error)
-    })?;
+    let native_version = native_cuvs_version()
+        .map_err(|error| error.with_fact("node_id", node_id).with_fact("algorithm", node.spec.algorithm.as_str()))?;
 
-    let result = match &node.spec.params {
+    // Every path below packs a relation, and packing applies the feature rule of `relations`.
+    let locate_input_error = |inputs, error| {
+        locate_rejected_input(
+            &VECTOR_OPERATIONS,
+            resources.runtime(),
+            plan,
+            inputs,
+            node_id,
+            node.spec.algorithm.as_str(),
+            relations(),
+            error,
+        )
+    };
+    let kept_rows = node
+        .spec
+        .row_filter
+        .as_ref()
+        .map(|row_filter| KeptRows::from_input(context, inputs, node_id, row_filter))
+        .transpose()?;
+    let resident_index = match vector_index {
+        Some(ResidentVectorIndexUse::Search { index, loaded }) => {
+            metrics.recorder().record_vector_index_cache(VectorIndexCacheRow {
+                outcome: if loaded { VectorIndexCacheOutcome::Loaded } else { VectorIndexCacheOutcome::Hit },
+                shard: shard.map(|shard| shard.position),
+                row_filter: kept_rows.as_ref().map(KeptRows::counts),
+                exact_search,
+                evicted_bytes: index.evicted_bytes(),
+            });
+            Some(index)
+        },
+        Some(ResidentVectorIndexUse::Build(claim)) => build_resident_index(
+            context,
+            plan,
+            node_id,
+            node,
+            inputs,
+            kept_rows.as_ref(),
+            shard,
+            exact_search,
+            native_version,
+            claim,
+            metrics,
+        )
+        .map_err(|error| locate_input_error(inputs, error))?,
+        None => None,
+    };
+    // The search gathers the columns of a dataset itself, because only it knows
+    // the searched rows. Every other ordinal numbers the rows of its relation.
+    let repeat_columns = |inputs, output| {
+        let parts = node.spec.passthrough.iter().filter(|part| part.ordinal != NEIGHBOR_ORDINAL_COLUMN);
+        append_passthrough_columns(context, &VECTOR_OPERATIONS, inputs, node_id, parts, output)
+    };
+    let dataset_columns = node.spec.passthrough.iter().find(|part| part.ordinal == NEIGHBOR_ORDINAL_COLUMN);
+    if let Some(lease) = resident_index {
+        return search_resident_index(
+            context,
+            plan,
+            node_id,
+            node,
+            inputs,
+            kept_rows.as_ref(),
+            shard,
+            &resources,
+            native_version,
+            lease,
+            dataset_columns,
+        )
+        .and_then(|output| repeat_columns(inputs, output))
+        .map_err(|error| locate_input_error(inputs, error));
+    }
+    // A query-local index covers only the rows that the call selects.
+    let mut first_ordinal = shard.map_or(0, |shard| shard.first_row);
+    let selected_dataset = match (&kept_rows, filtered_dataset) {
+        (Some(kept_rows), Some(dataset)) => {
+            let rows = relation_input_for(&VECTOR_OPERATIONS, inputs, dataset.input, node_id, "dataset")?;
+            let kept_rows = kept_rows.of_shard(context, shard, rows.num_rows())?;
+            first_ordinal = kept_rows.preceding();
+            Some((dataset, kept_rows.select(context, rows)?))
+        },
+        _ => None,
+    };
+    if let Some((dataset, selected)) = &selected_dataset {
+        inputs = inputs.with_relation(dataset.input, selected);
+        let algorithm = node.spec.algorithm.as_str();
+        require_null_free_relation(&VECTOR_OPERATIONS, inputs, node_id, algorithm, relation_columns(node, dataset))?;
+    }
+
+    let exact_shard = match (shard, node.spec.params.index_dataset()) {
+        (Some(_), Some(dataset)) => {
+            let rows = relation_input_for(&VECTOR_OPERATIONS, inputs, dataset.input, node_id, "dataset")?.num_rows();
+            VectorExactSearchParams::from_params(&node.spec.params)
+                .filter(|_| vector_shard_prefers_exact_search(rows as u64))
+                .map(VectorAlgorithmParams::ExactSearch)
+        },
+        _ => None,
+    };
+    let result = match exact_shard.as_ref().unwrap_or(&node.spec.params) {
+        VectorAlgorithmParams::ResidentIndexSearch(_) => Err(QueryError::new(
+            QueryErrorCode::InternalInvariantViolation,
+            EXECUTE_OPERATION,
+            "a resident-index search ran without its index",
+        )
+        .with_fact("node_id", node_id)
+        .with_fact("reason", "resident_vector_index_missing")),
         VectorAlgorithmParams::BruteForceKnn(params) => {
             require_vector_element::<f32>(
                 relation_element(plan, inputs, &params.dataset, node_id, VectorAlgorithm::BruteForceKnn, "dataset")?,
@@ -184,11 +303,13 @@ pub(in crate::exec) fn execute_vector_algorithm(
                 node_id,
                 KnnExecutionOptions {
                     dataset: &params.dataset,
+                    dataset_columns,
                     queries: &params.queries,
                     k: params.k,
                     metric: params.metric,
                     algorithm: VectorAlgorithm::BruteForceKnn,
                     n_lists: None,
+                    first_ordinal,
                     missing_neighbor: None,
                     build_and_search: |dataset: &ValidatedDeviceTensor<'_, f32>,
                                        queries: &ValidatedDeviceTensor<'_, f32>,
@@ -216,6 +337,43 @@ pub(in crate::exec) fn execute_vector_algorithm(
                 native_version,
             )
         },
+        VectorAlgorithmParams::ExactSearch(params) => execute_knn(
+            context,
+            plan,
+            node_id,
+            KnnExecutionOptions {
+                dataset: &params.dataset,
+                dataset_columns,
+                queries: &params.queries,
+                k: params.k,
+                metric: params.metric,
+                algorithm: params.replaces,
+                n_lists: None,
+                first_ordinal,
+                missing_neighbor: None,
+                build_and_search: |dataset: &ValidatedDeviceTensor<'_, f32>,
+                                   queries: &ValidatedDeviceTensor<'_, f32>,
+                                   k,
+                                   output_rows| {
+                    run_knn_native(
+                        context,
+                        node_id,
+                        params.replaces,
+                        &resources,
+                        native_version,
+                        dataset,
+                        queries,
+                        output_rows,
+                        || BruteForceIndex::build(&resources, dataset, distance_metric(params.metric)),
+                        |index, neighbors, distances| index.search_into(queries, k, neighbors, distances).map(|_| ()),
+                        "failed to execute exact kNN search",
+                    )
+                },
+            },
+            inputs,
+            &resources,
+            native_version,
+        ),
         VectorAlgorithmParams::IvfFlat(params) => dispatch_element!(
             relation_element(plan, inputs, &params.dataset, node_id, VectorAlgorithm::IvfFlat, "dataset")?,
             node_id, VectorAlgorithm::IvfFlat,
@@ -226,19 +384,18 @@ pub(in crate::exec) fn execute_vector_algorithm(
             node_id,
             KnnExecutionOptions {
                 dataset: &params.dataset,
+                dataset_columns,
                 queries: &params.queries,
                 k: params.k,
                 metric: params.metric,
                 algorithm: VectorAlgorithm::IvfFlat,
-                n_lists: Some(params.n_lists),
+                n_lists: shard.is_none().then_some(params.n_lists),
+                first_ordinal,
                 missing_neighbor: Some(i64::MAX),
                 build_and_search: |dataset: &ValidatedDeviceTensor<'_, Element>,
                                    queries: &ValidatedDeviceTensor<'_, Element>,
                                    k,
                                    output_rows| {
-                    let mut build = IvfFlatIndexParams::new(distance_metric(params.metric), params.n_lists);
-                    build.kmeans_n_iters = params.kmeans_n_iters;
-                    build.kmeans_trainset_fraction = params.kmeans_trainset_fraction;
                     run_knn_native(
                         context,
                         node_id,
@@ -248,13 +405,19 @@ pub(in crate::exec) fn execute_vector_algorithm(
                         dataset,
                         queries,
                         output_rows,
-                        || IvfFlatIndex::build(&resources, dataset, build),
+                        || {
+                            let rows = dataset.rows()?;
+                            IvfFlatIndex::build(&resources, dataset, ivf_flat_index_params(params, rows))
+                        },
                         |index, neighbors, distances| {
+                            let n_probes = lists_within(params.n_probes, dataset.rows()?);
                             index
                                 .search_into(
+                                    &resources,
                                     queries,
                                     k,
-                                    IvfFlatSearchParams { n_probes: params.n_probes },
+                                    IvfFlatSearchParams { n_probes },
+                                    None,
                                     neighbors,
                                     distances,
                                 )
@@ -279,25 +442,18 @@ pub(in crate::exec) fn execute_vector_algorithm(
             node_id,
             KnnExecutionOptions {
                 dataset: &params.dataset,
+                dataset_columns,
                 queries: &params.queries,
                 k: params.k,
                 metric: params.metric,
                 algorithm: VectorAlgorithm::IvfPq,
-                n_lists: Some(params.n_lists),
+                n_lists: shard.is_none().then_some(params.n_lists),
+                first_ordinal,
                 missing_neighbor: Some(i64::MAX),
                 build_and_search: |dataset: &ValidatedDeviceTensor<'_, Element>,
                                    queries: &ValidatedDeviceTensor<'_, Element>,
                                    k,
                                    output_rows| {
-                    let mut build = IvfPqIndexParams::new(distance_metric(params.metric), params.n_lists);
-                    build.kmeans_n_iters = params.kmeans_n_iters;
-                    build.kmeans_trainset_fraction = params.kmeans_trainset_fraction;
-                    build.pq_dim = params.pq_dim;
-                    build.pq_bits = params.pq_bits;
-                    build.codebook_kind = match params.codebook_kind {
-                        VectorIvfPqCodebookKind::PerSubspace => IvfPqCodebookKind::PerSubspace,
-                        VectorIvfPqCodebookKind::PerCluster => IvfPqCodebookKind::PerCluster,
-                    };
                     run_knn_native(
                         context,
                         node_id,
@@ -307,13 +463,19 @@ pub(in crate::exec) fn execute_vector_algorithm(
                         dataset,
                         queries,
                         output_rows,
-                        || IvfPqIndex::build(&resources, dataset, build),
+                        || {
+                            let rows = dataset.rows()?;
+                            IvfPqIndex::build(&resources, dataset, ivf_pq_index_params(params, rows))
+                        },
                         |index, neighbors, distances| {
+                            let n_probes = lists_within(params.n_probes, dataset.rows()?);
                             index
                                 .search_into(
+                                    &resources,
                                     queries,
                                     k,
-                                    IvfPqSearchParams { n_probes: params.n_probes },
+                                    IvfPqSearchParams { n_probes },
+                                    None,
                                     neighbors,
                                     distances,
                                 )
@@ -338,33 +500,23 @@ pub(in crate::exec) fn execute_vector_algorithm(
             node_id,
             KnnExecutionOptions {
                 dataset: &params.dataset,
+                dataset_columns,
                 queries: &params.queries,
                 k: params.k,
                 metric: params.metric,
                 algorithm: VectorAlgorithm::Cagra,
                 n_lists: None,
+                first_ordinal,
                 missing_neighbor: Some(i64::MAX),
                 build_and_search: |dataset: &ValidatedDeviceTensor<'_, Element>,
                                    queries: &ValidatedDeviceTensor<'_, Element>,
                                    k,
                                    output_rows| {
-                    let mut build = CagraIndexParams::new(distance_metric(params.metric));
-                    build.graph_degree = params.graph_degree as usize;
-                    build.intermediate_graph_degree = params.intermediate_graph_degree as usize;
-                    build.build_algo = match params.build_algo {
-                        VectorCagraBuildAlgo::IvfPq => CagraBuildAlgo::IvfPq,
-                        VectorCagraBuildAlgo::NnDescent => CagraBuildAlgo::NnDescent,
-                    };
                     let search = CagraSearchParams {
                         itopk_size: params.itopk_size as usize,
                         search_width: params.search_width as usize,
                         max_iterations: params.max_iterations as usize,
-                        search_algo: match params.search_algo {
-                            VectorCagraSearchAlgo::Auto => CagraSearchAlgo::Auto,
-                            VectorCagraSearchAlgo::SingleCta => CagraSearchAlgo::SingleCta,
-                            VectorCagraSearchAlgo::MultiCta => CagraSearchAlgo::MultiCta,
-                            VectorCagraSearchAlgo::MultiKernel => CagraSearchAlgo::MultiKernel,
-                        },
+                        search_algo: cagra_search_algo(params.search_algo),
                     };
                     run_knn_native(
                         context,
@@ -375,9 +527,9 @@ pub(in crate::exec) fn execute_vector_algorithm(
                         dataset,
                         queries,
                         output_rows,
-                        || CagraIndex::build(&resources, dataset, build),
+                        || CagraIndex::build(&resources, dataset, cagra_index_params(params)),
                         |index, neighbors, distances| {
-                            index.search_into(queries, k, search, neighbors, distances).map(|_| ())
+                            index.search_into(&resources, queries, k, search, None, neighbors, distances).map(|_| ())
                         },
                         "failed to execute CAGRA kNN search",
                     )
@@ -427,17 +579,228 @@ pub(in crate::exec) fn execute_vector_algorithm(
             hook(context, &usage);
         }
     }
-    result.map_err(|error| {
-        locate_non_finite_input(
-            &VECTOR_OPERATIONS,
-            resources.runtime(),
-            inputs,
+    result.and_then(|output| repeat_columns(inputs, output)).map_err(|error| locate_input_error(inputs, error))
+}
+
+fn relation_columns<'a>(node: &VectorAlgorithmNode, binding: &'a VectorRelationBinding) -> RelationColumns<'a> {
+    RelationColumns {
+        role: VectorInputRole::for_vector_input(node, binding.input).as_str(),
+        input: binding.input,
+        row_id: &binding.row_id,
+        vector: &binding.vector,
+        feature_rule: FeatureRule::Finite,
+        label: None,
+    }
+}
+
+/// Builds the claimed index. Returns `None` when this query must run with a
+/// query-local index.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "native cuVS call parameters are fixed by the FFI signature and stay explicit"
+)]
+fn build_resident_index(
+    context: &ExecutionContext,
+    plan: &QueryPlan,
+    node_id: NodeId,
+    node: &VectorAlgorithmNode,
+    inputs: DenseRelationInputs<'_>,
+    kept_rows: Option<&KeptRows>,
+    shard: Option<VectorSearchShard>,
+    exact_search: Option<VectorExactSearch>,
+    native_version: (u16, u16, u16),
+    claim: ResidentVectorIndexBuildClaim,
+    metrics: &ExecutionMetrics,
+) -> Result<Option<ResidentVectorIndexLease>> {
+    let algorithm = node.spec.algorithm;
+    let (dataset, queries, n_lists) = match &node.spec.params {
+        VectorAlgorithmParams::IvfFlat(params) => (&params.dataset, &params.queries, Some(params.n_lists)),
+        VectorAlgorithmParams::IvfPq(params) => (&params.dataset, &params.queries, Some(params.n_lists)),
+        VectorAlgorithmParams::Cagra(params) => (&params.dataset, &params.queries, None),
+        _ => return Ok(None),
+    };
+    let element = relation_element(plan, inputs, dataset, node_id, algorithm, "dataset")?;
+    require_matching_elements(
+        element,
+        relation_element(plan, inputs, queries, node_id, algorithm, "queries")?,
+        node_id,
+        algorithm,
+    )?;
+    let dataset_rows = relation_input_for(&VECTOR_OPERATIONS, inputs, dataset.input, node_id, "dataset")?.num_rows();
+    let record = |outcome, evicted_bytes| {
+        metrics.recorder().record_vector_index_cache(VectorIndexCacheRow {
+            outcome,
+            shard: shard.map(|shard| shard.position),
+            row_filter: kept_rows.map(KeptRows::counts),
+            exact_search,
+            evicted_bytes,
+        });
+    };
+    let bypass = |reason| {
+        record(VectorIndexCacheOutcome::Bypass(reason), 0);
+        Ok(None)
+    };
+    if dataset_rows == 0 {
+        return bypass(claim.bypass(VectorIndexCacheBypass::EmptyDataset)?);
+    }
+    if shard.is_none() {
+        require_lists_within_dataset(algorithm, dataset_rows, n_lists)
+            .map_err(|error| error.with_fact("node_id", node_id))?;
+    }
+    if let Some(kept_rows) = kept_rows {
+        kept_rows.require_rows(shard, dataset_rows)?;
+        let relation = relation_columns(node, dataset);
+        match require_null_free_relation(&VECTOR_OPERATIONS, inputs, node_id, algorithm.as_str(), relation) {
+            Ok(()) => {},
+            Err(error) if rejects_relation_rows(&error) => {
+                return bypass(claim.bypass(VectorIndexCacheBypass::UnindexableRows)?);
+            },
+            Err(error) => return Err(error),
+        }
+    }
+    let build = ResidentIndexBuild {
+        context,
+        plan,
+        node_id,
+        algorithm,
+        params: &node.spec.params,
+        dataset,
+        inputs,
+        filtered: kept_rows.is_some(),
+        native_version,
+    };
+    let built = dispatch_element!(
+        element, node_id, algorithm,
+        [TypeId::Float32 => f32, TypeId::Int8 => i8, TypeId::UInt8 => u8], |Element| { build.run::<Element>(claim) }
+    )?;
+    match built {
+        Ok(lease) => {
+            record(VectorIndexCacheOutcome::Built, lease.evicted_bytes());
+            Ok(Some(lease))
+        },
+        Err((reason, evicted_bytes)) => {
+            record(VectorIndexCacheOutcome::Bypass(reason), evicted_bytes);
+            Ok(None)
+        },
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "native cuVS call parameters are fixed by the FFI signature and stay explicit"
+)]
+fn search_resident_index(
+    context: &ExecutionContext,
+    plan: &QueryPlan,
+    node_id: NodeId,
+    node: &VectorAlgorithmNode,
+    inputs: DenseRelationInputs<'_>,
+    kept_rows: Option<&KeptRows>,
+    shard: Option<VectorSearchShard>,
+    resources: &CuvsResources,
+    native_version: (u16, u16, u16),
+    lease: ResidentVectorIndexLease,
+    dataset_columns: Option<&PassthroughColumns>,
+) -> Result<GpuDataFrame> {
+    let algorithm = node.spec.algorithm;
+    let (queries, k, metric, search) = match &node.spec.params {
+        VectorAlgorithmParams::ResidentIndexSearch(params) => (&params.queries, params.k, params.metric, params.search),
+        VectorAlgorithmParams::IvfFlat(params) => {
+            (&params.queries, params.k, params.metric, VectorIndexSearch::ivf_flat(params))
+        },
+        VectorAlgorithmParams::IvfPq(params) => {
+            (&params.queries, params.k, params.metric, VectorIndexSearch::ivf_pq(params))
+        },
+        VectorAlgorithmParams::Cagra(params) => {
+            (&params.queries, params.k, params.metric, VectorIndexSearch::cagra(params))
+        },
+        _ => {
+            return Err(QueryError::new(
+                QueryErrorCode::InternalInvariantViolation,
+                EXECUTE_OPERATION,
+                "a resident vector index was supplied to an algorithm that cannot use one",
+            )
+            .with_fact("node_id", node_id)
+            .with_fact("algorithm", algorithm.as_str()));
+        },
+    };
+    dispatch_element!(
+        relation_element(plan, inputs, queries, node_id, algorithm, "queries")?,
+        node_id, algorithm,
+        [TypeId::Float32 => f32, TypeId::Int8 => i8, TypeId::UInt8 => u8], |Element| {
+        let index = resident_index::<Element>(context, &lease)?;
+        let dataset_columns = dataset_columns
+            .map(|part| indexed_columns(inputs, node_id, part, index.rows))
+            .transpose()?
+            .unwrap_or_default();
+        let kept_rows = kept_rows.map(|kept_rows| kept_rows.of_shard(context, shard, index.rows)).transpose()?;
+        let kept_rows = kept_rows.as_ref();
+        let k = neighbors_per_query(k, kept_rows.map_or(index.rows, KeptRows::count));
+        let first_ordinal = match kept_rows {
+            Some(kept_rows) => kept_rows.preceding(),
+            None => shard.map_or(0, |shard| shard.first_row),
+        };
+        let dataset_ordinals = kept_rows.map(|kept_rows| kept_rows.kept_ordinals(resources.runtime().exec())).transpose()?;
+        execute_knn_queries::<Element>(
+            context,
+            plan,
             node_id,
-            node.spec.algorithm.as_str(),
-            relations(),
-            error,
+            KnnSearch {
+                queries,
+                k,
+                metric,
+                algorithm,
+                missing_neighbor: Some(i64::MAX),
+                dataset_ids: &index.row_ids,
+                dataset_columns: &dataset_columns,
+                dataset_ordinals: dataset_ordinals.as_ref(),
+                first_ordinal,
+            },
+            index.dimension,
+            inputs,
+            resources,
+            native_version,
+            |query_tensor, output_rows| {
+                search_knn_native(
+                    context,
+                    node_id,
+                    algorithm,
+                    resources,
+                    native_version,
+                    query_tensor,
+                    output_rows,
+                    |neighbors, distances| match kept_rows {
+                        Some(kept_rows) => kept_rows.with_filter(resources, |filter| {
+                            index.search_into(resources, query_tensor, k, search, filter, neighbors, distances)
+                        }),
+                        None => index.search_into(resources, query_tensor, k, search, None, neighbors, distances),
+                    },
+                )
+            },
         )
     })
+}
+
+/// The dataset columns that a search of an index with `rows` rows repeats.
+fn indexed_columns(
+    inputs: DenseRelationInputs<'_>,
+    node_id: NodeId,
+    part: &PassthroughColumns,
+    rows: usize,
+) -> Result<Vec<(String, Series)>> {
+    let relation = relation_input_for(&VECTOR_OPERATIONS, inputs, part.input, node_id, "dataset_columns")?;
+    if relation.num_rows() != rows {
+        return Err(QueryError::new(
+            QueryErrorCode::InternalInvariantViolation,
+            EXECUTE_OPERATION,
+            "the relation of the dataset columns does not have one row per indexed row",
+        )
+        .with_fact("node_id", node_id)
+        .with_fact("relation_rows", relation.num_rows())
+        .with_fact("indexed_rows", rows)
+        .with_fact("reason", "dataset_columns_row_count_mismatch"));
+    }
+    passthrough_series(&VECTOR_OPERATIONS, inputs, node_id, part)
 }
 
 pub(in crate::exec) fn validate_vector_algorithm_execution(node_id: NodeId, node: &VectorAlgorithmNode) -> Result<()> {
@@ -457,11 +820,15 @@ pub(in crate::exec) fn validate_vector_algorithm_execution(node_id: NodeId, node
 
 struct KnnExecutionOptions<'a, F> {
     dataset: &'a VectorRelationBinding,
+    /// Dataset columns that the result repeats.
+    dataset_columns: Option<&'a PassthroughColumns>,
     queries: &'a VectorRelationBinding,
     k: usize,
     metric: VectorDistanceMetric,
     algorithm: VectorAlgorithm,
+    /// Number of lists that the row count must reach; `None` skips the check.
     n_lists: Option<u32>,
+    first_ordinal: u64,
     missing_neighbor: Option<i64>,
     build_and_search: F,
 }
@@ -473,6 +840,14 @@ static VECTOR_AFTER_INDEX_BUILD_HOOK: Mutex<Option<fn(&ExecutionContext)>> = Mut
 #[cfg(feature = "test-hooks")]
 pub fn set_vector_after_index_build_hook_for_tests(hook: Option<fn(&ExecutionContext)>) {
     *VECTOR_AFTER_INDEX_BUILD_HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
+}
+
+pub(super) fn after_index_build(context: &ExecutionContext) -> Result<()> {
+    #[cfg(feature = "test-hooks")]
+    if let Some(hook) = *VECTOR_AFTER_INDEX_BUILD_HOOK.lock().unwrap_or_else(PoisonError::into_inner) {
+        hook(context);
+    }
+    context.check_cancellation("query_engine.vector_algorithm.after_index_build")
 }
 
 #[cfg(feature = "test-hooks")]
@@ -510,9 +885,6 @@ fn run_knn_native<I, T: DeviceElement>(
     let dimension = dataset.columns().map_err(|error| {
         cuvs_query_error(EXECUTE_OPERATION, "failed to inspect the validated kNN dataset dimension", error)
     })?;
-    let query_rows = queries.rows().map_err(|error| {
-        cuvs_query_error(EXECUTE_OPERATION, "failed to inspect the validated kNN query shape", error)
-    })?;
     let dataset_bytes = matrix_bytes_for::<T>(&VECTOR_OPERATIONS, dataset_rows, dimension, node_id, "dataset")?;
     let index = observe_native(
         context,
@@ -530,14 +902,45 @@ fn run_knn_native<I, T: DeviceElement>(
             let index = build().map_err(|error| {
                 cuvs_query_error(NATIVE_OPERATION, "failed to build the query-local kNN index", error)
             })?;
-            #[cfg(feature = "test-hooks")]
-            if let Some(hook) = *VECTOR_AFTER_INDEX_BUILD_HOOK.lock().unwrap_or_else(PoisonError::into_inner) {
-                hook(context);
-            }
-            context.check_cancellation("query_engine.vector_algorithm.after_index_build")?;
+            after_index_build(context)?;
             Ok(index)
         },
     )?;
+    search_knn_native(
+        context,
+        node_id,
+        algorithm,
+        resources,
+        native_version,
+        queries,
+        output_rows,
+        |neighbors, distances| {
+            search(&index, neighbors, distances)
+                .map_err(|error| cuvs_query_error(NATIVE_OPERATION, search_error, error))
+        },
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the observer needs the native call's device shapes and execution identity"
+)]
+fn search_knn_native<T: DeviceElement>(
+    context: &ExecutionContext,
+    node_id: NodeId,
+    algorithm: VectorAlgorithm,
+    resources: &CuvsResources,
+    native_version: (u16, u16, u16),
+    queries: &ValidatedDeviceTensor<'_, T>,
+    output_rows: usize,
+    search: impl FnOnce(&mut DeviceBuffer<i64>, &mut DeviceBuffer<f32>) -> Result<()>,
+) -> Result<(DeviceBuffer<i64>, DeviceBuffer<f32>)> {
+    let query_rows = queries.rows().map_err(|error| {
+        cuvs_query_error(EXECUTE_OPERATION, "failed to inspect the validated kNN query shape", error)
+    })?;
+    let dimension = queries.columns().map_err(|error| {
+        cuvs_query_error(EXECUTE_OPERATION, "failed to inspect the validated kNN query dimension", error)
+    })?;
     let mut neighbors = DeviceBuffer::<i64>::new(resources, output_rows)
         .map_err(|error| cuvs_query_error(NATIVE_OPERATION, "failed to allocate kNN neighbor output", error))?;
     let mut distances = DeviceBuffer::<f32>::new(resources, output_rows)
@@ -560,8 +963,7 @@ fn run_knn_native<I, T: DeviceElement>(
         Some(native_output_bytes),
         || {
             context.check_cancellation("query_engine.vector_algorithm.before_search")?;
-            search(&index, &mut neighbors, &mut distances)
-                .map_err(|error| cuvs_query_error(NATIVE_OPERATION, search_error, error))?;
+            search(&mut neighbors, &mut distances)?;
             context.check_cancellation("query_engine.vector_algorithm.after_search")?;
             Ok(())
         },
@@ -586,51 +988,56 @@ where
         usize,
     ) -> Result<(DeviceBuffer<i64>, DeviceBuffer<f32>)>,
 {
-    let KnnExecutionOptions { dataset, queries, k, metric, algorithm, n_lists, missing_neighbor, build_and_search } =
-        knn;
+    let KnnExecutionOptions {
+        dataset,
+        dataset_columns,
+        queries,
+        k,
+        metric,
+        algorithm,
+        n_lists,
+        first_ordinal,
+        missing_neighbor,
+        build_and_search,
+    } = knn;
     require_matching_elements(
         relation_element(plan, inputs, dataset, node_id, algorithm, "dataset")?,
         relation_element(plan, inputs, queries, node_id, algorithm, "queries")?,
         node_id,
         algorithm,
     )?;
-    let params = KnnAssemblyParams { dataset, queries, k, metric, missing_neighbor };
-    let dataset = relation_input_for(&VECTOR_OPERATIONS, inputs, params.dataset.input, node_id, "dataset")?;
-    let queries = relation_input_for(&VECTOR_OPERATIONS, inputs, params.queries.input, node_id, "queries")?;
-    let dataset_rows = dataset.num_rows();
+    let dataset_frame = relation_input_for(&VECTOR_OPERATIONS, inputs, dataset.input, node_id, "dataset")?;
+    let dataset_rows = dataset_frame.num_rows();
+    let dataset_ids = relation_id_series_for(&VECTOR_OPERATIONS, &dataset.row_id, dataset_frame, "dataset")?;
+    let dataset_columns = dataset_columns
+        .map(|part| passthrough_series(&VECTOR_OPERATIONS, inputs, node_id, part))
+        .transpose()?
+        .unwrap_or_default();
+    let k = neighbors_per_query(k, dataset_rows);
+    let search = KnnSearch {
+        queries,
+        k,
+        metric,
+        algorithm,
+        missing_neighbor,
+        dataset_ids: &dataset_ids,
+        dataset_columns: &dataset_columns,
+        dataset_ordinals: None,
+        first_ordinal,
+    };
     if dataset_rows == 0 {
-        return Err(vector_input_error(
-            node_id,
-            algorithm,
-            "empty_dataset",
-            "kNN dataset must contain at least one row",
-        )
-        .with_fact("k", params.k));
+        return assemble_without_neighbors(context, node_id, search, inputs, resources, native_version);
     }
-    // A query cannot have more neighbors than the dataset has rows, so a larger
-    // k requests one neighbor per dataset row. cuVS rejects k above the row count.
-    let params = KnnAssemblyParams { k: params.k.min(dataset_rows), ..params };
-    if let Some(n_lists) = n_lists
-        && n_lists as usize > dataset_rows
-    {
-        return Err(vector_input_error(
-            node_id,
-            algorithm,
-            "n_lists_exceeds_dataset_rows",
-            "n_lists must not exceed the evaluated dataset row count",
-        )
-        .with_fact("n_lists", n_lists)
-        .with_fact("dataset_rows", dataset_rows));
-    }
-    let output_rows = checked_output_rows(queries.num_rows(), params.k, node_id, algorithm.as_str())?;
+    require_lists_within_dataset(algorithm, dataset_rows, n_lists)
+        .map_err(|error| error.with_fact("node_id", node_id))?;
 
-    with_relation_tensor::<T, _>(
+    with_search_tensor::<T, _>(
         context,
         plan,
         node_id,
         algorithm,
         "dataset",
-        params.dataset,
+        dataset,
         inputs,
         resources,
         native_version,
@@ -654,128 +1061,203 @@ where
                 .with_fact("reason", "packed_row_count_mismatch"));
             }
 
-            if queries.num_rows() == 0 {
-                let query_input = inputs.node_id(params.queries.input);
-                let query_schema = plan
-                    .node(query_input)
-                    .ok_or_else(|| {
-                        invalid_node_reference(query_input, "vector query relation references a missing input")
-                    })?
-                    .output_schema();
-                let query_dimension = relation_dimension(&params.queries.vector, query_schema, node_id, "queries")?;
-                if query_dimension != dimension {
-                    return Err(vector_input_error(
-                        node_id,
-                        algorithm,
-                        "feature_dimension_mismatch",
-                        "kNN dataset and query dimensions must match at execution",
-                    )
-                    .with_fact("dataset_dimension", dimension)
-                    .with_fact("query_dimension", query_dimension));
-                }
-                let neighbors = resources.runtime().series(&[] as &[i64]).map_err(|error| {
-                    cudf_query_error(EXECUTE_OPERATION, "failed to construct empty kNN neighbor output", error)
-                })?;
-                let distances = resources.runtime().series(&[] as &[f32]).map_err(|error| {
-                    cudf_query_error(EXECUTE_OPERATION, "failed to construct empty kNN distance output", error)
-                })?;
-                return observe_assembly(context, node_id, algorithm, resources, native_version, output_rows, || {
-                    assemble_knn_output(
-                        context,
-                        KnnAssemblyParams {
-                            dataset: params.dataset,
-                            queries: params.queries,
-                            k: params.k,
-                            metric: params.metric,
-                            missing_neighbor,
-                        },
-                        dataset,
-                        queries,
-                        neighbors,
-                        distances,
-                    )
-                });
-            }
-
-            with_relation_tensor::<T, _>(
+            execute_knn_queries::<T>(
                 context,
                 plan,
                 node_id,
-                algorithm,
-                "queries",
-                params.queries,
+                search,
+                dimension,
                 inputs,
                 resources,
                 native_version,
-                |query_tensor| {
-                    let query_rows = query_tensor.rows().map_err(|error| {
-                        cuvs_query_error(EXECUTE_OPERATION, "failed to inspect the validated kNN query shape", error)
-                    })?;
-                    if query_rows != queries.num_rows() {
-                        return Err(QueryError::new(
-                            QueryErrorCode::RapidsInvariantViolation,
-                            EXECUTE_OPERATION,
-                            "packed kNN query row count does not match the evaluated relation",
-                        )
-                        .with_fact(RAPIDS_LIBRARY_FACT, "cuvs")
-                        .with_fact("node_id", node_id)
-                        .with_fact("relation_rows", queries.num_rows())
-                        .with_fact("packed_rows", query_rows)
-                        .with_fact("reason", "packed_row_count_mismatch"));
-                    }
-                    let query_dimension = query_tensor.columns().map_err(|error| {
-                        cuvs_query_error(
-                            EXECUTE_OPERATION,
-                            "failed to inspect the validated kNN query dimension",
-                            error,
-                        )
-                    })?;
-                    if query_dimension != dimension {
-                        return Err(vector_input_error(
-                            node_id,
-                            algorithm,
-                            "feature_dimension_mismatch",
-                            "kNN dataset and query dimensions must match at execution",
-                        )
-                        .with_fact("dataset_dimension", dimension)
-                        .with_fact("query_dimension", query_dimension));
-                    }
-                    let (neighbors, distances) = build_and_search(dataset_tensor, query_tensor, params.k, output_rows)?;
-
-                    let neighbors = Series::from_column(neighbors.into_column().map_err(|error| {
-                        cuvs_query_error(EXECUTE_OPERATION, "failed to adopt kNN neighbor output", error)
-                    })?)
-                    .map_err(|error| {
-                        cudf_query_error(EXECUTE_OPERATION, "failed to wrap kNN neighbor output", error)
-                    })?;
-                    let distances = Series::from_column(distances.into_column().map_err(|error| {
-                        cuvs_query_error(EXECUTE_OPERATION, "failed to adopt kNN distance output", error)
-                    })?)
-                    .map_err(|error| {
-                        cudf_query_error(EXECUTE_OPERATION, "failed to wrap kNN distance output", error)
-                    })?;
-
-                    observe_assembly(context, node_id, algorithm, resources, native_version, output_rows, || {
-                        context.check_cancellation("query_engine.vector_algorithm.before_assembly")?;
-                        let output = assemble_knn_output(
-                            context,
-                            KnnAssemblyParams {
-                                dataset: params.dataset,
-                                queries: params.queries,
-                                k: params.k,
-                                metric: params.metric,
-                                missing_neighbor,
-                            },
-                            dataset,
-                            queries,
-                            neighbors,
-                            distances,
-                        )?;
-                        context.check_cancellation("query_engine.vector_algorithm.after_assembly")?;
-                        Ok(output)
-                    })
-                },
+                |query_tensor, output_rows| build_and_search(dataset_tensor, query_tensor, k, output_rows),
             )
+        },
+    )
+}
+
+struct KnnSearch<'a> {
+    queries: &'a VectorRelationBinding,
+    k: usize,
+    metric: VectorDistanceMetric,
+    algorithm: VectorAlgorithm,
+    missing_neighbor: Option<i64>,
+    /// Dataset row identifiers, selected by neighbor ordinal.
+    dataset_ids: &'a Series,
+    /// Dataset columns that the output repeats, in the row order of the identifiers.
+    dataset_columns: &'a [(String, Series)],
+    /// Output ordinal of each dataset row; `None` keeps the dataset position.
+    dataset_ordinals: Option<&'a Series>,
+    /// Added to every output ordinal: the dataset rows before the searched ones.
+    first_ordinal: u64,
+}
+
+impl KnnSearch<'_> {
+    fn assembly_params(&self) -> KnnAssemblyParams<'_> {
+        KnnAssemblyParams {
+            dataset_ids: self.dataset_ids,
+            dataset_columns: self.dataset_columns,
+            dataset_ordinals: self.dataset_ordinals,
+            first_ordinal: self.first_ordinal,
+            queries: self.queries,
+            k: self.k,
+            metric: self.metric,
+            missing_neighbor: self.missing_neighbor,
+        }
+    }
+}
+
+/// A query cannot have more neighbors than the dataset has rows, so a larger
+/// `k` requests one neighbor per dataset row. cuVS rejects `k` above the row
+/// count.
+fn neighbors_per_query(k: usize, dataset_rows: usize) -> usize {
+    k.min(dataset_rows)
+}
+
+pub(super) fn require_lists_within_dataset(
+    algorithm: VectorAlgorithm,
+    dataset_rows: usize,
+    n_lists: Option<u32>,
+) -> Result<()> {
+    match n_lists {
+        Some(n_lists) if n_lists as usize > dataset_rows => Err(QueryError::new(
+            QueryErrorCode::RapidsInvalidInput,
+            EXECUTE_OPERATION,
+            "n_lists must not exceed the evaluated dataset row count",
+        )
+        .with_fact(RAPIDS_LIBRARY_FACT, "cuvs")
+        .with_fact("algorithm", algorithm.as_str())
+        .with_fact("reason", "n_lists_exceeds_dataset_rows")
+        .with_fact("n_lists", n_lists)
+        .with_fact("dataset_rows", dataset_rows)),
+        _ => Ok(()),
+    }
+}
+
+/// The result of a search that has no queries or no dataset rows.
+fn assemble_without_neighbors(
+    context: &ExecutionContext,
+    node_id: NodeId,
+    knn: KnnSearch<'_>,
+    inputs: DenseRelationInputs<'_>,
+    resources: &CuvsResources,
+    native_version: (u16, u16, u16),
+) -> Result<GpuDataFrame> {
+    let queries = relation_input_for(&VECTOR_OPERATIONS, inputs, knn.queries.input, node_id, "queries")?;
+    let neighbors = resources
+        .runtime()
+        .series(&[] as &[i64])
+        .map_err(|error| cudf_query_error(EXECUTE_OPERATION, "failed to construct empty kNN neighbor output", error))?;
+    let distances = resources
+        .runtime()
+        .series(&[] as &[f32])
+        .map_err(|error| cudf_query_error(EXECUTE_OPERATION, "failed to construct empty kNN distance output", error))?;
+    observe_assembly(context, node_id, knn.algorithm, resources, native_version, 0, || {
+        assemble_knn_output(context, knn.assembly_params(), queries, neighbors, distances)
+    })
+}
+
+/// Packs the query relation, searches it against a dataset of `dimension`
+/// columns and assembles the relational result.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "native cuVS call parameters are fixed by the FFI signature and stay explicit"
+)]
+fn execute_knn_queries<T: DeviceElement>(
+    context: &ExecutionContext,
+    plan: &QueryPlan,
+    node_id: NodeId,
+    knn: KnnSearch<'_>,
+    dimension: usize,
+    inputs: DenseRelationInputs<'_>,
+    resources: &CuvsResources,
+    native_version: (u16, u16, u16),
+    search: impl FnOnce(&ValidatedDeviceTensor<'_, T>, usize) -> Result<(DeviceBuffer<i64>, DeviceBuffer<f32>)>,
+) -> Result<GpuDataFrame> {
+    let algorithm = knn.algorithm;
+    let queries = relation_input_for(&VECTOR_OPERATIONS, inputs, knn.queries.input, node_id, "queries")?;
+    let output_rows = checked_output_rows(queries.num_rows(), knn.k, node_id, algorithm.as_str())?;
+    if queries.num_rows() == 0 {
+        let query_input = inputs.node_id(knn.queries.input);
+        let query_schema = plan
+            .node(query_input)
+            .ok_or_else(|| invalid_node_reference(query_input, "vector query relation references a missing input"))?
+            .output_schema();
+        let query_dimension = relation_dimension(&knn.queries.vector, query_schema, node_id, "queries")?;
+        if query_dimension != dimension {
+            return Err(vector_input_error(
+                node_id,
+                algorithm,
+                "feature_dimension_mismatch",
+                "kNN dataset and query dimensions must match at execution",
+            )
+            .with_fact("dataset_dimension", dimension)
+            .with_fact("query_dimension", query_dimension));
+        }
+        return assemble_without_neighbors(context, node_id, knn, inputs, resources, native_version);
+    }
+    if knn.k == 0 {
+        return assemble_without_neighbors(context, node_id, knn, inputs, resources, native_version);
+    }
+
+    with_search_tensor::<T, _>(
+        context,
+        plan,
+        node_id,
+        algorithm,
+        "queries",
+        knn.queries,
+        inputs,
+        resources,
+        native_version,
+        |query_tensor| {
+            let query_rows = query_tensor.rows().map_err(|error| {
+                cuvs_query_error(EXECUTE_OPERATION, "failed to inspect the validated kNN query shape", error)
+            })?;
+            if query_rows != queries.num_rows() {
+                return Err(QueryError::new(
+                    QueryErrorCode::RapidsInvariantViolation,
+                    EXECUTE_OPERATION,
+                    "packed kNN query row count does not match the evaluated relation",
+                )
+                .with_fact(RAPIDS_LIBRARY_FACT, "cuvs")
+                .with_fact("node_id", node_id)
+                .with_fact("relation_rows", queries.num_rows())
+                .with_fact("packed_rows", query_rows)
+                .with_fact("reason", "packed_row_count_mismatch"));
+            }
+            let query_dimension = query_tensor.columns().map_err(|error| {
+                cuvs_query_error(EXECUTE_OPERATION, "failed to inspect the validated kNN query dimension", error)
+            })?;
+            if query_dimension != dimension {
+                return Err(vector_input_error(
+                    node_id,
+                    algorithm,
+                    "feature_dimension_mismatch",
+                    "kNN dataset and query dimensions must match at execution",
+                )
+                .with_fact("dataset_dimension", dimension)
+                .with_fact("query_dimension", query_dimension));
+            }
+            let (neighbors, distances) = search(query_tensor, output_rows)?;
+
+            let neighbors =
+                Series::from_column(neighbors.into_column().map_err(|error| {
+                    cuvs_query_error(EXECUTE_OPERATION, "failed to adopt kNN neighbor output", error)
+                })?)
+                .map_err(|error| cudf_query_error(EXECUTE_OPERATION, "failed to wrap kNN neighbor output", error))?;
+            let distances =
+                Series::from_column(distances.into_column().map_err(|error| {
+                    cuvs_query_error(EXECUTE_OPERATION, "failed to adopt kNN distance output", error)
+                })?)
+                .map_err(|error| cudf_query_error(EXECUTE_OPERATION, "failed to wrap kNN distance output", error))?;
+
+            observe_assembly(context, node_id, algorithm, resources, native_version, output_rows, || {
+                context.check_cancellation("query_engine.vector_algorithm.before_assembly")?;
+                let output = assemble_knn_output(context, knn.assembly_params(), queries, neighbors, distances)?;
+                context.check_cancellation("query_engine.vector_algorithm.after_assembly")?;
+                Ok(output)
+            })
         },
     )
 }
@@ -1262,6 +1744,72 @@ fn execute_pca(
     )
 }
 
+/// [`with_relation_tensor`] for the relations of a neighbor search.
+///
+/// The exact search is the only caller whose relations can hold other
+/// elements than `E`: cuVS brute force takes Float32, which represents every
+/// Int8 and UInt8 value.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "native cuVS call parameters are fixed by the FFI signature and stay explicit"
+)]
+fn with_search_tensor<E: DeviceElement, T>(
+    context: &ExecutionContext,
+    plan: &QueryPlan,
+    node_id: NodeId,
+    algorithm: VectorAlgorithm,
+    role: &'static str,
+    binding: &VectorRelationBinding,
+    inputs: DenseRelationInputs<'_>,
+    resources: &CuvsResources,
+    native_version: (u16, u16, u16),
+    body: impl FnOnce(&ValidatedDeviceTensor<'_, E>) -> Result<T>,
+) -> Result<T> {
+    let element = relation_element(plan, inputs, binding, node_id, algorithm, role)?;
+    if element == E::TYPE_ID {
+        return with_relation_tensor(
+            context,
+            plan,
+            node_id,
+            algorithm,
+            role,
+            binding,
+            inputs,
+            resources,
+            native_version,
+            body,
+        );
+    }
+    let (packed, _dimension) = pack_dense_relation_for(
+        &VECTOR_OPERATIONS,
+        context,
+        resources.runtime(),
+        plan,
+        node_id,
+        role,
+        algorithm.as_str(),
+        inputs.node_id(binding.input),
+        &binding.vector,
+        relation_input_for(&VECTOR_OPERATIONS, inputs, binding.input, node_id, role)?,
+        element,
+        MatrixLayout::RowMajor.into(),
+        vector_identity(node_id, algorithm, resources, native_version),
+        RuntimeOperatorStageKind::VectorPack,
+    )?;
+    let converted = resources.runtime().convert_packed_matrix_to_float32(&packed).map_err(|error| {
+        cudf_query_error(PACK_OPERATION, "failed to convert the packed vectors to Float32", error)
+            .with_fact("node_id", node_id)
+            .with_fact("relation_role", role)
+    })?;
+    let matrix = OwnedMatrix::<E>::from_packed(resources, converted).map_err(|error| {
+        cuvs_query_error(PACK_OPERATION, "failed to bind the converted vectors", error).with_fact("relation_role", role)
+    })?;
+    let tensor = matrix.as_validated_tensor(resources).map_err(|error| {
+        cuvs_query_error(PACK_OPERATION, "failed to bind the converted vectors", error).with_fact("relation_role", role)
+    })?;
+    body(&tensor)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "native cuVS call parameters are fixed by the FFI signature and stay explicit"
@@ -1477,7 +2025,7 @@ fn with_relation_tensor<E: DeviceElement, T>(
 }
 
 #[expect(clippy::too_many_arguments, reason = "the native call owns the exact cuVS binding and matrix layout")]
-fn with_owned_relation_matrix<E: DeviceElement, T>(
+pub(super) fn with_owned_relation_matrix<E: DeviceElement, T>(
     context: &ExecutionContext,
     plan: &QueryPlan,
     node_id: NodeId,
@@ -1846,7 +2394,7 @@ fn native_pca_params(params: &VectorPcaParams, node_id: NodeId) -> Result<PcaPar
     clippy::too_many_arguments,
     reason = "native cuVS call parameters are fixed by the FFI signature and stay explicit"
 )]
-fn observe_native<T>(
+pub(super) fn observe_native<T>(
     context: &ExecutionContext,
     node_id: NodeId,
     algorithm: VectorAlgorithm,
@@ -1934,7 +2482,53 @@ fn vector_identity(
         .with_native_version(native_version.0, native_version.1, native_version.2)
 }
 
-fn distance_metric(metric: VectorDistanceMetric) -> DistanceMetric {
+/// `lists`, or one list per row for a dataset shard with fewer rows. A whole
+/// dataset with fewer rows than lists is rejected before.
+pub(super) fn lists_within(lists: u32, rows: usize) -> u32 {
+    u32::try_from(rows).map_or(lists, |rows| lists.min(rows))
+}
+
+pub(super) fn ivf_flat_index_params(params: &VectorIvfFlatParams, rows: usize) -> IvfFlatIndexParams {
+    let mut build = IvfFlatIndexParams::new(distance_metric(params.metric), lists_within(params.n_lists, rows));
+    build.kmeans_n_iters = params.kmeans_n_iters;
+    build.kmeans_trainset_fraction = params.kmeans_trainset_fraction;
+    build
+}
+
+pub(super) fn ivf_pq_index_params(params: &VectorIvfPqParams, rows: usize) -> IvfPqIndexParams {
+    let mut build = IvfPqIndexParams::new(distance_metric(params.metric), lists_within(params.n_lists, rows));
+    build.kmeans_n_iters = params.kmeans_n_iters;
+    build.kmeans_trainset_fraction = params.kmeans_trainset_fraction;
+    build.pq_dim = params.pq_dim;
+    build.pq_bits = params.pq_bits;
+    build.codebook_kind = match params.codebook_kind {
+        VectorIvfPqCodebookKind::PerSubspace => IvfPqCodebookKind::PerSubspace,
+        VectorIvfPqCodebookKind::PerCluster => IvfPqCodebookKind::PerCluster,
+    };
+    build
+}
+
+pub(super) fn cagra_index_params(params: &VectorCagraParams) -> CagraIndexParams {
+    let mut build = CagraIndexParams::new(distance_metric(params.metric));
+    build.graph_degree = params.graph_degree as usize;
+    build.intermediate_graph_degree = params.intermediate_graph_degree as usize;
+    build.build_algo = match params.build_algo {
+        VectorCagraBuildAlgo::IvfPq => CagraBuildAlgo::IvfPq,
+        VectorCagraBuildAlgo::NnDescent => CagraBuildAlgo::NnDescent,
+    };
+    build
+}
+
+pub(super) const fn cagra_search_algo(algo: VectorCagraSearchAlgo) -> CagraSearchAlgo {
+    match algo {
+        VectorCagraSearchAlgo::Auto => CagraSearchAlgo::Auto,
+        VectorCagraSearchAlgo::SingleCta => CagraSearchAlgo::SingleCta,
+        VectorCagraSearchAlgo::MultiCta => CagraSearchAlgo::MultiCta,
+        VectorCagraSearchAlgo::MultiKernel => CagraSearchAlgo::MultiKernel,
+    }
+}
+
+pub(super) fn distance_metric(metric: VectorDistanceMetric) -> DistanceMetric {
     match metric {
         VectorDistanceMetric::SqEuclidean => DistanceMetric::L2Expanded,
         VectorDistanceMetric::Euclidean => DistanceMetric::L2SqrtExpanded,
@@ -2018,7 +2612,16 @@ mod tests {
         let context = ExecutionContext::standalone(StandaloneConfig { cancellation, ..StandaloneConfig::default() })
             .expect("cancelled execution context");
 
-        let error = match execute_vector_algorithm(&context, &plan, root, node, &BTreeMap::new()) {
+        let metrics = ExecutionMetrics::detached("pre_cancelled_vector");
+        let error = match execute_vector_algorithm(
+            &context,
+            &plan,
+            root,
+            node,
+            &BTreeMap::new(),
+            VectorSearchInputs::default(),
+            &metrics,
+        ) {
             Ok(_) => panic!("pre-cancelled direct execution must stop before resource or input access"),
             Err(error) => error,
         };

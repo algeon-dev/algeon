@@ -141,8 +141,8 @@ impl QueryExecutionOutcome {
         Self { result, metrics, observation }
     }
 
-    #[cfg(test)]
-    pub(crate) fn result(&self) -> std::result::Result<&QueryOutput, &QueryError> {
+    /// Borrows the output or the error of the execution.
+    pub fn result(&self) -> std::result::Result<&QueryOutput, &QueryError> {
         self.result.as_ref()
     }
 

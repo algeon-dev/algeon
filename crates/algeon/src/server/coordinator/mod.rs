@@ -38,7 +38,7 @@ use self::{
 };
 pub(crate) use self::{
     maintenance::{QueryCoordinatorMaintenance, QueryCoordinatorShutdownPlan},
-    ticket::{QueryExecutionLease, QueryPlanningLease, QueryPlanningReportDeliveryTerminal},
+    ticket::{QueryBackgroundLease, QueryExecutionLease, QueryPlanningLease, QueryPlanningReportDeliveryTerminal},
     types::{
         CoordinatorTicketPayload, LiveQueryState, QueryCoordinatorConfig, QueryCoordinatorError,
         QueryCoordinatorErrorKind, QueryKey, QueryTerminal, QueryTerminalOutcome, StatementExecutionDomain,
@@ -67,7 +67,7 @@ impl QueryCoordinator {
         );
         Arc::new(Self {
             config,
-            state: Mutex::new(QueryRegistryState { accepting: true, ..QueryRegistryState::default() }),
+            state: Mutex::new(QueryRegistryState::default()),
             artifact_egress,
             notify: Notify::new(),
             #[cfg(test)]

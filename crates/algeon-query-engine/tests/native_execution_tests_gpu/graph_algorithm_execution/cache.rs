@@ -18,7 +18,7 @@ pub(super) fn source_alias_residency_does_not_preserve_graph_residency_descripto
     let edge_file_size = fs::metadata(&edge_path).unwrap().len();
     let local_source = LocalParquetSource::from_files(
         vec![LocalParquetFile::new(&edge_path).with_file_size_bytes(edge_file_size).with_stable_id(format!(
-            "local:{}:{}:mtime=test",
+            "local:{}:{}:mtime=test:ctime=1:inode=1",
             edge_path.display(),
             edge_file_size
         ))],

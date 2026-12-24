@@ -10,7 +10,7 @@ use std::{
     fmt,
     marker::PhantomData,
     mem,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
     time::Instant,
 };
 
@@ -21,7 +21,11 @@ use query_planning::{
     plan::{GraphResidencyOrientation, ResidentGraphKey},
 };
 
-use super::{CacheGraphActivity, CacheResidency, CacheResidencyChargeTransaction, CacheResidencyPin};
+use super::{
+    CacheGraphActivity, CacheResidency, CacheResidencyChargeTransaction, CacheResidencyPin, CacheResidencyState,
+    reclaim::{CacheAccess, CacheEntryClass, CacheReclaimer, ReclaimableCache},
+    scope_teardown::{ScopeTeardownFault, prove_scope_empty},
+};
 use crate::{native_error::cudf_query_error, runtime::gpu::DeviceLedger};
 
 const OPERATION: &str = "query_engine.runtime.cache.resident_graph";
@@ -143,7 +147,8 @@ enum GpuResidentGraphCheckedOutState {
 
 #[cfg_attr(not(test), derive(Default))]
 struct GpuResidentGraphCacheState {
-    available: HashMap<ResidentGraphKey, Arc<GpuResidentGraphCacheEntry>>,
+    /// Graphs that no caller holds, with their last use.
+    available: HashMap<ResidentGraphKey, (Arc<GpuResidentGraphCacheEntry>, CacheAccess)>,
     checked_out: HashMap<ResidentGraphKey, GpuResidentGraphCheckedOutState>,
     preparation_pins: HashMap<ResidentGraphKey, GpuResidentGraphPreparationPinState>,
     #[cfg(test)]
@@ -153,6 +158,7 @@ struct GpuResidentGraphCacheState {
     lookup_misses: u64,
     insertions: u64,
     duplicate_inserts: u64,
+    evictions: u64,
     closed: bool,
 }
 
@@ -170,6 +176,7 @@ impl Default for GpuResidentGraphCacheState {
             lookup_misses: 0,
             insertions: 0,
             duplicate_inserts: 0,
+            evictions: 0,
             closed: false,
         }
     }
@@ -187,11 +194,57 @@ impl GpuResidentGraphCacheState {
     }
 }
 
+impl GpuResidentGraphCacheState {
+    /// Graphs that eviction can take, with their last use.
+    fn unpinned(&self) -> Result<Vec<(&ResidentGraphKey, CacheAccess, u64)>> {
+        let mut unpinned = Vec::new();
+        for (key, (entry, last_access)) in &self.available {
+            if entry.residency.state()? == CacheResidencyState::Evictable {
+                unpinned.push((key, *last_access, entry.residency.bytes()));
+            }
+        }
+        Ok(unpinned)
+    }
+}
+
 struct GpuResidentGraphCacheInner {
     ledger: DeviceLedger,
     allocation_domain: cudf::CacheAllocationDomain,
+    reclaimer: CacheReclaimer,
     state: Mutex<GpuResidentGraphCacheState>,
     changed: Condvar,
+}
+
+impl ReclaimableCache for GpuResidentGraphCacheInner {
+    fn entry_class(&self) -> CacheEntryClass {
+        CacheEntryClass::BuiltObject
+    }
+
+    fn unpinned_entries(self: Arc<Self>) -> Result<Vec<(CacheAccess, u64)>> {
+        let state = self.state.lock().map_err(|_error| resident_graph_cache_poisoned("unpinned_entries"))?;
+        Ok(state.unpinned()?.into_iter().map(|(_key, last_access, bytes)| (last_access, bytes)).collect())
+    }
+
+    fn evict_one_lru(self: Arc<Self>) -> Result<Option<u64>> {
+        let entry = {
+            let mut state = self.state.lock().map_err(|_error| resident_graph_cache_poisoned("evict_one_lru"))?;
+            let oldest = state
+                .unpinned()?
+                .into_iter()
+                .reduce(|oldest, entry| if entry.1.is_before(oldest.1) { entry } else { oldest })
+                .map(|(key, ..)| key.clone());
+            let Some((entry, _last_access)) = oldest.and_then(|key| state.available.remove(&key)) else {
+                return Ok(None);
+            };
+            state.destructions_in_progress = state.destructions_in_progress.saturating_add(1);
+            state.evictions = state.evictions.saturating_add(1);
+            entry
+        };
+        let bytes = entry.residency.bytes();
+        let outcome = entry.take_graph().and_then(|graph| destroy_entry_after_graph_drop(&self, entry, graph));
+        finish_destruction(&self);
+        outcome.map(|_destroyed| Some(bytes))
+    }
 }
 
 /// Per-device cuGraph resident-cache subdomain.
@@ -224,7 +277,11 @@ impl fmt::Debug for GpuResidentGraphCache {
 
 impl GpuResidentGraphCache {
     /// Attaches this graph subdomain to the device's one shared cache domain.
-    pub(crate) fn new(ledger: DeviceLedger, domain: cudf::CacheAllocationDomain) -> Result<Self> {
+    pub(crate) fn new(
+        ledger: DeviceLedger,
+        domain: cudf::CacheAllocationDomain,
+        reclaimer: CacheReclaimer,
+    ) -> Result<Self> {
         let device_ordinal = ledger.device_ordinal();
         if domain.device().ordinal() != device_ordinal {
             return Err(QueryError::new(
@@ -246,14 +303,16 @@ impl GpuResidentGraphCache {
             .with_fact("domain_capacity_bytes", domain.capacity_bytes())
             .with_fact("ledger_cache_cap_bytes", ledger.profile().cache_cap_bytes));
         }
-        Ok(Self {
-            inner: Arc::new(GpuResidentGraphCacheInner {
-                ledger,
-                allocation_domain: domain,
-                state: Mutex::new(GpuResidentGraphCacheState::default()),
-                changed: Condvar::new(),
-            }),
-        })
+        let inner = Arc::new(GpuResidentGraphCacheInner {
+            ledger,
+            allocation_domain: domain,
+            reclaimer,
+            state: Mutex::new(GpuResidentGraphCacheState::default()),
+            changed: Condvar::new(),
+        });
+        let cache: Weak<GpuResidentGraphCacheInner> = Arc::downgrade(&inner);
+        inner.reclaimer.register(cache)?;
+        Ok(Self { inner })
     }
 
     /// Stable identity of the shared source/graph cache allocation domain.
@@ -354,7 +413,7 @@ impl GpuResidentGraphCache {
         if state.closed || state.preparation_pins.contains_key(resident_key) {
             return Ok(None);
         }
-        let Some(entry) = state.available.get(resident_key) else {
+        let Some((entry, _last_access)) = state.available.get(resident_key) else {
             return Ok(None);
         };
         let Some(pin) = entry.residency.try_pin()? else {
@@ -389,7 +448,7 @@ impl GpuResidentGraphCache {
         if state.closed {
             return Err(resident_graph_cache_closed("checkout"));
         }
-        let Some(entry) = state.available.get(resident_key).cloned() else {
+        let Some((entry, _last_access)) = state.available.get(resident_key).cloned() else {
             state.lookup_misses = state.lookup_misses.saturating_add(1);
             return Ok(None);
         };
@@ -476,7 +535,7 @@ impl GpuResidentGraphCache {
                 state.destructions_in_progress = state.destructions_in_progress.saturating_add(entries.len());
                 entries
             };
-            for entry in entries {
+            for (entry, _last_access) in entries {
                 let outcome = entry.take_graph().and_then(|graph| self.destroy_entry_after_graph_drop(entry, graph));
                 self.finish_destruction();
                 match outcome {
@@ -526,6 +585,7 @@ impl GpuResidentGraphCache {
             lookup_misses: state.lookup_misses,
             insertions: state.insertions,
             duplicate_inserts: state.duplicate_inserts,
+            evictions: state.evictions,
         })
     }
 
@@ -709,9 +769,9 @@ impl GpuResidentGraphInsertTransaction {
             graph: Mutex::new(Some(T::into_entry(parked))),
             allocation_scope: Arc::clone(&self.allocation_scope),
             retained_scope_usage,
-            residency: charge.commit_evictable(),
+            residency: charge.commit_evictable()?,
         });
-        state.available.insert(resident_key, entry);
+        state.available.insert(resident_key, (entry, self.cache.reclaimer.record_access()));
         state.insertions = state.insertions.saturating_add(1);
         self.cache.changed.notify_all();
         Ok(GpuResidentGraphCacheInsert::Inserted)
@@ -995,7 +1055,8 @@ where T: GpuResidentGraphTransposition
             let closed = state.closed;
             if !closed {
                 self.entry.restore_graph(T::into_entry(parked))?;
-                state.available.insert(self.resident_key.clone(), Arc::clone(&self.entry));
+                let last_access = self.cache.reclaimer.record_access();
+                state.available.insert(self.resident_key.clone(), (Arc::clone(&self.entry), last_access));
                 self.cache.changed.notify_all();
                 self.completed = true;
                 let pin = self.pin.take();
@@ -1099,48 +1160,21 @@ fn destroy_entry_after_graph_drop(
     // graph state. Only after that destructor returns may the ledger charge be
     // committed as released.
     drop(graph);
-    if entry.allocation_scope.synchronize().is_err() {
+    if let Err(fault) = prove_scope_empty(&entry.allocation_scope, &before) {
         destruction.retain_charge_after_failed_destruction()?;
-        return record_teardown_quarantine(
-            cache,
-            entry.residency.bytes(),
-            "resident graph allocation scope retirement fence failed after graph destruction",
-        )
-        .map(|_| false);
-    }
-    let after = device_health_snapshot(device);
-    if after.status() != DeviceHealthStatus::Healthy
-        || after.quarantined_teardown_count() > before.quarantined_teardown_count()
-    {
-        destruction.retain_charge_after_failed_destruction()?;
-        return record_teardown_quarantine(
-            cache,
-            entry.residency.bytes(),
-            "resident graph teardown quarantined its device",
-        )
-        .map(|_| false);
-    }
-    let scope_usage = match entry.allocation_scope.usage() {
-        Ok(usage) => usage,
-        Err(_error) => {
-            destruction.retain_charge_after_failed_destruction()?;
-            return record_teardown_quarantine(
-                cache,
-                entry.residency.bytes(),
-                "resident graph allocation scope could not be measured after graph destruction",
-            )
-            .map(|_| false);
-        },
-    };
-    if scope_usage.current_bytes != 0 || scope_usage.current_aligned_bytes != 0 || scope_usage.current_allocations != 0
-    {
-        destruction.retain_charge_after_failed_destruction()?;
-        return record_teardown_quarantine(
-            cache,
-            entry.residency.bytes(),
-            "resident graph allocation scope retained bytes after graph destruction",
-        )
-        .map(|_| false);
+        let reason = match fault {
+            ScopeTeardownFault::FenceFailed => {
+                "resident graph allocation scope retirement fence failed after graph destruction"
+            },
+            ScopeTeardownFault::DeviceQuarantined => "resident graph teardown quarantined its device",
+            ScopeTeardownFault::UsageUnavailable => {
+                "resident graph allocation scope could not be measured after graph destruction"
+            },
+            ScopeTeardownFault::BytesRetained => {
+                "resident graph allocation scope retained bytes after graph destruction"
+            },
+        };
+        return record_teardown_quarantine(cache, entry.residency.bytes(), reason).map(|_| false);
     }
     destruction.commit_after_destroy()?;
     Ok(true)
@@ -1234,6 +1268,7 @@ mod tests {
         cache::{
             DeviceCacheAllocationFactory,
             local_parquet::{GpuLocalParquetSourceCacheKey, GpuLocalParquetSourceCachePromotion},
+            reclaim::CacheReservationRequest,
         },
         gpu::{DeviceAdmissionHealth, DeviceCapabilities, DeviceResourceEnvelope, DeviceResourceProfile},
         resident::{GpuDataFrame, GpuResultHandle},
@@ -1261,7 +1296,8 @@ mod tests {
         let ledger = DeviceLedger::new(profile);
         let domain = cudf::CacheAllocationDomain::new(device, CACHE_CAP_BYTES)
             .expect("cache test allocation domain must be created");
-        let cache = GpuResidentGraphCache::new(ledger.clone(), domain).expect("graph cache must use shared domain");
+        let cache = GpuResidentGraphCache::new(ledger.clone(), domain, CacheReclaimer::default())
+            .expect("graph cache must use shared domain");
         (cache, ledger)
     }
 
@@ -1366,6 +1402,10 @@ mod tests {
                 separate_resident_graph_scopes_keep_distinct_current_resource_routes,
             ),
             (
+                "runtime::cache::resident_graph::tests::an_index_reservation_evicts_the_least_recently_used_idle_graph",
+                an_index_reservation_evicts_the_least_recently_used_idle_graph,
+            ),
+            (
                 "runtime::cache::resident_graph::tests::graph_scope_charge_survives_source_cache_eviction_between_build_and_commit",
                 graph_scope_charge_survives_source_cache_eviction_between_build_and_commit,
             ),
@@ -1386,6 +1426,32 @@ mod tests {
                 resident_graph_closed_before_an_untrusted_return_never_reopens_the_key,
             ),
         ]);
+    }
+
+    fn an_index_reservation_evicts_the_least_recently_used_idle_graph() {
+        let (cache, ledger) = cache_test_parts();
+        let [first, second, third] = ["first", "second", "third"].map(resident_key_for_identity);
+        let graph_bytes = [&first, &second, &third].map(|key| insert_forward_graph(&cache, key.clone()));
+        // The first graph is in use, and the second one was used after the third.
+        let _in_use = cache.checkout::<cugraph::Forward>(&first, None).expect("checkout").expect("cached graph");
+        drop(cache.checkout::<cugraph::Forward>(&second, None).expect("checkout").expect("cached graph"));
+        let reserve = |bytes: u64| {
+            let request = CacheReservationRequest {
+                class: CacheEntryClass::BuiltObject,
+                minimum_bytes: bytes,
+                wanted_bytes: bytes,
+            };
+            cache.inner.reclaimer.reserve(&ledger, request).expect("reserve")
+        };
+        let free = CACHE_CAP_BYTES - graph_bytes.iter().sum::<u64>();
+        assert!(reserve(free + graph_bytes[1] + graph_bytes[2] + 1).is_none());
+        assert_eq!(cache.activity().expect("activity").evictions, 0);
+
+        let reserved = reserve(free + 1).expect("the idle graphs make room");
+        assert_eq!(reserved.evicted_bytes, graph_bytes[2]);
+        assert_eq!(cache.activity().expect("activity").evictions, 1);
+        assert!(cache.checkout::<cugraph::Forward>(&third, None).expect("checkout").is_none());
+        assert!(cache.checkout::<cugraph::Forward>(&second, None).expect("checkout").is_some());
     }
 
     fn graph_scope_charge_survives_source_cache_eviction_between_build_and_commit() {
@@ -1458,7 +1524,7 @@ mod tests {
             .expect("cache pre-reservation succeeds")
             .expect("cache cap accepts the graph charge");
         let reserved_bytes = transaction.bytes();
-        assert_eq!(ledger.snapshot().unwrap().cache_evictable_resident_bytes, reserved_bytes);
+        assert_eq!(ledger.snapshot().unwrap().cache_pinned_in_use_bytes, reserved_bytes);
 
         transaction.abort_after_candidate_destroyed().expect("empty scope proves candidate teardown");
 
@@ -1484,8 +1550,8 @@ mod tests {
         drop(transaction);
 
         let snapshot = ledger.snapshot().unwrap();
-        assert_eq!(snapshot.cache_evictable_resident_bytes, reserved_bytes);
-        assert_eq!(snapshot.cache_pinned_in_use_bytes, 0);
+        assert_eq!(snapshot.cache_evictable_resident_bytes, 0);
+        assert_eq!(snapshot.cache_pinned_in_use_bytes, reserved_bytes);
         assert!(matches!(snapshot.health, DeviceAdmissionHealth::Closed { .. }));
 
         drop(live_candidate_allocation);

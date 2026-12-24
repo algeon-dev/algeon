@@ -193,6 +193,8 @@ impl AttemptExecutionManifest {
 pub struct AttemptProducerOccurrence {
     occurrence_id: String,
     execution_scope_fingerprint: PlanFingerprint,
+    /// Scopes of the other plans that can compute the same output.
+    alternative_execution_scopes: Vec<PlanFingerprint>,
     deferred_execution_scope_identity: Option<DeferredGraphExecutionScopeIdentity>,
     output_schema_fingerprint: SchemaFingerprint,
 }
@@ -207,9 +209,25 @@ impl AttemptProducerOccurrence {
         Self {
             occurrence_id: occurrence_id.into(),
             execution_scope_fingerprint,
+            alternative_execution_scopes: Vec::new(),
             deferred_execution_scope_identity: None,
             output_schema_fingerprint,
         }
+    }
+
+    /// Admits other plans for this output. A vector search selects one after
+    /// admission, when it knows whether the device cache holds the index and
+    /// how many rows pass the dataset's filter.
+    #[doc(hidden)]
+    pub fn with_alternative_execution_scopes(mut self, scopes: Vec<PlanFingerprint>) -> Self {
+        self.alternative_execution_scopes = scopes;
+        self
+    }
+
+    /// Whether the plan of `scope` was admitted to produce this output.
+    #[doc(hidden)]
+    pub fn admits_execution_scope(&self, scope: PlanFingerprint) -> bool {
+        self.execution_scope_fingerprint == scope || self.alternative_execution_scopes.contains(&scope)
     }
 
     #[doc(hidden)]
@@ -235,7 +253,7 @@ impl AttemptProducerOccurrence {
 
     #[doc(hidden)]
     pub fn matches_execution_plan(&self, plan: &QueryPlan) -> bool {
-        self.execution_scope_fingerprint == plan.execution_fingerprint()
+        self.admits_execution_scope(plan.execution_fingerprint())
             || self.deferred_execution_scope_identity.as_ref().is_some_and(|identity| identity.matches(plan))
     }
 }

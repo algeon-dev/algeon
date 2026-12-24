@@ -16,6 +16,7 @@ use super::{
 };
 use crate::{
     error::{Error, Result},
+    gpu_functions::dense_relation::{RelationPassthrough, passthrough_display, passthrough_names},
     native_exec::{
         NativeExecutionConfig,
         child_inputs::NativeChildBinding,
@@ -84,10 +85,13 @@ impl RelationFunctionSpec for CumlRelationFunctionSpec {
         self.operation.descriptor().relation_roles.iter().map(|role| role.as_str()).collect()
     }
     fn required_projection(&self, index: usize, schema: SchemaRef) -> Result<Vec<usize>> {
-        required_projection(self.operation, schema, &self.options.bindings()[index])
+        required_projection(self.operation, schema, &self.options.bindings()[index], self.options.passthrough())
     }
     fn lower(&self, bindings: &[NativeChildBinding], schema: SchemaRef) -> Result<QueryPlan> {
         lower_cuml_query_plan(self.operation, &self.options, self.model.as_deref(), bindings, schema)
+    }
+    fn passthrough_display(&self) -> Option<String> {
+        passthrough_display(self.options.passthrough())
     }
     fn feature_available(&self) -> bool {
         cfg!(feature = "cuml")
@@ -132,6 +136,7 @@ fn required_projection(
     operation: CumlOperation,
     schema: SchemaRef,
     binding: &CumlRelationBinding,
+    passthrough: &[RelationPassthrough],
 ) -> Result<Vec<usize>> {
     let mut names = vec![binding.id()];
     match binding.features() {
@@ -141,6 +146,7 @@ fn required_projection(
     if let Some(label) = binding.label() {
         names.push(label);
     }
+    names.extend(passthrough_names(passthrough, binding.relation_role().as_str()).map(String::as_str));
     let mut field_indexes = HashMap::with_capacity(schema.fields().len());
     for (index, field) in schema.fields().iter().enumerate() {
         field_indexes.entry(field.name().as_str()).or_insert(index);

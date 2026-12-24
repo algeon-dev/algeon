@@ -1,6 +1,6 @@
 ---
 sidebar_position: 3
-description: Canonical ID, Float32 and narrowed Float64 features, and supervised label contracts for cuML UDTFs.
+description: ID, feature type, missing value and supervised label contracts for cuML UDTFs.
 ---
 
 # ML Inputs
@@ -21,13 +21,15 @@ Duplicate IDs are allowed. Use `row_ordinal` to tell rows apart.
 
 Only `training` takes a separate `label`. In unsupervised `input`, a column
 called `label` is a feature. Mixing list and wide features fails with
-`list_vector_with_additional_features`.
+`list_vector_with_additional_features`. Columns that you
+[add to the result](#passthrough-columns) are not features.
 
 ### Precision
 
-**`cuml_forest_predict` requires `Float32`.** Other functions also accept
-`Float64` and convert it to `Float32`, keeping about seven significant digits.
-NaN, infinity and values that overflow during conversion fail the query.
+Features are `Float32` or `Float64`. A `Float64` feature is converted to
+`Float32`, keeping about seven significant digits. NaN, infinity and values
+that overflow during conversion fail the query. `cuml_forest_predict` accepts
+more types and missing values, as [below](#forest-values).
 
 Cast other numeric types in the subquery. Casting doubles to `REAL` there
 also avoids holding both copies during conversion on the GPU.
@@ -40,6 +42,25 @@ FROM cuml_tsvd(
 );
 ```
 
+## Add input columns to the result {/* #passthrough-columns */}
+
+Name them in `input_columns`, or in `predict_columns` for a classifier or
+regressor. This query counts the predictions that miss the known label:
+
+```sql
+SELECT count(*) AS misses
+FROM cuml_logistic_regression(
+  training => (SELECT id, d0, d1, label FROM train),
+  predict => (SELECT id, d0, d1, label FROM test),
+  predict_columns => ['label']
+)
+WHERE prediction <> label;
+```
+
+Each result row has the values of
+[its own input row](../design/gpu-table-functions.mdx#passthrough-columns).
+`training` has no such option, because no result row belongs to one of its rows.
+
 ## Input order
 
 Use a unique `ORDER BY` key in the subquery for repeatable training order and
@@ -51,14 +72,15 @@ sort only selects rows.
 ### Null values
 
 Nullable columns are fine. Null IDs, features, lists, list elements or labels
-fail with `rapids_invalid_input`. Filter missing rows or use `COALESCE` if a
+fail with `rapids_invalid_input`, except that a pretrained forest
+[scores null features](#forest-values) as missing. Filter missing rows or use `COALESCE` if a
 replacement value makes sense. Building lists from columns with `MAKE_ARRAY`
 requires an [execution mode](../integration/execution-modes.mdx) that allows CPU operators.
 
 ## Supervised classification and regression
 
 Match the feature count and order in `training` and `predict`. Omit `label`
-from `predict`. Output IDs come from `predict` and can differ in type from
+from `predict`, or name it in [`predict_columns`](#passthrough-columns). Output IDs come from `predict` and can differ in type from
 training IDs. An empty `predict` returns zero rows with the same schema.
 
 | Task | `training.label` | `prediction` |
@@ -95,6 +117,46 @@ ORDER BY score DESC;
 
 Class weights are not exposed. To trade precision for recall, threshold this
 score instead of `prediction`, which cuts at 0.5.
+
+## Forest feature values {/* #forest-values */}
+
+### Missing values
+
+`cuml_forest_predict` reads a null or NaN feature as a missing value, which
+takes the branch the model learned for missing values. The scores match
+XGBoost and LightGBM on the CPU. In a list column a null element is missing
+too. A null list or a null `id` fails the query.
+
+If training used a sentinel for missing values, such as `missing=-1` in
+XGBoost, turn it into null: `NULLIF(d0, -1)`.
+
+LightGBM models trained with `zero_as_missing=true` are not supported, because
+Treelite does not keep that setting. A LightGBM text file is rejected with
+`model_rejected`. A Treelite checkpoint made from such a model has no trace of
+the setting, so it **loads without an error and its scores can differ from
+LightGBM's**. For a checkpoint, check the training parameters yourself.
+
+### Type conversion
+
+Features can be `Float32`, `Float64` or an integer of 8 to 64 bits, and wide
+columns can have different types. Cast `Boolean` and `Decimal` columns
+yourself. Each column is converted to the model's precision without an error
+or a warning when a value rounds.
+
+| Model | Converted to | Integers stay exact up to | `Float64` features |
+| --- | --- | --- | --- |
+| XGBoost | `Float32` | 2^24 (16,777,216) | Round to `Float32` |
+| LightGBM | `Float64` | 2^53 | Exact |
+| Treelite | The precision stored in the file | As above | As above |
+
+XGBoost rounds the same way, so the scores still match. LightGBM's Python
+package reads integer columns of a pandas or Arrow table as `Float64`, but
+converts an integer NumPy matrix to `Float32` first, which can change scores
+for integers above 2^24.
+
+Infinity fails the query. So does a `Float64` value beyond the `Float32` range
+when the model is an XGBoost model. The error names the column and the number
+of such values.
 
 ## Forest feature names {/* #forest-feature-names */}
 

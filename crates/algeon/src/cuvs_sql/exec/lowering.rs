@@ -6,6 +6,7 @@ use query_planning::plan::{QueryPlan, QueryPlanBuilder, VectorAlgorithm, VectorA
 use crate::{
     cuvs_sql::{CuvsOperation, CuvsValidatedOptions, error::invalid_call},
     error::{Error, Result},
+    gpu_functions::dense_relation::argument_passthrough,
     native_exec::{child_inputs::NativeChildBinding, relation_function::add_projected_relation_source},
 };
 
@@ -54,7 +55,8 @@ pub(super) fn lower_cuvs_query_plan(
     let root = builder
         .add_vector_algorithm(
             inputs,
-            VectorAlgorithmSpec::new(algorithm, options.params().clone(), Arc::clone(&output_schema)),
+            VectorAlgorithmSpec::new(algorithm, options.params().clone(), Arc::clone(&output_schema))
+                .with_passthrough(argument_passthrough(options.passthrough())),
         )
         .map_err(|error| {
             Error::from_native(

@@ -470,6 +470,7 @@ pub(crate) fn adapter_error_to_status(error: &Error) -> Status {
     let status = match error.code() {
         ErrorCode::AlgorithmDidNotConverge => Status::failed_precondition(message),
         ErrorCode::QueryTimeout => Status::deadline_exceeded(message),
+        ErrorCode::SourceChanged => Status::aborted(message),
         _ => match error.kind() {
             ErrorKind::Cancelled => Status::cancelled(message),
             ErrorKind::NotFound => Status::not_found(message),
@@ -1005,6 +1006,7 @@ mod tests {
             match code {
                 ErrorCode::AlgorithmDidNotConverge => return Code::FailedPrecondition,
                 ErrorCode::QueryTimeout => return Code::DeadlineExceeded,
+                ErrorCode::SourceChanged => return Code::Aborted,
                 _ => {},
             }
             match code.kind() {
@@ -2067,7 +2069,7 @@ mod tests {
         );
         assert_eq!(
             adapter_error_to_status(&source).message(),
-            "source object storage object was not found while processing the request"
+            "object storage object was not found while processing the request"
         );
     }
 

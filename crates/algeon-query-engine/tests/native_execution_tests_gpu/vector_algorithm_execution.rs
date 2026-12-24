@@ -4,15 +4,15 @@ use std::sync::{
 };
 
 use arrow::{
-    array::{Float32Array, Int64Array, UInt32Array},
-    datatypes::{DataType, Field, Schema, SchemaRef},
+    array::{Float32Array, Int64Array, ListArray, UInt32Array},
+    datatypes::{DataType, Field, Float32Type, Int8Type, Schema, SchemaRef},
     record_batch::RecordBatch,
 };
 use cudf::{DataFrame, ReservationUsage, testing::run_named_cases};
 use query_engine::{
     exec::{
         QueryExecutionRequest, admit_query_plan, materialize_gpu_result_to_host, output::QueryOutput,
-        set_vector_after_index_build_hook_for_tests, set_vector_pool_coverage_hook_for_tests,
+        set_vector_after_index_build_hook_for_tests, set_vector_pool_coverage_hook_for_tests, vector_rows_memory,
     },
     rapids_backend::rapids_analysis_context,
 };
@@ -345,8 +345,8 @@ fn vector_algorithm_execution_cases() {
             compiled_knn_non_finite_input_names_the_relation_and_column,
         ),
         (
-            "vector_algorithm_execution::compiled_knn_input_failure_records_the_vector_task_and_releases_attempt_allocations",
-            compiled_knn_input_failure_records_the_vector_task_and_releases_attempt_allocations,
+            "vector_algorithm_execution::knn_over_an_empty_dataset_finds_no_neighbors",
+            knn_over_an_empty_dataset_finds_no_neighbors,
         ),
     ]);
 }
@@ -470,16 +470,52 @@ fn ivf_flat_cancellation_after_index_build_releases_query_allocations() {
     admitted.finish();
 }
 
-fn compiled_knn_input_failure_records_the_vector_task_and_releases_attempt_allocations() {
-    let error = execute_failing_columns_knn(Vec::new(), 2);
-    assert_eq!(error.code(), QueryErrorCode::RapidsInvalidInput);
-    assert_eq!(error.operation(), "query_engine.vector_algorithm.execute");
-    assert_eq!(error.fact_value("algorithm"), Some("brute_force_knn"));
-    assert_eq!(error.fact_value("reason"), Some("empty_dataset"));
+fn knn_over_an_empty_dataset_finds_no_neighbors() {
+    assert_eq!(execute_columns_knn(Vec::new(), 2).expect("a search over no rows succeeds"), 0);
+}
+
+/// libcudf pads each column and validity mask, so the allocated bytes of a one-row
+/// batch are many times those of its values.
+// The standalone runtime conflicts with the backend of the named cases.
+#[test]
+fn the_size_of_dataset_rows_does_not_count_the_padding_of_a_small_query_batch() {
+    let context = ExecutionContext::standalone(StandaloneConfig::default()).unwrap();
+    let columns = (0..128).map(|dim| format!("d{dim}")).collect::<Vec<_>>();
+    let fields = columns.iter().map(|name| Field::new(name, DataType::Float32, true)).collect::<Vec<_>>();
+    let wide = RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        columns.iter().map(|_| Arc::new(Float32Array::from(vec![Some(1.0)])) as _).collect(),
+    )
+    .unwrap();
+    let vectors = [vec![1.0_f32; 96], vec![2.0; 96]];
+    let lists = ListArray::from_iter_primitive::<Float32Type, _, _>(
+        vectors.iter().map(|vector| Some(vector.iter().map(|value| Some(*value)))),
+    );
+    let lists = RecordBatch::try_from_iter([("vector", Arc::new(lists) as _)]).unwrap();
+    let row_id = || VectorRowIdBinding::Column("id".into());
+    let small = ListArray::from_iter_primitive::<Int8Type, _, _>([Some([Some(1), Some(2)])]);
+    let small = RecordBatch::try_from_iter([("vector", Arc::new(small) as _)]).unwrap();
+    let list_binding = || VectorRelationBinding::new_vector_column(0, row_id(), "vector");
+    for (batch, binding, dimension, element_bytes) in [
+        (wide, VectorRelationBinding::new(0, row_id(), columns), 128, 4),
+        (lists.clone(), list_binding(), 96, 4),
+        (small, list_binding(), 2, 1),
+        (lists.slice(0, 0), list_binding(), 0, 4),
+    ] {
+        let frame = DataFrame::from_record_batch(&context.runtime().unwrap(), &batch).unwrap();
+        let queries = GpuResultHandle::new(&context, GpuDataFrame::new(frame), batch.schema()).unwrap();
+        let memory = |id| vector_rows_memory(&context, &queries, &binding, &id, 1_000).unwrap();
+        let (int_ids, string_ids) = (memory(DataType::Int64), memory(DataType::Utf8));
+        assert_eq!(int_ids.row_bytes, 1_000 * (element_bytes * dimension + 8));
+        assert_eq!(string_ids.row_bytes, 1_000 * element_bytes * dimension);
+        assert_eq!(string_ids.matrix_bytes, 1_000 * 4 * dimension);
+        // An exact search holds the rows twice, or the rows and their conversion to Float32.
+        assert_eq!(string_ids.exact_search_bytes(), string_ids.row_bytes * if element_bytes == 1 { 5 } else { 2 });
+    }
 }
 
 fn compiled_knn_non_finite_input_names_the_relation_and_column() {
-    let error = execute_failing_columns_knn(vec![1.0, f32::NAN, f32::INFINITY], 1);
+    let error = execute_columns_knn(vec![1.0, f32::NAN, f32::INFINITY], 1).expect_err("non-finite values");
     assert_eq!(error.code(), QueryErrorCode::RapidsInvalidInput);
     assert_eq!(error.operation(), "query_engine.vector_algorithm.pack");
     assert_eq!(error.fact_value("relation_role"), Some("dataset"));
@@ -489,9 +525,10 @@ fn compiled_knn_non_finite_input_names_the_relation_and_column() {
     assert!(error.fact_value("remedy").is_some_and(|remedy| remedy.contains("replace the values")));
 }
 
-/// Runs a single-column kNN whose failure must surface at the vector operator
-/// and checks that the attempt records the vector task and releases its domain.
-fn execute_failing_columns_knn(dataset_x: Vec<f32>, k: usize) -> QueryError {
+/// Runs a single-column kNN for one query and returns the number of neighbors.
+/// Checks that the attempt records the vector task and releases its domain,
+/// also when the search fails.
+fn execute_columns_knn(dataset_x: Vec<f32>, k: usize) -> Result<usize, QueryError> {
     let dataset_schema = vector_schema("id", VectorFixtureShape::Columns);
     let query_schema = vector_schema("query_id", VectorFixtureShape::Columns);
     let plan = knn_plan(Arc::clone(&dataset_schema), Arc::clone(&query_schema), VectorFixtureShape::Columns, k);
@@ -537,10 +574,10 @@ fn execute_failing_columns_knn(dataset_x: Vec<f32>, k: usize) -> QueryError {
     )
     .into_parts();
     let metrics = metrics.snapshot();
-    let error = match result {
-        Err(error) => error,
-        Ok(_) => panic!("invalid kNN input must fail at the vector operator"),
-    };
+    let neighbors = result.map(|output| match output {
+        QueryOutput::GpuResident(neighbors) => neighbors.num_rows(),
+        _ => panic!("the plan has a GPU sink"),
+    });
     assert_eq!(metrics.compiled_pipeline_attempts, 1);
     assert!(
         metrics
@@ -552,7 +589,7 @@ fn execute_failing_columns_knn(dataset_x: Vec<f32>, k: usize) -> QueryError {
     drop(runtime);
     assert_attempt_domain_released(&admitted);
     admitted.finish();
-    error
+    neighbors
 }
 
 #[test]

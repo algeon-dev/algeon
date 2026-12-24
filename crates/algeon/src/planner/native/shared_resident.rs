@@ -241,6 +241,7 @@ mod tests {
     };
     use datafusion::{
         execution::SessionStateBuilder,
+        physical_plan::displayable,
         prelude::{ParquetReadOptions, SessionContext},
     };
     use parquet::arrow::ArrowWriter;
@@ -394,5 +395,33 @@ mod tests {
             .filter_map(|candidate| candidate.attempt_fragment)
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(rejected_fragments, [0, 1].into());
+    }
+
+    /// A kNN dataset that the join in the root also reads. The reason for no
+    /// index reuse describes the dataset, not the shared producer in front of
+    /// it.
+    #[tokio::test]
+    async fn an_index_dataset_behind_a_shared_producer_reports_its_own_reason() {
+        for (dataset, shared, index_cache) in [
+            ("SELECT id, MAX(d0) AS d0, MAX(d1) AS d1 FROM points GROUP BY id", true, "bypass(transformed_input)"),
+            ("SELECT id, d0, d1 FROM points", false, "eligible"),
+            (
+                "SELECT id, d0, d1 FROM points WHERE id > 1",
+                false,
+                // No backend supplies a cache here.
+                "bypass(cache_disabled), exact_search_if=matching_rows<=max(20000, 32*k*n_lists/n_probes)",
+            ),
+        ] {
+            let (_dir, plan, _diagnostics) = plan_over_points(&format!(
+                "WITH data AS ({dataset}) SELECT n.neighbor_id, d.d0, d.d1 FROM cuvs_ivf_flat(\
+                   dataset => (SELECT id, d0, d1 FROM data), queries => (SELECT * FROM points), \
+                   k => 1, metric => 'sqeuclidean', n_lists => 1, n_probes => 1) n \
+                 JOIN data d ON d.id = n.neighbor_id"
+            ))
+            .await;
+            let rendered = displayable(plan.as_ref()).indent(false).to_string();
+            assert_eq!(rendered.contains(SHARED_PREFIX), shared, "{rendered}");
+            assert!(rendered.contains(&format!("index_cache={index_cache}")), "{dataset}: {rendered}");
+        }
     }
 }

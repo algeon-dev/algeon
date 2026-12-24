@@ -75,6 +75,9 @@ fn cudf_query_error_with_code(
         error = with_cudf_ffi_detail_facts(error, detail);
     }
     error = with_cudf_column_element_limit_facts(error, source);
+    if let Some(reason) = source.fact_value(FactKeyName::ValidationReason) {
+        error = error.with_fact(FactKeyName::ValidationReason.as_snake_case(), reason);
+    }
     if let Some(detail) = source.budget_exhaustion() {
         error = error.with_memory_failure(memory_failure(detail));
     }

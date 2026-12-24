@@ -218,6 +218,7 @@ pub(super) fn empty_graph_execution_result(
             policy.side_inputs.as_str(),
         ),
         cache_scope_peak_bytes: None,
+        resident_cache: None,
     })
 }
 

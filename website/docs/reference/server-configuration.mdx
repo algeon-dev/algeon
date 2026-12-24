@@ -18,8 +18,8 @@ The server applies defaults, then the TOML file, then environment overrides.
 - For scalar settings, uppercase the TOML path, replace dots with underscores
   and prepend `ALGEON_SERVER_`. For example, `native.execution_mode` becomes
   `ALGEON_SERVER_NATIVE_EXECUTION_MODE`.
-- Set `[[admission.device_profiles]]`, `[[iceberg.catalogs]]` and
-  `[[auth.mode.users]]` in TOML only.
+- Set `[[admission.device_profiles]]`, `[[iceberg.catalogs]]`,
+  `[[auth.mode.users]]` and `copy.allowed_targets` in TOML only.
 - Set [DataFusion session options](#datafusion-session-configuration) with
   `DATAFUSION_*` before startup.
 
@@ -35,7 +35,7 @@ and have no corresponding file keys.
 
 Jump to [GPU limits](#admission), [execution mode](#execution-mode),
 [authentication](#authentication), [TLS](#tls), [Parquet](#data-root),
-[S3](#s3-storage) or [Iceberg](#iceberg-catalogs).
+[COPY](#copy-targets), [S3](#s3-storage) or [Iceberg](#iceberg-catalogs).
 
 <details>
 <summary>Show server.toml with defaults and environment overrides</summary>
@@ -50,6 +50,7 @@ http2_keepalive_interval_secs = 30              # ALGEON_SERVER_HTTP2_KEEPALIVE_
 http2_keepalive_timeout_secs = 10               # ALGEON_SERVER_HTTP2_KEEPALIVE_TIMEOUT_SECS
 # init_sql = "/etc/algeon/init.sql"             # ALGEON_SERVER_INIT_SQL
 allow_client_ddl = true                         # ALGEON_SERVER_ALLOW_CLIENT_DDL
+exit_on_gpu_fault = true                        # ALGEON_SERVER_EXIT_ON_GPU_FAULT
 metadata_cache_limit_bytes = 1073741824         # ALGEON_SERVER_METADATA_CACHE_LIMIT_BYTES
 
 [admission]
@@ -102,9 +103,17 @@ max_output_staging_bytes = 1073741824           # ALGEON_SERVER_CUGRAPH_MAX_OUTP
 [models]
 # root = "/srv/models"                          # ALGEON_SERVER_MODELS_ROOT
 # max_model_bytes = 268435456                   # ALGEON_SERVER_MODELS_MAX_MODEL_BYTES
+# cache_limit_bytes = 1073741824                # ALGEON_SERVER_MODELS_CACHE_LIMIT_BYTES
+
+[vector_indexes]
+# directory = "/srv/vector-indexes"             # ALGEON_SERVER_VECTOR_INDEXES_DIRECTORY
+# limit_bytes = 68719476736                     # ALGEON_SERVER_VECTOR_INDEXES_LIMIT_BYTES
 
 [data]
 # root = "/data"                                # ALGEON_SERVER_DATA_ROOT
+
+[copy]
+allowed_targets = []                            # file only; empty refuses COPY
 
 # [s3]                                          # absent: s3:// locations fail
 # endpoint = "http://127.0.0.1:9000"            # ALGEON_SERVER_S3_ENDPOINT
@@ -147,6 +156,7 @@ The commented byte values in `[[admission.device_profiles]]` and
 | `http2_keepalive_timeout_secs` | `10` | Seconds to acknowledge a ping before the connection closes |
 | `init_sql` | unset | SQL file of DDL statements run at startup ([Startup SQL](#startup-sql)) |
 | `allow_client_ddl` | `true` | Whether Flight SQL clients may run DDL ([Client DDL](#client-ddl)) |
+| `exit_on_gpu_fault` | `true` | Whether the process exits once no GPU can recover ([GPU faults](../integration/server-deployment.mdx#gpu-faults)) |
 | `metadata_cache_limit_bytes` | `1073741824` (1 GiB) | Host-memory limit of the session's DataFusion file metadata cache for Parquet footers |
 
 `bind` takes an IP socket address such as `127.0.0.1:50051` or
@@ -184,7 +194,7 @@ Add one `[[admission.device_profiles]]` entry per GPU in selection order.
 | `default_query_limit_bytes` | Derived from managed capacity | Positive and within managed capacity minus `cache_cap_bytes`. |
 | `max_active_attempts` | `2` | Positive. |
 | `source_work_per_attempt` | `1` | Positive. |
-| `cache_cap_bytes` | `0` (no resident GPU cache) | Below managed capacity. |
+| `cache_cap_bytes` | `0` (no resident GPU cache) | Below managed capacity. Decoded sources, graphs and [vector indexes](#vector-index-cache-size) share it. |
 | `host_spill_limit_bytes` | `0` (no batch moves to host memory) | `0`, or at least 1 MiB (`1048576`) times `max_active_attempts`. |
 | `install_telemetry` | `true` | Optional boolean. |
 | `worker_count` | `max_active_attempts + 1` | At least `max_active_attempts + 1`. |
@@ -199,6 +209,124 @@ Set all three of `worker_count`, `stream_pool_size` and `lane_count` or omit all
 - Query caps stay fixed. Each attempt gets
   `host_spill_limit_bytes / max_active_attempts` rounded down for
   [host spill](../design/memory-and-query-lifetime.mdx#host-spill).
+
+### Vector index cache size {/* #vector-index-cache-size */}
+
+[Vector index reuse](../design/gpu-table-functions.mdx#vector-index-reuse)
+needs a non-zero `cache_cap_bytes`. With the default of `0`, every search
+builds and frees its own index.
+
+The share has to hold every index you want to keep plus the reservation of the
+next build. The build can [evict other entries](#cache-eviction) to get its
+reservation and returns the unused part when it ends. Add the decoded sources
+and graphs that should stay cached.
+
+These sizes are for one million 128-dimension Float32 vectors with an
+Int64 ID (SIFT1M, 0.5 GiB of vectors).
+
+| Index | Cached | Build peak | Build reservation |
+|---|---|---|---|
+| `cuvs_cagra`, `graph_degree => 32, intermediate_graph_degree => 64` | 618 MiB | 1.3 GiB | 2.4 GiB |
+| `cuvs_cagra`, `graph_degree => 64, intermediate_graph_degree => 128` | 740 MiB | 1.6 GiB | 3.1 GiB |
+| `cuvs_ivf_flat`, `n_lists => 1000` | 725 MiB | 1.2 GiB | 2.0 GiB |
+| `cuvs_ivf_pq`, `n_lists => 1000, pq_dim => 8` | 42 MiB | 0.8 GiB | 2.0 GiB |
+
+Cached and peak bytes grow with rows and dimensions. With the default
+`build_algo`, a CAGRA build also reserves 384 MiB plus 4 MiB per
+`intermediate_graph_degree`, even for a small table.
+
+A dataset of more than 2,147,483,647 elements has one index per
+[shard](../design/gpu-table-functions.mdx#dataset-shards). The share has to
+hold the indexes of all shards, because a query keeps them in the cache until
+it ends. One build runs at a time and reserves memory for its shard only. A
+full shard of Float32 vectors takes 8 GiB. Its build reserves about 26 GiB for
+CAGRA with `graph_degree => 32, intermediate_graph_degree => 64` and 32 GiB for
+the IVF indexes. Shards that don't fit show `cache_share_in_use`, and every
+query builds their indexes in its own memory.
+
+The query itself holds the vectors of one shard while it builds an index or
+searches exactly. Reading them takes up to twice their size, so allow 16 GiB in
+`default_query_limit_bytes` for full shards of Float32 vectors. A search that
+finds all indexes in the cache needs none of this.
+
+A share between the peak and the reservation still works, but each build can
+evict every other unused entry. A share below the peak never caches the index.
+`vector_index_cache_rows` then shows `bypass` with
+`entry_larger_than_cache_share`.
+
+### What leaves the GPU cache? {/* #cache-eviction */}
+
+Decoded Parquet columns, graphs and vector indexes share `cache_cap_bytes`.
+Entries in use and running builds keep their memory. Of the rest, decoded columns
+leave first, then the graphs and indexes that were unused the longest. See
+[the shared cache](../design/memory-and-query-lifetime.mdx#shared-cache) for all
+rules.
+
+### Vector index directory {/* #vector-index-directory */}
+
+```toml
+[vector_indexes]
+directory = "/srv/vector-indexes"
+limit_bytes = 68719476736
+```
+
+| `[vector_indexes]` field | Default | Constraint |
+|---|---|---|
+| `directory` | unset | Keeps built indexes on disk, in a subdirectory `algeon-vector-indexes`. Created at startup if missing. Needs a device profile with a non-zero `cache_cap_bytes`. |
+| `limit_bytes` | 64 GiB | Positive, and only valid with `directory`. |
+
+The server creates the subdirectory and changes nothing outside it. The server's
+user or root must own `directory`, and group and others must not have write
+permission, otherwise the server doesn't start. If you name a directory that
+doesn't exist, the server creates it with mode `0700`. Several servers can share
+a directory. They write one index at a time.
+
+The GPU cache and the directory have separate limits. A query looks in the GPU
+cache first, then in the directory, and builds the index only when both miss.
+An index that left the GPU cache, or that a previous server process built,
+comes back from disk without a build. Searches always read the index from GPU
+memory, so an index that doesn't fit in `cache_cap_bytes` isn't kept on disk
+either.
+
+After a build, a background thread writes the index while queries go on using
+it. A normal shutdown waits for unfinished writes within
+`observability.shutdown_grace_secs`. A write that doesn't finish leaves no
+index behind.
+
+Before it loads an index, the server checks that the file was written for the
+same data files, columns and build options, by the same Algeon build and cuVS
+library, and that its checksums match. Otherwise it builds the index again.
+Upgrading Algeon or replacing `libcuvs` therefore rebuilds every index once. The
+library is identified by its GNU build ID, which linkers add by default on
+common distributions. A server whose cuVS libraries have none doesn't start
+with a `directory`.
+
+Loading isn't always faster than a build. For one million 128-dimensional
+vectors in local files, the first query took:
+
+| Index | Built | Loaded |
+|---|---:|---:|
+| CAGRA with default options | 1.2 s | 0.3 s |
+| IVF-PQ | 0.6 s | 0.3 s |
+| IVF-Flat | 0.2 s | 0.6 s |
+
+An IVF-Flat file holds all vectors, and its build is short.
+
+When the directory reaches `limit_bytes`, the least recently used indexes are
+deleted first, including those of older versions. An index larger than the
+limit isn't written. What a server leaves behind when it is killed during a
+write is deleted at the next start or write.
+
+An embedded backend takes the same settings through
+`GpuBackendBuilder::with_vector_index_store`.
+
+:::warning
+
+The files contain your vectors and row IDs. The checksums detect damage, not
+tampering, and cuVS doesn't validate what it reads. Whoever can write to the
+directory can therefore crash the server or change its results.
+
+:::
 
 ### Query timeout {/* #query-timeout */}
 
@@ -425,12 +553,17 @@ feature decides whether its UDTFs execute or return
 [models]
 root = "/srv/models"
 max_model_bytes = 268435456
+cache_limit_bytes = 1073741824
 ```
 
 | `[models]` field | Default | Constraint |
 |---|---|---|
 | `root` | unset | Enables `cuml_forest_predict` and must be an existing directory at startup. |
 | `max_model_bytes` | 256 MiB | Positive, and only valid with `root`. |
+| `cache_limit_bytes` | 1 GiB | Host memory for [parsed models](../cuml/udtfs/cuml_forest_predict.mdx#model-cache). `0` turns the cache off. Only valid with `root`. |
+
+The limit covers the models the cache keeps. Models being parsed, and evicted
+models that running queries still use, take memory on top of it.
 
 Without `root`, `gpu_list_functions()` lists `cuml_forest_predict` as
 unavailable with `model_root_unconfigured`. Embedded sessions use
@@ -469,6 +602,47 @@ including glob characters such as `[`, `*` and `?`. Query `Orders.parquet` as
 Check `registered data root table` in the log for the name and path.
 [Startup SQL](#startup-sql) can create views over these
 [shared tables](../integration/flight-sql-server.mdx#shared-catalog).
+
+## COPY targets {/* #copy-targets */}
+
+```toml
+[copy]
+allowed_targets = ["/data/exports", "s3://results/algeon"]
+```
+
+`allowed_targets` lists the locations that Flight SQL clients may write query
+results to with [`COPY`](../integration/flight-sql-server.mdx#copy). The
+default is an empty list, which refuses every `COPY`.
+
+| Entry | Allows |
+|---|---|
+| `/data/exports` | Files below that directory. It must be an absolute path of a directory that exists when the configuration loads. |
+| `s3://results/algeon` | Objects whose key starts with `algeon/`. Requires [`[s3]`](#s3-storage). |
+| `s3://results` | Every object in the bucket. |
+
+The server resolves a target before it compares it with the list. A target
+outside every entry fails with `statement_not_permitted`.
+
+- Local symbolic links, `.` and `..` are followed to the real path. A link
+  inside `/data/exports` that points elsewhere does not extend the entry.
+- Names match by whole path segments and with their case. `/data/exports`
+  does not allow `/data/exports-old`, and `s3://results/algeon` does not allow
+  `s3://results/algeon2`.
+- Percent-encoding in a URL is decoded once before the comparison, as in a
+  `LOCATION`.
+
+Every client that can run a statement can write to every entry. The server
+writes with its own operating system user and AWS credentials. Use a directory
+that no other local user can change, because a link created between the check
+and the write is not detected. Do not list a directory that a table or
+[`[data] root`](#data-root) reads unless clients may add data to it.
+
+On S3 the credentials need `s3:PutObject` and `s3:AbortMultipartUpload`. A
+crash, an expired shutdown grace or a failed abort leaves an incomplete
+multipart upload. Configure a bucket lifecycle rule that removes those.
+
+`--check-config` fails with the reason `copy_targets_require_s3` for an `s3://`
+entry without `[s3]`. Embedded servers set `ServerConfig::copy_targets`.
 
 ## S3 storage {/* #s3-storage */}
 
@@ -638,6 +812,7 @@ $ ALGEON_SERVER_NATIVE_EXECUTION_MODE=native_preferred target/release/algeon_ser
 # Effective Algeon server configuration. Config file: none
 allow_client_ddl = true  # source: default
 bind = "127.0.0.1:50051"  # source: default
+exit_on_gpu_fault = true  # source: default
 http2_keepalive_interval_secs = 30  # source: default
 http2_keepalive_timeout_secs = 10  # source: default
 # init_sql is unset  # source: default

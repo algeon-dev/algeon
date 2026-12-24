@@ -335,6 +335,7 @@ def assert_manifest_contract() -> None:
     assert adapter["features"]["cuvs"] == [
         "dep:cuvs",
         "dep:cuvs-sys",
+        "dep:libc",
         "query-engine/cuvs",
     ]
     assert "dep:arrow-flight" in adapter["features"]["server"]

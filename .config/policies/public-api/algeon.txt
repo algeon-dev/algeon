@@ -92,6 +92,7 @@ pub use algeon::backend::GpuDeviceInstallationBounds
 pub use algeon::backend::GpuDeviceMemoryLimit
 pub use algeon::backend::GpuDeviceProfile
 pub use algeon::backend::GpuMemoryOwnership
+pub use algeon::backend::VectorIndexStoreConfig
 pub struct algeon::backend::GpuBackend
 impl algeon::backend::GpuBackend
 pub fn algeon::backend::GpuBackend::attempt_counters_snapshot(&self) -> query_runtime::attempt::queue::AttemptBackendCountersSnapshot
@@ -120,6 +121,8 @@ pub fn algeon::backend::GpuBackend::queue_policy(&self) -> &algeon::backend::Gpu
 pub fn algeon::backend::GpuBackend::same_backend(&self, &Self) -> bool
 pub fn algeon::backend::GpuBackend::session(&self) -> algeon::QueryResult<datafusion::execution::context::SessionContext>
 pub fn algeon::backend::GpuBackend::session_builder(&self) -> algeon::session::SessionBuilder
+pub fn algeon::backend::GpuBackend::unrecoverable_fault(&self) -> core::option::Option<query_runtime::runtime::backend_fault::GpuBackendFault>
+pub async fn algeon::backend::GpuBackend::wait_for_unrecoverable_fault(&self) -> query_runtime::runtime::backend_fault::GpuBackendFault
 impl algeon::backend::GpuBackend
 pub fn algeon::backend::GpuBackend::dataframe(&self, datafusion::dataframe::DataFrame) -> algeon::query::Query<'_>
 pub fn algeon::backend::GpuBackend::sql<'a>(&'a self, &'a datafusion::execution::context::SessionContext, &'a str) -> algeon::query::Query<'a>
@@ -134,6 +137,7 @@ pub fn algeon::backend::GpuBackendBuilder::with_execution_mode(self, algeon::pla
 pub fn algeon::backend::GpuBackendBuilder::with_native_execution_config(self, algeon::native_exec::NativeExecutionConfig) -> Self
 pub fn algeon::backend::GpuBackendBuilder::with_native_optimizer_options(self, query_planning::optimizer::NativeOptimizerOptions) -> Self
 pub fn algeon::backend::GpuBackendBuilder::with_queue_policy(self, algeon::backend::GpuQueuePolicy) -> Self
+pub fn algeon::backend::GpuBackendBuilder::with_vector_index_store(self, query_runtime::runtime::cache::vector_index_store::VectorIndexStoreConfig) -> Self
 #[non_exhaustive] pub struct algeon::backend::GpuQueuePolicy
 impl algeon::backend::GpuQueuePolicy
 pub fn algeon::backend::GpuQueuePolicy::max_queue_wait(&self) -> core::time::Duration
@@ -605,9 +609,11 @@ pub fn algeon::cuml_sql::CumlLogicalNode::schema(&self) -> &datafusion_common::d
 pub fn algeon::cuml_sql::CumlLogicalNode::supports_limit_pushdown(&self) -> bool
 pub fn algeon::cuml_sql::CumlLogicalNode::with_exprs_and_inputs(&self, alloc::vec::Vec<datafusion_expr::expr::Expr>, alloc::vec::Vec<datafusion_expr::logical_plan::plan::LogicalPlan>) -> datafusion_common::error::Result<Self>
 pub struct algeon::cuml_sql::CumlModelStoreConfig
+pub algeon::cuml_sql::CumlModelStoreConfig::cache_limit_bytes: u64
 pub algeon::cuml_sql::CumlModelStoreConfig::max_model_bytes: u64
 pub algeon::cuml_sql::CumlModelStoreConfig::root: std::path::PathBuf
 impl algeon::cuml_sql::CumlModelStoreConfig
+pub const algeon::cuml_sql::CumlModelStoreConfig::DEFAULT_CACHE_LIMIT_BYTES: u64
 pub const algeon::cuml_sql::CumlModelStoreConfig::DEFAULT_MAX_MODEL_BYTES: u64
 pub fn algeon::cuml_sql::CumlModelStoreConfig::new(impl core::convert::Into<std::path::PathBuf>) -> Self
 pub struct algeon::cuml_sql::CumlRelationBinding
@@ -728,6 +734,9 @@ pub algeon::error::ClientDetail::OrderingKey::name: alloc::string::String
 pub algeon::error::ClientDetail::RelationField
 pub algeon::error::ClientDetail::RelationField::data_type: alloc::string::String
 pub algeon::error::ClientDetail::RelationField::field: alloc::string::String
+pub algeon::error::ClientDetail::ResultColumns
+pub algeon::error::ClientDetail::ResultColumns::first: alloc::string::String
+pub algeon::error::ClientDetail::ResultColumns::second: alloc::string::String
 pub algeon::error::ClientDetail::UnsupportedColumn
 pub algeon::error::ClientDetail::UnsupportedColumn::data_type: alloc::string::String
 pub algeon::error::ClientDetail::UnsupportedColumn::name: alloc::string::String
@@ -775,6 +784,7 @@ pub algeon::error::ErrorCode::ServerTransportFailure
 pub algeon::error::ErrorCode::ServiceOverloaded
 pub algeon::error::ErrorCode::SizeOverflow
 pub algeon::error::ErrorCode::SourceAccessDenied
+pub algeon::error::ErrorCode::SourceChanged
 pub algeon::error::ErrorCode::SourceDependencyFailure
 pub algeon::error::ErrorCode::SourceObjectNotFound
 pub algeon::error::ErrorCode::SourceTemporaryFailure
@@ -1337,6 +1347,7 @@ pub algeon::native_report::NativeDataFusionExecutionMetrics::filtered_join_probe
 pub algeon::native_report::NativeDataFusionExecutionMetrics::final_merge_attempts: usize
 pub algeon::native_report::NativeDataFusionExecutionMetrics::final_merge_levels: usize
 pub algeon::native_report::NativeDataFusionExecutionMetrics::final_merge_max_fan_in: usize
+pub algeon::native_report::NativeDataFusionExecutionMetrics::gpu_function_rows: alloc::vec::Vec<algeon::native_report::NativeGpuFunctionMetricRow>
 pub algeon::native_report::NativeDataFusionExecutionMetrics::gpu_resident_input_handoffs: usize
 pub algeon::native_report::NativeDataFusionExecutionMetrics::graph_runtime_rows: alloc::vec::Vec<algeon::native_report::NativeGraphRuntimeMetricRow>
 pub algeon::native_report::NativeDataFusionExecutionMetrics::hash_join_build_count: usize
@@ -1386,6 +1397,7 @@ pub algeon::native_report::NativeDataFusionExecutionMetrics::source_read_prefetc
 pub algeon::native_report::NativeDataFusionExecutionMetrics::source_read_runtime_rows: alloc::vec::Vec<algeon::native_report::NativeSourceReadRuntimeMetricRow>
 pub algeon::native_report::NativeDataFusionExecutionMetrics::task_operator_rows: alloc::vec::Vec<algeon::native_report::NativeTaskOperatorMetricRow>
 pub algeon::native_report::NativeDataFusionExecutionMetrics::task_runtime_rows: alloc::vec::Vec<algeon::native_report::NativeTaskRuntimeMetricRow>
+pub algeon::native_report::NativeDataFusionExecutionMetrics::vector_index_cache_rows: alloc::vec::Vec<algeon::native_report::NativeVectorIndexCacheMetricRow>
 impl algeon::native_report::NativeDataFusionExecutionMetrics
 pub fn algeon::native_report::NativeDataFusionExecutionMetrics::dynamic_filter_measured_reduction_status(&self) -> algeon::native_report::NativeDynamicFilterMeasuredReductionStatus
 pub fn algeon::native_report::NativeDataFusionExecutionMetrics::dynamic_filter_post_decode_reduction_stage(&self) -> algeon::native_report::NativeDynamicFilterPostDecodeReductionStage
@@ -1534,6 +1546,15 @@ pub algeon::native_report::NativeFallbackPressureWorkloadItem::query_id: alloc::
 impl algeon::native_report::NativeFallbackPressureWorkloadItem
 pub fn algeon::native_report::NativeFallbackPressureWorkloadItem::new(impl core::convert::Into<alloc::string::String>, alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>) -> Self
 pub fn algeon::native_report::NativeFallbackPressureWorkloadItem::planning_failure(impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>, impl core::convert::Into<alloc::string::String>) -> Self
+pub struct algeon::native_report::NativeGpuFunctionMetricRow
+pub algeon::native_report::NativeGpuFunctionMetricRow::elapsed_ns: usize
+pub algeon::native_report::NativeGpuFunctionMetricRow::error_code: alloc::string::String
+pub algeon::native_report::NativeGpuFunctionMetricRow::function: alloc::string::String
+pub algeon::native_report::NativeGpuFunctionMetricRow::input_rows: usize
+pub algeon::native_report::NativeGpuFunctionMetricRow::outcome: alloc::string::String
+pub algeon::native_report::NativeGpuFunctionMetricRow::output_rows: usize
+impl algeon::native_report::NativeGpuFunctionMetricRow
+pub fn algeon::native_report::NativeGpuFunctionMetricRow::to_stable_kv_row(&self) -> alloc::string::String
 pub struct algeon::native_report::NativeGraphRuntimeMetricRow
 pub algeon::native_report::NativeGraphRuntimeMetricRow::algorithm: alloc::string::String
 pub algeon::native_report::NativeGraphRuntimeMetricRow::algorithm_metadata: alloc::string::String
@@ -1555,6 +1576,7 @@ pub algeon::native_report::NativeGraphRuntimeMetricRow::output_columns: usize
 pub algeon::native_report::NativeGraphRuntimeMetricRow::output_device_bytes: core::option::Option<usize>
 pub algeon::native_report::NativeGraphRuntimeMetricRow::output_rows: usize
 pub algeon::native_report::NativeGraphRuntimeMetricRow::renumber: bool
+pub algeon::native_report::NativeGraphRuntimeMetricRow::resident_cache: core::option::Option<alloc::string::String>
 pub algeon::native_report::NativeGraphRuntimeMetricRow::runtime_outcome: alloc::string::String
 pub algeon::native_report::NativeGraphRuntimeMetricRow::source_column: alloc::string::String
 pub algeon::native_report::NativeGraphRuntimeMetricRow::weight_column: core::option::Option<alloc::string::String>
@@ -1722,6 +1744,17 @@ pub algeon::native_report::NativeTaskRuntimeMetricRow::max_retained_bytes: core:
 pub algeon::native_report::NativeTaskRuntimeMetricRow::operator_kind: alloc::string::String
 impl algeon::native_report::NativeTaskRuntimeMetricRow
 pub fn algeon::native_report::NativeTaskRuntimeMetricRow::to_stable_kv_row(&self) -> alloc::string::String
+pub struct algeon::native_report::NativeVectorIndexCacheMetricRow
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::bypass_reason: core::option::Option<alloc::string::String>
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::dataset_rows: core::option::Option<usize>
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::evicted_bytes: usize
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::exact_search: core::option::Option<alloc::string::String>
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::matching_rows: core::option::Option<usize>
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::outcome: alloc::string::String
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::shard: core::option::Option<usize>
+pub algeon::native_report::NativeVectorIndexCacheMetricRow::shard_count: core::option::Option<usize>
+impl algeon::native_report::NativeVectorIndexCacheMetricRow
+pub fn algeon::native_report::NativeVectorIndexCacheMetricRow::to_stable_kv_row(&self) -> alloc::string::String
 pub struct algeon::native_report::WorkloadDatasetMetadata
 pub algeon::native_report::WorkloadDatasetMetadata::content_fingerprint: core::option::Option<alloc::string::String>
 pub algeon::native_report::WorkloadDatasetMetadata::file_count: usize
@@ -1768,7 +1801,8 @@ pub fn algeon::native_report::native_report_metric_names() -> alloc::vec::Vec<&'
 pub mod algeon::observability
 pub use algeon::observability::AdmissionRequestId
 pub use algeon::observability::BACKEND_ATTEMPT_DURATION_BUCKETS_NS
-pub use algeon::observability::BACKEND_ATTEMPT_DURATION_BUCKET_COUNT
+pub use algeon::observability::BACKEND_DURATION_BUCKET_COUNT
+pub use algeon::observability::BACKEND_FUNCTION_DURATION_BUCKETS_NS
 pub use algeon::observability::BACKEND_METRIC_DESCRIPTORS
 pub use algeon::observability::BACKEND_METRIC_DEVICE_CAPACITY
 pub use algeon::observability::BackendAdmissionHealth
@@ -1797,6 +1831,7 @@ pub use algeon::observability::BackendMetricsSnapshot
 pub use algeon::observability::CacheGraphActivity
 pub use algeon::observability::CacheSourceActivity
 pub use algeon::observability::CacheSourceEventSnapshot
+pub use algeon::observability::CacheVectorIndexActivity
 pub use algeon::observability::DeviceCacheReport
 pub use algeon::observability::DeviceFacts
 pub use algeon::observability::DeviceLedgerGrantRow
@@ -1807,8 +1842,14 @@ pub use algeon::observability::DeviceTelemetrySnapshot
 pub use algeon::observability::DeviceTelemetryStatus
 pub use algeon::observability::GpuBackendCloseSnapshot
 pub use algeon::observability::GpuBackendDeviceStartupRecord
+pub use algeon::observability::GpuBackendFault
+pub use algeon::observability::GpuCacheOutcome
+pub use algeon::observability::GpuDeviceClosure
 pub use algeon::observability::GpuExecutionPoolSnapshot
 pub use algeon::observability::GpuExecutionQuerySnapshot
+pub use algeon::observability::GpuFunctionCache
+pub use algeon::observability::GpuFunctionCallOutcome
+pub use algeon::observability::GpuFunctionMetricsSnapshot
 pub use algeon::observability::GpuJobLifecycleState
 pub use algeon::observability::KvikioCompatMode
 pub use algeon::observability::KvikioProcessConfig
@@ -1820,6 +1861,10 @@ pub use algeon::observability::RuntimeObservationExportErrorStatus
 pub use algeon::observability::RuntimeObservationPayload
 pub use algeon::observability::RuntimeTimelineEvent
 pub use algeon::observability::SealedRuntimeObservationSnapshot
+pub use algeon::observability::VectorIndexCacheBypass
+pub use algeon::observability::VectorIndexCacheOutcome
+pub use algeon::observability::VectorIndexCacheRow
+pub use algeon::observability::VectorRowFilterCounts
 pub use algeon::observability::backend_metric_descriptors
 pub use algeon::observability::write_runtime_observation_jsonl
 pub mod algeon::planner
@@ -2051,9 +2096,15 @@ pub algeon::server::ServerIcebergRestAuth::OAuth2::server_uri: core::option::Opt
 pub algeon::server::ServerIcebergRestAuth::Token(algeon::server::ServerIcebergSecret)
 pub enum algeon::server::ServerShutdown
 pub algeon::server::ServerShutdown::OsSignals
+pub algeon::server::ServerShutdown::OsSignalsOrGpuFault
 pub algeon::server::ServerShutdown::Token(tokio_util::sync::cancellation_token::CancellationToken)
 pub struct algeon::server::AuthConfig
 pub algeon::server::AuthConfig::mode: algeon::server::AuthMode
+pub struct algeon::server::CopyTarget(_)
+impl algeon::server::CopyTarget
+pub fn algeon::server::CopyTarget::parse(&str) -> algeon::server::Result<Self>
+impl core::fmt::Display for algeon::server::CopyTarget
+pub fn algeon::server::CopyTarget::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct algeon::server::CugraphServerConfig
 pub algeon::server::CugraphServerConfig::default_graph_options: algeon::cugraph_sql::CugraphGraphOptions
 pub algeon::server::CugraphServerConfig::host_boundary_config: algeon::cugraph_sql::GpuIslandHostBoundaryConfig
@@ -2096,8 +2147,10 @@ pub struct algeon::server::ServerConfig
 pub algeon::server::ServerConfig::allow_client_ddl: bool
 pub algeon::server::ServerConfig::auth: algeon::server::AuthConfig
 pub algeon::server::ServerConfig::bind_addr: core::net::socket_addr::SocketAddr
+pub algeon::server::ServerConfig::copy_targets: alloc::vec::Vec<algeon::server::CopyTarget>
 pub algeon::server::ServerConfig::cugraph: core::option::Option<algeon::server::CugraphServerConfig>
 pub algeon::server::ServerConfig::data_root: core::option::Option<std::path::PathBuf>
+pub algeon::server::ServerConfig::exit_on_gpu_fault: bool
 pub algeon::server::ServerConfig::gpu_device_profiles: alloc::vec::Vec<query_runtime::runtime::backend_core::GpuBackendDeviceProfile>
 pub algeon::server::ServerConfig::gpu_memory_ownership: alloc::vec::Vec<(usize, query_runtime::runtime::backend_core::GpuMemoryOwnership)>
 pub algeon::server::ServerConfig::http2_keepalive: algeon::server::Http2Keepalive
@@ -2111,6 +2164,7 @@ pub algeon::server::ServerConfig::query_timeout: core::option::Option<core::time
 pub algeon::server::ServerConfig::queue_policy: algeon::backend::GpuQueuePolicy
 pub algeon::server::ServerConfig::statement_ticket_ttl: core::time::Duration
 pub algeon::server::ServerConfig::tls: core::option::Option<tonic::transport::server::tls::ServerTlsConfig>
+pub algeon::server::ServerConfig::vector_indexes: core::option::Option<query_runtime::runtime::cache::vector_index_store::VectorIndexStoreConfig>
 impl algeon::server::ServerConfig
 pub fn algeon::server::ServerConfig::check_tls_material(&self) -> algeon::server::Result<()>
 impl algeon::server::ServerConfig
@@ -2274,6 +2328,7 @@ pub algeon::ErrorCode::ServerTransportFailure
 pub algeon::ErrorCode::ServiceOverloaded
 pub algeon::ErrorCode::SizeOverflow
 pub algeon::ErrorCode::SourceAccessDenied
+pub algeon::ErrorCode::SourceChanged
 pub algeon::ErrorCode::SourceDependencyFailure
 pub algeon::ErrorCode::SourceObjectNotFound
 pub algeon::ErrorCode::SourceTemporaryFailure
@@ -2400,6 +2455,8 @@ pub fn algeon::backend::GpuBackend::queue_policy(&self) -> &algeon::backend::Gpu
 pub fn algeon::backend::GpuBackend::same_backend(&self, &Self) -> bool
 pub fn algeon::backend::GpuBackend::session(&self) -> algeon::QueryResult<datafusion::execution::context::SessionContext>
 pub fn algeon::backend::GpuBackend::session_builder(&self) -> algeon::session::SessionBuilder
+pub fn algeon::backend::GpuBackend::unrecoverable_fault(&self) -> core::option::Option<query_runtime::runtime::backend_fault::GpuBackendFault>
+pub async fn algeon::backend::GpuBackend::wait_for_unrecoverable_fault(&self) -> query_runtime::runtime::backend_fault::GpuBackendFault
 impl algeon::backend::GpuBackend
 pub fn algeon::backend::GpuBackend::dataframe(&self, datafusion::dataframe::DataFrame) -> algeon::query::Query<'_>
 pub fn algeon::backend::GpuBackend::sql<'a>(&'a self, &'a datafusion::execution::context::SessionContext, &'a str) -> algeon::query::Query<'a>

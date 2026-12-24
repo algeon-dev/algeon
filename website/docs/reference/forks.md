@@ -154,6 +154,9 @@ Features (C API):
   `CuvsResources` attaches each pool stream to the query's stream
   reservation; RAFT allocations on pool streams are then charged to the query
   cap.
+- Filtered IVF-PQ search, `cuvsIvfPqSearchWithFilter`. The upstream C API
+  takes a row filter for CAGRA and IVF-Flat only, while the C++ search
+  supports one for IVF-PQ too.
 - Typed out-of-memory errors, `cuvsGetLastErrorKind` and `cuvsErrorKind_t`.
   Device OOM maps to `ErrorKind::OutOfMemory` without parsing message text.
 
@@ -165,6 +168,22 @@ Bug fixes:
   `v26.12.00` tag the patch was generated against. Before the patch, spectral
   clustering through cuGraph returned arbitrary partitions or failed to
   converge on graphs with few distinct eigenvalues.
+- IVF-Flat and IVF-PQ builds that fail release the index they started.
+  Upstream leaks it, with the device memory it had allocated.
+- Running out of device memory while an IVF list is allocated keeps its
+  out-of-memory type. Upstream reports a generic error, so the caller cannot
+  tell an exhausted device from a defect.
+- Filtered CAGRA searches with `single_cta` and `multi_kernel` return sorted
+  neighbors without gaps or duplicates. Upstream leaves removed rows as
+  missing results in the top `k` and can return a row twice.
+- An IVF-PQ cosine search returns the same distances whatever ran before it.
+  Upstream caches search kernels without the metric, so a cosine search after
+  an inner product search of the same shape returns distances that are one too
+  low.
+- A filtered CAGRA search frees the device copy of its filter payload after the
+  launch. Upstream keeps 512 bytes of device memory for almost every search
+  until the process ends, and then frees them on a destroyed stream, which can
+  crash the process.
 
 Build:
 

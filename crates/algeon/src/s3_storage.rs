@@ -23,7 +23,7 @@ use crate::{
 
 /// The region a bucket store uses when the storage names none: the ambient
 /// AWS region, then `us-east-1`, as the native source reader resolves it.
-fn fallback_region(storage: &S3SourceStorageProfile) -> String {
+pub(crate) fn fallback_region(storage: &S3SourceStorageProfile) -> String {
     storage
         .region
         .iter()

@@ -13,11 +13,12 @@ use tonic::transport::ServerTlsConfig;
 
 use super::{
     auth::{AuthConfig, AuthMode},
+    copy::{CopyTarget, copy_targets_require_s3},
     error::{Result, ServerError},
 };
 use crate::{
     server::{
-        backend::{GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy},
+        backend::{GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy, VectorIndexStoreConfig},
         coordinator::QueryCoordinatorConfig,
         cugraph_sql::{CugraphGraphConstructionPolicy, CugraphGraphOptions},
         cuml_sql::CumlModelStoreConfig,
@@ -39,6 +40,7 @@ mod native;
 mod observability;
 mod s3;
 mod tls;
+mod vector_indexes;
 
 use admission::{server_device_profiles, server_query_timeout, server_queue_policy};
 pub use cugraph::CugraphServerConfig;
@@ -60,6 +62,7 @@ pub use observability::{ServerObservabilityConfig, ServerOtlpConfig};
 use s3::s3_storage;
 pub(super) use tls::install_rustls_crypto_provider;
 use tls::tls_config;
+use vector_indexes::vector_indexes_config;
 
 const DEFAULT_BIND_ADDR: &str = "127.0.0.1:50051";
 const DEFAULT_STATEMENT_TICKET_TTL_SECS: u64 = 300;
@@ -127,6 +130,9 @@ pub struct ServerConfig {
     /// Models root for `cuml_forest_predict`, from the `[models]` table.
     /// `None` leaves the function unavailable with `model_root_unconfigured`.
     pub models: Option<CumlModelStoreConfig>,
+    /// Directory that keeps built vector indexes between server processes,
+    /// from the `[vector_indexes]` table. `None` keeps them in GPU memory only.
+    pub vector_indexes: Option<VectorIndexStoreConfig>,
     /// Directory of Parquet data, from `[data] root`. Loading resolves it to
     /// an absolute path and requires a directory.
     /// [`FlightSqlServerBuilder::build`] registers its first-level entries as
@@ -149,6 +155,11 @@ pub struct ServerConfig {
     ///
     /// [`FlightSqlServerBuilder::build`]: crate::server::FlightSqlServerBuilder::build
     pub data_root: Option<PathBuf>,
+    /// Locations that clients may write to with
+    /// `COPY (SELECT ...) TO '<target>' STORED AS PARQUET`, from
+    /// `[copy] allowed_targets`. Empty, the default, refuses every `COPY`.
+    /// An S3 entry requires `[s3]`.
+    pub copy_targets: Vec<CopyTarget>,
     /// TLS for the Flight SQL listener, from the `[tls]` table. `None` serves
     /// plaintext. The value must carry an identity, because tonic panics when
     /// it builds a listener from a config without one. A client CA makes the
@@ -171,6 +182,15 @@ pub struct ServerConfig {
     /// `statement_not_permitted` and gRPC `PERMISSION_DENIED`, while
     /// [`Self::init_sql`] and [`Self::data_root`] still register tables.
     pub allow_client_ddl: bool,
+    /// Whether the `algeon_server` process exits once its GPU backend cannot
+    /// recover, from `exit_on_gpu_fault`. Defaults to `true`, because only a
+    /// new process can use the GPU again.
+    ///
+    /// The launcher reads it to choose the [`ServerShutdown`]. An embedded
+    /// server ignores it; the application chooses the shutdown source.
+    ///
+    /// [`ServerShutdown`]: crate::server::ServerShutdown
+    pub exit_on_gpu_fault: bool,
     /// Limit, in bytes of host memory, of the DataFusion file metadata cache
     /// in the server's session, from `metadata_cache_limit_bytes`. The cache
     /// is charged for decoded Parquet footers; a footer larger than the limit
@@ -254,9 +274,15 @@ impl ServerConfig {
         let observability = server_observability_config(&file.observability, sources)?;
         let s3_storage = s3_storage(file.s3.as_ref(), sources)?;
         let iceberg_catalogs = iceberg_catalogs(file.iceberg, s3_storage.as_ref(), sources)?;
+        let copy_targets =
+            file.copy.allowed_targets.iter().map(|entry| CopyTarget::parse(entry)).collect::<Result<Vec<_>>>()?;
+        if s3_storage.is_none() && copy_targets.iter().any(|target| target.bucket().is_some()) {
+            return Err(copy_targets_require_s3());
+        }
         let native_optimizer_config = native_optimizer_config(&file.native, s3_storage, sources)?;
         let cugraph = cugraph_config(&file.cugraph, sources)?;
         let models = models_config(&file.models, sources)?;
+        let vector_indexes = vector_indexes_config(&file.vector_indexes, &gpu_device_profiles, sources)?;
         let data_root = data_root(&file.data, sources)?;
         let tls = tls_config(file.tls.as_ref(), sources)?;
         let init_sql = file.init_sql.map(|path| readable_init_sql(path, sources)).transpose()?;
@@ -275,10 +301,13 @@ impl ServerConfig {
             auth: file.auth,
             cugraph,
             models,
+            vector_indexes,
             data_root,
+            copy_targets,
             tls,
             init_sql,
             allow_client_ddl: file.allow_client_ddl.unwrap_or(true),
+            exit_on_gpu_fault: file.exit_on_gpu_fault.unwrap_or(true),
             metadata_cache_limit_bytes,
             iceberg_catalogs,
         };
@@ -430,7 +459,8 @@ impl fmt::Display for ConfigValueSource {
 /// scalar TOML leaf has one override named `ALGEON_SERVER_` followed by its
 /// path in upper case with `.` written as `_`; `native.execution_mode` is
 /// `ALGEON_SERVER_NATIVE_EXECUTION_MODE`. Arrays of tables
-/// (`admission.device_profiles`, `auth.mode.users`) are file-only. Any other
+/// (`admission.device_profiles`, `auth.mode.users`) and `copy.allowed_targets`
+/// are file-only. Any other
 /// `ALGEON_SERVER_*` variable fails loading with `invalid_configuration`,
 /// as an unknown TOML field does, and the error names the closest known
 /// variable.

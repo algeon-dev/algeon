@@ -113,6 +113,17 @@ pub enum CumlOutputContract {
     ForestPrediction,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How execution turns feature columns into the matrix the native call reads.
+pub enum CumlFeatureConversion {
+    /// All feature columns share one element type and pack as Float32. A null
+    /// or NaN fails the query.
+    Uniform,
+    /// Each feature column has its own element type and converts to the
+    /// model's precision. A null or NaN is a missing value.
+    PerColumn,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 /// Canonical SQL, validation, documentation, and output metadata for one operation.
 pub struct CumlOperationDescriptor {
@@ -130,6 +141,8 @@ pub struct CumlOperationDescriptor {
     pub relation_roles: &'static [MlRelationRole],
     /// Supported dense feature element types.
     pub vector_element_support: &'static [VectorElementType],
+    /// Conversion of feature columns and meaning of their null values.
+    pub feature_conversion: CumlFeatureConversion,
     /// Result-shape family selected by this operation.
     pub output_contract: CumlOutputContract,
     /// Required options, accepted values, and defaults.
@@ -142,13 +155,37 @@ pub struct CumlOperationDescriptor {
     pub limitations: &'static [&'static str],
 }
 
-const ELEMENTS: &[VectorElementType] = &[VectorElementType::Float32];
 /// Element types of operations that narrow Float64 features to Float32
 /// before the native call.
 const NARROWED_ELEMENTS: &[VectorElementType] = &[VectorElementType::Float32, VectorElementType::Float64];
+/// Element types forest prediction converts to the model's precision.
+const FOREST_ELEMENTS: &[VectorElementType] = &[
+    VectorElementType::Float32,
+    VectorElementType::Float64,
+    VectorElementType::Int8,
+    VectorElementType::Int16,
+    VectorElementType::Int32,
+    VectorElementType::Int64,
+    VectorElementType::UInt8,
+    VectorElementType::UInt16,
+    VectorElementType::UInt32,
+    VectorElementType::UInt64,
+];
 const ROLES: &[MlRelationRole] = &[MlRelationRole::Input];
 const SUPERVISED_ROLES: &[MlRelationRole] = &[MlRelationRole::Training, MlRelationRole::Predict];
 const SOLVERS: &[&str] = &["cov_eig_dq", "cov_eig_jacobi"];
+const INPUT_COLUMNS_OPTION: GpuOptionDefinition = GpuOptionDefinition {
+    name: "input_columns",
+    required: false,
+    kind: GpuOptionKind::PassthroughColumns { relation: "input", ordinal: "row_ordinal" },
+    description: "Columns of input to add to the result, with the values of the input row. They are not features. The option decides the result columns, so it must be a literal.",
+};
+const PREDICT_COLUMNS_OPTION: GpuOptionDefinition = GpuOptionDefinition {
+    name: "predict_columns",
+    required: false,
+    kind: GpuOptionKind::PassthroughColumns { relation: "predict", ordinal: "row_ordinal" },
+    description: "Columns of predict to add to the result, with the values of the predicted row. They are not features, and one of them can be the true label. The option decides the result columns, so it must be a literal.",
+};
 const COMMON_OPTIONS: &[GpuOptionDefinition] = &[
     GpuOptionDefinition {
         name: "input",
@@ -180,6 +217,7 @@ const COMMON_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Integer { minimum: 1, maximum: u32::MAX as u64, default: Some(15) },
         description: "Maximum number of eigensolver iterations.",
     },
+    INPUT_COLUMNS_OPTION,
 ];
 const HDBSCAN_METHODS: &[&str] = &["eom", "leaf"];
 const UMAP_INITIALIZATIONS: &[&str] = &["spectral", "random"];
@@ -227,6 +265,7 @@ const HDBSCAN_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Enum { values: HDBSCAN_METHODS, default: Some("eom") },
         description: "Select clusters by excess of mass or leaf nodes.",
     },
+    INPUT_COLUMNS_OPTION,
 ];
 const UMAP_OPTIONS: &[GpuOptionDefinition] = &[
     COMMON_OPTIONS[0],
@@ -302,6 +341,7 @@ const UMAP_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Integer { minimum: 0, maximum: u64::MAX, default: Some(0) },
         description: "Seed for reproducible initialization.",
     },
+    INPUT_COLUMNS_OPTION,
 ];
 const PREDICTION_FIELDS: &[GpuOutputFieldDefinition] = &[
     OUTPUT_FIELDS[0],
@@ -405,6 +445,7 @@ const LOGISTIC_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Boolean { default: Some(true) },
         description: "Fail the query when the fit does not converge; false scores with the last iterate.",
     },
+    PREDICT_COLUMNS_OPTION,
 ];
 const RF_CLASSIFIER_FIELDS: &[GpuOutputFieldDefinition] = &[
     PREDICTION_FIELDS[0],
@@ -505,6 +546,7 @@ const RF_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Integer { minimum: 0, maximum: u64::MAX, default: Some(0) },
         description: "Training random seed.",
     },
+    PREDICT_COLUMNS_OPTION,
 ];
 const RF_CLASSIFIER_OPTIONS: &[GpuOptionDefinition] = &[
     RF_OPTIONS[0],
@@ -527,6 +569,7 @@ const RF_CLASSIFIER_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Enum { values: RF_CRITERIA, default: Some("gini") },
         description: "Classification split criterion.",
     },
+    PREDICT_COLUMNS_OPTION,
 ];
 /// Precision contract of every operation whose element types include Float64.
 const FLOAT64_NARROWING: &str = "Float64 features, as wide columns or list elements, are narrowed to Float32 on the device before training or inference. Each value rounds to the nearest Float32, which keeps about seven significant digits; a value beyond the Float32 range becomes infinite and fails the query.";
@@ -647,6 +690,7 @@ const FOREST_OPTIONS: &[GpuOptionDefinition] = &[
         kind: GpuOptionKind::Enum { values: FOREST_FEATURE_BINDINGS, default: Some("name") },
         description: "How feature columns map to model features. 'name' matches the feature names stored in the model file and ignores column order; 'position' uses column order. A list column and a model without stored names always use position.",
     },
+    INPUT_COLUMNS_OPTION,
 ];
 const FOREST_FIELDS: &[GpuOutputFieldDefinition] = &[
     OUTPUT_FIELDS[0],
@@ -668,11 +712,13 @@ const FOREST_FIELDS: &[GpuOutputFieldDefinition] = &[
 ];
 const FOREST_LIMITATIONS: &[&str] = &[
     "Scores pretrained XGBoost (JSON, UBJSON, legacy binary), LightGBM text, and Treelite checkpoint forests with nvForest. Multi-target models are rejected at planning.",
-    "Features must be Float32 without null values and match the model feature count. Forests with double-precision thresholds widen the features to Float64 on the device.",
+    "The input must have the model's feature count. A null or NaN feature value takes the branch the model stores for missing values. An infinite value fails the query, and so does a Float64 value beyond the Float32 range when the model compares Float32.",
+    "Feature columns can have different types: Float32, Float64, and signed or unsigned integers. Each converts on the device to the type the model compares, Float32 for XGBoost and Float64 for LightGBM. Values the target type cannot hold exactly round to the nearest one: Float64 values and integers beyond 2^24 for Float32, integers beyond 2^53 for Float64.",
+    "LightGBM models trained with zero_as_missing=true are not supported. A LightGBM text file with that setting is rejected at planning. A Treelite checkpoint does not record it, so a checkpoint of such a model is accepted and its scores can differ from LightGBM's.",
     "XGBoost JSON, XGBoost UBJSON, and LightGBM files store feature names; the input must then have exactly those columns, matched case-sensitively, and a missing or extra column is rejected at planning. XGBoost legacy binary and Treelite files store none, and LightGBM's generated Column_0, Column_1, ... count as none.",
     "output => 'class_index' requires a model with at least two outputs and resolves ties to the lowest class index.",
     "Every option must be a literal, because the model file is read when the query is planned and decides the result columns.",
-    "model resolves under the server-configured models root, and files above max_model_bytes are rejected. The model is read and imported each time a query is planned; there is no model cache.",
+    "model resolves under the server-configured models root, and files above max_model_bytes are rejected. Parsed models stay in host memory up to the configured cache limit, so a query on an unchanged file does not parse it again.",
 ];
 const TSVD_LIMITATIONS: &[&str] = &[
     "Empty input returns an empty result without a native call. Nonempty input requires at least two evaluated rows and two feature dimensions. n_components cannot exceed dimension; known dimensions are checked during planning, otherwise execution reports a structured error.",
@@ -691,6 +737,7 @@ pub const CUML_OPERATION_REGISTRY: &[CumlOperationDescriptor] = &[
         use_this_when: "Reduce input features to query-local transformed rows using truncated SVD.",
         relation_roles: ROLES,
         vector_element_support: NARROWED_ELEMENTS,
+        feature_conversion: CumlFeatureConversion::Uniform,
         output_contract: CumlOutputContract::Components,
         options: COMMON_OPTIONS,
         output_fields: OUTPUT_FIELDS,
@@ -705,6 +752,7 @@ pub const CUML_OPERATION_REGISTRY: &[CumlOperationDescriptor] = &[
         use_this_when: "Find dense groups and identify noise among feature rows.",
         relation_roles: ROLES,
         vector_element_support: NARROWED_ELEMENTS,
+        feature_conversion: CumlFeatureConversion::Uniform,
         output_contract: CumlOutputContract::HdbscanClusters,
         options: HDBSCAN_OPTIONS,
         output_fields: HDBSCAN_FIELDS,
@@ -719,6 +767,7 @@ pub const CUML_OPERATION_REGISTRY: &[CumlOperationDescriptor] = &[
         use_this_when: "Embed dense feature rows into a chosen number of dimensions.",
         relation_roles: ROLES,
         vector_element_support: NARROWED_ELEMENTS,
+        feature_conversion: CumlFeatureConversion::Uniform,
         output_contract: CumlOutputContract::Embedding,
         options: UMAP_OPTIONS,
         output_fields: EMBEDDING_FIELDS,
@@ -733,6 +782,7 @@ pub const CUML_OPERATION_REGISTRY: &[CumlOperationDescriptor] = &[
         use_this_when: "Classify predict rows after fitting contiguous Int32 training labels.",
         relation_roles: SUPERVISED_ROLES,
         vector_element_support: NARROWED_ELEMENTS,
+        feature_conversion: CumlFeatureConversion::Uniform,
         output_contract: CumlOutputContract::Predictions,
         options: LOGISTIC_OPTIONS,
         output_fields: LOGISTIC_FIELDS,
@@ -747,6 +797,7 @@ pub const CUML_OPERATION_REGISTRY: &[CumlOperationDescriptor] = &[
         use_this_when: "Classify feature rows after fitting contiguous Int32 training labels.",
         relation_roles: SUPERVISED_ROLES,
         vector_element_support: NARROWED_ELEMENTS,
+        feature_conversion: CumlFeatureConversion::Uniform,
         output_contract: CumlOutputContract::Predictions,
         options: RF_CLASSIFIER_OPTIONS,
         output_fields: RF_CLASSIFIER_FIELDS,
@@ -761,6 +812,7 @@ pub const CUML_OPERATION_REGISTRY: &[CumlOperationDescriptor] = &[
         use_this_when: "Predict Float32 targets from feature rows.",
         relation_roles: SUPERVISED_ROLES,
         vector_element_support: NARROWED_ELEMENTS,
+        feature_conversion: CumlFeatureConversion::Uniform,
         output_contract: CumlOutputContract::Predictions,
         options: RF_OPTIONS,
         output_fields: RF_REGRESSOR_FIELDS,
@@ -771,10 +823,11 @@ pub const CUML_OPERATION_REGISTRY: &[CumlOperationDescriptor] = &[
         operation: CumlOperation::ForestPredict,
         sql_function_name: CUML_FOREST_PREDICT_FUNCTION,
         display_name: "Forest Predict",
-        summary: "Score Float32 rows with a pretrained XGBoost, LightGBM, or Treelite forest through nvForest.",
+        summary: "Score numeric rows with a pretrained XGBoost, LightGBM, or Treelite forest through nvForest.",
         use_this_when: "Apply an externally trained tree-ensemble model file to rows in a query.",
         relation_roles: ROLES,
-        vector_element_support: ELEMENTS,
+        vector_element_support: FOREST_ELEMENTS,
+        feature_conversion: CumlFeatureConversion::PerColumn,
         output_contract: CumlOutputContract::ForestPrediction,
         options: FOREST_OPTIONS,
         output_fields: FOREST_FIELDS,
@@ -794,7 +847,10 @@ impl CumlOperationDescriptor {
     /// The schema includes defaults and required bindings, and rejects unknown properties.
     /// Training bindings require the canonical label column.
     pub fn options_json_schema(&self) -> Value {
-        let relation_schema = dense_relation_binding_schema(self.vector_element_support);
+        let relation_schema = dense_relation_binding_schema(
+            self.vector_element_support,
+            self.feature_conversion == CumlFeatureConversion::PerColumn,
+        );
         let mut properties = serde_json::Map::new();
         let mut required = Vec::new();
         for option in self.options {

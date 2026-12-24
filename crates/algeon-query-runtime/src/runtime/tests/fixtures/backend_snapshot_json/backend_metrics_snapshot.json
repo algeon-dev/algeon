@@ -63,6 +63,40 @@
       "length": 64,
       "type": "array"
     },
+    "functions": {
+      "fields": {
+        "cuvs_cagra": {
+          "fields": {
+            "cache_lookups": {
+              "items": [{ "items": ["number"], "length": 5, "type": "array" }],
+              "length": 3,
+              "type": "array"
+            },
+            "cancelled_calls": "number",
+            "durations": {
+              "items": [
+                {
+                  "fields": {
+                    "bucket_counts": { "items": ["number"], "length": 8, "type": "array" },
+                    "count": "number",
+                    "sum": "number"
+                  },
+                  "type": "object"
+                }
+              ],
+              "length": 3,
+              "type": "array"
+            },
+            "failed_calls": { "fields": { "device_fault": "number" }, "type": "object" },
+            "input_rows": "number",
+            "ok_calls": "number",
+            "output_rows": "number"
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
     "generation": "number"
   },
   "type": "object"

@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use arrow::{array::Array, datatypes::DataType};
+use arrow::datatypes::DataType;
 use datafusion::{
-    common::{DFSchema, DFSchemaRef, Result as DataFusionResult, ScalarValue},
+    common::{DFSchema, DFSchemaRef, Result as DataFusionResult},
     logical_expr::{
-        Expr, Extension, LogicalPlan, UserDefinedLogicalNode,
+        Extension, LogicalPlan, UserDefinedLogicalNode,
         planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning},
     },
     sql::sqlparser::ast::{Query as SqlQuery, TableFactor},
@@ -24,7 +24,7 @@ use crate::{
     gpu_functions::{
         CallOption, CallRelations, GpuFunctionCallSite, GpuFunctionInvocation, NamedArgumentDefinition,
         NamedArgumentKind, RELATION_ARGUMENT, bind_named_arguments, plan_gpu_function_call, resolve_input_ordering,
-        scalar_arguments::{scalar_json, scalar_literal},
+        scalar_arguments::literal_json,
     },
 };
 
@@ -297,25 +297,4 @@ impl GpuFunctionCallSite for CugraphCallSite {
         let values = self.literal_values(literals)?;
         unbound_call_schema(self.algorithm, &relations.inputs, &self.roles, values, parameters, &self.config)
     }
-}
-
-/// The JSON value of a literal, a `make_array` of literals or an array
-/// constant.
-fn literal_json(invalid: &impl Fn() -> Error, expression: Expr) -> Result<Value> {
-    let array = match expression {
-        Expr::ScalarFunction(function) if function.name().eq_ignore_ascii_case("make_array") => {
-            return function.args.into_iter().map(|argument| literal_json(invalid, argument)).collect();
-        },
-        expression => match scalar_literal(invalid, expression)? {
-            ScalarValue::List(array) if array.is_valid(0) => array.value(0),
-            ScalarValue::LargeList(array) if array.is_valid(0) => array.value(0),
-            value => return scalar_json(invalid, value),
-        },
-    };
-    (0..array.len())
-        .map(|row| {
-            let value = ScalarValue::try_from_array(array.as_ref(), row).map_err(|_| invalid())?;
-            scalar_json(invalid, value)
-        })
-        .collect()
 }

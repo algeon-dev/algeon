@@ -12,6 +12,7 @@ mod logical;
 mod options;
 mod registry;
 mod relation_planner;
+mod row_filter;
 
 pub use exec::CuvsAlgoExec;
 pub use extension_planner::CuvsExtensionPlanner;

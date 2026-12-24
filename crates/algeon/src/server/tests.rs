@@ -63,10 +63,13 @@ fn base_config() -> ServerConfig {
         auth: AuthConfig::default(),
         cugraph: None,
         models: None,
+        vector_indexes: None,
         data_root: None,
+        copy_targets: Vec::new(),
         tls: None,
         init_sql: None,
         allow_client_ddl: true,
+        exit_on_gpu_fault: true,
         metadata_cache_limit_bytes: RECOMMENDED_METADATA_CACHE_LIMIT_BYTES,
         iceberg_catalogs: Vec::new(),
     }
@@ -172,7 +175,7 @@ fn shutdown_closes_native_admission_before_coordinator_terminalization() {
             .expect_err("native QueryService must be closed before coordinator shutdown begins");
         assert_eq!(error.code(), ErrorCode::Cancelled);
         drop(register_probe("before-shutdown").expect("coordinator remains live until admission is closed"));
-        coordinator.begin_shutdown(Instant::now())
+        coordinator.begin_shutdown(Instant::now(), ShutdownCause::Requested)
     });
 
     assert_eq!(coordinator_live.live_count(), 1);
@@ -199,6 +202,7 @@ async fn shutdown_supervisor_reports_coordinator_deadline_expiry_as_error() {
         Arc::new(io_lifecycle::ServerIoLifecycle::new()),
         Arc::clone(&coordinator),
         maintenance,
+        ServerShutdownToken::default(),
     );
 
     assert_eq!(supervisor.begin_shutdown(Instant::now()).live_count(), 1);
@@ -229,6 +233,7 @@ async fn shutdown_supervisor_propagates_native_admission_cleanup_timeout() {
         Arc::new(io_lifecycle::ServerIoLifecycle::new()),
         coordinator,
         maintenance,
+        ServerShutdownToken::default(),
     );
 
     assert_eq!(supervisor.begin_shutdown(Instant::now()).live_count(), 0);
@@ -264,7 +269,7 @@ async fn supervisor_uses_captured_expired_plan_after_coordinator_finalization_cl
         .unwrap()
         .into_execution()
         .unwrap();
-    let plan = coordinator.begin_shutdown(Instant::now());
+    let plan = coordinator.begin_shutdown(Instant::now(), ShutdownCause::Requested);
     assert_eq!(plan.live_count(), 1);
     drop(execution);
     assert!(coordinator.is_drained());

@@ -64,7 +64,7 @@ The row carries the seven `gpu_list_functions` columns plus:
 | --- | --- | --- |
 | `argument_descriptions_json` | `Utf8` | Descriptions of the non-relation arguments. |
 | `options_schema_json` | `Utf8` | JSON schema of the options object. |
-| `result_schemas_json` | `Utf8` | Default and mode-dependent result schemas, with field semantics where available. |
+| `result_schemas_json` | `Utf8` | Default and mode-dependent result schemas, with field semantics where available. `passthrough_columns` lists the options that [add input columns](../design/gpu-table-functions.mdx#passthrough-columns) to the result. |
 | `validation_request_schema_json` | `Utf8` | JSON schema that `gpu_validate_call` accepts for this UDTF. |
 | `examples_json` | `Utf8` | Quickstart, validation and execution examples. |
 | `limitations_json` | `Utf8` | Known static and runtime limitations. |

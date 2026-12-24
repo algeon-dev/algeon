@@ -21,7 +21,7 @@ pub use query_runtime::runtime::DeviceQuarantineInjection;
 #[cfg(all(test, feature = "cugraph"))]
 use query_runtime::runtime::QueryHandle;
 pub use query_runtime::runtime::{
-    DeviceCapabilities, GpuDeviceCapacityProbe, GpuDeviceMemoryLimit, GpuMemoryOwnership,
+    DeviceCapabilities, GpuDeviceCapacityProbe, GpuDeviceMemoryLimit, GpuMemoryOwnership, VectorIndexStoreConfig,
 };
 use query_runtime::runtime::{
     GpuBackendConfig, GpuBackendCore, GpuBackendSession, QueryExecutionConfig, QueueBounds, ValidatedGpuBackendConfig,
@@ -37,17 +37,19 @@ pub use query_runtime::{
 #[cfg(feature = "cugraph")]
 use crate::cugraph_sql::GraphBfsSingleflightSnapshot;
 use crate::{
-    build_info::algeon_version_table_function,
+    build_info::{algeon_version_table_function, build_info},
     error::{Error, QueryResult, Result},
     native_exec::{NativeExecutionConfig, QueryAdmissionSource, SourceChunking},
     observability::{
         BackendDiagnostics, BackendMetricsSnapshot, DeviceTelemetrySnapshot, GpuBackendCloseSnapshot,
-        GpuBackendDeviceStartupRecord, KvikioProcessConfig,
+        GpuBackendDeviceStartupRecord, GpuBackendFault, KvikioProcessConfig,
     },
     planner::{GpuExecutionMode, NativeOptimizerConfig, NativeOptimizerOptions},
     s3_storage::install_s3_storage,
     session::{AlgeonSessionStateBuilderExt, SessionBuilder, installed_algeon_native_optimizer_config},
 };
+#[cfg(feature = "cuvs")]
+use crate::{error::ErrorCode, loaded_library::loaded_library_build_id};
 
 /// The GPU backend shared by all DataFusion sessions in a process.
 ///
@@ -128,6 +130,7 @@ pub struct GpuBackendBuilder {
     devices: Vec<GpuDeviceConfig>,
     queue_policy: GpuQueuePolicy,
     attempt_completion_queue_capacity: Option<usize>,
+    vector_index_store: Option<VectorIndexStoreConfig>,
 }
 
 impl GpuBackend {
@@ -211,6 +214,25 @@ impl GpuBackend {
                 error,
             )
         })
+    }
+
+    /// Returns why this backend can no longer run GPU work, or `None` while
+    /// at least one GPU admits queries.
+    ///
+    /// A fault is permanent: every later GPU query fails with `device_fault`
+    /// until you start a new process. Out-of-memory errors and failed queries
+    /// are not faults. The state stays readable after shutdown.
+    pub fn unrecoverable_fault(&self) -> Option<GpuBackendFault> {
+        self.core.unrecoverable_fault()
+    }
+
+    /// Waits until this backend can no longer run GPU work. Returns at once
+    /// if that has already happened, and never returns on a healthy backend.
+    ///
+    /// Algeon does not end your process. Await this in a task to stop your
+    /// service and let its supervisor start a new process.
+    pub async fn wait_for_unrecoverable_fault(&self) -> GpuBackendFault {
+        self.core.wait_for_unrecoverable_fault().await
     }
 
     /// Starts shutdown without waiting. Returns `true` only for the call
@@ -340,12 +362,14 @@ impl GpuBackend {
         configured_devices: Vec<GpuDeviceConfig>,
         queue_policy: GpuQueuePolicy,
         attempt_completion_queue_capacity: Option<usize>,
+        vector_index_store: Option<VectorIndexStoreConfig>,
     ) -> Result<Self> {
         let validated = validated_backend_construction(
             optimizer_config,
             configured_devices,
             queue_policy,
             attempt_completion_queue_capacity,
+            vector_index_store,
         )?;
         let devices = validated.core_config.devices().cloned().collect();
         let core = GpuBackendCore::new(validated.core_config).map_err(|error| {
@@ -424,6 +448,7 @@ fn validated_backend_construction(
     configured_devices: Vec<GpuDeviceConfig>,
     queue_policy: GpuQueuePolicy,
     attempt_completion_queue_capacity: Option<usize>,
+    vector_index_store: Option<VectorIndexStoreConfig>,
 ) -> Result<ValidatedBackendConstruction> {
     let service_config = backend_query_execution_config(optimizer_config.native_execution_config());
     let mut core_config =
@@ -431,10 +456,41 @@ fn validated_backend_construction(
     if let Some(capacity) = attempt_completion_queue_capacity {
         core_config = core_config.with_attempt_completion_queue_capacity(capacity);
     }
+    if let Some(store) = vector_index_store {
+        core_config = core_config.with_vector_index_store(store.with_writer_build(index_writer_build()?));
+    }
     let core_config = core_config.validate().map_err(|error| {
         backend_core_build_error("invalid ownership-enforcing GPU backend core configuration", error)
     })?;
     Ok(ValidatedBackendConstruction { optimizer_config, queue_policy, core_config })
+}
+
+/// Names this build in the identity of stored vector indexes. The build IDs
+/// tell apart cuVS libraries of one version, whose file formats can differ. A
+/// library that cannot be identified must not read files of another one.
+#[cfg(feature = "cuvs")]
+fn index_writer_build() -> Result<String> {
+    let build = build_info();
+    let mut identity = format!("algeon {} {}", build.version, build.git_commit.unwrap_or("unknown"));
+    for library in ["libcuvs.so", "libcuvs_c.so"] {
+        let build_id = loaded_library_build_id(library).ok_or_else(|| {
+            Error::new(
+                ErrorCode::InvalidConfiguration,
+                "algeon_datafusion.backend.vector_index_store",
+                "a vector index directory needs a cuVS library with a GNU build ID; link it with --build-id",
+            )
+            .with_log_safe_fact("library", library)
+        })?;
+        identity.push_str(&format!(" {library}={build_id}"));
+    }
+    Ok(identity)
+}
+
+/// Without the `cuvs` feature no index is written or read.
+#[cfg(not(feature = "cuvs"))]
+fn index_writer_build() -> Result<String> {
+    let build = build_info();
+    Ok(format!("algeon {} {}", build.version, build.git_commit.unwrap_or("unknown")))
 }
 
 /// Test fixture for paths that execute an installed GPU backend. The
@@ -594,6 +650,18 @@ impl GpuBackendBuilder {
         self
     }
 
+    /// Keeps built vector indexes in a directory, so that a later process
+    /// loads them instead of building them again. The default keeps indexes
+    /// only in GPU memory.
+    ///
+    /// Indexes are loaded into the cache share of a device, so at least one
+    /// device profile needs a nonzero
+    /// [`cache_cap_bytes`](GpuDeviceProfile::with_cache_cap_bytes).
+    pub fn with_vector_index_store(mut self, store: VectorIndexStoreConfig) -> Self {
+        self.vector_index_store = Some(store);
+        self
+    }
+
     /// Validates the declaration, claims process GPU ownership, and initializes the backend.
     ///
     /// Returns a typed configuration, discovery, ownership, or resource-initialization
@@ -605,6 +673,7 @@ impl GpuBackendBuilder {
             self.devices,
             self.queue_policy,
             self.attempt_completion_queue_capacity,
+            self.vector_index_store,
         )
     }
 
@@ -620,6 +689,7 @@ impl GpuBackendBuilder {
             self.devices.clone(),
             self.queue_policy.clone(),
             self.attempt_completion_queue_capacity,
+            self.vector_index_store.clone(),
         )?;
         Ok(())
     }
@@ -700,6 +770,7 @@ mod tests {
             devices,
             queue_policy,
             attempt_completion_queue_capacity,
+            None,
         )
     }
 
@@ -1026,5 +1097,16 @@ mod tests {
             "{}",
             error.message()
         );
+    }
+
+    /// A rebuilt cuVS fork keeps its version, and its files can differ.
+    #[cfg(feature = "cuvs")]
+    #[test]
+    fn stored_indexes_name_the_loaded_cuvs_libraries() {
+        let writer = index_writer_build().expect("writer build");
+        for library in ["libcuvs.so", "libcuvs_c.so"] {
+            let build_id = loaded_library_build_id(library).expect("build ID");
+            assert!(writer.contains(&format!("{library}={build_id}")), "{writer}");
+        }
     }
 }

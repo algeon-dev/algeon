@@ -11,7 +11,11 @@
 //! A scope entered with the planning session's DataFusion file metadata cache
 //! looks up every footer there first. DataFusion fills that cache while it
 //! infers a table's schema and statistics, and a local footer parsed here is
-//! put back, so later queries of the session reuse it. Physical optimizer
+//! put back, so later queries of the session reuse it. DataFusion accepts an
+//! entry with the size and modification time of the file, which `cp -p`
+//! preserves. An entry therefore serves planning only when it also states the
+//! [`local_content_identity`] of the file, which DataFusion's own do not: the
+//! first planning over a local file parses its footer. Physical optimizer
 //! rules run synchronously on the caller's Tokio worker, so planning never
 //! reads a remote footer from the store; a remote object missing from that
 //! cache has no footer here.
@@ -29,13 +33,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     cell::RefCell,
     collections::HashMap,
-    fs::{self, File},
+    fs::{File, Metadata},
+    io,
     marker::PhantomData,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, PoisonError, Weak},
-    time::SystemTime,
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak},
 };
 
+use blake3::Hasher;
 use datafusion::{
     datasource::physical_plan::parquet::metadata::CachedParquetMetaData,
     execution::{
@@ -48,6 +54,7 @@ use parquet::{
     errors::Result as ParquetResult,
     file::metadata::{ParquetMetaData, ParquetMetaDataReader},
 };
+use rustix::fs::fstatfs;
 
 use super::pruning::local_object_path_to_filesystem;
 
@@ -71,7 +78,7 @@ pub(crate) fn footer_parses_on_this_thread() -> usize {
     THREAD_PARSES.get()
 }
 
-/// Footers keyed by path, size, and modification time, so a file rewritten
+/// Footers keyed by the content identity of their file, so a file rewritten
 /// during the scope misses the cache and is parsed again.
 pub(crate) struct FooterCache {
     state: Mutex<CacheState>,
@@ -94,15 +101,10 @@ impl std::fmt::Debug for FooterCache {
 
 #[derive(Debug, Default)]
 struct CacheState {
-    footers: HashMap<FooterKey, Arc<ParquetMetaData>>,
+    footers: HashMap<String, Arc<ParquetMetaData>>,
     retained_bytes: usize,
-}
-
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct FooterKey {
-    path: PathBuf,
-    size: u64,
-    modified: SystemTime,
+    /// The identity that each local file had when the scope first looked at it.
+    planned_identities: HashMap<PathBuf, String>,
 }
 
 impl FooterCache {
@@ -127,14 +129,17 @@ impl FooterCache {
     /// keys the cache by the path inside the store, without the bucket, and
     /// validates an entry by size and modification time; an entry whose e_tag
     /// or version differs from the object's, or whose recorded origin belongs
-    /// to another store URL or path, is refused.
+    /// to another store URL or path, is refused. The version of a local file is
+    /// its content identity, and an entry without one is refused.
     fn session_footer(&self, store_url: &ObjectStoreUrl, object: &ObjectMeta) -> Option<Arc<ParquetMetaData>> {
         let entry = self.session.as_ref()?.get(&object.location)?;
         let same_identity = |cached: &Option<String>, current: &Option<String>| match (cached, current) {
             (Some(cached), Some(current)) => cached == current,
             _ => true,
         };
+        let is_local = store_url.as_str().starts_with("file://");
         if !entry.is_valid_for(object)
+            || is_local && entry.meta.version != object.version
             || !same_identity(&entry.meta.e_tag, &object.e_tag)
             || !same_identity(&entry.meta.version, &object.version)
         {
@@ -151,34 +156,36 @@ impl FooterCache {
     }
 
     /// The footer of the local file at `path`, which the store names
-    /// `location`. A cached footer is current only for the size and
-    /// modification time the file has on disk now, not the ones the scan
-    /// listed, because execution reads the file as it is now.
+    /// `location`. A cached footer is current only for the identity the file
+    /// has on disk now, not the one the scan listed, because execution reads the
+    /// file as it is now.
     fn footer(&self, location: &ObjectStorePath, path: &Path) -> ParquetResult<Arc<ParquetMetaData>> {
-        let file_metadata = fs::metadata(path)?;
-        let modified = file_metadata.modified()?;
+        // A rename between the identity check and the footer read must leave
+        // both looking at the same inode.
+        let file = File::open(path)?;
+        let (identity, file_metadata) = file_identity(path, &file)?;
+        self.lock().planned_identities.entry(path.to_path_buf()).or_insert_with(|| identity.clone());
         let on_disk = ObjectMeta {
             location: location.clone(),
-            last_modified: modified.into(),
+            last_modified: file_metadata.modified()?.into(),
             size: file_metadata.len(),
             e_tag: None,
-            version: None,
+            version: Some(identity.clone()),
         };
         if let Some(footer) = self.session_footer(&ObjectStoreUrl::local_filesystem(), &on_disk) {
             return Ok(footer);
         }
-        let key = FooterKey { path: path.to_path_buf(), size: file_metadata.len(), modified };
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(footer) = state.footers.get(&key) {
+        let mut state = self.lock();
+        if let Some(footer) = state.footers.get(&identity) {
             return Ok(Arc::clone(footer));
         }
-        let footer = Arc::new(parse_footer(path)?);
+        let footer = Arc::new(parse_footer(&file)?);
         #[cfg(test)]
         self.parses.fetch_add(1, Ordering::Relaxed);
         let footer_bytes = footer.memory_size();
         if state.retained_bytes.saturating_add(footer_bytes) <= self.budget_bytes {
             state.retained_bytes += footer_bytes;
-            state.footers.insert(key, Arc::clone(&footer));
+            state.footers.insert(identity, Arc::clone(&footer));
         }
         // DataFusion rejects an entry larger than its cache limit; the scope
         // map above still shares such a footer within this scope.
@@ -191,16 +198,77 @@ impl FooterCache {
         Ok(footer)
     }
 
+    fn planned_identity(&self, path: &Path) -> io::Result<String> {
+        if let Some(identity) = self.lock().planned_identities.get(path) {
+            return Ok(identity.clone());
+        }
+        let identity = local_content_identity(path)?;
+        Ok(self.lock().planned_identities.entry(path.to_path_buf()).or_insert(identity).clone())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CacheState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[cfg(test)]
     fn parses(&self) -> usize {
         self.parses.load(Ordering::Relaxed)
     }
 }
 
-fn parse_footer(path: &Path) -> ParquetResult<ParquetMetaData> {
+/// Current identity for local Parquet footers, native scans and kNN reads.
+///
+/// The inode and change time distinguish replacements that preserve the size
+/// and modification time. Two stores to one shared writable mapping, however,
+/// can leave every timestamp unchanged while the page stays dirty.
+pub(super) fn local_content_identity(path: &Path) -> io::Result<String> {
+    file_identity(path, &File::open(path)?).map(|(identity, _)| identity)
+}
+
+fn file_identity(path: &Path, file: &File) -> io::Result<(String, Metadata)> {
+    let metadata = file.metadata()?;
+    let mut identity = format!(
+        "local:{}:{}:mtime={}.{:09}:ctime={}.{:09}:inode={}",
+        path.display(),
+        metadata.size(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+        metadata.ino(),
+    );
+
+    // Linux ext4 and XFS writeback write-protects shared mappings. Sample
+    // timestamps before writeback so the next write fault after it cannot
+    // become part of this snapshot. A clean file needs no data read.
+    const EXT4_SUPER_MAGIC: i64 = 0xef53;
+    const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
+    if matches!(fstatfs(file)?.f_type, EXT4_SUPER_MAGIC | XFS_SUPER_MAGIC) {
+        file.sync_data()?;
+    } else {
+        // In particular, fdatasync on tmpfs leaves dirty pages writable.
+        let digest = Hasher::new().update_reader(file)?.finalize();
+        identity.push_str(":blake3=");
+        identity.push_str(&digest.to_hex());
+    }
+    Ok((identity, metadata))
+}
+
+/// The content identity of the local file at `path` for a scan that is being
+/// planned: the one it had before the active scope read its footer for the
+/// first time. Row groups and columns that the scope chose from a footer then
+/// never carry the identity of a later version of the file.
+pub(crate) fn planned_local_identity(path: &Path) -> io::Result<String> {
+    match ACTIVE_CACHE.with_borrow(Clone::clone) {
+        Some(cache) => cache.planned_identity(path),
+        None => local_content_identity(path),
+    }
+}
+
+fn parse_footer(file: &File) -> ParquetResult<ParquetMetaData> {
     #[cfg(test)]
     THREAD_PARSES.set(THREAD_PARSES.get() + 1);
-    ParquetMetaDataReader::new().parse_and_finish(&File::open(path)?)
+    ParquetMetaDataReader::new().parse_and_finish(file)
 }
 
 /// Shares one [`FooterCache`] across every [`parquet_footer`] call on this
@@ -274,7 +342,7 @@ pub(crate) fn object_parquet_footer(
         let path = local_object_path_to_filesystem(object.location.as_ref());
         let footer = match cache {
             Some(cache) => cache.footer(&object.location, &path),
-            None => parse_footer(&path).map(Arc::new),
+            None => File::open(&path).map_err(Into::into).and_then(|file| parse_footer(&file)).map(Arc::new),
         };
         return footer.map_err(|_error| FooterUnavailable::Local);
     }
@@ -394,6 +462,10 @@ pub fn cached_remote_parquet_footer(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    #[cfg(feature = "cuvs")]
+    use std::{os::fd::AsRawFd, ptr};
+
     use arrow::{
         array::Int64Array,
         datatypes::{DataType, Field, Schema},
@@ -425,10 +497,43 @@ mod tests {
         let cache = FooterCache::new(usize::MAX);
 
         assert_eq!(cache.footer(&location(&path), &path).unwrap().num_row_groups(), 2);
+        let planned = cache.planned_identity(&path).unwrap();
         write_parquet(&path, 8);
 
         assert_eq!(cache.footer(&location(&path), &path).unwrap().num_row_groups(), 4);
         assert_eq!(cache.parses(), 2);
+        // The scope chose row groups from the first footer, so its scans name that version.
+        assert_eq!(cache.planned_identity(&path).unwrap(), planned);
+        assert_ne!(local_content_identity(&path).unwrap(), planned);
+    }
+
+    #[cfg(feature = "cuvs")]
+    #[test]
+    fn a_second_write_to_the_same_shared_mapping_invalidates_the_footer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mapped.parquet");
+        write_parquet(&path, 4);
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        let len = file.metadata().unwrap().len() as usize;
+        // SAFETY: The test owns this file and keeps its length fixed until munmap.
+        let mapping = unsafe {
+            libc::mmap(ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, file.as_raw_fd(), 0)
+        };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        // SAFETY: The last byte is in the mapping. No references alias it.
+        let magic = unsafe { mapping.cast::<u8>().add(len - 1) };
+        // Dirty the page before planning without changing the Parquet magic.
+        // SAFETY: Both writes are in bounds and ordered with respect to the reads.
+        unsafe { magic.write_volatile(b'1') };
+        let cache = FooterCache::new(usize::MAX);
+        cache.footer(&location(&path), &path).unwrap();
+        let planned = cache.planned_identity(&path).unwrap();
+        // SAFETY: The mapping remains valid until this final write.
+        unsafe { magic.write_volatile(b'0') };
+        // SAFETY: This releases exactly the mapping obtained above.
+        assert_eq!(unsafe { libc::munmap(mapping, len) }, 0);
+        assert_ne!(local_content_identity(&path).unwrap(), planned);
+        assert!(cache.footer(&location(&path), &path).is_err());
     }
 
     #[test]
@@ -473,6 +578,14 @@ mod tests {
         write_parquet(&path, 8);
         let rewritten = store.head(&location(&path)).await.unwrap();
         assert_eq!(row_groups_in_new_scope(&rewritten), (4, 1), "a rewritten file must be parsed again");
+
+        // `cp -p` keeps the modification time, and the replacement can have the same size.
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, fs::read(&path).unwrap()).unwrap();
+        File::options().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        let replaced = store.head(&location(&path)).await.unwrap();
+        assert_eq!((replaced.size, replaced.last_modified), (rewritten.size, rewritten.last_modified));
+        assert_eq!(row_groups_in_new_scope(&replaced), (4, 1), "a replaced file must be parsed again");
     }
 
     #[tokio::test]

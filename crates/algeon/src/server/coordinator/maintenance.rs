@@ -20,7 +20,7 @@ use super::{
     retention::checked_deadline,
     types::{QueryPhase, QueryTerminal, QueryTerminalOutcome, RetainedUnavailableReason, UnfinishedQuery},
 };
-use crate::server::adapter_error::{Error, ErrorCode};
+use crate::server::shutdown_token::ShutdownCause;
 
 pub(crate) trait CoordinatorMaintenanceClock: Send + Sync + 'static {
     fn now(&self) -> Instant;
@@ -226,19 +226,17 @@ impl QueryCoordinator {
         }
     }
 
-    pub(crate) fn begin_shutdown(&self, now: Instant) -> QueryCoordinatorShutdownPlan {
-        let shutdown_error = Arc::new(CapturedError::from_adapter_error(&Error::new(
-            ErrorCode::Cancelled,
-            "algeon_datafusion.server.flight.shutdown",
-            "server shutting down; statement aborted",
-        )));
+    /// Starts the drain. Every query without an outcome records the error of
+    /// `cause`, which is also what its client receives.
+    pub(crate) fn begin_shutdown(&self, now: Instant, cause: ShutdownCause) -> QueryCoordinatorShutdownPlan {
+        let shutdown_error = Arc::new(CapturedError::from_adapter_error(&cause.statement_error()));
         // Attempt cancellation synchronously seals its observation and calls
         // back into the coordinator to attach the immutable report. Take all
         // callback-capable handles while locked, but invoke them only after
         // the state transition is visible and the mutex has been released.
         let (live_count, deadline, tickets_to_cancel, executions_to_cancel) = {
             let mut state = self.lock_state();
-            state.accepting = false;
+            state.shutdown.get_or_insert(cause);
             let deadline = *state.shutdown_deadline.get_or_insert(checked_deadline(now, self.config.shutdown_grace));
             let mut removed_tickets = 0usize;
             let mut tickets_to_cancel = Vec::new();
@@ -254,8 +252,7 @@ impl QueryCoordinator {
                 if let Some(cancellation) = &record.execution_cancellation {
                     executions_to_cancel.push(cancellation.clone());
                 }
-                let terminal =
-                    QueryTerminal::Cancelled { stage: "server_shutdown", error: Arc::clone(&shutdown_error) };
+                let terminal = QueryTerminal::stopped_by_shutdown(cause, Arc::clone(&shutdown_error));
                 Self::record_terminal(record, terminal, now);
                 if record.phase == QueryPhase::Ticketed {
                     record.phase = QueryPhase::Finalizing;

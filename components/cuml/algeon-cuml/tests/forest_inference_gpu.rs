@@ -2,8 +2,8 @@ use std::{fs, path::PathBuf, sync::Arc};
 
 use cudf::{CudfAllocationAttribution, DenseMatrixLayout, PackedMatrix, QueryMemoryDomainOptions, Runtime};
 use cuml::{
-    CumlResources, DeviceMatrix, ErrorCode, FailurePhase, ForestInferenceModel, ForestModelFormat, ForestOutput,
-    ForestOutputKind, ForestPrecision, inspect_forest_model,
+    CumlResources, DeviceMatrix, ErrorCode, FailurePhase, ForestFeatures, ForestInferenceModel, ForestModelFormat,
+    ForestOutput, ForestOutputKind, ForestPrecision, inspect_forest_model,
 };
 use cuml_sys::{CUML_SUCCESS, test_support::cuml_test_forest_gtil_predict};
 
@@ -76,12 +76,8 @@ fn resources() -> (Arc<Runtime>, CumlResources) {
 /// Runs a model over its fixture input and returns row-major outputs.
 fn predict(resources: &CumlResources, model: &ForestInferenceModel, rows: &[Vec<f32>]) -> cuml::Result<Vec<Vec<f64>>> {
     let packed = pack(resources.runtime(), rows, model.info().precision);
-    let validated = packed.validate().unwrap();
-    let matrix = match model.info().precision {
-        ForestPrecision::Single => DeviceMatrix::from_validated(&validated)?,
-        ForestPrecision::Double => DeviceMatrix::from_validated_float64(&validated)?,
-    };
-    let series = model.predict(resources, &matrix)?.into_series()?;
+    let validated = packed.validate_missing_as_nan().unwrap();
+    let series = model.predict(resources, ForestFeatures::from_missing_as_nan(&validated)?)?.into_series()?;
     let columns = series
         .iter()
         .map(|series| match model.output_kind() {
@@ -133,6 +129,39 @@ fn scores_match_source_predictor_and_gtil() {
     }
 }
 
+/// The reference predictions come from XGBoost and LightGBM on the CPU.
+#[test]
+fn missing_values_follow_the_default_branch_of_the_source_library() {
+    let (runtime, resources) = resources();
+    let input = fs::read_to_string(fixture_path("missing_values.input.csv")).unwrap();
+    let cells = input.lines().flat_map(|line| line.split(','));
+    let value = |cell: &str| if cell.is_empty() { f64::NAN } else { cell.parse::<f64>().unwrap() };
+    let values = cells.map(value).collect::<Vec<_>>();
+    assert!(values.iter().any(|value| value.is_nan()));
+    let rows = values.len() / 5;
+    for (name, model, format) in [
+        ("xgb_missing_values", "xgb_missing_values.json", ForestModelFormat::XgboostJson),
+        ("lgb_missing_values", "lgb_missing_values.txt", ForestModelFormat::LightGbm),
+    ] {
+        let forest =
+            ForestInferenceModel::import(&resources, &checkpoint(model, format), ForestOutput::Scores).expect(model);
+        let column = match forest.info().precision {
+            ForestPrecision::Single => {
+                runtime.column_from_slice(&values.iter().map(|value| *value as f32).collect::<Vec<_>>())
+            },
+            ForestPrecision::Double => runtime.column_from_slice(&values),
+        }
+        .unwrap();
+        let packed = runtime.pack_flat_column(&column, rows, 5, DenseMatrixLayout::RowMajor).unwrap();
+        let validated = packed.validate_missing_as_nan().unwrap();
+        let features = ForestFeatures::from_missing_as_nan(&validated).unwrap();
+        let scores = forest.predict(&resources, features).unwrap().into_series().unwrap();
+        let scores = scores[0].to_vec_strict::<f32>().unwrap();
+        let actual = scores.into_iter().map(|score| vec![f64::from(score)]).collect::<Vec<_>>();
+        assert_close(&actual, &csv(&format!("{name}.expected.csv")), name);
+    }
+}
+
 #[test]
 fn double_threshold_forest_keeps_float32_inputs_on_the_exact_branch() {
     let (_runtime, resources) = resources();
@@ -180,8 +209,9 @@ fn predict_rejects_inputs_outside_the_model_contract() {
     assert_eq!(error.code(), ErrorCode::ShapeMismatch);
 
     let packed = pack(&runtime, &rows, ForestPrecision::Double);
-    let validated = packed.validate().unwrap();
-    let error = forest.predict(&resources, &DeviceMatrix::from_validated_float64(&validated).unwrap()).err().unwrap();
+    let validated = packed.validate_missing_as_nan().unwrap();
+    let features = ForestFeatures::from_missing_as_nan(&validated).unwrap();
+    let error = forest.predict(&resources, features).err().unwrap();
     assert_eq!(error.code(), ErrorCode::UnsupportedDtype);
 
     let columns = (0..4)

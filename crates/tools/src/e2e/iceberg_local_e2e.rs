@@ -8,9 +8,10 @@
 //! `iceberg` feature, and checks the catalogs through a Flight SQL client:
 //! the catalog, namespace and table listings, tables created and dropped
 //! behind the running server, a native aggregate over a
-//! REST table and a Glue table, metadata-only schema changes and the
-//! visible rows of a snapshot with a position-delete file. The runner removes
-//! every namespace, table and object it wrote.
+//! REST table and a Glue table, metadata-only schema changes, the visible
+//! rows of a snapshot with a position-delete file and vector index reuse
+//! across snapshots. The runner removes every namespace, table and object it
+//! wrote.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -21,7 +22,7 @@ use std::{
     path::Path,
     str::FromStr,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use algeon::{
@@ -34,12 +35,12 @@ use algeon::{
 };
 use algeon_iceberg::{IcebergTableListRefresher, connect_catalog, register_iceberg_catalogs};
 use arrow::{
-    array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray},
+    array::{Array, ArrayRef, Float32Array, Int64Array, RecordBatch, StringArray},
     compute::{cast, concat_batches},
     datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef},
 };
 use arrow_flight::{
-    FlightInfo,
+    Action, FlightInfo,
     error::FlightError,
     sql::{CommandGetDbSchemas, CommandGetTables, client::FlightSqlServiceClient},
 };
@@ -65,6 +66,7 @@ use iceberg::{
     },
 };
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 
@@ -72,11 +74,12 @@ use crate::connection_retry::{ConnectionRetryConfig, connect_with_retry};
 
 type E2eResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-const S3_ENDPOINT: &str = "http://127.0.0.1:9000";
+/// Host ports of the services, read by the compose files too.
+const S3_PORT: (&str, u16) = ("ALGEON_S3_LOCAL_PORT", 9000);
+const REST_PORT: (&str, u16) = ("ALGEON_ICEBERG_LOCAL_REST_PORT", 8181);
+const GLUE_PORT: (&str, u16) = ("ALGEON_ICEBERG_LOCAL_GLUE_PORT", 5001);
 const REGION: &str = "us-east-1";
-const REST_URI: &str = "http://127.0.0.1:8181";
 const REST_WAREHOUSE: &str = "s3://algeon-e2e/warehouse/";
-const GLUE_ENDPOINT: &str = "http://127.0.0.1:5001";
 const GLUE_WAREHOUSE: &str = "s3://algeon-e2e/glue-warehouse";
 const REST_CATALOG: &str = "rest";
 const GLUE_CATALOG: &str = "glue";
@@ -84,6 +87,11 @@ const TABLE: &str = "events";
 const DELETES_TABLE: &str = "events_with_deletes";
 /// Created and dropped while the server runs.
 const CREATED_TABLE: &str = "created_later";
+const VECTORS_TABLE: &str = "vectors";
+const VECTORS_DELETES_TABLE: &str = "vectors_with_deletes";
+/// One process installs device memory options once, so every server of the run
+/// has the cache share that index reuse needs.
+const CACHE_SHARE_BYTES: u64 = 512 * 1024 * 1024;
 const GROUPS: i64 = 7;
 /// Ids of the two data files of the REST table.
 const REST_FILES: [std::ops::Range<i64>; 2] = [0..1_000, 1_000..2_500];
@@ -93,6 +101,8 @@ const DELETE_FILE_PATH_FIELD_ID: i32 = 2_147_483_546;
 const DELETE_POS_FIELD_ID: i32 = 2_147_483_545;
 const CONNECT_BUDGET: Duration = Duration::from_secs(30);
 const CONNECT_BACKOFF: Duration = Duration::from_millis(100);
+const STATS_BUDGET: Duration = Duration::from_secs(30);
+const CORRELATION_ID_HEADER: &str = "x-algeon-correlation-id";
 
 /// Catalog objects the run created, removed in reverse order at the end.
 #[derive(Default)]
@@ -140,14 +150,16 @@ pub async fn run(args: Vec<String>) -> E2eResult<()> {
 }
 
 fn print_usage() {
+    let ((s3, s3_port), (rest, rest_port), (glue, glue_port)) = (S3_PORT, REST_PORT, GLUE_PORT);
     println!(
         "Usage: iceberg-local-e2e\n\n\
          Writes Iceberg tables through a REST catalog and a Glue catalog, serves both from an in-process\n\
          Flight SQL server, and removes what it wrote. It checks listings, aggregates and metadata-only\n\
-         schema changes in native_required mode and checks visible rows after a position delete in all\n\
-         three modes. It needs the services of crates/tools/fixtures/iceberg-local/compose.yaml: RustFS at {S3_ENDPOINT}, the REST\n\
-         catalog at {REST_URI} and moto as Glue at {GLUE_ENDPOINT}. S3 and Glue credentials come from the\n\
-         default AWS chain.\n\n\
+         schema changes and vector index reuse in native_required mode and checks visible rows after a\n\
+         position delete in all three modes. It needs the services of\n\
+         crates/tools/fixtures/iceberg-local/compose.yaml on 127.0.0.1: RustFS on port {s3_port} ({s3}),\n\
+         the REST catalog on {rest_port} ({rest}) and moto as Glue on {glue_port} ({glue}).\n\
+         S3 and Glue credentials come from the default AWS chain.\n\n\
            docker compose -f crates/tools/fixtures/iceberg-local/compose.yaml up -d --wait\n\
            AWS_ACCESS_KEY_ID=algeon-e2e AWS_SECRET_ACCESS_KEY=algeon-e2e-secret \\\n\
              flock /tmp/cudf-gpu.lock cargo run -p tools --features iceberg-local-e2e -- iceberg-local-e2e\n\
@@ -160,17 +172,26 @@ fn print_usage() {
 fn server_config(dir: &Path) -> E2eResult<ServerConfig> {
     fs::create_dir_all(dir)?;
     let path = dir.join("server.toml");
+    let (s3, rest, glue) = (local_endpoint(S3_PORT)?, local_endpoint(REST_PORT)?, local_endpoint(GLUE_PORT)?);
     let toml = format!(
         "[native]\nexecution_mode = \"native_required\"\n\n\
-         [s3]\nendpoint = \"{S3_ENDPOINT}\"\nregion = \"{REGION}\"\npath_style = true\n\n\
-         [[iceberg.catalogs]]\nname = \"{REST_CATALOG}\"\nkind = \"rest\"\nuri = \"{REST_URI}\"\nwarehouse = \"{REST_WAREHOUSE}\"\n\n\
+         [s3]\nendpoint = \"{s3}\"\nregion = \"{REGION}\"\npath_style = true\n\n\
+         [[iceberg.catalogs]]\nname = \"{REST_CATALOG}\"\nkind = \"rest\"\nuri = \"{rest}\"\nwarehouse = \"{REST_WAREHOUSE}\"\n\n\
          [[iceberg.catalogs]]\nname = \"{GLUE_CATALOG}\"\nkind = \"glue\"\nwarehouse = \"{GLUE_WAREHOUSE}\"\n\
-         region = \"{REGION}\"\nendpoint = \"{GLUE_ENDPOINT}\"\n\n\
-         [[admission.device_profiles]]\ndevice_ordinal = 0\n"
+         region = \"{REGION}\"\nendpoint = \"{glue}\"\n\n\
+         [[admission.device_profiles]]\ndevice_ordinal = 0\ncache_cap_bytes = {CACHE_SHARE_BYTES}\n"
     );
     fs::write(&path, toml)?;
     let config = ServerConfig::from_vars([(ALGEON_SERVER_CONFIG_FILE_ENV, path.to_string_lossy().into_owned())])?;
     Ok(config.with_gpu_memory_ownership([(0, GpuMemoryOwnership::WholeDeviceExclusive)]))
+}
+
+fn local_endpoint((variable, default): (&str, u16)) -> E2eResult<String> {
+    let port = match env::var(variable) {
+        Ok(port) => port.parse().map_err(|error| format!("{variable}={port} is not a port: {error}"))?,
+        Err(_) => default,
+    };
+    Ok(format!("http://127.0.0.1:{port}"))
 }
 
 /// `id`, `grp` and `val`, all required longs.
@@ -204,7 +225,7 @@ async fn write_tables(
     let target = files[0].file_path().to_string();
     let rest_events = append(rest.as_ref(), &rest_events, files).await?;
     let deletes_ident = TableIdent::new(NamespaceIdent::new(namespace.to_string()), DELETES_TABLE.to_string());
-    commit_position_delete(rest, &rest_events, &deletes_ident, &target).await?;
+    commit_position_delete(rest.as_ref(), &rest_events, &deletes_ident, &target).await?;
     written.tables.push((Arc::clone(rest), deletes_ident));
     println!("rest tables written: {TABLE} ({} data files), {DELETES_TABLE} (1 position delete)", REST_FILES.len());
 
@@ -241,8 +262,12 @@ fn events_batch(schema: &ArrowSchemaRef, ids: std::ops::Range<i64>) -> E2eResult
 /// Writes `ids` with Iceberg's Parquet writer, which records field ids and
 /// column bounds, under the table's data directory.
 async fn write_events(table: &Table, prefix: &str, ids: std::ops::Range<i64>) -> E2eResult<Vec<DataFile>> {
+    let arrow_schema: ArrowSchemaRef = Arc::new(table.metadata().current_schema().as_ref().try_into()?);
+    write_batch(table, prefix, events_batch(&arrow_schema, ids)?).await
+}
+
+async fn write_batch(table: &Table, prefix: &str, batch: RecordBatch) -> E2eResult<Vec<DataFile>> {
     let iceberg_schema = Arc::clone(table.metadata().current_schema());
-    let arrow_schema: ArrowSchemaRef = Arc::new(iceberg_schema.as_ref().try_into()?);
     let rolling = RollingFileWriterBuilder::new_with_default_file_size(
         ParquetWriterBuilder::new(Default::default(), iceberg_schema),
         table.file_io().clone(),
@@ -250,7 +275,7 @@ async fn write_events(table: &Table, prefix: &str, ids: std::ops::Range<i64>) ->
         DefaultFileNameGenerator::new(prefix.to_string(), None, DataFileFormat::Parquet),
     );
     let mut writer = DataFileWriterBuilder::new(rolling).build(None).await?;
-    writer.write(events_batch(&arrow_schema, ids)?).await?;
+    writer.write(batch).await?;
     Ok(writer.close().await?)
 }
 
@@ -265,7 +290,7 @@ async fn append(catalog: &dyn Catalog, table: &Table, files: Vec<DataFile>) -> E
 /// transactions cannot commit delete files, so the delete file, manifest,
 /// manifest list and metadata are written by hand.
 async fn commit_position_delete(
-    catalog: &Arc<dyn Catalog>,
+    catalog: &dyn Catalog,
     table: &Table,
     ident: &TableIdent,
     target: &str,
@@ -498,7 +523,133 @@ async fn check_server(
         println!("{catalog} aggregate ok: native plan, {} rows over {} ids", rows.len(), ids.len());
     }
 
-    check_schema_changes(&mut client, rest, namespace).await
+    check_schema_changes(&mut client, rest, namespace).await?;
+    check_index_reuse(&mut client, rest, namespace).await
+}
+
+/// Searches a vector table before and after an append, and a snapshot of the
+/// same data files with a position delete. The appended vector is the query
+/// point, so an index kept from another snapshot returns the wrong neighbor.
+async fn check_index_reuse(
+    client: &mut FlightSqlServiceClient<Channel>,
+    rest: &dyn Catalog,
+    namespace: &str,
+) -> E2eResult<()> {
+    let float = Type::Primitive(PrimitiveType::Float);
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::required(2, "d0", float.clone()).into(),
+            NestedField::required(3, "d1", float).into(),
+        ])
+        .build()?;
+    let namespace_ident = NamespaceIdent::new(namespace.into());
+    let creation = TableCreation::builder().name(VECTORS_TABLE.to_string()).schema(schema).build();
+    let table = rest.create_table(&namespace_ident, creation).await?;
+    let deletes_ident = TableIdent::new(namespace_ident, VECTORS_DELETES_TABLE.to_string());
+    let checks = async {
+        let grid = write_batch(&table, "grid", vector_batch(&table, (0..64_u8).map(|id| (id.into(), id.into())))?);
+        let appended = append(rest, &table, grid.await?).await?;
+        expect_neighbor(client, namespace, VECTORS_TABLE, 10, "built").await?;
+        expect_neighbor(client, namespace, VECTORS_TABLE, 10, "hit").await?;
+
+        let closer = write_batch(&appended, "closer", vector_batch(&appended, [(1_000, 10.25)])?).await?;
+        let target = closer[0].file_path().to_string();
+        let appended = append(rest, &appended, closer).await?;
+        expect_neighbor(client, namespace, VECTORS_TABLE, 1_000, "built").await?;
+        expect_neighbor(client, namespace, VECTORS_TABLE, 1_000, "hit").await?;
+
+        commit_position_delete(rest, &appended, &deletes_ident, &target).await?;
+        let deleted = async {
+            expect_neighbor(client, namespace, VECTORS_DELETES_TABLE, 10, "built").await?;
+            expect_neighbor(client, namespace, VECTORS_DELETES_TABLE, 10, "hit").await
+        }
+        .await;
+        rest.drop_table(&deletes_ident).await?;
+        deleted
+    }
+    .await;
+    rest.drop_table(table.identifier()).await?;
+    table.file_io().delete_prefix(table.metadata().location()).await?;
+    checks
+}
+
+/// Rows of `(id, d0)` with `d1` zero.
+fn vector_batch(table: &Table, rows: impl IntoIterator<Item = (i64, f32)>) -> E2eResult<RecordBatch> {
+    let schema: ArrowSchemaRef = Arc::new(table.metadata().current_schema().as_ref().try_into()?);
+    let (ids, d0): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
+    let d1 = vec![0.0_f32; ids.len()];
+    let columns: Vec<ArrayRef> =
+        vec![Arc::new(Int64Array::from(ids)), Arc::new(Float32Array::from(d0)), Arc::new(Float32Array::from(d1))];
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
+/// Searches for the point `(10.25, 0)`. One list searched whole makes the
+/// nearest neighbor exact.
+async fn expect_neighbor(
+    client: &mut FlightSqlServiceClient<Channel>,
+    namespace: &str,
+    table: &str,
+    neighbor: i64,
+    outcome: &str,
+) -> E2eResult<()> {
+    let query = format!(
+        "SELECT neighbor_id FROM cuvs_ivf_flat(\
+         dataset => (SELECT id, d0, d1 FROM {REST_CATALOG}.{namespace}.{table}), \
+         queries => (SELECT 0 AS id, CAST(10.25 AS REAL) AS d0, CAST(0 AS REAL) AS d1), \
+         k => 1, metric => 'sqeuclidean', n_lists => 1, n_probes => 1)"
+    );
+    let correlation_id = format!("{namespace}-{table}-{neighbor}-{outcome}");
+    client.set_header(CORRELATION_ID_HEADER, correlation_id.clone());
+    let batches = execute(client, &query).await?;
+    let mut neighbors = Vec::<i64>::new();
+    for batch in &batches {
+        let ids = batch.column(0).as_any().downcast_ref::<Int64Array>().ok_or("neighbor_id is not Int64")?;
+        neighbors.extend(ids.values());
+    }
+    let observed = index_cache_outcome(&sealed_query_stats(client, &correlation_id).await?)?;
+    let expected = format!(
+        "outcome={outcome},bypass_reason=none,shard=none,shard_count=none,matching_rows=none,dataset_rows=none,\
+         exact_search=none,evicted_bytes=0"
+    );
+    if neighbors != [neighbor] || observed != expected {
+        return Err(format!(
+            "{table}: search returned {neighbors:?} with {observed}, expected {neighbor} with {expected}"
+        )
+        .into());
+    }
+    println!("vector index over {table}: {outcome}, neighbor {neighbor} ok");
+    Ok(())
+}
+
+/// Polls `GetQueryStats` until the attempt report of `id` seals.
+async fn sealed_query_stats(client: &mut FlightSqlServiceClient<Channel>, id: &str) -> E2eResult<String> {
+    let deadline = Instant::now() + STATS_BUDGET;
+    loop {
+        let action = Action { r#type: "GetQueryStats".to_string(), body: id.as_bytes().to_vec().into() };
+        let mut results = client.do_action(action).await?;
+        let result = results.message().await?.ok_or("GetQueryStats returned no result")?;
+        let stats = String::from_utf8(result.body.to_vec())?;
+        if stats.contains("# sealed=true\n") {
+            return Ok(stats);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("the statistics of {id} never sealed:\n{stats}").into());
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The `vector_index_cache_rows` cell of the `[execution]` report.
+fn index_cache_outcome(stats: &str) -> E2eResult<String> {
+    let (_, execution) = stats.split_once("\n[execution]\n").ok_or("the statistics have no execution section")?;
+    let mut lines = execution.lines().filter(|line| !line.starts_with('#'));
+    let column = lines
+        .next()
+        .and_then(|header| header.split('\t').position(|name| name == "vector_index_cache_rows"))
+        .ok_or("the execution report has no vector_index_cache_rows column")?;
+    let cell = lines.next().and_then(|row| row.split('\t').nth(column));
+    Ok(cell.ok_or("the execution report has no row")?.to_string())
 }
 
 /// `GetTables` for `catalog.namespace` returns exactly `expected`.

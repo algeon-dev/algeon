@@ -63,6 +63,8 @@ mod final_plan_observation;
 pub mod gpu_coverage;
 pub mod gpu_functions;
 mod gpu_query_planner;
+#[cfg(feature = "cuvs")]
+mod loaded_library;
 mod name_suggestion;
 mod native;
 pub mod native_exec;

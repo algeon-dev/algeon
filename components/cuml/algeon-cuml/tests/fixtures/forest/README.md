@@ -30,6 +30,7 @@ xgboost=3.4.1
 lightgbm=4.7.0
 treelite=4.7.2
 numpy=2.5.3
+pyarrow=25.0.1
 ```
 
 ## File formats
@@ -39,6 +40,7 @@ numpy=2.5.3
   exact float32 bit pattern
   (`np.format_float_positional(np.float32(v), unique=True, trim='-')`), so
   Rust's `str::parse::<f32>()` reproduces the identical bits.
+  `missing_values.input.csv` differs; see fixtures 11 and 12.
 - `<name>.expected.csv`: one row per input row, comma-separated outputs of
   the source framework's own predictor (`xgboost.Booster.predict` /
   `lightgbm.Booster.predict`) on the float32 input, written with
@@ -146,12 +148,34 @@ outputs) and prints the max deviation; all six pass at generation time.
    valid JSON by construction (confirmed: `json.load` raises
    `JSONDecodeError`).
 
+11. **`xgb_missing_values`** (`xgb_missing_values.json`, XGBoost JSON,
+    `reg:squarederror`) and
+12. **`lgb_missing_values`** (`lgb_missing_values.txt`, LightGBM text model,
+    `regression`). Both train on the same 600 rows with 5 features. A quarter
+    of the values of features 0 to 3 are missing, feature 4 is never missing,
+    feature 1 is categorical, and feature 2 holds integers around `2**25`.
+    They share `missing_values.input.csv`: 64 rows whose columns have the
+    types Float32, Int32, Int64, Float64 and Float64. An empty field is null
+    and `nan` is NaN. Some rows hold values next to a threshold that a
+    conversion to the wrong floating type moves to the other branch.
+    `expected.csv` is the library's prediction from the typed Arrow table.
+    The generator asserts that converting each column to the model's
+    precision, with NaN for null, gives the same predictions, that GTIL
+    agrees within `1e-5`, and that each model has default branches in both
+    directions.
+
+13. **`lgb_zero_as_missing`** (`lgb_zero_as_missing.txt`, LightGBM text
+    model). Trained with `zero_as_missing=true`. Treelite loads it, but its
+    scores differ from LightGBM's even without missing values; the generator
+    asserts that. It exercises the rejection of such models.
+
 ## Determinism
 
 Every random draw goes through a `numpy.random.default_rng(seed)` with a
 fixed integer seed local to that fixture (101/102 for fixture 1, 201/202 for
 fixtures 2-3 and fixture 4's shared `X_in`, 301/302 for fixture 5, 401 for
-fixture 6, 601 for fixture 7's throwaway pretraining, 501/502 for fixture 8).
+fixture 6, 601 for fixture 7's throwaway pretraining, 501/502 for fixture 8,
+701/702 for fixtures 11-13).
 No global numpy seed or process-wide RNG state is used, so fixtures do not
 depend on generation order.
 

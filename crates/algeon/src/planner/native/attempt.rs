@@ -16,7 +16,11 @@ use std::{
 };
 
 use datafusion::{
-    common::{Result as DataFusionResult, config::OptimizerOptions},
+    common::{
+        Result as DataFusionResult,
+        config::OptimizerOptions,
+        tree_node::{Transformed, TreeNode},
+    },
     physical_expr::EquivalenceProperties,
     physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions},
 };
@@ -69,15 +73,19 @@ impl NativeOptimizationAttempt {
     /// Retains the DataFusion plan when relational native rewriting is
     /// intentionally disabled. GPU UDTF discovery and admission still run
     /// in the final optimizer stage after this selection result is produced.
-    pub(super) fn retained(plan: Arc<dyn ExecutionPlan>) -> Self {
-        Self {
-            plan,
+    pub(super) fn retained(plan: Arc<dyn ExecutionPlan>) -> DataFusionResult<Self> {
+        let plan = plan.transform_up(|plan| {
+            let reduced = without_unusable_producer_inputs(Arc::clone(&plan))?;
+            Ok(if Arc::ptr_eq(&reduced, &plan) { Transformed::no(plan) } else { Transformed::yes(reduced) })
+        })?;
+        Ok(Self {
+            plan: plan.data,
             report: PlanningReport::new(),
             native_optimizer: NativeOptimizerDiagnostics::default(),
             source_diagnostics: Vec::new(),
             capability_contract: NativeCapabilityContractDiagnostics::default(),
             rewritten: false,
-        }
+        })
     }
 }
 
@@ -212,10 +220,20 @@ fn lower_gpu_resident_producer_relation_inputs(
         children_changed |= !Arc::ptr_eq(child, &rewritten);
         rewritten_children.push(rewritten);
     }
-    if !children_changed {
-        return Ok(plan);
-    }
-    plan.replace_children(rewritten_children, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))
+    let plan = if children_changed {
+        plan.replace_children(rewritten_children, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))?
+    } else {
+        plan
+    };
+    without_unusable_producer_inputs(plan)
+}
+
+fn without_unusable_producer_inputs(plan: Arc<dyn ExecutionPlan>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let reduced = match gpu_resident_producer(plan.as_ref()) {
+        Some(producer) => producer.without_unusable_inputs()?,
+        None => None,
+    };
+    Ok(reduced.unwrap_or(plan))
 }
 
 fn optimize_final_native_root(

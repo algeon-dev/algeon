@@ -2889,6 +2889,14 @@ unsafe extern "C" {
         options: *const cudf_exec_options_t,
         out: *mut cudf_column_handle,
     ) -> cudf_status_t;
+    #[doc = " Pack equal-length numeric columns into one row-major FLOAT32 or FLOAT64\n matrix, writing NaN for each null.\n\n Each column converts to `element` while it is written into the output, so\n the inputs can have different types and the returned column is the only\n allocation. All work uses the explicit stream and memory resource carried\n by `options`."]
+    pub fn cudf_pack_columns_nulls_as_nan_ex(
+        columns: *const cudf_column_view_handle,
+        num_columns: i32,
+        element: i32,
+        options: *const cudf_exec_options_t,
+        out: *mut cudf_column_handle,
+    ) -> cudf_status_t;
     #[doc = " Copy a serialized 64-bit roaring bitmap to the device.\n\n `bytes[0..len)` must hold one bitmap in the portable 64-bit format: a\n little-endian `uint64_t` bucket count, then for each bucket in ascending\n order a `uint32_t` high key followed by a 32-bit portable roaring bitmap.\n The shim validates the portable structure, key ordering, container offsets\n and exact buffer length before calling libcudf, rejecting malformed buffers\n with CUDF_ERROR_INVALID_ARGUMENT.\n\n The bitmap allocates through the device's current resource, the device\n memory domain adaptor, on `options->stream`: a query-domain member attached\n to that stream is charged, and otherwise `options->mr` receives the bytes.\n The host bytes are copied asynchronously and the stream is synchronized\n before the call returns, so `bytes` may be released afterwards. The handle\n retains the stream and memory resource; its device memory is released on\n that stream by `cudf_roaring_bitmap64_destroy`.\n\n `options` must name an explicit valid device and non-NULL stream/MR."]
     pub fn cudf_roaring_bitmap64_create_ex(
         bytes: *const u8,

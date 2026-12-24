@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use query_runtime::runtime::{ExecutionCancellation, GpuBackendSession};
+use query_runtime::runtime::{ExecutionCancellation, GpuBackendSession, GpuFunctionMetrics};
 
 use super::{
     NativeExecutionConfig, QueryAdmissionSource, QueryAdmissionTicket, TaskContext, invocation_admission_ticket,
@@ -25,6 +25,11 @@ impl NativeExecutionConfig {
 
     pub(crate) fn query_admission_source(&self) -> Option<QueryAdmissionSource> {
         self.query_admission_source.clone()
+    }
+
+    /// The function counters of the backend this config admits on.
+    pub(crate) fn function_metrics(&self) -> Option<GpuFunctionMetrics> {
+        self.query_admission_source.as_ref().map(|source| source.session().function_metrics())
     }
 
     pub(crate) fn with_existing_query_admission_ticket(mut self, ticket: Arc<QueryAdmissionTicket>) -> Self {

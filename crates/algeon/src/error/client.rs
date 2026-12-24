@@ -198,11 +198,11 @@ pub(super) fn datafusion_failure_sentence(code: ErrorCode) -> &'static str {
         ErrorCode::UnsupportedOperator => "DataFusion does not implement a feature the statement uses",
         ErrorCode::Cancelled => "the statement was cancelled",
         ErrorCode::HostMemoryExhausted => "DataFusion's host memory pool rejected a reservation",
-        ErrorCode::SourceAccessDenied => "source object storage denied access",
-        ErrorCode::SourceUnauthenticated => "source object storage rejected the credentials",
+        ErrorCode::SourceAccessDenied => "object storage denied access",
+        ErrorCode::SourceUnauthenticated => "object storage rejected the credentials",
         ErrorCode::SourceObjectNotFound => "a source object does not exist",
-        ErrorCode::SourceTemporaryFailure => "source object storage failed temporarily",
-        ErrorCode::SourceDependencyFailure => "source object storage failed",
+        ErrorCode::SourceTemporaryFailure => "object storage failed temporarily",
+        ErrorCode::SourceDependencyFailure => "object storage failed",
         _ => "DataFusion failed while processing the statement",
     }
 }
@@ -251,18 +251,20 @@ fn client_status_message(error: &Error, internal_message: &str) -> String {
             }
             message
         },
-        ErrorCode::SqlParse | ErrorCode::FieldNotFound | ErrorCode::ObjectNotFound | ErrorCode::DataFusionPlanning => {
-            error.message().to_string()
-        },
-        ErrorCode::SourceAccessDenied => "source object storage access denied while processing the request".to_string(),
+        ErrorCode::SqlParse
+        | ErrorCode::FieldNotFound
+        | ErrorCode::ObjectNotFound
+        | ErrorCode::DataFusionPlanning
+        | ErrorCode::SourceChanged => error.message().to_string(),
+        ErrorCode::SourceAccessDenied => "object storage access denied while processing the request".to_string(),
         ErrorCode::SourceUnauthenticated => {
-            "source object storage credentials are missing or invalid while processing the request".to_string()
+            "object storage credentials are missing or invalid while processing the request".to_string()
         },
         ErrorCode::SourceObjectNotFound => {
-            "source object storage object was not found while processing the request".to_string()
+            "object storage object was not found while processing the request".to_string()
         },
         ErrorCode::SourceTemporaryFailure => {
-            "temporary source object storage failure while processing the request; retry later".to_string()
+            "temporary object storage failure while processing the request; retry later".to_string()
         },
         ErrorCode::ServiceOverloaded => "service overloaded; retry later".to_string(),
         // Resource messages never promise that an unchanged retry will
@@ -434,6 +436,9 @@ fn client_schema_detail_message(detail: &ClientDetail, client_message: &str) -> 
             let missing = (!missing.is_empty()).then(|| format!("missing from the input: {missing}"));
             let extra = (!extra.is_empty()).then(|| format!("not in the model: {extra}"));
             format!("{client_message} ({})", [missing, extra].into_iter().flatten().collect::<Vec<_>>().join("; "))
+        },
+        ClientDetail::ResultColumns { first, second } => {
+            format!("{client_message} (first column: {first}; second column: {second})")
         },
         ClientDetail::OrderingKey { name } => format!("{client_message} (ORDER BY key '{name}')"),
         ClientDetail::BlockingSubject { text } => format!("GPU execution does not support {text}"),

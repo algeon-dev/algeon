@@ -13,7 +13,9 @@ use query_planning::{
 use serde_json::Value;
 
 use super::{
+    backend_fault::BackendFaultSignal,
     cache_fill::default_lakehouse_cache_fill_budget_bytes_from_physical_memory,
+    function_metrics::GpuFunctionMetrics,
     gpu::inventory::{GpuInventory, device_budget_bytes_from_facts},
     object_store::default_object_store_control_runtime,
     service_stream::{
@@ -25,9 +27,12 @@ use super::{
 use crate::observability::AdmissionRequestId;
 
 fn p6_snapshot_json_samples() -> [(&'static str, Value); 8] {
-    let backend_metrics = super::backend_metrics::BackendMetricsStore::new(7, &[3])
-        .expect("fixed backend metrics fixture initializes")
-        .snapshot();
+    let backend_store =
+        super::backend_metrics::BackendMetricsStore::new(7, &[3]).expect("fixed backend metrics fixture initializes");
+    let functions = GpuFunctionMetrics::new(backend_store.clone(), BackendFaultSignal::new(1));
+    functions.start_call("cuvs_cagra").finish(GpuFunctionCallOutcome::Error("device_fault"), 1, 0);
+    functions.record_cache_lookup("cuvs_cagra", GpuFunctionCache::VectorIndex, GpuCacheOutcome::Hit);
+    let backend_metrics = backend_store.snapshot();
     let ledger_report = DeviceLedgerReport {
         device_ordinal: 3,
         sequence: 17,

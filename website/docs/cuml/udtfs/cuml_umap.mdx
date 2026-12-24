@@ -48,6 +48,7 @@ Feature values must be `Float32` or `Float64`.
 | Argument | Type | Required | Default | Constraints | Description |
 | --- | --- | --- | --- | --- | --- |
 | `init` | `string` | no | `"spectral"` | one of `"spectral"`, `"random"` | Embedding initialization method. |
+| `input_columns` | `array` | no | No default | at least 1 item; no repeated items | Columns of input to add to the result, with the values of the input row. They are not features. The option decides the result columns, so it must be a literal. |
 | `learning_rate` | `number` | no | `1` | greater than 0 | Positive embedding optimization rate. |
 | `local_connectivity` | `number` | no | `1` | minimum 0 | Local connectivity adjustment. |
 | `min_dist` | `number` | no | `0.1` | minimum 0 | Minimum distance between embedded points; at most spread. |
@@ -67,6 +68,10 @@ Feature values must be `Float32` or `Float64`.
 | `row_ordinal` | `UInt64` | no | Evaluated input row position, including when IDs repeat. Follows the input's top-level ORDER BY on output columns; unspecified without one. |
 | `id` | `same_as_input.id` | no | Logical input ID. |
 | `dim_<index>` | `Float32` | no | Embedded dimension value, repeated n_components times. The output contains `n_components` such columns, `dim_0` through `dim_&lt;n_components - 1&gt;`. |
+
+Options add input columns after these. They keep their name, type and nullability. See [passthrough columns](../../design/gpu-table-functions.mdx#passthrough-columns).
+
+- `input_columns` adds columns of `input`, from the row that `row_ordinal` numbers.
 
 ## Examples
 

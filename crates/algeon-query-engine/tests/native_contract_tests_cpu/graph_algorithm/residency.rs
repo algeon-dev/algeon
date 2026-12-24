@@ -73,7 +73,7 @@ fn graph_residency_descriptor_carries_a_footer_vertex_bound_only_for_the_complet
     let source = graph_local_parquet_source_with_file(
         &["src", "dst"],
         LocalParquetFile::new("/tmp/graph-residency-footer.parquet")
-            .with_stable_id("local:/tmp/graph-residency-footer.parquet:1024:mtime=2026-08-05T00:00:00Z")
+            .with_stable_id("local:/tmp/graph-residency-footer.parquet:1024:mtime=2026-08-05T00:00:00Z:ctime=1:inode=1")
             .with_file_size_bytes(1024)
             .with_row_group_rows(vec![45_564_149])
             .with_graph_vertex_upper_bound(4_894_081),
@@ -90,7 +90,9 @@ fn graph_residency_descriptor_carries_a_footer_vertex_bound_only_for_the_complet
     let partial_source = graph_local_parquet_source_with_file(
         &["src", "dst"],
         LocalParquetFile::new("/tmp/graph-residency-partial.parquet")
-            .with_stable_id("local:/tmp/graph-residency-partial.parquet:1024:mtime=2026-08-05T00:00:00Z")
+            .with_stable_id(
+                "local:/tmp/graph-residency-partial.parquet:1024:mtime=2026-08-05T00:00:00Z:ctime=1:inode=1",
+            )
             .with_file_size_bytes(1024)
             .with_row_group_rows(vec![7, 11])
             .with_row_groups(vec![0])
@@ -112,7 +114,9 @@ fn simple_directed_topology_proof_survives_only_column_preserving_native_project
     let source = graph_local_parquet_source_with_file(
         &["src", "dst"],
         LocalParquetFile::new("/tmp/graph-residency-simple-directed.parquet")
-            .with_stable_id("local:/tmp/graph-residency-simple-directed.parquet:1024:mtime=2026-08-06T00:00:00Z")
+            .with_stable_id(
+                "local:/tmp/graph-residency-simple-directed.parquet:1024:mtime=2026-08-06T00:00:00Z:ctime=1:inode=1",
+            )
             .with_file_size_bytes(1024)
             .with_graph_simple_directed_edge_topology(topology),
     );
@@ -125,7 +129,7 @@ fn simple_directed_topology_proof_survives_only_column_preserving_native_project
         &["src", "dst"],
         LocalParquetFile::new("/tmp/graph-residency-simple-directed-filtered.parquet")
             .with_stable_id(
-                "local:/tmp/graph-residency-simple-directed-filtered.parquet:1024:mtime=2026-08-06T00:00:00Z",
+                "local:/tmp/graph-residency-simple-directed-filtered.parquet:1024:mtime=2026-08-06T00:00:00Z:ctime=1:inode=1",
             )
             .with_file_size_bytes(1024)
             .with_graph_simple_directed_edge_topology(topology),
@@ -268,7 +272,7 @@ fn graph_residency_fingerprint_distinguishes_rowset_and_preparation_contracts() 
         graph_local_parquet_source_with_file(
             &["src", "dst"],
             graph_local_parquet_file()
-                .with_stable_id("local:/tmp/graph-residency.parquet:1024:mtime=2026-07-12T00:00:01Z"),
+                .with_stable_id("local:/tmp/graph-residency.parquet:1024:mtime=2026-07-12T00:00:01Z:ctime=1:inode=1"),
         ),
         Some(&["src", "dst"]),
     );

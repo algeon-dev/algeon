@@ -1,8 +1,8 @@
 //! Backend-owned, device-scoped allocation domain for resident caches.
 //!
 //! A factory is created from one device ledger and owns the sole physical
-//! [`cudf::CacheAllocationDomain`] for that device.  Source and graph cache
-//! subdomains receive independent leases from that domain; they never create
+//! [`cudf::CacheAllocationDomain`] for that device.  Source, graph and
+//! vector-index cache subdomains receive independent leases from that domain; they never create
 //! a domain of their own.
 
 use std::sync::Arc;
@@ -14,7 +14,10 @@ use super::resident_graph::GpuResidentGraphCache;
 use crate::{
     native_error::cudf_query_error,
     runtime::{
-        cache::{DeviceCacheReport, local_parquet::GpuLocalParquetSourceCache},
+        cache::{
+            DeviceCacheReport, local_parquet::GpuLocalParquetSourceCache, reclaim::CacheReclaimer,
+            resident_vector_index::GpuResidentVectorIndexCache, vector_index_store::VectorIndexStore,
+        },
         gpu::DeviceLedger,
     },
 };
@@ -24,6 +27,7 @@ use crate::{
 pub(crate) struct DeviceCacheAllocationFactory {
     ledger: DeviceLedger,
     domain: Arc<cudf::CacheAllocationDomain>,
+    reclaimer: CacheReclaimer,
 }
 
 impl DeviceCacheAllocationFactory {
@@ -65,7 +69,7 @@ impl DeviceCacheAllocationFactory {
             .with_fact("cache_cap_bytes", capacity)
             .with_fact("domain_capacity_bytes", domain.capacity_bytes()));
         }
-        Ok(Some(Self { ledger, domain: Arc::new(domain) }))
+        Ok(Some(Self { ledger, domain: Arc::new(domain), reclaimer: CacheReclaimer::default() }))
     }
 
     /// Lease the shared domain for the source-cache subdomain.
@@ -77,16 +81,24 @@ impl DeviceCacheAllocationFactory {
                 error,
             )
         })?;
-        GpuLocalParquetSourceCache::new(lease, self.ledger.clone())
+        GpuLocalParquetSourceCache::new(lease, self.ledger.clone(), self.reclaimer.clone())
     }
 
     /// Lease the shared domain for the graph-cache subdomain.
     #[cfg(feature = "cugraph")]
     pub(crate) fn graph_cache(&self) -> Result<GpuResidentGraphCache> {
-        GpuResidentGraphCache::new(self.ledger.clone(), (*self.domain).clone())
+        GpuResidentGraphCache::new(self.ledger.clone(), (*self.domain).clone(), self.reclaimer.clone())
     }
 
-    /// Samples the one physical allocation domain shared by both cache
+    /// Lease the shared domain for the vector-index cache subdomain.
+    pub(crate) fn vector_index_cache(
+        &self,
+        store: Option<Arc<VectorIndexStore>>,
+    ) -> Result<GpuResidentVectorIndexCache> {
+        GpuResidentVectorIndexCache::new(self.ledger.clone(), (*self.domain).clone(), self.reclaimer.clone(), store)
+    }
+
+    /// Samples the one physical allocation domain shared by the cache
     /// subdomains.  Callers add their own activity observations; this owner
     /// intentionally has no duplicate resident-byte counter.
     pub(crate) fn report(&self) -> Result<DeviceCacheReport> {
@@ -124,6 +136,7 @@ impl DeviceCacheAllocationFactory {
                 physical_total_allocations: usage.total_allocations,
                 source: Default::default(),
                 graph: Default::default(),
+                vector_index: Default::default(),
             });
         }
         Err(QueryError::new(

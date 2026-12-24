@@ -255,24 +255,38 @@ impl QueryNode {
             ),
             PlanNode::VectorAlgorithm(node) => writeln!(
                 f,
-                "{padding}{} VectorAlgorithm inputs={} algorithm={} params={} output_schema_fields={}",
+                "{padding}{} VectorAlgorithm inputs={} algorithm={} params={}{} output_schema_fields={}",
                 self.id,
                 format_node_ids(&node.inputs),
                 node.spec.algorithm,
                 format_vector_algorithm_params(&node.spec.params),
+                node.spec.row_filter.as_ref().map_or_else(String::new, |row_filter| format!(
+                    " row_filter=({}; column:{})",
+                    row_filter.input, row_filter.column
+                )) + &format_passthrough(&node.spec.passthrough),
                 node.output_schema().fields().len(),
             ),
             PlanNode::MlAlgorithm(node) => writeln!(
                 f,
-                "{padding}{} MlAlgorithm inputs={} algorithm={} params={} output_schema_fields={}",
+                "{padding}{} MlAlgorithm inputs={} algorithm={} params={}{} output_schema_fields={}",
                 self.id,
                 format_node_ids(&node.inputs),
                 node.spec.algorithm,
                 format_ml_algorithm_params(&node.spec.params),
+                format_passthrough(&node.spec.passthrough),
                 node.output_schema().fields().len(),
             ),
         }
     }
+}
+
+fn format_passthrough(passthrough: &[super::PassthroughColumns]) -> String {
+    passthrough
+        .iter()
+        .map(|part| {
+            format!(" passthrough=({}; ordinal:{}; columns:{})", part.input, part.ordinal, part.columns.join("|"))
+        })
+        .collect()
 }
 
 fn format_vector_relation(binding: &super::VectorRelationBinding) -> String {
@@ -331,6 +345,20 @@ fn format_vector_algorithm_params(params: &super::VectorAlgorithmParams) -> Stri
             params.search_width,
             params.max_iterations,
             params.search_algo
+        ),
+        super::VectorAlgorithmParams::ResidentIndexSearch(params) => format!(
+            "resident_index queries=({}) k={} metric={} search={:?}",
+            format_vector_relation(&params.queries),
+            params.k,
+            params.metric,
+            params.search,
+        ),
+        super::VectorAlgorithmParams::ExactSearch(params) => format!(
+            "exact dataset=({}) queries=({}) k={} metric={}",
+            format_vector_relation(&params.dataset),
+            format_vector_relation(&params.queries),
+            params.k,
+            params.metric,
         ),
         super::VectorAlgorithmParams::PairwiseDistance(params) => format!(
             "x=({}) y=({}) metric={}",

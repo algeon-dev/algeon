@@ -1,10 +1,10 @@
-#[cfg(not(feature = "cuvs"))]
-use query_planning::plan::PlanNode;
 #[cfg(feature = "cuvs")]
-use query_planning::plan::PlanNode;
+use std::mem::take;
+
 use query_planning::{
     error::Result,
     pipeline::{PipelineTask, ResidentResourceId},
+    plan::PlanNode,
 };
 
 use super::{CompiledGpuResource, CompiledGpuTaskExecutor, CompiledPipelineState};
@@ -48,8 +48,16 @@ impl CompiledGpuTaskExecutor<'_> {
         {
             validate_vector_algorithm_execution(node_id, vector)?;
             let inputs = self.collect_dense_relation_inputs(task, state, node_id, &vector.inputs)?;
-            let frame = execute_vector_algorithm(self.execution.context(), self.plan, node_id, vector, &inputs)
-                .map_err(|error| attach_task_facts(error, task, node_id))?;
+            let frame = execute_vector_algorithm(
+                self.execution.context(),
+                self.plan,
+                node_id,
+                vector,
+                &inputs,
+                take(&mut self.vector_search),
+                self.execution.metrics(),
+            )
+            .map_err(|error| attach_task_facts(error, task, node_id))?;
             let device_bytes = observe_device_memory_bytes(&frame, self.execution.metrics())
                 .map_err(|error| attach_task_facts(error, task, node_id))?;
             Ok(vec![(output, CompiledGpuResource::new(ResidentGpuFrame { frame, device_bytes }))])

@@ -363,6 +363,10 @@ pub enum VectorInputRole {
     Y,
     /// Relation-backed initial K-means centroids.
     InitialCentroids,
+    /// Predicate values that restrict which dataset rows an index search returns.
+    RowFilter,
+    /// Dataset columns that a search of a retained index repeats in its result.
+    DatasetColumns,
 }
 
 impl VectorInputRole {
@@ -375,26 +379,37 @@ impl VectorInputRole {
             Self::X => "x",
             Self::Y => "y",
             Self::InitialCentroids => "initial_centroids",
+            Self::RowFilter => "row_filter",
+            Self::DatasetColumns => "dataset_columns",
         }
     }
 
     /// Role of the relation at `input_index` among the node's inputs.
     pub fn for_vector_input(vector: &VectorAlgorithmNode, input_index: usize) -> Self {
+        if vector.spec.row_filter.as_ref().is_some_and(|row_filter| row_filter.input == input_index) {
+            return Self::RowFilter;
+        }
+        if vector.spec.only_passes_through(input_index) {
+            return Self::DatasetColumns;
+        }
         match (&vector.spec.params, input_index) {
             (
                 VectorAlgorithmParams::BruteForceKnn(_)
                 | VectorAlgorithmParams::IvfFlat(_)
                 | VectorAlgorithmParams::IvfPq(_)
-                | VectorAlgorithmParams::Cagra(_),
+                | VectorAlgorithmParams::Cagra(_)
+                | VectorAlgorithmParams::ExactSearch(_),
                 0,
             ) => Self::Dataset,
             (
                 VectorAlgorithmParams::BruteForceKnn(_)
                 | VectorAlgorithmParams::IvfFlat(_)
                 | VectorAlgorithmParams::IvfPq(_)
-                | VectorAlgorithmParams::Cagra(_),
+                | VectorAlgorithmParams::Cagra(_)
+                | VectorAlgorithmParams::ExactSearch(_),
                 1,
             ) => Self::Queries,
+            (VectorAlgorithmParams::ResidentIndexSearch(_), _) => Self::Queries,
             (VectorAlgorithmParams::PairwiseDistance(_), 0) => Self::X,
             (VectorAlgorithmParams::PairwiseDistance(_), 1) => Self::Y,
             (VectorAlgorithmParams::TopK(_), 0) => Self::Input,
