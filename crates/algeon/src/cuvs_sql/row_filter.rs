@@ -26,6 +26,8 @@ use datafusion::{
     physical_planner::PhysicalPlanner,
 };
 
+use crate::native::contains_fallible_operation;
+
 /// The two relations that replace a filtered dataset in an index search.
 pub(crate) struct RowFilterRelations {
     /// The dataset argument without its predicates.
@@ -41,8 +43,9 @@ impl RowFilterRelations {
     pub(crate) const KEPT_COLUMN: &'static str = "__algeon_kept_row";
 
     /// Plans both relations for `dataset`, an optimized relation argument.
-    /// Returns `None` for a dataset without a predicate and for one that is
-    /// not built from scans, filters, column projections and unions.
+    /// Returns `None` when the dataset has no predicate, uses operators other
+    /// than scans, filters, projections and unions, or cannot evaluate its
+    /// projections safely on the unfiltered rows.
     pub(super) async fn plan(
         planner: &dyn PhysicalPlanner,
         dataset: &LogicalPlan,
@@ -54,7 +57,7 @@ impl RowFilterRelations {
         if !has_predicate(dataset) {
             return Ok(None);
         }
-        let (Some(whole), Some(kept)) = (without_predicates(dataset)?, KeptRows::derive(dataset)?) else {
+        let (Some(whole), Some(kept)) = (without_predicates(dataset)?, KeptRows::derive(dataset, session)?) else {
             return Ok(None);
         };
         let kept = LogicalPlanBuilder::from(kept.plan)
@@ -87,6 +90,7 @@ impl DatasetColumnRelations {
         planner: &dyn PhysicalPlanner,
         dataset: &LogicalPlan,
         columns: impl Iterator<Item = &String> + Clone,
+        whole_index: bool,
         session: &dyn Session,
     ) -> Result<Self> {
         let Some(session) = session.as_any().downcast_ref::<SessionState>() else {
@@ -103,8 +107,7 @@ impl DatasetColumnRelations {
                 .collect::<Result<Vec<_>>>()?;
             LogicalPlanBuilder::from(relation).project(columns)?.build()
         };
-        let whole =
-            if has_predicate(dataset) { Some(derived_relation(planner, select(whole)?, session).await?) } else { None };
+        let whole = if whole_index { Some(derived_relation(planner, select(whole)?, session).await?) } else { None };
         let argument = Some(derived_relation(planner, select(dataset.clone())?, session).await?);
         Ok(Self { whole, argument })
     }
@@ -180,7 +183,7 @@ struct KeptRows {
 }
 
 impl KeptRows {
-    fn derive(plan: &LogicalPlan) -> Result<Option<Self>> {
+    fn derive(plan: &LogicalPlan, session: &SessionState) -> Result<Option<Self>> {
         match plan {
             // Filters can read columns outside the projection of the scan.
             LogicalPlan::TableScan(scan) => {
@@ -193,7 +196,7 @@ impl KeptRows {
                     _ => Ok(None),
                 }
             },
-            LogicalPlan::Filter(filter) => match Self::derive(&filter.input)? {
+            LogicalPlan::Filter(filter) => match Self::derive(&filter.input, session)? {
                 Some(input) if is_row_predicate(&filter.predicate) => {
                     let predicate = Expr::Column(input.column.clone()).and(filter.predicate.clone());
                     let columns = input.plan.schema().columns().into_iter().filter(|column| *column != input.column);
@@ -202,14 +205,14 @@ impl KeptRows {
                 },
                 _ => Ok(None),
             },
-            LogicalPlan::Projection(projection) => match Self::derive(&projection.input)? {
-                Some(input) if !projection.expr.iter().any(Expr::is_volatile) => {
+            LogicalPlan::Projection(projection) => match Self::derive(&projection.input, session)? {
+                Some(input) if can_widen_projection(projection, session) => {
                     let kept = Expr::Column(input.column);
                     Self::project(input.plan, projection.expr.clone(), kept).map(Some)
                 },
                 _ => Ok(None),
             },
-            LogicalPlan::SubqueryAlias(alias) => match Self::derive(&alias.input)? {
+            LogicalPlan::SubqueryAlias(alias) => match Self::derive(&alias.input, session)? {
                 Some(input) => {
                     let column = Column::new(Some(alias.alias.clone()), RowFilterRelations::KEPT_COLUMN);
                     let plan = SubqueryAlias::try_new(Arc::new(input.plan), alias.alias.clone())?;
@@ -220,7 +223,7 @@ impl KeptRows {
             LogicalPlan::Union(union) => {
                 let mut inputs = Vec::with_capacity(union.inputs.len());
                 for input in &union.inputs {
-                    let Some(input) = Self::derive(input)? else {
+                    let Some(input) = Self::derive(input, session)? else {
                         return Ok(None);
                     };
                     inputs.push(Arc::new(input.plan));
@@ -252,6 +255,19 @@ impl KeptRows {
         let plan = LogicalPlanBuilder::from(plan).project(expressions)?.build()?;
         Ok(Self { plan, column: Self::unqualified_column() })
     }
+}
+
+/// Removing a filter must not evaluate a checked expression on an excluded row.
+fn can_widen_projection(projection: &Projection, session: &SessionState) -> bool {
+    let widened = has_predicate(&projection.input);
+    let schema = projection.input.schema();
+    projection.expr.iter().all(|expr| {
+        !expr.is_volatile()
+            && (!widened
+                || session
+                    .create_physical_expr(expr.clone(), schema)
+                    .is_ok_and(|expr| !contains_fallible_operation(&expr, schema.inner())))
+    })
 }
 
 /// Whether the value of `predicate` depends only on the row it is evaluated for.
@@ -292,7 +308,7 @@ mod tests {
                 format!("SELECT id FROM t WHERE id > 0 UNION ALL SELECT id FROM t WHERE {predicate}"),
             ] {
                 let plan = ctx.state().create_logical_plan(&sql).await.expect("logical plan");
-                assert_eq!(KeptRows::derive(&plan).expect("derive").is_some(), splits, "{sql}");
+                assert_eq!(KeptRows::derive(&plan, &ctx.state()).expect("derive").is_some(), splits, "{sql}");
             }
         }
     }

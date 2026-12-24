@@ -68,7 +68,8 @@ impl ExtensionPlanner for CuvsExtensionPlanner {
             Some(input)
                 if passthrough.clone().next().is_some() && input_orderings[input].is_none() && can_use_indexes =>
             {
-                DatasetColumnRelations::plan(planner, logical_inputs[input], passthrough, session).await?
+                DatasetColumnRelations::plan(planner, logical_inputs[input], passthrough, row_filter.is_some(), session)
+                    .await?
             },
             _ => DatasetColumnRelations::default(),
         };

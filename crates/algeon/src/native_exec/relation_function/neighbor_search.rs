@@ -28,9 +28,13 @@
 
 use std::{mem, sync::Arc};
 
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::{
+    datatypes::{DataType, SchemaRef},
+    record_batch::RecordBatch,
+};
 use datafusion::{
     common::{DataFusionError, Result as DataFusionResult},
+    datasource::source::DataSourceExec,
     execution::context::TaskContext,
     physical_plan::ExecutionPlan,
 };
@@ -69,11 +73,13 @@ use super::{
     relation_execution_error,
 };
 use crate::{
+    cuvs_sql::CuvsAlgoExec,
     error::{DataFusionErrorExt, Error, ErrorCode, ErrorKind, FailedStatement, Result, classify},
     native::source_files_are_unchanged,
     native_exec::{
         AlgeonNativeExec, AlgeonNativeMetrics, GpuTableFunctionCall,
         child_inputs::{NativeChildBinding, StagedNativeChildren, UploadedNativeChildren},
+        gpu_resident_producer,
     },
 };
 
@@ -1021,12 +1027,35 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         inputs: &[usize],
         shard: Option<VectorSearchShard>,
     ) -> DataFusionResult<()> {
-        let is_read = |input: &usize| self.dataset_shards.contains_key(input) || call.uploaded.handle(*input).is_none();
+        let is_read = |input: &usize| {
+            self.is_producer_input(*input)
+                && (self.dataset_shards.contains_key(input) || call.uploaded.handle(*input).is_none())
+        };
         let read = inputs.iter().copied().filter(is_read).map(|input| (input, shard)).collect::<Vec<_>>();
         call.unchecked_reads.extend(&read);
         match call.upload(inputs, shard).await {
             Err(error) => Err(self.read_error(&call.task_context, &read, error).await),
             Ok(()) => Ok(()),
+        }
+    }
+
+    /// The rows of a completed host read still belong to the planned files.
+    /// A failed read keeps its cause when the files have not changed.
+    pub(super) async fn check_host_read(
+        &self,
+        task_context: &TaskContext,
+        input: usize,
+        read: DataFusionResult<Vec<RecordBatch>>,
+    ) -> DataFusionResult<Vec<RecordBatch>> {
+        if !self.searches_neighbors() {
+            return read;
+        }
+        match read {
+            Ok(batches) => {
+                self.require_planned_source(task_context, input, None).await?;
+                Ok(batches)
+            },
+            Err(error) => Err(self.read_error(task_context, &[(input, None)], error).await),
         }
     }
 
@@ -1060,11 +1089,26 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             return Ok(());
         }
         for (input, shard) in reads {
-            if !self.source_is_unchanged(&call.task_context, input, shard).await? {
-                return Err(self.source_changed().into());
-            }
+            self.require_planned_source(&call.task_context, input, shard).await?;
         }
         Ok(())
+    }
+
+    async fn require_planned_source(
+        &self,
+        task_context: &TaskContext,
+        input: usize,
+        shard: Option<VectorSearchShard>,
+    ) -> DataFusionResult<()> {
+        if self.source_is_unchanged(task_context, input, shard).await? {
+            Ok(())
+        } else {
+            Err(self.source_changed().into())
+        }
+    }
+
+    pub(super) fn is_producer_input(&self, input: usize) -> bool {
+        gpu_resident_producer(self.inputs[input].as_ref()).is_some()
     }
 
     fn searches_neighbors(&self) -> bool {
@@ -1091,13 +1135,25 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         input: usize,
         shard: Option<VectorSearchShard>,
     ) -> DataFusionResult<bool> {
+        let runtime_env = task_context.runtime_env();
         let mut pending = vec![self.producer_of(input, shard).as_ref()];
         while let Some(plan) = pending.pop() {
-            let Some(native) = plan.downcast_ref::<AlgeonNativeExec>() else { continue };
-            if !source_files_are_unchanged(native.native_plan(), &task_context.runtime_env()).await? {
+            // A nested kNN call checks which sources it reads when a retained
+            // index can answer without reading its dataset.
+            if plan.downcast_ref::<CuvsAlgoExec>().is_some_and(CuvsAlgoExec::searches_neighbors) {
+                continue;
+            }
+            if let Some(native) = plan.downcast_ref::<AlgeonNativeExec>()
+                && !source_files_are_unchanged(native.native_plan(), &runtime_env).await?
+            {
                 return Ok(false);
             }
-            pending.extend(native.gpu_inputs().iter().map(AsRef::as_ref));
+            if let Some(scan) = plan.downcast_ref::<DataSourceExec>()
+                && !self.host_parquet_files.scan_is_unchanged(scan, &runtime_env).await?
+            {
+                return Ok(false);
+            }
+            pending.extend(plan.children().into_iter().map(AsRef::as_ref));
         }
         Ok(true)
     }

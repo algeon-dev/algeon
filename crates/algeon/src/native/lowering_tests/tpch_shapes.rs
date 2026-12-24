@@ -59,7 +59,9 @@ async fn tpch_native_optimizer_rule_rows_match_golden() {
 /// locations. A location's length follows its hash and varies with the
 /// temporary directory name, which embeds the process id.
 fn normalized_rule_row(row: &str, dataset: &str) -> String {
-    let mut row = row.replace(dataset, "<dataset>");
+    let row = row.replace(dataset, "<dataset>");
+    // Filesystems without writeback tracking also include a content digest.
+    let mut row = replace_after(&row, ":blake3=", 64, |c| c.is_ascii_hexdigit()).replace(":blake3=<run>", "");
     for prefix in ["mtime=", "ctime=", "inode="] {
         row = replace_after(&row, prefix, usize::MAX, |c| c.is_ascii_digit() || c == '.');
     }

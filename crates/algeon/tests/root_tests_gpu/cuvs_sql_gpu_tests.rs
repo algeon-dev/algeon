@@ -1772,6 +1772,13 @@ fn filtered_index_search_cases() {
                 .expect("case runtime")
                 .block_on(filtered_searches_read_the_index_of_the_whole_table_and_match_brute_force())
         }),
+        ("filtered_searches_bypass_indexes_with_empty_or_ragged_vectors", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(filtered_searches_bypass_indexes_with_empty_or_ragged_vectors())
+        }),
         ("a_new_backend_loads_the_stored_indexes_and_rebuilds_the_damaged_ones", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
@@ -2010,6 +2017,63 @@ async fn filtered_searches_read_the_index_of_the_whole_table_and_match_brute_for
     close_cuvs_test_backend(backend, ctx);
 }
 
+async fn filtered_searches_bypass_indexes_with_empty_or_ragged_vectors() {
+    // Keep enough valid rows for the filtered search to try a whole-table index.
+    const ROWS: i32 = 20_001;
+    let backend = cuvs_test_backend(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024);
+    let ctx = cuvs_session(&backend);
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    for (table, bad_width, reason) in
+        [("empty_vector", 0, "non_positive_vector_dimension"), ("ragged_vectors", 3, "non_uniform_vector_dimension")]
+    {
+        let item = Arc::new(Field::new("item", DataType::Float32, false));
+        let offsets = (0..=ROWS).map(|row| row * 2).chain([ROWS * 2 + bad_width]).collect::<Vec<_>>();
+        let values = Float32Array::from_iter_values(
+            (0..ROWS).flat_map(|row| [row as f32, 0.0]).chain((0..bad_width).map(|_| 0.0)),
+        );
+        let vectors = ListArray::new(Arc::clone(&item), OffsetBuffer::new(offsets.into()), Arc::new(values), None);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("vector", DataType::List(item), false),
+        ]));
+        let ids = Int64Array::from_iter_values(0..=i64::from(ROWS));
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(ids), Arc::new(vectors)]).expect("vector batch");
+        let path = dir.path().join(format!("{table}.parquet"));
+        let mut writer =
+            ArrowWriter::try_new(File::create(&path).expect("create vectors"), schema, None).expect("Parquet writer");
+        writer.write(&batch).expect("write vectors");
+        writer.close().expect("finish vectors");
+        ctx.register_parquet(table, path.to_str().expect("UTF-8 path"), ParquetReadOptions::default())
+            .await
+            .expect("register vectors");
+
+        let call = |function: &str, predicate: &str, options: &str| {
+            format!(
+                "{function}(dataset => (SELECT id, vector FROM {table} WHERE {predicate}), \
+                 queries => (SELECT id, vector FROM {table} WHERE id = 0), k => 5, metric => 'sqeuclidean'{options})"
+            )
+        };
+        let options = ", n_lists => 2, n_probes => 2";
+        let predicate = format!("id < {ROWS}");
+        let filtered = run_knn(&backend, &ctx, &call("cuvs_ivf_flat", &predicate, options)).await;
+        assert_eq!(filtered.outcomes, [format!("bypass(unindexable_rows) {ROWS}/{}", ROWS + 1)]);
+        let exact = run_knn(&backend, &ctx, &call("cuvs_brute_force_knn", &predicate, "")).await;
+        assert_eq!(filtered.neighbors.len(), 5, "{table}");
+        assert_eq!(filtered.neighbors, exact.neighbors, "{table}");
+
+        let including_bad_row = call("cuvs_ivf_flat", "id > 0", options);
+        let error = try_knn(&backend, &ctx, &including_bad_row, AttemptOptions::default(), || {})
+            .await
+            .expect_err("the selected dataset still contains an invalid vector");
+        let typed = error.find_algeon_error().expect("typed input error");
+        assert_eq!(typed.code(), ErrorCode::RapidsInvalidInput, "{error}");
+        assert_eq!(typed.fact_value("relation_role"), Some("dataset"), "{error}");
+        assert_eq!(typed.fact_value("validation_reason"), Some(reason), "{error}");
+    }
+    close_cuvs_test_backend(backend, ctx);
+}
+
 /// A predicate that is evaluated apart from the scan must have the same value
 /// for a row there. The branches of a union have predicates of their own.
 async fn predicates_that_need_more_than_one_row_keep_their_meaning(backend: &GpuBackend, ctx: &SessionContext) {
@@ -2160,6 +2224,39 @@ async fn a_search_that_reads_a_changed_file_fails_and_the_next_one_answers() {
     set_vector_shard_element_limit_for_tests(None);
     let ctx = cuvs_session(&backend);
     close_cuvs_test_backend(backend, ctx);
+}
+
+#[tokio::test]
+async fn a_search_that_stages_a_changed_parquet_file_fails() {
+    const CALL: &str = "cuvs_brute_force_knn(\
+        dataset => (SELECT item_id AS id, d0, d1 FROM staged_vectors WHERE random() >= 0.0), \
+        queries => (SELECT 99::BIGINT AS id, 0::REAL AS d0, 0::REAL AS d1), \
+        k => 1, metric => 'sqeuclidean')";
+    for mode in [GpuExecutionMode::FunctionsOnly, GpuExecutionMode::NativePreferred] {
+        let backend = cuvs_test_backend_with_mode(mode);
+        let dir = tempfile::tempdir().expect("temporary Parquet directory");
+        let path = dir.path().join("vectors.parquet");
+        let write = |first| {
+            let schema = wide_vector_schema("item_id");
+            let batch = wide_vector_batch(Arc::clone(&schema), "item_id", &[7, 8], &[first, 9.0], &[first, 9.0]);
+            let file = File::create(&path).expect("create Parquet file");
+            let mut writer = ArrowWriter::try_new(file, schema, None).expect("Parquet writer");
+            writer.write(&batch).expect("write vectors");
+            writer.close().expect("finish vectors");
+        };
+        write(1.0);
+        let ctx = cuvs_session(&backend);
+        register_items(&ctx, "staged_vectors", dir.path()).await;
+        assert_eq!(run_knn(&backend, &ctx, CALL).await.neighbors, [(99, 7, 2.0)], "{mode:?}");
+        run_changed_knn(&backend, &ctx, CALL, || write(3.0)).await;
+        drop(ctx);
+
+        let ctx = cuvs_session(&backend);
+        register_items(&ctx, "staged_vectors", dir.path()).await;
+        assert_eq!(run_knn(&backend, &ctx, CALL).await.neighbors, [(99, 7, 18.0)], "{mode:?}");
+        run_changed_knn(&backend, &ctx, CALL, || std::fs::remove_file(&path).expect("remove file")).await;
+        close_cuvs_test_backend(backend, ctx);
+    }
 }
 
 /// The file `b.parquet` that the search of the next shard replaces.
@@ -3012,6 +3109,7 @@ fn passthrough_column_cases() {
         ("neighbors_carry_the_columns_of_their_dataset_and_query_rows", || {
             run(neighbors_carry_the_columns_of_their_dataset_and_query_rows())
         }),
+        ("filtered_passthrough_columns_keep_their_guard", || run(filtered_passthrough_columns_keep_their_guard())),
         ("repeated_columns_and_index_come_from_one_version_of_a_file", || {
             run(repeated_columns_and_index_come_from_one_version_of_a_file())
         }),
@@ -3190,6 +3288,49 @@ async fn neighbors_carry_the_columns_of_their_dataset_and_query_rows() {
             assert!(row[1].eq_ignore_ascii_case(&expected[0]) && row[2] == expected[1], "{row:?} {expected:?}");
         }
     }
+    close_cuvs_test_backend(backend, ctx);
+}
+
+async fn filtered_passthrough_columns_keep_their_guard() {
+    let backend = cuvs_test_backend(GpuExecutionMode::NativePreferred, 1024 * 1024 * 1024);
+    let dir = tempfile::tempdir().expect("temporary Parquet directory");
+    let rows = 0..48_000;
+    let quantities = rows.clone().map(|row| match row % 4 {
+        0 => Some(0),
+        1 => Some(2),
+        2 => Some(5),
+        _ => None,
+    });
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        ("id", Arc::new(Int64Array::from_iter_values(rows.clone())) as ArrayRef, false),
+        ("quantity", Arc::new(quantities.collect::<Int64Array>()), true),
+        ("d0", Arc::new(Float32Array::from_iter_values(rows.clone().map(|row| item_coordinate(row, 0)))), false),
+        ("d1", Arc::new(Float32Array::from_iter_values(rows.map(|row| item_coordinate(row, 1)))), false),
+    ])
+    .expect("dataset batch");
+    let file = File::create(dir.path().join("items.parquet")).expect("create items");
+    let mut writer = ArrowWriter::try_new(file, batch.schema(), None).expect("writer");
+    writer.write(&batch).expect("write items");
+    writer.close().expect("finish items");
+    let ctx = cuvs_session(&backend);
+    register_items(&ctx, "items", dir.path()).await;
+
+    let (function, options) = WIDE_SEARCHES[0];
+    let queries = "queries => (SELECT id, d0, d1 FROM items WHERE id < 4 AND quantity <> 0)";
+    let whole = format!(
+        "{function}(dataset => (SELECT id, d0, d1 FROM items), {queries}, k => 1, metric => 'sqeuclidean', {options})"
+    );
+    assert_eq!(run_knn(&backend, &ctx, &whole).await.outcomes, ["built"]);
+
+    let sql = format!(
+        "SELECT neighbor_id, query_id, ratio FROM {function}(\
+         dataset => (SELECT id, d0, d1, 100 / quantity AS ratio FROM items WHERE quantity <> 0), \
+         {queries}, k => 1, metric => 'sqeuclidean', dataset_columns => ['ratio'], {options}) ORDER BY query_id"
+    );
+    let (rows, outcomes, _) =
+        run_text(&backend, &ctx, &sql, AttemptOptions::default(), || {}).await.expect("filtered passthrough");
+    assert_eq!(outcomes, ["bypass(filtered_input)"]);
+    assert_eq!(rows, [["1", "1", "50"], ["2", "2", "20"]]);
     close_cuvs_test_backend(backend, ctx);
 }
 

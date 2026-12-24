@@ -31,6 +31,7 @@ use query_runtime::runtime::{ExecutionCancellation, ExecutionContext, resident::
 
 use crate::{
     error::{DataFusionErrorExt, Error, ErrorCode, Result},
+    native::PlannedHostParquetFiles,
     native_exec::{
         AlgeonNativeMetrics, GpuResidentProducer, GpuTableFunctionCall, NativeExecutionConfig,
         NativeExecutionMetricsCapture, NativeHostOutputCursor,
@@ -161,6 +162,7 @@ pub struct RelationFunctionExec<S> {
     output_schema: SchemaRef,
     native_host_plan: QueryPlan,
     alternatives: Vec<AlternativePlan>,
+    host_parquet_files: PlannedHostParquetFiles,
     /// Shards of the dataset children that exceed one device matrix, by child
     /// position.
     dataset_shards: BTreeMap<usize, DatasetShards>,
@@ -218,7 +220,9 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             _ => None,
         };
         let mut dataset_shards = BTreeMap::new();
+        let mut host_parquet_files = PlannedHostParquetFiles::default();
         if let Some(search) = spec.splittable_search() {
+            host_parquet_files = PlannedHostParquetFiles::capture(&inputs);
             for input in search.dataset_inputs {
                 let shards = DatasetShards::plan(
                     inputs[input].as_ref(),
@@ -250,6 +254,7 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             output_schema,
             native_host_plan,
             alternatives,
+            host_parquet_files,
             dataset_shards,
             repeated_search_merge,
             native_execution_config,
@@ -389,11 +394,13 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
         task_context: Arc<TaskContext>,
         cancellation: &ExecutionCancellation,
     ) -> DataFusionResult<StagedNativeChildren> {
+        let read_context = task_context.as_ref();
         let mut staged = stage_native_children(
             self.child_specs(),
             Arc::clone(&task_context),
             cancellation,
             DEFAULT_MULTI_CHILD_HOST_STAGING_BYTES,
+            move |input, read| self.check_host_read(read_context, input, read),
         )
         .await?;
         for (input, dataset) in &self.dataset_shards {
@@ -435,7 +442,12 @@ impl<S: RelationFunctionSpec> RelationFunctionExec<S> {
             if is_source_change(&error) {
                 return Err(error);
             }
-            let inputs = shared_inputs.iter().map(|input| (*input, None)).collect::<Vec<_>>();
+            let inputs = shared_inputs
+                .iter()
+                .copied()
+                .filter(|input| self.is_producer_input(*input))
+                .map(|input| (input, None))
+                .collect::<Vec<_>>();
             let error = self.read_error(&task_context, &inputs, error).await;
             if !is_source_change(&error) {
                 return Err(error);
@@ -577,7 +589,7 @@ impl<S: RelationFunctionSpec> GpuResidentProducer for RelationFunctionExec<S> {
         let Some((spec, inputs)) = self.spec.without_unusable_inputs(&self.inputs) else {
             return Ok(None);
         };
-        let reduced = Self::try_new_with_names(
+        let mut reduced = Self::try_new_with_names(
             spec,
             inputs.iter().map(|input| Arc::clone(&self.inputs[*input])).collect(),
             Arc::clone(&self.output_schema),
@@ -594,6 +606,7 @@ impl<S: RelationFunctionSpec> GpuResidentProducer for RelationFunctionExec<S> {
             )
             .with_source(error)
         })?;
+        reduced.host_parquet_files.preserve(&self.host_parquet_files);
         Ok(Some(Arc::new(reduced)))
     }
 
@@ -734,7 +747,7 @@ impl<S: RelationFunctionSpec> ExecutionPlan for RelationFunctionExec<S> {
             .with_fact("actual_child_count", children.len())
             .into());
         }
-        Ok(Arc::new(Self::try_new_with_names(
+        let mut rebuilt = Self::try_new_with_names(
             self.spec.clone(),
             children,
             Arc::clone(&self.output_schema),
@@ -742,7 +755,9 @@ impl<S: RelationFunctionSpec> ExecutionPlan for RelationFunctionExec<S> {
             self.input_names.clone(),
             self.input_orderings.clone(),
             self.gpu_result_input_name.clone(),
-        )?))
+        )?;
+        rebuilt.host_parquet_files.preserve(&self.host_parquet_files);
+        Ok(Arc::new(rebuilt))
     }
 
     fn execute(&self, partition: usize, task_context: Arc<TaskContext>) -> DataFusionResult<SendableRecordBatchStream> {

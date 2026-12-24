@@ -92,8 +92,8 @@ to the cache.
 ## When is a vector index reused? {/* #vector-index-reuse */}
 
 `cuvs_cagra`, `cuvs_ivf_flat` and `cuvs_ivf_pq` build an index before they
-search. With a GPU cache, a later query searches the retained index. It doesn't
-scan, pack or upload the dataset.
+search. With a GPU cache, a later query searches the retained index. It skips
+the Parquet scan, packing and upload of the indexed vectors.
 
 **Index reuse is off by default.** Set `cache_cap_bytes` on the
 [device profile](../reference/server-configuration.mdx#vector-index-cache-size)
@@ -105,10 +105,10 @@ The index covers whole tables, so
 calls share an index when all of these match:
 
 - the Parquet files of the dataset, by identity and size, with their selected
-  row groups and deleted rows. The identity of a local file is its
-  modification time, change time and inode number, so a file replaced by
-  `cp -p` or `rsync -t` counts as new. For an object it is the ETag or version,
-  also for Iceberg data files;
+  row groups and deleted rows. Local files use modification time, change time
+  and inode number, so a file replaced by `cp -p` or `rsync -t` counts as new.
+  [Shared writable mappings](#changed-files) need an additional check.
+  Objects use the ETag or version, including Iceberg data files;
 - the ID column, the vector columns and their types, with the values of a
   partition column that is one of them;
 - the metric and every option that shapes the index, such as `graph_degree`
@@ -142,15 +142,22 @@ cancelled, one of the waiting queries builds instead.
 Planning chooses the index, the row groups and the [shards](#dataset-shards) for
 the files as they are at that time. A plan can't answer from a file that changed
 later. The four kNN functions therefore check the identity of the files after
-each read, before they use the rows. If a file of the dataset or the queries
-changed, the query fails with
+each read, before they use the rows. This includes Parquet reads that
+DataFusion stages on the host, even when a read fails. If a file of the
+dataset or the queries changed, the query fails with
 [`source_changed`](../integration/handling-errors.mdx#changed-source). Run it
 again to plan the new files. After objects under a prefix were overwritten, create
 the table again first, because it keeps the old file list.
 
+Two writes to the same memory-mapped page can leave the file timestamps
+unchanged. On ext4 and XFS, the identity check syncs dirty data so the next
+write through the mapping updates the timestamps. On other filesystems,
+including tmpfs, the check reads the file to compute a content hash, even
+when planning a cache hit.
+
 For objects, the check is one metadata request per file. Iceberg data files never
-change and aren't checked. A search that finds its index in the cache doesn't
-read the dataset, so it answers from the planned version of the files.
+change and aren't checked. A search that finds its index in the cache answers
+from the planned version of the indexed vectors.
 
 ### Which outcomes does a search report? {/* #index-outcomes */}
 
@@ -200,7 +207,7 @@ in the [cache](../reference/server-configuration.mdx#cache-eviction) together.
 | `incomplete_search` | The index search found too few neighbors for some queries, so an exact search for them followed. |
 | `empty_dataset` | The dataset has no rows. |
 | `small_shard` | The [shard](#dataset-shards) has at most 20,000 rows, so the search compared the queries with all of them. |
-| `unindexable_rows` | A row outside the filter holds a null, NaN or infinite vector value, or a null ID. |
+| `unindexable_rows` | A row outside the filter has a null ID, a null, empty or differently sized vector, or a null, NaN or infinite vector value. |
 | `entry_larger_than_cache_share` | The index, or the memory its build needs, exceeds `cache_cap_bytes`. |
 | `cache_share_in_use` | Entries in use and running builds leave too little of the cache. The other shards of the same dataset count as in use. |
 | `dataset_larger_than_query_memory` | The filter keeps part of a table that the query's memory limit can't hold, so the query can't read the table to build its index, or can't read the [columns for the result](#passthrough-index). After a read ran out of memory, later queries read the same columns again only with more free memory, or after an index of the table was built. |
@@ -235,6 +242,12 @@ passes the result to the index search as one bit per row. Different filters
 therefore use the same index, and the filter can read columns that aren't in
 the index, such as `category` or the partition column of a table. Rows for which
 the filter is false or null are never neighbors.
+
+A projected expression can depend on the filter to exclude invalid inputs.
+For example, `100 / quantity` can fail on rows excluded by `WHERE quantity <> 0`.
+In that case the search keeps the filter before the projection and skips the
+whole-table index. Empty or differently sized vectors outside the filter also
+prevent a whole-table build. The search still checks every selected vector.
 
 When the GPU can't evaluate a filter on partition columns, the index covers only
 the partitions that pass, under the same rules. This is the case for a function

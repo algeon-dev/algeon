@@ -44,7 +44,7 @@ use datafusion::{
 use excluded_rows::attach_excluded_rows;
 pub(crate) use expression_contract::{
     ExpressionCapability, ExpressionRejection, ExpressionRejectionKind, ExpressionRejectionSubject, LiteralText,
-    RenderedSql,
+    RenderedSql, contains_fallible_operation,
 };
 #[cfg(test)]
 pub(crate) use footers::footer_parses_on_this_thread;
@@ -66,7 +66,8 @@ use query_planning::{
 };
 use source::source_diagnostics_for_normalized_plan;
 pub(crate) use source::{
-    ParquetReadStrategyConfig, S3_STORAGE_PROFILE_ID, ambient_s3_endpoint, source_files_are_unchanged,
+    ParquetReadStrategyConfig, PlannedHostParquetFiles, S3_STORAGE_PROFILE_ID, ambient_s3_endpoint,
+    source_files_are_unchanged,
 };
 #[cfg(feature = "cugraph")]
 pub(crate) use source::{

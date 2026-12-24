@@ -1,35 +1,14 @@
 //! Source location and read-capability contracts.
 
 use std::{
-    fmt, fs, io,
-    os::unix::fs::MetadataExt,
+    fmt,
     path::{Path, PathBuf},
 };
 
 use super::diagnostics::{object_store_diagnostic_id, redacted_debug_value, redacted_stable_id_diagnostic};
 use crate::util::fnv1a64;
 
-/// Identity of the content that the local file at `path` has now, used as the
-/// `stable_id` of a [`LocalParquetFile`](super::LocalParquetFile).
-///
-/// The size and modification time alone survive a replacement by `cp -p`,
-/// `rsync -t` or an image build with fixed timestamps. The change time and the
-/// inode number do not, because no caller can set them.
-pub fn local_content_identity(path: &Path) -> io::Result<String> {
-    let metadata = fs::metadata(path)?;
-    Ok(format!(
-        "local:{}:{}:mtime={}.{:09}:ctime={}.{:09}:inode={}",
-        path.display(),
-        metadata.size(),
-        metadata.mtime(),
-        metadata.mtime_nsec(),
-        metadata.ctime(),
-        metadata.ctime_nsec(),
-        metadata.ino(),
-    ))
-}
-
-/// Whether `stable_id` has the form of a [`local_content_identity`].
+/// Whether `stable_id` records the local file metadata required for reuse.
 pub(crate) fn is_local_content_identity(stable_id: &str) -> bool {
     stable_id.starts_with("local:") && [":mtime=", ":ctime=", ":inode="].iter().all(|part| stable_id.contains(part))
 }

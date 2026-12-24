@@ -12,14 +12,14 @@ use datafusion::{
 use parquet::arrow::{ArrowWriter, RowNumber};
 use query_planning::{
     plan::{VectorIndexCacheBypass, VectorRelationBinding, VectorRowIdBinding, vector_dataset_fingerprint},
-    source::{CredentialMode, local_content_identity},
+    source::CredentialMode,
 };
 use query_runtime::runtime::{S3SourceStorageProfile, SourceStorageProfile};
 
 use super::*;
 use crate::{
     error::DataFusionErrorExt,
-    native::{ParquetReadStrategyConfig, S3_STORAGE_PROFILE_ID},
+    native::{ParquetReadStrategyConfig, S3_STORAGE_PROFILE_ID, footers::local_content_identity},
     native_exec::NativeExecutionConfig,
     planner::{GpuExecutionMode, plan_with_native_diagnostics},
     session::AlgeonSessionStateBuilderExt,

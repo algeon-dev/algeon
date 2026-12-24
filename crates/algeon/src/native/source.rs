@@ -69,7 +69,7 @@ pub(super) use columns::{
     parquet_source_has_row_level_predicate, required_parquet_column_requirements_for_scan_columns,
 };
 pub(super) use diagnostics::{SourceRead, local_parquet_source_diagnostics, source_diagnostics_for_normalized_plan};
-pub(crate) use freshness::source_files_are_unchanged;
+pub(crate) use freshness::{PlannedHostParquetFiles, source_files_are_unchanged};
 pub(crate) use s3_parquet::{ParquetReadStrategyConfig, S3_STORAGE_PROFILE_ID, ambient_s3_endpoint};
 use s3_parquet::{ParquetSourceMetadata, resolve_parquet_source_with_metadata};
 

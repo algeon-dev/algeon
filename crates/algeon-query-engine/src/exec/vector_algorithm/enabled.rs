@@ -46,7 +46,7 @@ use crate::exec::{
     Result, VectorSearchInputs, VectorSearchShard, cudf_interop_query_error, cudf_query_error, cuvs_query_error,
     dense_relation::{
         DenseRelationInputs, FeatureRule, RelationColumns, VECTOR_OPERATIONS, checked_output_rows, list_export_error,
-        locate_rejected_input, matrix_bytes_for, pack_dense_relation_for, rejects_input_value, relation_dimension,
+        locate_rejected_input, matrix_bytes_for, pack_dense_relation_for, rejects_relation_rows, relation_dimension,
         relation_element_type_for, relation_id_series_for, relation_input_for, require_null_free_relation,
         size_overflow_for,
     },
@@ -652,7 +652,7 @@ fn build_resident_index(
         let relation = relation_columns(node, dataset);
         match require_null_free_relation(&VECTOR_OPERATIONS, inputs, node_id, algorithm.as_str(), relation) {
             Ok(()) => {},
-            Err(error) if rejects_input_value(&error) => {
+            Err(error) if rejects_relation_rows(&error) => {
                 return bypass(claim.bypass(VectorIndexCacheBypass::UnindexableRows)?);
             },
             Err(error) => return Err(error),

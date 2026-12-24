@@ -191,7 +191,6 @@ query_planning::regex_pattern::libcudf_regex_pattern	cross-crate	query-planning 
 query_planning::source::ReaderPredicateDecimalScaleError	cross-crate	query-planning source	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::source::local_parquet_execution_frame_schema	cross-crate	query-planning source	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::source::local_parquet_file_row_group_metadata_count	cross-crate	query-planning source	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
-query_planning::source::local_content_identity	cross-crate	query-planning source::location	prod: algeon; tests: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::source::location::ParquetSourceLocation::diagnostic_stable_id	cross-crate	query-planning source::location	prod: algeon-query-engine, algeon-query-runtime	narrow to pub(crate) once no other workspace crate names it
 query_planning::source::parquet_file_path_fact	cross-crate	query-planning source	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::source::parquet_file_stable_id_fact	cross-crate	query-planning source	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it

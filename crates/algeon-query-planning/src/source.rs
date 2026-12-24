@@ -43,8 +43,6 @@ pub use excluded_rows::ExcludedRows;
 pub use footer_facts::SourceFooterFacts;
 pub use location::ParquetSourceLocation;
 pub(crate) use location::is_local_content_identity;
-#[doc(hidden)]
-pub use location::local_content_identity;
 pub use parquet::{
     GRAPH_SIMPLE_DIRECTED_EDGE_TOPOLOGY_PARQUET_METADATA_KEY, GRAPH_VERTEX_UPPER_BOUND_PARQUET_METADATA_KEY,
     GraphSimpleDirectedEdgeTopology, LocalParquetFile, LocalParquetSource, MissingColumn, ParquetReaderDecimalType,

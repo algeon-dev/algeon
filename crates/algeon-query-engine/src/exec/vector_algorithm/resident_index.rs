@@ -39,7 +39,7 @@ use super::{
 use crate::exec::{
     ExecutionContext, NodeId, QueryError, QueryErrorCode, Result, cudf_query_error, cuvs_query_error,
     dense_relation::{
-        DenseRelationInputs, VECTOR_OPERATIONS, matrix_bytes_for, rejects_input_value, relation_id_series_for,
+        DenseRelationInputs, VECTOR_OPERATIONS, matrix_bytes_for, rejects_relation_rows, relation_id_series_for,
         relation_input_for,
     },
 };
@@ -287,8 +287,8 @@ pub(super) struct ResidentIndexBuild<'a> {
     pub(super) params: &'a VectorAlgorithmParams,
     pub(super) dataset: &'a VectorRelationBinding,
     pub(super) inputs: DenseRelationInputs<'a>,
-    /// Whether the call selects part of the dataset, so that a value which
-    /// the index cannot store is not an error of the query.
+    /// Whether a query-local search can validate the selected rows after a
+    /// whole-dataset index rejects the relation.
     pub(super) filtered: bool,
     pub(super) native_version: (u16, u16, u16),
 }
@@ -315,7 +315,7 @@ impl ResidentIndexBuild<'_> {
             Err(error) if error.kind() == QueryErrorKind::ResourceExhausted => {
                 transaction.abort_exhausted().map(bypass)
             },
-            Err(error) if self.filtered && rejects_input_value(&error) => transaction.abort_unindexable().map(bypass),
+            Err(error) if self.filtered && rejects_relation_rows(&error) => transaction.abort_unindexable().map(bypass),
             Err(error) => {
                 transaction.abort()?;
                 Err(error)

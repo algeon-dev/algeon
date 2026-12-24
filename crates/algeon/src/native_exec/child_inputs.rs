@@ -194,13 +194,18 @@ pub(crate) struct HostToDeviceUpload {
 /// (metadata, bounded host inputs) and executed later inside the shared
 /// context. A child that holds a producer under DataFusion operators is
 /// validated against the final-plan occurrence manifest before it runs as host
-/// Arrow.
-pub(crate) async fn stage_native_children(
+/// Arrow. `check_host_read` receives the result of each completed or failed
+/// host read before another child runs.
+pub(crate) async fn stage_native_children<F>(
     specs: Vec<NativeChildInputSpec>,
     task_context: Arc<TaskContext>,
     cancellation: &ExecutionCancellation,
     max_staging_bytes: usize,
-) -> Result<StagedNativeChildren> {
+    check_host_read: impl Fn(usize, Result<Vec<RecordBatch>>) -> F,
+) -> Result<StagedNativeChildren>
+where
+    F: Future<Output = Result<Vec<RecordBatch>>> + Send,
+{
     check_cancellation(cancellation)?;
     let reservation = MemoryConsumer::new(MULTI_CHILD_HOST_INPUT_MEMORY_CONSUMER)
         .with_can_spill(false)
@@ -211,7 +216,7 @@ pub(crate) async fn stage_native_children(
     let staged_bytes = AtomicUsize::new(0);
     let mut children = Vec::with_capacity(specs.len());
 
-    for spec in specs {
+    for (position, spec) in specs.into_iter().enumerate() {
         validate_projection(&spec)?;
         if gpu_resident_producer(spec.plan.as_ref()).is_some() {
             let prepared_plan =
@@ -243,7 +248,8 @@ pub(crate) async fn stage_native_children(
             &staged_bytes,
             &reservation,
         )
-        .await?;
+        .await;
+        let batches = check_host_read(position, batches).await?;
         children.push(StagedNativeChild::Host { spec, schema, batches });
     }
 
@@ -602,6 +608,7 @@ fn record_batches_to_gpu(
 #[cfg(test)]
 pub(crate) mod tests {
     use std::{
+        future::ready,
         sync::{
             Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
@@ -634,6 +641,15 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::{error::DataFusionErrorExt, native_exec::GpuResidentProducer};
+
+    async fn stage_test_children(
+        specs: Vec<NativeChildInputSpec>,
+        task_context: Arc<TaskContext>,
+        cancellation: &ExecutionCancellation,
+        max_staging_bytes: usize,
+    ) -> Result<StagedNativeChildren> {
+        stage_native_children(specs, task_context, cancellation, max_staging_bytes, |_, read| ready(read)).await
+    }
 
     #[derive(Debug)]
     struct CountingExec {
@@ -1051,7 +1067,7 @@ pub(crate) mod tests {
         let plan =
             Arc::new(CountingExec::new(vec![batch(10, 1.0, 100), batch(20, 2.0, 200)], Arc::clone(&execute_count)))
                 as Arc<dyn ExecutionPlan>;
-        let staged = stage_native_children(
+        let staged = stage_test_children(
             vec![NativeChildInputSpec { input_name: "input".to_string(), role: "input", plan, projection: vec![0, 1] }],
             Arc::new(TaskContext::default()),
             &ExecutionCancellation::new(),
@@ -1080,7 +1096,7 @@ pub(crate) mod tests {
             inner: CountingExec::new(vec![batch(10, 1.0, 100)], Arc::clone(&execute_count)),
             prepare_count: Arc::clone(&prepare_count),
         }) as Arc<dyn ExecutionPlan>;
-        let staged = stage_native_children(
+        let staged = stage_test_children(
             vec![NativeChildInputSpec { input_name: "input".to_string(), role: "input", plan, projection: vec![0, 1] }],
             Arc::new(TaskContext::default()),
             &ExecutionCancellation::new(),
@@ -1101,7 +1117,7 @@ pub(crate) mod tests {
             prepare_count: Arc::new(AtomicUsize::new(0)),
         }) as Arc<dyn ExecutionPlan>;
         let wrapped = Arc::new(HostWrapperExec { child: producer }) as Arc<dyn ExecutionPlan>;
-        let error = stage_native_children(
+        let error = stage_test_children(
             vec![NativeChildInputSpec {
                 input_name: "input".to_string(),
                 role: "input",
@@ -1132,7 +1148,7 @@ pub(crate) mod tests {
         // Partition 0 opens slowly and partition 1 instantly: ready order is inverted, but
         // staged order must stay ordinal so ordered output and exact statistics never shift.
         let (plan, execute_count, _max_live) = delayed_child(vec![(10, 1.0, 100), (20, 2.0, 200)], vec![150, 0]);
-        let staged = stage_native_children(
+        let staged = stage_test_children(
             vec![NativeChildInputSpec { input_name: "input".to_string(), role: "input", plan, projection: vec![0, 1] }],
             Arc::new(TaskContext::default()),
             &ExecutionCancellation::new(),
@@ -1159,7 +1175,7 @@ pub(crate) mod tests {
         let values = (1..=8).map(|id| (id, id as f32, id)).collect();
         let (plan, execute_count, max_live) = delayed_child(values, vec![100; 8]);
         let started = Instant::now();
-        let staged = stage_native_children(
+        let staged = stage_test_children(
             vec![NativeChildInputSpec { input_name: "input".to_string(), role: "input", plan, projection: vec![0] }],
             Arc::new(TaskContext::default()),
             &ExecutionCancellation::new(),
@@ -1192,7 +1208,7 @@ pub(crate) mod tests {
         let projected_bytes = get_record_batch_memory_size(&projected);
         let plan =
             Arc::new(SlowDripExec::wrap(vec![batch(10, 1.0, 100), batch(20, 2.0, 200)], 0)) as Arc<dyn ExecutionPlan>;
-        let error = stage_native_children(
+        let error = stage_test_children(
             vec![NativeChildInputSpec { input_name: "input".to_string(), role: "input", plan, projection: vec![0, 1] }],
             Arc::clone(&task_context),
             &ExecutionCancellation::new(),
@@ -1222,7 +1238,7 @@ pub(crate) mod tests {
             let task_context = Arc::clone(&task_context);
             let cancellation = cancellation.clone();
             async move {
-                stage_native_children(
+                stage_test_children(
                     vec![NativeChildInputSpec {
                         input_name: "input".to_string(),
                         role: "input",
@@ -1257,7 +1273,7 @@ pub(crate) mod tests {
             let task_context = Arc::clone(&task_context);
             let cancellation = cancellation.clone();
             async move {
-                stage_native_children(
+                stage_test_children(
                     vec![NativeChildInputSpec {
                         input_name: "input".to_string(),
                         role: "input",

@@ -405,16 +405,20 @@ fn null_values_error(
     }
 }
 
-/// Whether `error` rejects a null, NaN or infinite value of a relation.
+/// Whether `error` rejects rows that filtering can remove before packing.
+/// Variable-width lists can become uniform and positive-width after filtering.
 #[cfg(feature = "cuvs")]
-pub(super) fn rejects_input_value(error: &QueryError) -> bool {
+pub(super) fn rejects_relation_rows(error: &QueryError) -> bool {
     let null_values =
         [NullValues::Id, NullValues::Feature, NullValues::VectorRow, NullValues::VectorValue].map(NullValues::reason);
     let non_finite_values = [NonFiniteValues::Feature, NonFiniteValues::VectorValue].map(NonFiniteValues::reason);
     error
         .fact_value("reason")
         .is_some_and(|reason| null_values.contains(&reason) || non_finite_values.contains(&reason))
-        || error.fact_value("validation_reason") == Some(CUDF_NON_FINITE_REASON)
+        || matches!(
+            error.fact_value("validation_reason"),
+            Some(CUDF_NON_FINITE_REASON | "non_positive_vector_dimension" | "non_uniform_vector_dimension")
+        )
 }
 
 /// Rejects null ids, labels and, under [`FeatureRule::Finite`], wide feature
