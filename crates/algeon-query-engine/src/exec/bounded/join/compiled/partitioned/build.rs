@@ -374,6 +374,7 @@ impl PartitionedJoinBuildAccumulator {
             if len == 0 {
                 continue;
             }
+            execution.check_cancellation("query_engine.bounded.join.build_partition_slice")?;
             let slice = frame.on(overrides).slice(start, len).map_err(|error| {
                 cudf_query_error(
                     "query_engine.bounded.join.build_partition_slice",

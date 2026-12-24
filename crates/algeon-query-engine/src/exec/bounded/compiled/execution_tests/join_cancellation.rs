@@ -287,6 +287,12 @@ fn partitioned_build_stops_before_it_partitions_the_next_chunk() {
     assert_build_stops(true, 1, "query_engine.bounded.join.hash_partition");
 }
 
+fn partitioned_build_stops_before_it_copies_a_partition_slice() {
+    let operation = "query_engine.bounded.join.build_partition_slice";
+    cancel_at_checkpoint(operation);
+    assert_build_stops(true, usize::MAX, operation);
+}
+
 fn partitioned_build_stops_before_it_concatenates_a_partition() {
     assert_build_stops(true, FRAMES, "query_engine.bounded.join.build_partition_concat");
 }
@@ -336,6 +342,10 @@ fn join_cancellation_cases() {
         (
             "partitioned_build_stops_before_it_partitions_the_next_chunk",
             partitioned_build_stops_before_it_partitions_the_next_chunk,
+        ),
+        (
+            "partitioned_build_stops_before_it_copies_a_partition_slice",
+            partitioned_build_stops_before_it_copies_a_partition_slice,
         ),
         (
             "partitioned_build_stops_before_it_concatenates_a_partition",
