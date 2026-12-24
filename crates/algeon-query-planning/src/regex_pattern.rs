@@ -98,8 +98,8 @@ pub fn libcudf_regex_replacement(
         referenced_groups: parts.iter().filter_map(ReplacementPart::group).collect(),
         ..Translation::default()
     };
-    translation.write_pattern(&hir)?;
-    let template = translation.template(&parts)?;
+    let positions = translation.write_pattern(&hir)?;
+    let template = translation.template(&parts, positions)?;
     Ok(LibcudfRegexReplacement { pattern: translation.output, template })
 }
 
@@ -240,14 +240,15 @@ struct Translation {
 }
 
 impl Translation {
-    fn write_pattern(&mut self, hir: &Hir) -> Result<(), &'static str> {
-        if self.write(hir)? > MAX_POSITIONS { Err("regexp_pattern_must_be_shorter") } else { Ok(()) }
+    fn write_pattern(&mut self, hir: &Hir) -> Result<usize, &'static str> {
+        let positions = self.write(hir)?;
+        if positions > MAX_POSITIONS { Err("regexp_pattern_must_be_shorter") } else { Ok(positions) }
     }
 
     /// Writes a replacement with the group numbers of the output pattern. A
     /// group the pattern lacks, or one that matches only the empty string, adds
     /// no text. The braces separate a number from a digit after it.
-    fn template(&mut self, parts: &[ReplacementPart<'_>]) -> Result<String, &'static str> {
+    fn template(&mut self, parts: &[ReplacementPart<'_>], positions: usize) -> Result<String, &'static str> {
         let mut template = String::new();
         let mut literal = String::new();
         let empty_group = format!("${{{}}}", self.written_groups.len() + 1);
@@ -275,6 +276,9 @@ impl Translation {
         if used_empty_group {
             // libcudf requires a nonempty template. This optional group cannot
             // capture because nothing follows the end-of-input anchor.
+            if positions == MAX_POSITIONS {
+                return Err("regexp_pattern_must_be_shorter");
+            }
             self.output.push_str(r"(\Zx)?");
         }
         Ok(template)
@@ -622,6 +626,7 @@ mod tests {
         for (pattern, replacement, replace_all, reason) in [
             ("", "x", false, "regexp_replace_pattern_must_not_be_empty"),
             ("a*", "x", true, "regexp_replace_global_pattern_must_consume_text"),
+            ("a{999}", "", true, "regexp_pattern_must_be_shorter"),
             ("(a)", "\\\u{0661}", false, "regexp_replace_replacement_must_use_ascii_digits"),
             (&hundred_groups, &hundred_references, false, "regexp_replace_replacement_must_use_fewer_groups"),
             ("(a){2,3}b", r"\1", false, "regexp_replace_pattern_must_not_capture_in_a_counted_repetition"),
