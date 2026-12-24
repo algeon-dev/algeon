@@ -15,8 +15,17 @@ use arrow::{
 };
 use cudf::testing;
 use datafusion::{
-    common::{DataFusionError, Result as DataFusionResult, ScalarValue, Statistics, tree_node::TreeNodeRecursion},
-    datasource::{MemTable, source::DataSourceExec},
+    common::{
+        Constraint, Constraints, DataFusionError, Result as DataFusionResult, ScalarValue, Statistics,
+        tree_node::TreeNodeRecursion,
+    },
+    datasource::{
+        MemTable,
+        file_format::parquet::ParquetFormat,
+        listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl},
+        memory::MemorySourceConfig,
+        source::DataSourceExec,
+    },
     execution::{SessionStateBuilder, context::TaskContext, runtime_env::RuntimeEnvBuilder},
     logical_expr::Operator,
     physical_expr::{
@@ -2320,6 +2329,21 @@ async fn distinct_edge_subquery_marks_undirected_edge_normalization_with_distinc
     for (edges, sql, has_weight, distinct_edge_pairs) in [
         (&path, "SELECT DISTINCT src, dst FROM edges", false, true),
         (&path, "SELECT src, dst FROM edges GROUP BY src, dst", false, true),
+        (&path, "SELECT src + 7 AS src, dst FROM edges GROUP BY src, dst", false, true),
+        (&path, "SELECT -src AS src, dst FROM edges GROUP BY src, dst", false, true),
+        (&path, "SELECT src, MAX(dst) AS dst FROM edges GROUP BY src", false, true),
+        (&path, "SELECT src, dst, MIN(weight) AS weight FROM edges GROUP BY src, dst", true, true),
+        (&path, "SELECT src, src AS dst FROM edges GROUP BY src, dst", false, false),
+        (&path, "SELECT src * 0 AS src, dst FROM edges GROUP BY src, dst", false, false),
+        (&path, "SELECT src, dst FROM edges GROUP BY src, dst, weight", false, false),
+        (&path, "SELECT src, dst FROM edges GROUP BY GROUPING SETS ((src, dst), (src))", false, false),
+        (
+            &path,
+            "SELECT src + 7 AS src, dst FROM (SELECT src, dst FROM edges UNION ALL \
+             SELECT dst AS src, src AS dst FROM edges) AS both_directions GROUP BY src, dst",
+            false,
+            true,
+        ),
         (&simple_directed_path, "SELECT src, dst, weight FROM edges", true, true),
         (&path, "SELECT src, dst FROM edges", false, false),
         (&path, "SELECT src, dst, weight FROM edges", true, false),
@@ -2339,6 +2363,37 @@ async fn distinct_edge_subquery_marks_undirected_edge_normalization_with_distinc
             })
             .expect("an undirected Python-compatible call normalizes its edges");
         assert_eq!(normalize.distinct_edge_pairs, distinct_edge_pairs, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn declared_edge_constraints_prove_distinct_pairs_on_their_projected_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("edges.parquet");
+    write_edge_parquet(&path);
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+    let mut spec = pagerank_spec();
+    spec.has_weight = false;
+    spec.graph_options.construction_policy = CugraphGraphConstructionPolicy::PythonCugraph;
+
+    for (key, sql, distinct) in [
+        (Constraint::PrimaryKey(vec![0]), "SELECT src + 7 AS src, dst FROM edges", true),
+        (Constraint::Unique(vec![1, 0]), "SELECT dst AS src, src AS dst FROM edges", true),
+        (Constraint::Unique(vec![0, 2]), "SELECT src, dst FROM edges", false),
+    ] {
+        let url = ListingTableUrl::parse(path.to_str().unwrap()).unwrap();
+        let options = ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension(".parquet");
+        let config = ListingTableConfig::new(url).with_listing_options(options).with_schema(edge_schema());
+        let table =
+            ListingTable::try_new(config).unwrap().with_constraints(Constraints::new_unverified(vec![key.clone()]));
+        ctx.register_table("edges", Arc::new(table)).unwrap();
+
+        let edge_source = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let exec =
+            CugraphAlgoExec::try_new(spec.clone(), edge_source, vec![], None, None, NativeExecutionConfig::default())
+                .expect("constrained DataFusion edge source should plan");
+        assert_eq!(exec.edge_normalize_inserted(), !distinct, "{key:?}, {sql}");
+        ctx.deregister_table("edges").unwrap();
     }
 }
 

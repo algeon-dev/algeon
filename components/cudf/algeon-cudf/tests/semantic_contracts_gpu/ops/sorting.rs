@@ -304,6 +304,36 @@ fn test_prepare_sort_values_descending_null_placement_matches_sort_values() {
     assert_i32_column_eq(&actual, &expected, "val");
 }
 
+// Wide graph endpoints exercise both words of both keys, including ties
+// across CUDA thread blocks. The row order decides which payload wins.
+fn test_stable_order_of_signed_int64_pairs_under_cap() {
+    let values = [i64::MAX, -1, 1 << 32, i64::MIN, 0, 1, -(1 << 32), i64::MIN + 1];
+    let rows = 1_usize << 20;
+    let src = (0..rows).map(|i| values[i % values.len()]).collect::<Vec<_>>();
+    let dst = (0..rows).map(|i| values[(i / values.len()) % values.len()]).collect::<Vec<_>>();
+    let df =
+        DataFrame::from_series([("src", series("src", &src).unwrap()), ("dst", series("dst", &dst).unwrap())]).unwrap();
+    // The inputs live outside this cap. Leave room for permutation buffers
+    // and CUB scratch, but not a second copy of both full-width keys.
+    let cap = 20 * rows;
+    let token = with_test_runtime(|runtime| {
+        execution_budget_token(runtime, ExecutionBudgetRequest::new(cap).with_boundary("wide_pair_order")).unwrap()
+    });
+    let outcome = token
+        .run("wide_pair_order", |exec| {
+            df.on(exec).prepare_sort_values(["src", "dst"], SortOptions::new().with_stable(true))
+        })
+        .unwrap();
+    let order = outcome.value().sorted_order().to_optional_vec::<i32>().unwrap();
+    let mut expected = (0..rows).collect::<Vec<_>>();
+    expected.sort_by_key(|&i| (src[i], dst[i]));
+    for (position, (&actual, expected)) in order.iter().zip(expected).enumerate() {
+        assert_eq!(actual, Some(expected as i32), "row {position}");
+    }
+    assert_eq!(order.len(), rows);
+    assert_budget_report_high_water(outcome.report(), rows * size_of::<i32>());
+}
+
 fn test_prepare_sort_values_stable_matches_sort_values_for_ties() {
     let ids = series::<i32>("id", &[1, 1, 1, 1]).unwrap();
     let tags = series::<i32>("tag", &[10, 20, 30, 40]).unwrap();
@@ -932,6 +962,10 @@ pub(super) const CASES: &[(&str, fn())] = &[
     (
         "dataframe_sort_values_tests::test_prepare_sort_values_descending_null_placement_matches_sort_values",
         test_prepare_sort_values_descending_null_placement_matches_sort_values,
+    ),
+    (
+        "dataframe_sort_values_tests::test_stable_order_of_signed_int64_pairs_under_cap",
+        test_stable_order_of_signed_int64_pairs_under_cap,
     ),
     (
         "dataframe_sort_values_tests::test_prepare_sort_values_stable_matches_sort_values_for_ties",

@@ -138,7 +138,13 @@ FROM cugraph_louvain(
 Check `construction_policy` and `duplicate_edges` first. With `raw_libcugraph`,
 `duplicate_edges=unchecked`. With `python_cugraph`,
 `edge_normalize_inserted=false` means the input already meets the rules.
-`distinct_edge_pairs=true` means each `(src, dst)` occurs only once.
+`distinct_edge_pairs=true` means each `(src, dst)` occurs at most once. The
+planner can prove this when the endpoints contain all keys of a completed
+`GROUP BY` or cover a declared non-null unique key. A fixed integer offset or
+signed integer negation preserves such a key. An aggregated weight such as
+`MIN(weight) AS weight` leaves endpoint uniqueness intact. Weighted inputs still
+use normalization to drop rows with missing weights, and undirected inputs
+need separate evidence that reverse edges are already present.
 
 ## Reuse algorithm results
 

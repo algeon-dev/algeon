@@ -29,7 +29,11 @@ use super::{
 /// ([`EdgeKeyPacking`]), and a key-only sort takes libcudf's radix path. Rows
 /// with disjoint or directed endpoints pack each column over its own value
 /// range. Rewritten rows pack both columns over the union of the two ranges,
-/// because either column can supply the smaller endpoint. Other inputs sort or
+/// because either column can supply the smaller endpoint. If two Int64
+/// endpoints do not pack, the stable sort for `Last` orders the four 32-bit
+/// words from least to most significant, starting with the destination.
+/// Its two word buffers and two row-index buffers take 16 bytes per row
+/// alongside the 16 bytes of endpoints, plus CUB workspace. The other rules
 /// hash the endpoint columns.
 ///
 /// Device memory for `n` input rows, before payload columns: packing holds the

@@ -15,7 +15,6 @@ use datafusion::{
         DataFusionError, Result as DataFusionResult, stats::Precision, tree_node::TreeNodeRecursion,
         utils::memory::get_record_batch_memory_size,
     },
-    datasource::{memory::MemorySourceConfig, physical_plan::FileScanConfig, source::DataSourceExec},
     execution::{
         context::TaskContext,
         memory_pool::{MemoryConsumer, MemoryReservation},
@@ -26,15 +25,11 @@ use datafusion::{
     physical_plan::{
         ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
         ReplaceChildrenOptions, SendableRecordBatchStream, StatisticsArgs, StatisticsContext,
-        aggregates::{AggregateExec, AggregateMode},
         coop::CooperativeExec,
         execution_plan::{Boundedness, EmissionType},
         metrics::{ExecutionPlanMetricsSet, MetricsSet, RecordOutput},
-        projection::ProjectionExec,
         repartition::RepartitionExec,
-        sorts::sort::SortExec,
         stream::RecordBatchStreamAdapter,
-        union::UnionExec,
     },
 };
 use edge_analysis::{CugraphEdgeCanonicalFacts, cugraph_edge_canonical_facts, cugraph_edge_normalize_inserted};

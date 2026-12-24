@@ -10,6 +10,12 @@
 
 namespace cudf_rust::sorting {
 
+// Stable ascending row order of two non-null INT64 columns of equal,
+// nonzero length. The first column is the primary key.
+std::unique_ptr<cudf::column>
+int64_pair_order(cudf::column_view const &first, cudf::column_view const &second,
+                 cudf_exec_context const &exec);
+
 // The `k`-th value of a FLOAT32 or FLOAT64 column's non-null rows under a
 // one-key cuDF sort in `order`: NaNs equal each other and sort after every
 // other value. Requires 0 < k <= the non-null row count. Null rows may be
