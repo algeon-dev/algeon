@@ -1,4 +1,6 @@
 # schema: https://nexte.st/schemas/repo-config.json
+# The CPU test filter uses group().
+nextest-version = { required = "0.9.133" }
 experimental = ["wrapper-scripts"]
 
 [test-groups]

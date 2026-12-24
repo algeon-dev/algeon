@@ -213,7 +213,7 @@ sudo apt-get install -y python3-yaml
 | Tool | Version | Used for |
 | --- | --- | --- |
 | Pinned nightly Rust | The one toolchain named in `.config/policies/nightly-toolchain.txt` | `cargo fmt`, the Cargo configuration preflight that every `check_all.sh` mode runs with `-Z unstable-options config get`, rustdoc JSON for the public API snapshots, and formatting the checked FFI bindings |
-| `cargo-nextest` | Latest stable; the repository does not pin it | Every test lane |
+| `cargo-nextest` | At least the `nextest-version.required` value in `.config/nextest.toml` for the `group()` filter | Every test lane |
 | `cargo-hack` | 0.6.45 | MSRV and feature-isolation checks |
 | `cargo-public-api` | The version in `.config/policies/public-api/TOOLCHAIN.txt` (currently 0.52.0) | Public API snapshots |
 | `bindgen-cli` | `package.metadata.bindgen-cli` in each `-sys` crate (currently 0.73.2) | The checked-bindings phase, which reports a version mismatch |
@@ -221,18 +221,16 @@ sudo apt-get install -y python3-yaml
 | Python | 3.11 or newer, for `tomllib` | Policy scripts and the native build scripts |
 | cuTile Python environment | Python 3.12 or newer with only `cuda-tile` 1.8.1 ([cuTile Python environment](#cutile-python-environment)) | The cuVS native build, through `CUTILE_PYTHON` |
 
-Manual nightly commands name the pin the same way, for example
-`cargo +"$(cat .config/policies/nightly-toolchain.txt)" fmt --all --check`.
+`bash scripts/dev/fmt.sh --check` reads the same nightly pin as the gate.
 
 `scripts/check_all.sh` checks its tools before starting any phase. It exits
-with status 2 when the pinned nightly is not installed, nextest does not run,
-or Python 3.11 with PyYAML is missing. The full and `--native-free` modes also
+with status 2 when the pinned nightly is missing, `cargo nextest show-config
+version` fails or Python 3.11 with PyYAML is missing. The full and `--native-free` modes also
 require the exact `cargo-hack` version, and the full mode requires the
 recorded `cargo-public-api` version.
 
 Enable nextest's run store once per machine, in its own user config (not this
-repository's), so `-R latest` reruns and `cargo nextest replay` have runs to
-work from:
+repository's), to use `-R <run-id>` reruns and `cargo nextest replay -R <run-id>`.
 
 ```toml
 # ~/.config/nextest/config.toml

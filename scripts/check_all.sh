@@ -61,8 +61,8 @@ require_version() {
     exit 2
   fi
 }
-if ! cargo nextest --version; then
-  echo "ERROR: cargo-nextest is required. Install it with: cargo install --locked cargo-nextest" >&2
+if ! cargo nextest show-config version; then
+  echo "ERROR: check the nextest version requirement in .config/nextest.toml. Install with cargo install --locked cargo-nextest" >&2
   exit 2
 fi
 if [[ "${mode}" != fast ]]; then
@@ -200,14 +200,28 @@ checked_bindings() {
 }
 
 test_build() {
-  cargo metadata --all-features --format-version 1 >"${LOG_DIR}/cargo-metadata.json" || return $?
-  cargo nextest list --workspace --all-features --cargo-metadata "${LOG_DIR}/cargo-metadata.json" \
+  cargo metadata --all-features --format-version 1 --locked >"${LOG_DIR}/cargo-metadata.json" || return $?
+  cargo nextest list --workspace --all-features --locked --cargo-metadata "${LOG_DIR}/cargo-metadata.json" \
     --list-type binaries-only --message-format json >"${LOG_DIR}/binaries-metadata.json"
+}
+
+gate_tests() {
+  local config="${LOG_DIR}/nextest.toml"
+  # Only override the output directory. The repository config still owns the profile.
+  python3 -c '
+import json
+import sys
+
+print("[store]")
+print("dir = " + json.dumps(sys.argv[1], ensure_ascii=False).replace("\x7f", r"\u007f"))
+' "${LOG_DIR}" >"${config}" || return $?
+  cargo nextest run --color never -P gate --tool-config-file "check-all:${config}" \
+    --cargo-metadata "${LOG_DIR}/cargo-metadata.json" --binaries-metadata "${LOG_DIR}/binaries-metadata.json"
 }
 
 doctests() {
   NEXTEST_TEST_GROUP=gpu scripts/ci/nextest_gpu_lock.sh "${GPU_LOCK}" \
-    cargo test --workspace --all-features --doc --no-fail-fast
+    cargo test --workspace --all-features --locked --doc --no-fail-fast
 }
 
 # The canonical feature-isolation matrix
@@ -278,7 +292,7 @@ lint_and_docs() {
     printf '%s\n' 'SKIP: orphan-source verification requires successful clippy streams.' >"${LOG_DIR}/orphan-sources.log"
     record orphan-sources 'SKIP(clippy-failed)' - -
   fi
-  RUSTDOCFLAGS="${RUSTDOCFLAGS:+${RUSTDOCFLAGS} }-D warnings" run rustdoc nice -n 10 cargo doc --workspace --all-features --no-deps --keep-going
+  RUSTDOCFLAGS="${RUSTDOCFLAGS:+${RUSTDOCFLAGS} }-D warnings" run rustdoc nice -n 10 cargo doc --workspace --all-features --locked --no-deps --keep-going
 }
 
 # Lints the shipped server as packaged: only the algeon_server binary
@@ -345,6 +359,17 @@ run() {
   return "${status}"
 }
 
+nextest_rerun() {
+  local phase=$1 command=$2 run_id
+  run_id=$(sed -nE 's/^ *Nextest run ID ([[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}) with nextest profile: .*$/\1/p' "${LOG_DIR}/${phase}.log")
+  # Nextest prints a run ID even when recording is disabled.
+  if [[ -n "${run_id}" ]] && cargo nextest store info --no-pager "${run_id}" >/dev/null 2>&1; then
+    printf 'Rerun from this recording: %s -R %s\n' "${command}" "${run_id}"
+  else
+    printf 'Repeat this test selection: %s\n' "${command}"
+  fi
+}
+
 ROWS=()
 for phase in "${PHASES[@]}"; do
   ROWS+=("${LOG_DIR}/.${phase}.row")
@@ -357,14 +382,13 @@ echo "check_all: mode=${mode} logs=${LOG_DIR}"
 source_start=$(source_identity)
 if [[ "${mode}" == full ]]; then echo "CHECK SOURCE START: $(gate_source_identity)"; fi
 
-run rustfmt cargo "+${NIGHTLY_TOOLCHAIN}" fmt --all --check &
+run rustfmt bash scripts/dev/fmt.sh --check &
 run native-sources bash scripts/ci/check_native_sources.sh &
 run policy-scripts policy_scripts &
 if [[ "${mode}" == full ]]; then
   run checked-bindings checked_bindings &
   if run test-build test_build; then
-    { run tests cargo nextest run -P gate --cargo-metadata "${LOG_DIR}/cargo-metadata.json" \
-        --binaries-metadata "${LOG_DIR}/binaries-metadata.json"; run doctests doctests; } &
+    { run tests gate_tests; run doctests doctests; } &
   else
     printf '%s\n' 'SKIP: nextest execution requires a successful test build.' >"${LOG_DIR}/tests.log"
     record tests 'SKIP(test-build-failed)' - -
@@ -395,7 +419,7 @@ elif [[ "${mode}" == native-free ]]; then
     run public-api-consumers nice -n 10 python3 scripts/ci/check_public_api_consumers.py "${ROOT}" .config/policies/public-api \
       target/check-all/public-api-consumers; } &
 else
-  run cpu-tests cargo nt -E 'not group(gpu) & not group(gpu-exclusive)' &
+  run cpu-tests cargo nt --color never -E 'not group(gpu) & not group(gpu-exclusive)' &
 fi
 wait
 
@@ -431,11 +455,12 @@ if [[ -n "${failures}" ]]; then
     echo "--- ${phase}: nextest summary ---"
     summary=$(awk '/^ *Summary \[/ { found = 1 } found' "${LOG_DIR}/${phase}.log" | head -n 40)
     # A build failure ends before nextest prints a summary.
-    printf '%s\n' "${summary:-$(tail -n 40 "${LOG_DIR}/${phase}.log")}"
+    printf '%s\n' "${summary:-$(tail -n 40 "${LOG_DIR}/${phase}.log")}" \
+      | sed '/^(hint: cargo nextest run -R latest to rerun failing tests)$/d'
     if [[ "${phase}" == tests ]]; then
-      echo "Rerun only failed and unfinished tests: cargo nt -P gate -R latest"
+      nextest_rerun "${phase}" 'cargo nt -P gate'
     elif [[ "${phase}" == cpu-tests ]]; then
-      echo "Rerun only failed and unfinished tests: cargo nt -E 'not group(gpu) & not group(gpu-exclusive)' -R latest"
+      nextest_rerun "${phase}" "cargo nt -E 'not group(gpu) & not group(gpu-exclusive)'"
     fi
   done
 fi
