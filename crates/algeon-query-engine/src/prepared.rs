@@ -15,7 +15,7 @@ use query_planning::{
     },
     expression_lowering_policy::ExpressionLoweringPolicy,
     plan::ProjectionOutput,
-    regex_pattern::libcudf_regex_pattern,
+    regex_pattern::{LibcudfRegexReplacement, libcudf_regex_pattern, libcudf_regex_replacement},
     validation::is_string_type,
 };
 
@@ -466,12 +466,7 @@ fn lower_string_function(function: &StringFunction, expr: &Expr, output_type: &A
     Ok(match function {
         StringFunction::RegexpMatch { pattern } => {
             let pattern = libcudf_regex_pattern(pattern).map_err(|reason| {
-                QueryError::new(
-                    QueryErrorCode::UnsupportedExpression,
-                    "query_engine.expr.lower_string_function",
-                    "regular expression has no libcudf form with the same matches",
-                )
-                .with_fact("reason", reason)
+                untranslatable_regex_error("query_engine.expr.lower_string_function", "string_function", reason)
             })?;
             input.contains_re(pattern)
         },
@@ -563,7 +558,9 @@ fn lower_regexp_replace(
     replacement: &str,
     output_type: &ArrowDataType,
 ) -> Result<CudfExpr> {
-    let replaced = lower_expr(expr)?.str().replace_with_backrefs(pattern, replacement);
+    let LibcudfRegexReplacement { pattern, template } =
+        lower_regex_replacement(pattern, replacement, "query_engine.expr.lower_regexp_replace")?;
+    let replaced = lower_expr(expr)?.str().replace_with_backrefs(pattern, template);
     if is_string_type(output_type) {
         return Ok(replaced);
     }
@@ -576,6 +573,29 @@ fn lower_regexp_replace(
         .with_fact("output_type", format!("{output_type:?}"))
     })?;
     Ok(replaced.cast(target))
+}
+
+/// The libcudf arguments of a `REGEXP_REPLACE`, for both the expression and the
+/// prepared projection form.
+pub(crate) fn lower_regex_replacement(
+    pattern: &str,
+    replacement: &str,
+    operation: &'static str,
+) -> Result<LibcudfRegexReplacement> {
+    libcudf_regex_replacement(pattern, replacement)
+        .map_err(|reason| untranslatable_regex_error(operation, "regexp_replace", reason))
+}
+
+/// Plan validation lowers a filter before the capability check sees it, so the
+/// error names the rule and the family as that check does.
+fn untranslatable_regex_error(operation: &'static str, family: &'static str, reason: &'static str) -> QueryError {
+    QueryError::new(
+        QueryErrorCode::UnsupportedExpression,
+        operation,
+        "regular expression has no libcudf form with the same result",
+    )
+    .with_fact("reason", reason)
+    .with_fact("expression_family", family)
 }
 
 fn lower_concat(exprs: &[Expr]) -> Result<CudfExpr> {

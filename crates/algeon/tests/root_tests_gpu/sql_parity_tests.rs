@@ -289,31 +289,66 @@ fn render(batches: &[RecordBatch]) -> Vec<String> {
     if rows.is_empty() { rows } else { types.into_iter().chain(rows).collect() }
 }
 
-/// SQL replaces the first match and libcudf every match, so only a pattern
-/// that matches once runs natively.
+/// SQL replaces the first match and libcudf every match. The patterns search,
+/// match nothing or everything, prefer a longer or a shorter match, and refer to
+/// groups that are nested, repeated or absent from the match.
 #[tokio::test]
-async fn regexp_replace_runs_natively_only_when_the_pattern_matches_once() {
+async fn regexp_replace_replaces_the_first_match_in_every_native_position() {
     let _serial = super::root_gpu_fixture::lock();
     let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
-    sessions
-        .assert_parity(&[
-            r"SELECT id, regexp_replace(s, '^a(.*)$', '\1') AS r FROM {t} ORDER BY id",
-            r"SELECT id, regexp_replace(s, '^(a|b)', 'x') AS r FROM {t} ORDER BY id",
-        ])
-        .await;
+    let calls = [
+        ("a", "x"),
+        ("^a(.*)$", r"\1"),
+        ("^(a|b)", "x"),
+        ("^a|n", "x"),
+        ("a*", r"<\0>"),
+        ("", "x"),
+        ("$", "x"),
+        ("n?$", "x"),
+        ("a.*?n", "x"),
+        ("a.*n", "x"),
+        ("(a|an)", r"<\1>"),
+        ("(an|a)(n|)", r"<\2|\1>"),
+        ("(a|(n))+", r"<\2|\1>5"),
+        ("(p)?(l|e)", r"\2\1\9"),
+        (r"(\w)(\W)", r"\\2\\1"),
+        (r"\d+", "#"),
+        (r"[^a-z\n]+", "_"),
+        ("(?s)e.b", "x"),
+        (r"\s", "-"),
+        ("(?i)APPLE", "pear"),
+        ("([日é])", r"\1\1"),
+    ]
+    .map(|(pattern, replacement)| format!("regexp_replace(s, '{pattern}', '{replacement}')"));
+    let columns = calls.iter().enumerate().map(|(index, call)| format!("{call} AS r{index}")).collect::<Vec<_>>();
+    let mut cases = columns
+        .chunks(7)
+        .map(|columns| format!("SELECT id, {} FROM {{t}} ORDER BY id", columns.join(", ")))
+        .collect::<Vec<_>>();
+    cases.extend(calls.iter().step_by(4).flat_map(|call| {
+        [
+            format!("SELECT id FROM {{t}} WHERE {call} > 'b' ORDER BY id"),
+            format!(
+                "SELECT l.id, r.id AS other FROM {{t}} l JOIN {{t}} r \
+                 ON l.id = r.id + 1 AND {} IS DISTINCT FROM r.s ORDER BY l.id",
+                call.replace("(s,", "(l.s,")
+            ),
+        ]
+    }));
+    sessions.assert_parity(&cases.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let sql = "SELECT DISTINCT s, regexp_replace(s, 'a', 'x') AS r FROM t WHERE s IN ('banana', 'aaa') ORDER BY s";
+    assert_eq!(sessions.on_gpu(sql).await.unwrap()[1..], [r#""aaa" "xaa""#, r#""banana" "bxnana""#]);
+
     for (call, rule) in [
-        ("regexp_replace(s, 'a', 'x')", "regexp_replace_pattern_must_start_with_anchor"),
-        ("regexp_replace(s, '^a|b', 'x')", "regexp_replace_pattern_must_not_alternate_at_top_level"),
-        ("regexp_replace(s, '^(a)', '$1')", "regexp_replace_replacement_must_not_contain_dollar"),
+        ("regexp_replace(s, '(a)', '$1')", "regexp_replace_replacement_must_not_contain_dollar"),
+        ("regexp_replace(s, 'a', '')", "regexp_replace_replacement_must_not_be_empty"),
+        (r"regexp_replace(s, '\ba', 'x')", "regexp_pattern_must_not_use_line_or_word_boundaries"),
+        (r"regexp_replace(s, '(a){2}', '\1')", "regexp_replace_pattern_must_not_capture_in_a_counted_repetition"),
     ] {
         let error = sessions.on_gpu(&format!("SELECT {call} AS r FROM t")).await.unwrap_err();
         assert!(error.contains(rule), "{call}: {error}");
     }
-    sessions.close().await;
-
-    let sessions = Sessions::new(GpuExecutionMode::NativePreferred).await;
-    let sql = "SELECT DISTINCT s, regexp_replace(s, 'a', 'x') AS r FROM t WHERE s IN ('banana', 'aaa') ORDER BY s";
-    assert_eq!(sessions.on_gpu(sql).await.unwrap()[1..], [r#""aaa" "xaa""#, r#""banana" "bxnana""#]);
+    assert!(sessions.on_gpu("SELECT regexp_replace(s, 'a', 'x', 'g') AS r FROM t").await.is_err());
     sessions.close().await;
 }
 

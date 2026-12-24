@@ -23,7 +23,7 @@ use cudf::{
     },
 };
 use datafusion::{
-    common::{Constraint, Constraints, config::ConfigOptions},
+    common::{Constraint, Constraints, ScalarValue, config::ConfigOptions},
     datasource::{
         file_format::parquet::ParquetFormat,
         listing::{ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl},
@@ -35,6 +35,7 @@ use datafusion::{
 use futures::StreamExt;
 use query_planning::optimizer::SharedResidentExtractionDecision;
 use query_runtime::observability::{AttemptCapacityDisposition, AttemptCleanupDisposition, AttemptOutcome};
+use tempfile::tempdir;
 use tokio::{
     runtime::Builder as TestRuntimeBuilder,
     sync::Barrier,
@@ -2062,7 +2063,8 @@ async fn cugraph_sql_gpu_pagerank_nonconvergence_fails_unless_allowed() {
 }
 
 /// Parallel edges of a weighted graph fail by default, and each rule gives the
-/// shortest path its own weight. The plan shows the rule in effect.
+/// shortest path its own weight. The last rule follows edge input ordering
+/// for both staged values and a resident Parquet scan.
 async fn cugraph_sql_gpu_duplicate_edges_follow_the_selected_rule() {
     let (_backend, ctx) = default_backend_cugraph_sql_context();
     let parallel = "SELECT * FROM (VALUES (0, 1, 5.0), (0, 1, 1.0), (1, 2, 2.0)) AS t(src, dst, weight)";
@@ -2096,11 +2098,71 @@ async fn cugraph_sql_gpu_duplicate_edges_follow_the_selected_rule() {
         }
     }
 
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("parallel.parquet");
+    let batch = RecordBatch::try_from_iter([
+        ("src", Arc::new(Int64Array::from(vec![0, 0, 1])) as ArrayRef),
+        ("dst", Arc::new(Int64Array::from(vec![1, 1, 2])) as ArrayRef),
+        ("weight", Arc::new(Float64Array::from(vec![5.0, 1.0, 2.0])) as ArrayRef),
+    ])
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    ctx.register_parquet("parallel_edges", path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+    let parquet = "SELECT src, dst, weight FROM parallel_edges";
+    for (edges, native) in [(parallel, false), (parquet, true)] {
+        for (ordering, expected) in [("weight ASC", 5.0), ("3 DESC", 1.0)] {
+            let edges = format!("{edges} ORDER BY {ordering}");
+            let rule = if native { "$1" } else { "'last'" };
+            let sql = sssp(&edges, &format!(", duplicate_edges => {rule}"));
+            let call = ctx.sql(&sql).await.unwrap();
+            let physical = if native {
+                call.with_param_values(vec![ScalarValue::from("last")]).unwrap().create_physical_plan().await.unwrap()
+            } else {
+                call.create_physical_plan().await.unwrap()
+            };
+            if native {
+                let graph = find_cugraph_algo_exec(physical.as_ref()).expect("expected a cuGraph operator");
+                assert!(
+                    cugraph_input_is_native_gpu_producer(graph.children()[0].as_ref()),
+                    "{sql}: {}",
+                    displayable(physical.as_ref()).indent(false)
+                );
+            }
+            let batches = collect(physical, ctx.task_ctx()).await.expect(&sql);
+            let distances = single_batch(&batches).column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+            assert_eq!(distances.values().as_ref(), [0.0, expected, expected + 2.0], "{sql}");
+        }
+    }
+
+    let string_edges = "SELECT * FROM (VALUES ('a', 'b', 5.0), ('b', 'a', 1.0), ('b', 'c', 2.0)) \
+                        AS t(src, dst, weight)";
+    for (direction, expected) in [("ASC", 5.0), ("DESC", 1.0)] {
+        let sql = format!(
+            "SELECT vertex, distance FROM cugraph_sssp(edges => ({string_edges} ORDER BY weight {direction}), \
+             source_vertex => 'a', directed => false, duplicate_edges => 'last') ORDER BY vertex"
+        );
+        let batches = collect(plan(&sql).await, ctx.task_ctx()).await.expect(&sql);
+        let distances = single_batch(&batches).column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!(distances.values().as_ref(), [0.0, expected, expected + 2.0], "{sql}");
+    }
+
+    let expression_sort = format!("{parallel} ORDER BY weight + 0");
+    let sql = sssp(&expression_sort, ", duplicate_edges => $1");
+    let call = ctx.sql(&sql).await.unwrap();
+    let error = call.clone().with_param_values(vec![ScalarValue::from("last")]).unwrap_err();
+    assert_eq!(typed_algeon_error(&error).fact_value("reason"), Some("input_ordering_key_not_projected"));
+    let batches = call.with_param_values(vec![ScalarValue::from("sum")]).unwrap().collect().await.expect(&sql);
+    let distances = single_batch(&batches).column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+    assert_eq!(distances.values().as_ref(), [0.0, 6.0, 8.0], "{sql}");
+
     // A row without an edge id is dropped before the rule applies.
-    let missing_id = "SELECT * FROM (VALUES (0, 1, 10), (0, 1, NULL), (1, 2, 11)) AS t(src, dst, edge_id)";
+    let missing_id = "SELECT * FROM (VALUES (0, 1, 10), (0, 1, NULL), (1, 2, 11)) AS t(src, dst, edge_id) \
+                      ORDER BY edge_id";
     for rule in ["last", "error"] {
         let sql = format!(
-            "SELECT vertex, distance FROM cugraph_bfs(edges => ({missing_id}), source_vertex => 0, \
+            "SELECT vertex, distance FROM cugraph_bfs(edges => ({missing_id}), source_vertices => [0], \
              duplicate_edges => '{rule}') ORDER BY vertex"
         );
         let batches = collect(plan(&sql).await, ctx.task_ctx()).await.expect(&sql);

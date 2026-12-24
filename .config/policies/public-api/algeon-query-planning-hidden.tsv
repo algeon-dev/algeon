@@ -187,7 +187,9 @@ query_planning::prepared::lower_sort_spec	cross-crate	query-planning prepared	pr
 query_planning::prepared::percentile_final_expr	cross-crate	query-planning prepared	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::prepared::percentile_fraction	cross-crate	query-planning prepared	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::regex_pattern	cross-crate	query-planning crate root	prod: algeon, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::regex_pattern::LibcudfRegexReplacement	cross-crate	query-planning regex_pattern	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::regex_pattern::libcudf_regex_pattern	cross-crate	query-planning regex_pattern	prod: algeon, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::regex_pattern::libcudf_regex_replacement	cross-crate	query-planning regex_pattern	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::source::ReaderPredicateDecimalScaleError	cross-crate	query-planning source	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::source::local_parquet_execution_frame_schema	cross-crate	query-planning source	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::source::local_parquet_file_row_group_metadata_count	cross-crate	query-planning source	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it

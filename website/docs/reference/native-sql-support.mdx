@@ -100,7 +100,7 @@ case folding. These patterns stay on DataFusion:
 
 - Word boundaries (`\b`, `\B`) and line anchors under the `m` flag.
 - An unlimited repetition of a part that can match nothing, such as `(a*)*`.
-- Patterns that hold more than 1,000 characters and classes, with counted
+- Patterns that hold more than 999 characters and classes, with counted
   repetitions written out (`x{3}` counts 3 and `x{3,}` counts 4).
 - Patterns whose classes hold more than 4,096 character ranges. A Unicode `\w`
   holds about 750, so six of them are too many, while `\w{6}` writes the class
@@ -110,17 +110,17 @@ case folding. These patterns stay on DataFusion:
 
 #### `regexp_replace` {/* #regexp-replace */}
 
-DataFusion replaces the first match and cuDF replaces every match, so a call is
-native only when its pattern cannot match twice:
+A call with three arguments replaces the first match, as DataFusion does. The
+pattern follows the rules for [regular expressions](#regular-expressions).
+These calls stay on DataFusion:
 
-- The pattern starts with `^`, and no quantifier follows it directly.
-- No `|` stands outside every group and character class. `^(a|b)` is native
-  and `^a|b` is not.
-- The replacement is not empty and holds no `$`. Refer to a group as `\1`.
-
-A character class that starts with `]` or contains an unescaped `[` is not
-native. If a pattern ends with `$` and a value ends with a newline, cuDF
-matches before that newline and DataFusion does not.
+- A replacement that is empty or holds `$`. Refer to a group as `\1` and to the
+  whole match as `\0`.
+- A replacement that refers to a group inside a counted repetition, such as
+  `\1` with `(a){2,3}`. Groups under `*`, `+` and `?` are native.
+- A replacement of `\1` alone where the pattern starts with `^`, ends with
+  `.*$` and has a `|` outside every group.
+- A fourth argument, including `'g'`.
 
 Carry types from [Data Type Support](./data-type-support.md) can be selected
 and returned but are not valid expression values, keys, sort or partition

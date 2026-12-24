@@ -773,7 +773,7 @@ fn bfs_vertices_gpu_plan_normalizes_native_schema_before_decode_projection_and_l
                 edge_schema: Arc::clone(&schema),
                 predicate_schemas: Vec::new(),
                 predicate_row_upper_bounds: Vec::new(),
-                result_options: CugraphResultPlanOptions::new(projection.clone(), limit),
+                plan_options: CugraphPlanOptions::new(projection.clone(), limit),
                 edge_normalize_inserted: false,
                 distinct_edge_pairs: false,
                 edge_row_upper_bound: Some(3),
@@ -807,7 +807,7 @@ fn logical_bfs_path_gpu_plan_decodes_the_bounded_path_schema() {
         edge_schema: string_edge_schema(),
         predicate_schemas: vec![Arc::new(Schema::new(vec![Field::new("vertex", DataType::Utf8, false)]))],
         predicate_row_upper_bounds: vec![Some(1)],
-        result_options: CugraphResultPlanOptions::default(),
+        plan_options: CugraphPlanOptions::default(),
         edge_normalize_inserted: false,
         distinct_edge_pairs: false,
         edge_row_upper_bound: Some(3),
@@ -948,14 +948,14 @@ async fn bfs_path_materializes_only_the_bounded_frame_under_small_host_limit() {
 
 #[test]
 fn string_pagerank_plan_restores_subsumed_top_k_order_after_decode() {
-    let mut result_options = CugraphResultPlanOptions::new(None, Some(3));
-    result_options.subsumed_top_k_sort = Some(SortSpec::new(vec![SortExpr::new(Expr::column("value"), true, false)]));
+    let mut plan_options = CugraphPlanOptions::new(None, Some(3));
+    plan_options.subsumed_top_k_sort = Some(SortSpec::new(vec![SortExpr::new(Expr::column("value"), true, false)]));
     let plan = cugraph_schema_query_plan(&CugraphPlanDefinition {
         spec: pagerank_utf8_spec(),
         edge_schema: string_edge_schema(),
         predicate_schemas: Vec::new(),
         predicate_row_upper_bounds: [].to_vec(),
-        result_options: result_options.clone(),
+        plan_options: plan_options.clone(),
         edge_normalize_inserted: false,
         distinct_edge_pairs: false,
         edge_row_upper_bound: None,
@@ -1003,7 +1003,7 @@ fn string_pagerank_plan_restores_subsumed_top_k_order_after_decode() {
     };
 
     assert_eq!(post_decode_sort.input, decode.id);
-    assert_eq!(post_decode_sort.spec, result_options.subsumed_top_k_sort.unwrap());
+    assert_eq!(post_decode_sort.spec, plan_options.subsumed_top_k_sort.unwrap());
     assert_eq!(plan.output_schema().field(0), &Field::new("vertex", DataType::Utf8, false));
 }
 
@@ -1012,14 +1012,14 @@ fn string_pagerank_plan_restores_subsumed_top_k_order_after_decode() {
 /// same plan, and the Int64 codebook of an Int32-only algorithm, fail without it.
 #[test]
 fn memory_cap_remedy_covers_only_the_string_vertex_mapping_nodes() {
-    let mut result_options = CugraphResultPlanOptions::new(None, Some(3));
-    result_options.subsumed_top_k_sort = Some(SortSpec::new(vec![SortExpr::new(Expr::column("value"), true, false)]));
+    let mut plan_options = CugraphPlanOptions::new(None, Some(3));
+    plan_options.subsumed_top_k_sort = Some(SortSpec::new(vec![SortExpr::new(Expr::column("value"), true, false)]));
     let (plan, mapping) = cugraph_query_plan_with_vertex_mapping(&CugraphPlanDefinition {
         spec: pagerank_utf8_spec(),
         edge_schema: string_edge_schema(),
         predicate_schemas: Vec::new(),
         predicate_row_upper_bounds: Vec::new(),
-        result_options,
+        plan_options,
         edge_normalize_inserted: false,
         distinct_edge_pairs: false,
         edge_row_upper_bound: None,
@@ -1078,7 +1078,7 @@ fn memory_cap_remedy_covers_only_the_string_vertex_mapping_nodes() {
         edge_schema: edge_schema(),
         predicate_schemas: Vec::new(),
         predicate_row_upper_bounds: Vec::new(),
-        result_options: CugraphResultPlanOptions::default(),
+        plan_options: CugraphPlanOptions::default(),
         edge_normalize_inserted: false,
         distinct_edge_pairs: false,
         edge_row_upper_bound: Some(3),
@@ -1113,7 +1113,7 @@ fn m1_string_algorithms_share_the_int64_codebook_and_vertex_decode_path() {
             edge_schema: string_edge_schema(),
             predicate_schemas: Vec::new(),
             predicate_row_upper_bounds: [].to_vec(),
-            result_options: CugraphResultPlanOptions::default(),
+            plan_options: CugraphPlanOptions::default(),
             edge_normalize_inserted: false,
             distinct_edge_pairs: false,
             edge_row_upper_bound: Some(3),
@@ -1164,7 +1164,7 @@ fn legacy_int32_algorithms_map_int64_and_string_vertices_through_an_int32_codebo
                 edge_schema: Arc::new(Schema::new(fields)),
                 predicate_schemas: Vec::new(),
                 predicate_row_upper_bounds: Vec::new(),
-                result_options: CugraphResultPlanOptions::default(),
+                plan_options: CugraphPlanOptions::default(),
                 edge_normalize_inserted: false,
                 distinct_edge_pairs: false,
                 edge_row_upper_bound: Some(3),
@@ -1245,7 +1245,7 @@ fn m3_string_selectors_lower_to_encoded_native_side_inputs_and_decode_identity_o
             edge_schema: string_edge_schema(),
             predicate_schemas: Vec::new(),
             predicate_row_upper_bounds: [].to_vec(),
-            result_options: CugraphResultPlanOptions::default(),
+            plan_options: CugraphPlanOptions::default(),
             edge_normalize_inserted: false,
             distinct_edge_pairs: false,
             edge_row_upper_bound: Some(3),

@@ -2,9 +2,9 @@
 //!
 //! DataFusion's SQL planner drops a derived table's `ORDER BY` unless a
 //! `LIMIT` sits above it, and its physical optimizer drops any sort no parent
-//! requires. A relation function numbers its input rows (`row_ordinal`) and
-//! fits models in input order, so the input's top-level `ORDER BY` is captured
-//! from the SQL text into the function's logical node instead.
+//! requires. GPU relation functions can number rows, fit models or choose
+//! duplicate edges in input order. Their logical nodes carry the top-level
+//! `ORDER BY` captured from the SQL text.
 
 use std::fmt;
 
@@ -19,8 +19,6 @@ use datafusion::{
     },
 };
 
-use crate::error::{Error, Result};
-
 /// Resolves `query`'s top-level `ORDER BY` against `planned`, the logical plan
 /// of that same query, as sort keys over the planned output columns.
 ///
@@ -29,12 +27,12 @@ use crate::error::{Error, Result};
 /// query also bounds its rows (`LIMIT`, `OFFSET`, or `FETCH`): there the
 /// `ORDER BY` selects rows, DataFusion keeps its sort, and no input order is
 /// declared.
-pub(crate) fn resolve_input_ordering(
+pub(crate) fn resolve_input_ordering<E>(
     query: &SqlQuery,
     planned: &LogicalPlan,
     context: &mut dyn RelationPlannerContext,
-    key_not_projected: impl Fn(String) -> Error,
-) -> Result<Vec<SortExpr>> {
+    key_not_projected: impl FnOnce(String) -> E,
+) -> Result<Vec<SortExpr>, E> {
     let Some(order_by) = &query.order_by else {
         return Ok(Vec::new());
     };
