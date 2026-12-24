@@ -84,30 +84,21 @@ export CUDAHOSTCXX=/usr/bin/g++-14
 
 # One CUDA target contract for cuDF, cuVS, cuGraph, and cuML. NATIVE is host-local.
 export CMAKE_CUDA_ARCHITECTURES=NATIVE
-unset CUDF_CMAKE_CUDA_ARCHITECTURES
 
 # Interpreter of the cuda-tile environment that the cuVS build configures with.
 export CUTILE_PYTHON=/absolute/path/to/cutile-venv/bin/python
 
-# Native selectors default to this checkout's target/native/ prefixes. Clearing
-# them keeps another checkout's libraries out and gives every shell the same
-# build fingerprint. Repository binaries receive native rpath arguments from
-# their package build scripts. External applications need their own loader
-# environment as described in Application Build.
-unset ALGEON_NATIVE_DIR CUDF_CPP_BUILD_DIR CUDF_INSTALL_DIR INSTALL_PREFIX \
-  CUVS_CPP_BUILD_DIR CUVS_INSTALL_DIR CUVS_ROOT CUML_CPP_BUILD_DIR CUML_INSTALL_DIR \
-  CUGRAPH_CMAKE_BUILD_DIR CUGRAPH_INSTALL_DIR CUGRAPH_NATIVE_INCLUDE_DIRS \
-  CUGRAPH_NATIVE_LINK_DIRS CUGRAPH_RUNTIME_LIB_DIRS
-
-# Repository binaries find their libraries through RUNPATH, which the loader
-# searches after LD_LIBRARY_PATH. A value left from another checkout would
-# shadow this checkout's libraries.
-unset LD_LIBRARY_PATH
+# Clear inherited selectors and loader paths for another checkout's libraries.
+source "$ALGEON_ROOT/scripts/dev/reset_native_environment.sh"
 ```
 
 Edit the CUDA and compiler lines if your toolkit or compiler lives elsewhere.
 Point `CUTILE_PYTHON` at the interpreter of the environment created in
 [cuTile Python environment](./prerequisites.md#cutile-python-environment).
+
+For worktrees created by `scripts/dev/new_worktree.sh`, source the generated
+`.envrc.sh` after setting up the toolchain. It applies the same native reset
+and sets `ALGEON_ROOT` and `CARGO_TARGET_DIR` to paths in that worktree.
 
 Also write the CUDA and compiler lines once into a Cargo `[env]` table outside
 the checkout, as described in

@@ -36,7 +36,6 @@ parent_dir="$(dirname "$repo_root")"
 
 worktree_path="$parent_dir/algeon-wt-$name"
 branch="wt/$name"
-target_dir="$worktree_path/target"
 
 if [[ -e "$worktree_path" ]]; then
     echo "error: $worktree_path already exists" >&2
@@ -47,27 +46,27 @@ echo "==> Creating worktree at $worktree_path (branch $branch from $base_ref)"
 git -C "$repo_root" worktree add -b "$branch" "$worktree_path" "$base_ref"
 git -C "$worktree_path" submodule update --init --recursive
 
+worktree_path="$(cd "$worktree_path" && pwd -P)"
+target_dir="$worktree_path/target"
 mkdir -p "$target_dir"
 
 envrc="$worktree_path/.envrc.sh"
-cat >"$envrc" <<EOF
+{
+    cat <<'EOF'
 # Source this file when working in this worktree:
 #   source .envrc.sh
-#
-CARGO_TARGET_DIR="$target_dir"
-export CARGO_TARGET_DIR
-
-# Native selectors default to this worktree's target/native/ prefixes; clearing
-# them keeps the main checkout's libraries out and the build fingerprint stable.
-unset ALGEON_NATIVE_DIR CUDF_CPP_BUILD_DIR CUDF_INSTALL_DIR INSTALL_PREFIX \\
-  CUVS_INSTALL_DIR CUVS_ROOT CUGRAPH_CMAKE_BUILD_DIR CUGRAPH_INSTALL_DIR
-
-PS1_WT_TAG="(wt:$name) "
-case "\${PS1:-}" in
-    *"\$PS1_WT_TAG"*) ;;
-    *) PS1="\$PS1_WT_TAG\${PS1:-}" ;;
+EOF
+    printf '\nexport ALGEON_ROOT=%q\nexport CARGO_TARGET_DIR=%q\n\n' "$worktree_path" "$target_dir"
+    # Copy the reset so older base refs can use the generated shell file.
+    cat "$script_dir/reset_native_environment.sh"
+    printf '\nPS1_WT_TAG=%q\n' "(wt:$name) "
+    cat <<'EOF'
+case "${PS1:-}" in
+    *"$PS1_WT_TAG"*) ;;
+    *) PS1="$PS1_WT_TAG${PS1:-}" ;;
 esac
 EOF
+} >"$envrc"
 
 chmod +x "$envrc"
 
@@ -81,9 +80,9 @@ CARGO_TARGET_DIR: $target_dir
 Native artifacts: $target_dir/native
 
 Next steps:
-  cd $worktree_path
+  cd $(printf '%q' "$worktree_path")
   source .envrc.sh
-  cargo build --all-features
+  Build the native libraries and Rust workspace as shown in website/docs/build/from-source.md.
 
 The component crates, native gitlinks, Cargo target, and mutable native
 build/install directories are all isolated inside this worktree.

@@ -47,7 +47,8 @@ NATIVE_FREE_METADATA = {
 
 class GateTests(unittest.TestCase):
     def run_gate(self, build_status: int = 0, test_status: int = 0, metadata_status: int = 0,
-                 mode: str | None = None, cargo_env: bool = True, missing_shard: bool = False) -> tuple[list[dict], str, dict[str, str]]:
+                 mode: str | None = None, cargo_env: bool = True, missing_shard: bool = False,
+                 doctest_status: int = 0) -> tuple[list[dict], str, dict[str, str]]:
         with tempfile.TemporaryDirectory(prefix="algeon-check-all-") as temporary:
             root = Path(temporary)
             script = (ROOT / "scripts/check_all.sh").read_text()
@@ -132,7 +133,11 @@ elif args[:2] == ["nextest", "run"]:
     event("metadata-loaded")
     sys.exit(int(os.environ["GATE_TEST_STATUS"]))
 elif args[:1] == ["nt"]:
-    raise AssertionError("test execution must reuse the foreground build")
+    assert args[1:] == ["-E", "not group(gpu) & not group(gpu-exclusive)"]
+    sys.exit(int(os.environ["GATE_TEST_STATUS"]))
+elif args[:1] == ["test"]:
+    assert "--doc" in args
+    sys.exit(int(os.environ["GATE_DOCTEST_STATUS"]))
 ''')
             mock.chmod(0o755)
             events_path = root / "events.jsonl"
@@ -142,9 +147,10 @@ elif args[:1] == ["nt"]:
             started_fd = os.open(started, os.O_RDWR | os.O_NONBLOCK)
             release_fd = os.open(release, os.O_RDWR | os.O_NONBLOCK)
             environ = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", CUDA_HOME="/shell/cuda", LD_LIBRARY_PATH="polluted:polluted", GATE_EVENTS=str(events_path), GATE_STARTED=str(started), GATE_RELEASE=str(release), GATE_PACKAGES=json.dumps(packages), GATE_BUILD_STATUS=str(build_status), GATE_TEST_STATUS=str(test_status), GATE_METADATA_STATUS=str(metadata_status), GATE_CARGO_ENV=str(int(cargo_env)))
+            environ["GATE_DOCTEST_STATUS"] = str(doctest_status)
             # An enclosing gate's settings would redirect these mock runs into
             # its own log directory and Cargo target.
-            for name in ("CHECK_ALL_PHASE_LOG_DIR", "DOCS_RS", "CARGO_TARGET_DIR"):
+            for name in ("CHECK_ALL_PHASE_LOG_DIR", "DOCS_RS", "CARGO_TARGET_DIR", "ALGEON_TEST_CASES"):
                 environ.pop(name, None)
             if mode == "--native-free":
                 environ["GATE_NATIVE_FREE_METADATA"] = json.dumps(NATIVE_FREE_METADATA)
@@ -165,7 +171,8 @@ elif args[:1] == ["nt"]:
             finally:
                 os.close(started_fd)
                 os.close(release_fd)
-            self.assertEqual(process.returncode, 1 if build_status or test_status or metadata_status or missing_shard else 0, output)
+            failed = build_status or test_status or metadata_status or missing_shard or doctest_status
+            self.assertEqual(process.returncode, 1 if failed else 0, output)
             events = [json.loads(line) for line in events_path.read_text().splitlines()]
             rows = {}
             for row in (root / "target/check-all/latest/summary.tsv").read_text().splitlines()[1:]:
@@ -217,11 +224,12 @@ elif args[:1] == ["nt"]:
                              for event in events))
 
     def test_compile_failure_skips_execution_and_continues_checks(self):
-        events, _, rows = self.run_gate(build_status=7)
+        events, output, rows = self.run_gate(build_status=7)
         self.assertEqual(rows["test-build"], "FAIL(7)")
         self.assertEqual(rows["tests"], "SKIP(test-build-failed)")
         self.assertFalse(any(event["args"][:2] == ["nextest", "run"] for event in events))
         self.assertEqual(rows["feature-isolation"], "PASS")
+        self.assertNotIn("nextest summary", output)
 
     def test_metadata_failure_skips_build_and_execution(self):
         events, _, rows = self.run_gate(metadata_status=6)
@@ -231,9 +239,22 @@ elif args[:1] == ["nt"]:
         self.assertEqual(rows["feature-isolation"], "PASS")
 
     def test_execution_failure_still_runs_doctests(self):
-        _, _, rows = self.run_gate(test_status=9)
+        _, output, rows = self.run_gate(test_status=9)
         self.assertEqual(rows["tests"], "FAIL(9)")
         self.assertEqual(rows["doctests"], "PASS")
+        self.assertEqual(re.findall(r"^--- ([\w-]+): nextest summary ---$", output, re.MULTILINE), ["tests"])
+
+    def test_doctest_failure_has_no_nextest_summary(self):
+        _, output, rows = self.run_gate(doctest_status=9)
+        self.assertEqual(rows["tests"], "PASS")
+        self.assertEqual(rows["doctests"], "FAIL(9)")
+        self.assertIn("FAILED PHASES\ndoctests: ", output)
+        self.assertNotIn("nextest summary", output)
+
+    def test_cpu_test_failure_reports_only_its_nextest_summary(self):
+        _, output, rows = self.run_gate(test_status=9, mode="--fast")
+        self.assertEqual(rows["cpu-tests"], "FAIL(9)")
+        self.assertEqual(re.findall(r"^--- ([\w-]+): nextest summary ---$", output, re.MULTILINE), ["cpu-tests"])
 
     def test_native_free_mode_runs_docs_rs_checks_and_native_free_tests(self):
         events, output, rows = self.run_gate(mode="--native-free", cargo_env=False)
@@ -259,6 +280,27 @@ elif args[:1] == ["nt"]:
         self.assertEqual(rows["native-free-tests"], "FAIL(9)")
         self.assertEqual(rows["msrv"], "PASS")
         self.assertIn("FAIL: native-free checks reported problems.", output)
+        self.assertEqual(re.findall(r"^--- ([\w-]+): nextest summary ---$", output, re.MULTILINE), ["native-free-tests"])
+
+    def test_full_and_fast_reject_inherited_case_filter_before_cargo(self):
+        with tempfile.TemporaryDirectory(prefix="algeon-check-all-selection-") as temporary:
+            root = Path(temporary)
+            (root / "scripts").mkdir()
+            (root / ".config/policies").mkdir(parents=True)
+            shutil.copy(ROOT / "scripts/check_all.sh", root / "scripts")
+            shutil.copy(ROOT / ".config/policies/nightly-toolchain.txt", root / ".config/policies")
+            cargo = root / "cargo"
+            cargo.write_text('#!/usr/bin/env bash\necho "unexpected Cargo invocation"\nexit 77\n')
+            cargo.chmod(0o755)
+            environ = dict(os.environ, PATH=f"{root}:{os.environ['PATH']}", ALGEON_TEST_CASES="left_build")
+            for args in ([], ["--fast"]):
+                with self.subTest(args=args):
+                    result = subprocess.run(["bash", "scripts/check_all.sh", *args], cwd=root, env=environ,
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 2, result.stdout)
+                    self.assertIn("ALGEON_TEST_CASES must be unset or empty", result.stdout)
+                    self.assertNotIn("unexpected Cargo invocation", result.stdout)
+                    self.assertFalse((root / "target/check-all").exists())
 
     def test_toolchain_diagnostics_apply_cargo_precedence_and_relative_paths(self):
         values = ENVIRONMENT.effective_environment('''

@@ -74,6 +74,8 @@ non-empty selector matching no cases triggers a failure; panicking cases still a
 remaining selected cases to run. Each case must restore state during
 unwinding when later cases depend on it. The sys crate keeps an equivalent
 private helper because depending on cuDF would create a dependency cycle.
+Full and `--fast` gate runs reject a non-empty `ALGEON_TEST_CASES` before
+starting Cargo. Use the selector with a focused `cargo nt` command.
 
 The `tools` package owns the BFS predicate fixtures under
 `fixture/data/cugraph/`. The PageRank runner and required-oracle failure
@@ -167,8 +169,10 @@ so static compilation cannot delay test execution through Cargo's build lock.
 Policy checks run during `test-build`; static
 and hygiene compilation starts after that phase completes with niceness
 increased by 10, up to 19. A compile failure skips nextest execution while
-the remaining checks continue. The isolated orchestration suite covers these conditions without
-building Rust or loading native libraries:
+the remaining checks continue. The final output prints a nextest summary
+only for nextest phases whose rows report a failure. The isolated
+orchestration suite covers these conditions without building Rust or loading
+native libraries:
 
 ```bash
 python3 scripts/ci/tests/check_check_all_tests.py

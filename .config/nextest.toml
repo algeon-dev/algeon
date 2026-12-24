@@ -29,6 +29,7 @@ run-wrapper = 'gpu-lock'
 [[profile.default.overrides]]
 filter = '''
 binary(/_gpu_exclusive$/)
+| binary_id(algeon-query-engine::gpu_backend_shared_tests_gpu)
 | test(/(^|::)gpu_exclusive::/)
 | (binary_id(algeon-cudf::interop_contracts_gpu) & test(/::(device_event_export_rejects_readiness_from_another_device|helper_built_exports_reject_cross_device_inputs)$/))
 | (binary_id(algeon-query-runtime) & test(/(?x)
@@ -48,6 +49,8 @@ priority = -100
 
 # CPU is opt-in: a `_cpu` target suffix or an entry below. Everything else runs
 # in the gpu group, so a new unlisted target is only slower, never unsafe.
+# Overrides resolve per setting. Exclude the two-device queue case here so
+# it keeps the GPU timeout as well as the exclusive lock.
 [[profile.default.overrides]]
 filter = '''
 binary(/_cpu$/)
@@ -348,7 +351,7 @@ binary(/_cpu$/)
     | service
     | tests::(grant_requests
     | queue)))::
-  /))
+  /) - test(/::queue::query_admission_waiter_timeout_reports_the_selected_device_requirement$/))
 | (binary_id(algeon) & test(/(?x)
     ^(server::flight::correlation::correlation_tests::request_correlation_id_accepts_server_key_and_alias
     | server::tests::shutdown_supervisor_reports_coordinator_deadline_expiry_as_error

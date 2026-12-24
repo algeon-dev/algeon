@@ -32,6 +32,9 @@ Usage: bash scripts/check_all.sh [--fast | --native-free]
 Each phase logs to target/check-all/run.*/<phase>.log, or to
 CHECK_ALL_PHASE_LOG_DIR when set. target/check-all/latest points at the newest
 run; its summary.tsv is rewritten whenever a phase starts or finishes.
+
+Use ALGEON_TEST_CASES with focused cargo nt commands. Full and --fast checks
+require it to be unset or empty.
 USAGE
 }
 
@@ -43,6 +46,11 @@ case "$*" in
   -h | --help) usage; exit 0 ;;
   *) echo "ERROR: unknown arguments: $*" >&2; usage >&2; exit 2 ;;
 esac
+
+if [[ "${mode}" != native-free && -n "${ALGEON_TEST_CASES:-}" ]]; then
+  echo "ERROR: ALGEON_TEST_CASES must be unset or empty for ${mode} checks. Use it with a focused cargo nt command." >&2
+  exit 2
+fi
 
 require_version() {
   local expected=$1 install=$2 actual
@@ -137,6 +145,7 @@ POLICY_SCRIPTS=(
   scripts/ci/tests/check_dependency_direction_tests.sh
   scripts/ci/tests/check_native_sources_tests.sh
   scripts/ci/tests/check_clean_target_artifacts_tests.sh
+  scripts/ci/tests/check_new_worktree_tests.sh
   scripts/ci/tests/check_pass_as_skip_policy_tests.sh
   scripts/ci/tests/check_public_api_surface_tests.sh
   scripts/ci/tests/check_public_api_consumers_tests.sh
@@ -398,20 +407,26 @@ if [[ "$(source_identity)" != "${source_start}" ]]; then
 fi
 
 echo
+failures=
+failed_phases=()
 for phase in "${PHASES[@]:1}"; do
   IFS=$'\t' read -r _ result _ duration log <"${LOG_DIR}/.${phase}.row"
   printf '%-20s %-10s %6s\n' "${phase}" "${result}" "${duration}"
   [[ "${result}" == PASS ]] && continue
   status=1
   failures+="${phase}: ${log}"$'\n'
+  [[ "${result}" == FAIL\(* ]] && failed_phases+=("${phase}")
 done
 
-if [[ -n "${failures:-}" ]]; then
+if [[ -n "${failures}" ]]; then
   echo
   echo "FAILED PHASES"
   printf '%s' "${failures}"
-  for phase in tests cpu-tests native-free-tests; do
-    [[ "${failures}" == *"${phase}: "* ]] || continue
+  for phase in "${failed_phases[@]}"; do
+    case "${phase}" in
+      tests | cpu-tests | native-free-tests) ;;
+      *) continue ;;
+    esac
     echo
     echo "--- ${phase}: nextest summary ---"
     summary=$(awk '/^ *Summary \[/ { found = 1 } found' "${LOG_DIR}/${phase}.log" | head -n 40)

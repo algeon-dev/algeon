@@ -71,7 +71,9 @@ bash scripts/ci/tests/check_public_api_surface_tests.sh
 ### Broader CPU checks
 
 This runs formatting, native source checks, policy tests and CPU nextest
-cases. CPU tests still link native libraries.
+cases. CPU tests still link native libraries. Both `--fast` and the full gate
+reject a nonempty `ALGEON_TEST_CASES`. Set it only on the focused `cargo nt`
+command that selects the table.
 
 ```bash
 bash scripts/check_all.sh --fast
@@ -171,6 +173,7 @@ devices. On a host with that inventory, select them explicitly:
 ```bash
 cargo nt --run-ignored only -E '
 binary(/multi_gpu|multi_device/)
+  | binary_id(algeon-query-engine::gpu_backend_shared_tests_gpu)
   | (binary_id(algeon-cudf::interop_contracts_gpu) & test(/::(device_event_export_rejects_readiness_from_another_device|helper_built_exports_reject_cross_device_inputs)$/))
   | (binary_id(algeon-cudf) & test(cross_device_secondary_is_rejected_with_public_classification))
   | (binary_id(algeon-query-runtime) & test(/^runtime::cache::local_parquet::tests::source_copy_rejects_a_cache_domain_on_another_device$/))
@@ -179,7 +182,12 @@ binary(/multi_gpu|multi_device/)
 ```
 
 These cases assert the device precondition when explicitly run. A single-GPU
-invocation reports a precondition failure.
+invocation reports a precondition failure. The device identity test needs
+four visible GPUs and has a separate command.
+
+```bash
+cargo nt --run-ignored only -E 'binary_id(algeon::p6_device_identity_tests_gpu_exclusive)'
+```
 
 ## Feature flags
 
