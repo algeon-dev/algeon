@@ -28,8 +28,7 @@ const MAX_TEMPLATE_GROUPS: usize = 99;
 /// Group number of a whole match.
 const WHOLE_MATCH: u32 = 0;
 
-/// Group number given to the text before the first match. No parsed pattern
-/// reaches it.
+/// Internal group number for the text before the first match.
 const TEXT_BEFORE_MATCH: u32 = u32::MAX;
 
 /// Writes `pattern` in libcudf's syntax, or returns the reason it has no
@@ -167,7 +166,8 @@ fn parse_replacement<'a>(mut rest: &'a str, hir: &Hir) -> Vec<ReplacementPart<'a
             parts.push(ReplacementPart::Text("$"));
             rest = after;
         } else if let Some((group, after)) = replacement_reference(after_dollar) {
-            if let Some(index) = group.parse().ok().or_else(|| capture_index(hir, group)) {
+            let index = group.parse().ok().or_else(|| capture_index(hir, group));
+            if let Some(index) = index.filter(|&index| index != TEXT_BEFORE_MATCH) {
                 parts.push(ReplacementPart::Group(index));
             }
             rest = after;
@@ -581,7 +581,7 @@ mod tests {
             // Two backslashes also refer to a group, and a third one is text.
             ("(a)", r"\\1\\\1\x\", &format!("{SEARCH}(a)"), r"${1}${2}\${2}\x\"),
             // A group that does not exist or holds no text adds nothing.
-            ("a()", r"[\1\7\99999999999]", &format!("{SEARCH}a"), "${1}[]"),
+            ("a()", r"[\1\7\99999999999$4294967295]", &format!("{SEARCH}a"), "${1}[]"),
         ] {
             let actual = libcudf_regex_replacement(pattern, replacement, false);
             let expected = LibcudfRegexReplacement {
