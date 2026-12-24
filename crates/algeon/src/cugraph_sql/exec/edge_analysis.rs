@@ -338,7 +338,7 @@ fn canonical_passthrough_child(plan: &dyn ExecutionPlan) -> Option<&dyn Executio
         || matches!(plan.name(), "CoalesceBatchesExec" | "CoalescePartitionsExec") && plan.fetch().is_none()
     {
         let children = plan.children();
-        if let [child] = children.as_slice() {
+        if let &[child] = children.as_slice() {
             return Some(child.as_ref());
         }
     }

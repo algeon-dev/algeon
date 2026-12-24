@@ -223,7 +223,10 @@ mod tests {
 
     use crate::{
         expr::{AggregateSpec, BinaryOp, ColumnRef, Expr, LiteralValue, SortExpr, UnaryMathOp},
-        plan::{JoinKey, JoinOutputColumn, JoinSpec, JoinType, ProjectionOutput, QueryPlanBuilder, WindowSpec},
+        plan::{
+            JoinKey, JoinOutputColumn, JoinSpec, JoinType, ProjectionOutput, QueryPlanBuilder, WindowFunction,
+            WindowSpec,
+        },
         source::{LocalParquetSource, SourceNode},
     };
 
