@@ -1,22 +1,35 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{any::Any, collections::BTreeSet, sync::Arc};
 
-use datafusion::physical_expr::PhysicalExpr;
+use datafusion::{
+    common::Constraint,
+    datasource::{memory::MemorySourceConfig, physical_plan::FileScanConfig, source::DataSourceExec},
+    logical_expr::Operator,
+    physical_expr::{
+        PhysicalExpr,
+        expressions::{BinaryExpr, Column, Literal, NegativeExpr},
+    },
+    physical_plan::{
+        ExecutionPlan,
+        aggregates::{AggregateExec, AggregateMode},
+        projection::ProjectionExec,
+        repartition::RepartitionExec,
+        sorts::sort::SortExec,
+        union::UnionExec,
+    },
+};
 use query_planning::plan::edge_plan_has_simple_directed_edge_topology;
 
 use super::{
-    AggregateExec, AggregateMode, CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_SOURCE_COLUMN,
-    CUGRAPH_EDGE_WEIGHT_COLUMN, Column, CugraphAlgorithmSpec, CugraphDuplicateEdges, CugraphGraphConstructionPolicy,
-    DataSourceExec, ExecutionPlan, FileScanConfig, MemorySourceConfig, ProjectionExec, RepartitionExec, Schema,
-    SortExec, UnionExec,
+    CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_SOURCE_COLUMN, CugraphAlgorithmSpec, CugraphDuplicateEdges,
+    CugraphGraphConstructionPolicy, Schema, admission::lowered_native_edge_plan,
 };
 use crate::native::{ParquetReadStrategyConfig, datafusion_local_parquet_scan_has_simple_directed_edge_topology};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct CugraphEdgeCanonicalFacts {
     add_reverse_present: bool,
-    /// The edge relation holds each `(src, dst)` pair at most once. Every
-    /// source of this fact proves it from the endpoint columns alone, so it
-    /// also holds when a weight column is bound.
+    /// The edge relation holds each `(src, dst)` pair at most once. This
+    /// proof depends only on the endpoints, including for weighted graphs.
     distinct_edge_pairs: bool,
 }
 
@@ -45,148 +58,212 @@ pub(super) fn cugraph_edge_canonical_facts(
     spec: &CugraphAlgorithmSpec,
     source_reads: &ParquetReadStrategyConfig,
 ) -> CugraphEdgeCanonicalFacts {
-    if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
-        let input_facts = cugraph_edge_canonical_facts(aggregate.input().as_ref(), spec, source_reads);
-        return aggregate_edge_dedup_facts(aggregate, spec, input_facts);
+    let Some([source, destination]) = edge_column_indices(plan.schema().as_ref()) else {
+        return CugraphEdgeCanonicalFacts::default();
+    };
+    let distinct_edge_pairs = edge_columns_are_unique(plan, [Some(source), Some(destination)], source_reads);
+    let add_reverse_present = distinct_edge_pairs
+        && !spec.has_weight
+        && !spec.graph_options.directed
+        && spec.duplicate_edges() == Some(CugraphDuplicateEdges::Last)
+        && has_reverse_edges(plan);
+
+    CugraphEdgeCanonicalFacts { add_reverse_present, distinct_edge_pairs }
+}
+
+/// Trace each projected endpoint to an input column whose values it carries
+/// injectively. Either endpoint can become unknown while the other still covers
+/// a single-column key.
+fn edge_columns_are_unique(
+    plan: &dyn ExecutionPlan,
+    columns: [Option<usize>; 2],
+    source_reads: &ParquetReadStrategyConfig,
+) -> bool {
+    if columns == [None, None] {
+        return false;
     }
 
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-        if projection_edge_orientation(projection, spec).is_some() {
-            return cugraph_edge_canonical_facts(projection.input().as_ref(), spec, source_reads);
-        }
-        return CugraphEdgeCanonicalFacts::default();
+        let input = projection.input();
+        let schema = input.schema();
+        let columns = columns.map(|index| {
+            let output = projection.expr().get(index?)?;
+            injective_column(output.expr.as_ref(), schema.as_ref())
+        });
+        return edge_columns_are_unique(input.as_ref(), columns, source_reads);
     }
 
-    if let Some(union) = plan.downcast_ref::<UnionExec>()
-        && union_has_reverse_edge_expansion(union, spec)
-    {
-        return CugraphEdgeCanonicalFacts { add_reverse_present: true, ..Default::default() };
+    if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
+        return matches!(
+            aggregate.mode(),
+            AggregateMode::Single
+                | AggregateMode::SinglePartitioned
+                | AggregateMode::Final
+                | AggregateMode::FinalPartitioned
+        ) && ordinary_group_key_count(aggregate)
+            .is_some_and(|count| (0..count).all(|index| columns.contains(&Some(index))));
     }
 
-    if preserves_edge_list_canonical_facts(plan) {
-        let children = plan.children();
-        if let [child] = children.as_slice() {
-            return cugraph_edge_canonical_facts(child.as_ref(), spec, source_reads);
-        }
+    if let Some(child) = canonical_passthrough_child(plan) {
+        return edge_columns_are_unique(child, columns, source_reads);
     }
 
-    if let Some(source) = plan.downcast_ref::<DataSourceExec>()
-        && datafusion_local_parquet_scan_has_simple_directed_edge_topology(
-            source,
-            CUGRAPH_EDGE_SOURCE_COLUMN,
-            CUGRAPH_EDGE_DESTINATION_COLUMN,
-            source_reads,
-        )
-    {
-        return CugraphEdgeCanonicalFacts { distinct_edge_pairs: true, ..Default::default() };
+    let schema = plan.schema();
+    let names = columns.map(|index| {
+        let index = index?;
+        let name = schema.fields().get(index)?.name();
+        (unique_schema_column_index(schema.as_ref(), name) == Some(index)).then_some(name.as_str())
+    });
+    let footer_columns = match names {
+        [Some(CUGRAPH_EDGE_DESTINATION_COLUMN), Some(CUGRAPH_EDGE_SOURCE_COLUMN)] => {
+            Some((CUGRAPH_EDGE_SOURCE_COLUMN, CUGRAPH_EDGE_DESTINATION_COLUMN))
+        },
+        [Some(source), Some(destination)] if source != destination => Some((source, destination)),
+        _ => None,
+    };
+
+    if let Some(source) = plan.downcast_ref::<DataSourceExec>() {
+        return scan_has_declared_key(source, schema.as_ref(), columns)
+            || footer_columns.is_some_and(|(source_name, destination_name)| {
+                datafusion_local_parquet_scan_has_simple_directed_edge_topology(
+                    source,
+                    source_name,
+                    destination_name,
+                    source_reads,
+                )
+            });
     }
 
-    // Native sources take their unique keys from DataFusion table
-    // constraints. The footer certificate is a separate proof and does not
-    // populate them.
-    if let Some(native_plan) = super::admission::lowered_native_edge_plan(plan)
-        && (edge_plan_has_simple_directed_edge_topology(
-            native_plan,
-            CUGRAPH_EDGE_SOURCE_COLUMN,
-            CUGRAPH_EDGE_DESTINATION_COLUMN,
-        ) || native_plan.root_output_is_unique_on(&BTreeSet::from([
-            CUGRAPH_EDGE_SOURCE_COLUMN.to_owned(),
-            CUGRAPH_EDGE_DESTINATION_COLUMN.to_owned(),
-        ])))
-    {
-        return CugraphEdgeCanonicalFacts { distinct_edge_pairs: true, ..Default::default() };
+    if let Some(native_plan) = lowered_native_edge_plan(plan) {
+        return footer_columns.is_some_and(|(source_name, destination_name)| {
+            edge_plan_has_simple_directed_edge_topology(native_plan, source_name, destination_name)
+        }) || native_plan
+            .root_output_is_unique_on(&names.into_iter().flatten().map(str::to_owned).collect::<BTreeSet<_>>());
     }
 
-    CugraphEdgeCanonicalFacts::default()
+    false
 }
 
-pub(super) fn preserves_edge_list_canonical_facts(plan: &dyn ExecutionPlan) -> bool {
-    plan.downcast_ref::<RepartitionExec>().is_some()
-        || plan.downcast_ref::<SortExec>().is_some_and(|sort| sort.fetch().is_none())
-        || matches!(plan.name(), "CoalesceBatchesExec" | "CoalescePartitionsExec") && plan.fetch().is_none()
+fn scan_has_declared_key(source: &DataSourceExec, output_schema: &Schema, columns: [Option<usize>; 2]) -> bool {
+    let data_source = source.data_source().as_ref() as &dyn Any;
+    let (constraints, schema, columns) = if let Some(scan) = data_source.downcast_ref::<FileScanConfig>()
+        && let Some(projection) = scan.file_source.projection()
+    {
+        // File scans can evaluate the projection themselves. Their declared
+        // constraints refer to table columns before this projection.
+        let schema = scan.file_source.table_schema().table_schema();
+        let columns = columns.map(|index| {
+            let output = projection.as_ref().get(index?)?;
+            injective_column(output.expr.as_ref(), schema.as_ref())
+        });
+        (&scan.constraints, schema.as_ref(), columns)
+    } else {
+        (source.properties().equivalence_properties().constraints(), output_schema, columns)
+    };
+
+    constraints.iter().any(|constraint| {
+        let (Constraint::PrimaryKey(indices) | Constraint::Unique(indices)) = constraint;
+        // Match native source analysis. A nullable UNIQUE key permits repeated nulls.
+        !indices.is_empty()
+            && indices.len() <= columns.len()
+            && (indices.len() != 2 || indices[0] != indices[1])
+            && indices.iter().all(|index| {
+                columns.contains(&Some(*index)) && schema.fields().get(*index).is_some_and(|field| !field.is_nullable())
+            })
+    })
 }
 
-pub(super) fn aggregate_edge_dedup_facts(
-    aggregate: &AggregateExec,
-    spec: &CugraphAlgorithmSpec,
-    input_facts: CugraphEdgeCanonicalFacts,
-) -> CugraphEdgeCanonicalFacts {
-    if !matches!(aggregate.mode(), AggregateMode::Single | AggregateMode::Final | AggregateMode::FinalPartitioned) {
-        return CugraphEdgeCanonicalFacts::default();
+fn injective_column(expr: &dyn PhysicalExpr, schema: &Schema) -> Option<usize> {
+    if let Some(index) = physical_column_index(expr, schema) {
+        return Some(index);
     }
+    if let Some(negative) = expr.downcast_ref::<NegativeExpr>() {
+        if expr.data_type(schema).ok()?.is_signed_integer() {
+            return injective_column(negative.arg().as_ref(), schema);
+        }
+        return None;
+    }
+
+    let binary = expr.downcast_ref::<BinaryExpr>()?;
+    if !matches!(binary.op(), Operator::Plus | Operator::Minus) {
+        return None;
+    }
+    let (input, literal) = if let Some(literal) = binary.right().downcast_ref::<Literal>() {
+        (binary.left().as_ref(), literal)
+    } else {
+        (binary.right().as_ref(), binary.left().downcast_ref::<Literal>()?)
+    };
+    let input_type = input.data_type(schema).ok()?;
+    // Same-width integer arithmetic either wraps bijectively or reports
+    // overflow. A successful value identifies its input in both cases.
+    if input_type.is_integer() && literal.value().data_type() == input_type && !literal.value().is_null() {
+        return injective_column(input, schema);
+    }
+    None
+}
+
+fn ordinary_group_key_count(aggregate: &AggregateExec) -> Option<usize> {
     let group_by = aggregate.group_expr();
     if group_by.has_grouping_set()
         || !group_by.null_expr().is_empty()
-        || group_by.groups().len() != 1
-        || group_by.groups().first().is_some_and(|group| group.iter().any(|is_null| *is_null))
+        || !matches!(group_by.groups(), [group] if group.iter().all(|is_null| !*is_null))
     {
-        return CugraphEdgeCanonicalFacts::default();
+        return None;
     }
-    let group_exprs = aggregate.group_expr().expr();
-    if group_exprs.len() != 2 {
-        return CugraphEdgeCanonicalFacts::default();
-    }
-    let Some(output_indices) = unique_edge_schema_column_indices(aggregate.schema().as_ref(), spec) else {
-        return CugraphEdgeCanonicalFacts::default();
-    };
-    if output_indices.source >= group_exprs.len() || output_indices.destination >= group_exprs.len() {
-        return CugraphEdgeCanonicalFacts::default();
-    }
-    let Some(input_indices) = unique_edge_schema_column_indices(aggregate.input().schema().as_ref(), spec) else {
-        return CugraphEdgeCanonicalFacts::default();
-    };
-    let Some(source_role) = group_exprs
-        .get(output_indices.source)
-        .and_then(|(expr, _alias)| edge_column_role(expr.as_ref(), input_indices, spec))
-    else {
-        return CugraphEdgeCanonicalFacts::default();
-    };
-    let Some(destination_role) = group_exprs
-        .get(output_indices.destination)
-        .and_then(|(expr, _alias)| edge_column_role(expr.as_ref(), input_indices, spec))
-    else {
-        return CugraphEdgeCanonicalFacts::default();
-    };
-    if source_role == destination_role {
-        return CugraphEdgeCanonicalFacts::default();
-    }
-
-    CugraphEdgeCanonicalFacts { distinct_edge_pairs: true, add_reverse_present: input_facts.add_reverse_present }
+    let count = group_by.expr().len();
+    (count != 0).then_some(count)
 }
 
-pub(super) fn union_has_reverse_edge_expansion(union: &UnionExec, spec: &CugraphAlgorithmSpec) -> bool {
-    let inputs = union.inputs();
-    let [left, right] = inputs.as_slice() else {
-        return false;
-    };
-    let Some(left) = edge_projection_provenance(left.as_ref(), spec) else {
-        return false;
-    };
-    let Some(right) = edge_projection_provenance(right.as_ref(), spec) else {
-        return false;
-    };
-    left.input_identity == right.input_identity
-        && matches!(
-            (left.orientation, right.orientation),
-            (EdgeProjectionOrientation::Forward, EdgeProjectionOrientation::Reverse)
-                | (EdgeProjectionOrientation::Reverse, EdgeProjectionOrientation::Forward)
-        )
+/// Reverse-edge symmetry is a property of the endpoint values. Trace it
+/// through whole-rowset operations and plain endpoint swaps.
+fn has_reverse_edges(plan: &dyn ExecutionPlan) -> bool {
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        return projection_edge_orientation(projection).is_some() && has_reverse_edges(projection.input().as_ref());
+    }
+
+    if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
+        if ordinary_group_key_count(aggregate) != Some(2) || aggregate.limit_options().is_some() {
+            return false;
+        }
+        let Some([source, destination]) = edge_column_indices(aggregate.schema().as_ref()) else {
+            return false;
+        };
+        let input_schema = aggregate.input().schema();
+        let group_exprs = aggregate.group_expr().expr();
+        let group_column = |index: usize| {
+            let (expr, _) = group_exprs.get(index)?;
+            physical_column_index(expr.as_ref(), input_schema.as_ref())
+        };
+        // Every group retains one or more rows with the same endpoints, even
+        // during partial aggregation. A final stage establishes uniqueness.
+        return edge_orientation(input_schema.as_ref(), [group_column(source), group_column(destination)]).is_some()
+            && has_reverse_edges(aggregate.input().as_ref());
+    }
+
+    if let Some(union) = plan.downcast_ref::<UnionExec>() {
+        let [left, right] = union.inputs().as_slice() else {
+            return false;
+        };
+        let Some((left_orientation, left_identity)) = edge_projection_provenance(left.as_ref()) else {
+            return false;
+        };
+        let Some((right_orientation, right_identity)) = edge_projection_provenance(right.as_ref()) else {
+            return false;
+        };
+        return left_identity == right_identity && left_orientation != right_orientation;
+    }
+
+    canonical_passthrough_child(plan).is_some_and(has_reverse_edges)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EdgeProjectionOrientation {
+enum EdgeProjectionOrientation {
     Forward,
     Reverse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct EdgeProjectionProvenance {
-    orientation: EdgeProjectionOrientation,
-    input_identity: EdgeProjectionInputIdentity,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum EdgeProjectionInputIdentity {
+enum EdgeProjectionInputIdentity {
     FileScan {
         object_store_url: String,
         file_groups: Vec<Vec<String>>,
@@ -197,52 +274,33 @@ pub(super) enum EdgeProjectionInputIdentity {
     MemorySourcePointer(String),
 }
 
-pub(super) fn edge_projection_provenance(
+fn edge_projection_provenance(
     plan: &dyn ExecutionPlan,
-    spec: &CugraphAlgorithmSpec,
-) -> Option<EdgeProjectionProvenance> {
+) -> Option<(EdgeProjectionOrientation, EdgeProjectionInputIdentity)> {
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-        let orientation = projection_edge_orientation(projection, spec)?;
-        let input_identity = edge_projection_input_identity(projection.input().as_ref(), spec)?;
-        return Some(EdgeProjectionProvenance { orientation, input_identity });
+        let orientation = projection_edge_orientation(projection)?;
+        let (input_orientation, identity) = edge_projection_provenance(projection.input().as_ref())?;
+        let composed = if orientation == input_orientation {
+            EdgeProjectionOrientation::Forward
+        } else {
+            EdgeProjectionOrientation::Reverse
+        };
+        return Some((composed, identity));
     }
 
-    if preserves_edge_list_canonical_facts(plan) {
-        let children = plan.children();
-        if let [child] = children.as_slice() {
-            return edge_projection_provenance(child.as_ref(), spec);
-        }
+    if let Some(child) = canonical_passthrough_child(plan) {
+        return edge_projection_provenance(child);
     }
 
-    let schema = plan.schema();
-    if unique_edge_schema_column_indices(schema.as_ref(), spec).is_some() {
-        let input_identity = edge_projection_input_identity(plan, spec)?;
-        Some(EdgeProjectionProvenance { orientation: EdgeProjectionOrientation::Forward, input_identity })
-    } else {
-        None
-    }
+    edge_column_indices(plan.schema().as_ref())?;
+    let source = plan.downcast_ref::<DataSourceExec>()?;
+    let identity = edge_projection_input_identity(source)?;
+    Some((EdgeProjectionOrientation::Forward, identity))
 }
 
-pub(super) fn edge_projection_input_identity(
-    plan: &dyn ExecutionPlan,
-    spec: &CugraphAlgorithmSpec,
-) -> Option<EdgeProjectionInputIdentity> {
-    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-        if projection_edge_orientation(projection, spec).is_some() {
-            return edge_projection_input_identity(projection.input().as_ref(), spec);
-        }
-        return None;
-    }
-    if preserves_edge_list_canonical_facts(plan) {
-        let children = plan.children();
-        if let [child] = children.as_slice() {
-            return edge_projection_input_identity(child.as_ref(), spec);
-        }
-        return None;
-    }
-    let source = plan.downcast_ref::<DataSourceExec>()?;
+fn edge_projection_input_identity(source: &DataSourceExec) -> Option<EdgeProjectionInputIdentity> {
     let data_source = source.data_source();
-    let data_source_any = data_source.as_ref() as &dyn std::any::Any;
+    let data_source_any = data_source.as_ref() as &dyn Any;
     if let Some(file_scan) = data_source_any.downcast_ref::<FileScanConfig>() {
         let file_groups = file_scan
             .file_groups
@@ -274,108 +332,49 @@ pub(super) fn edge_projection_input_identity(
     None
 }
 
-pub(super) fn projection_edge_orientation(
-    projection: &ProjectionExec,
-    spec: &CugraphAlgorithmSpec,
-) -> Option<EdgeProjectionOrientation> {
-    let output_indices = unique_edge_schema_column_indices(projection.schema().as_ref(), spec)?;
-    let input_indices = unique_edge_schema_column_indices(projection.input().schema().as_ref(), spec)?;
-    let source_input =
-        projection.expr().get(output_indices.source).and_then(|expr| physical_column(expr.expr.as_ref()))?;
-    let destination_input =
-        projection.expr().get(output_indices.destination).and_then(|expr| physical_column(expr.expr.as_ref()))?;
-    if !projection_preserves_weight(projection, spec) {
-        return None;
-    }
-
-    if column_matches_edge_role(source_input, input_indices.source, CUGRAPH_EDGE_SOURCE_COLUMN)
-        && column_matches_edge_role(destination_input, input_indices.destination, CUGRAPH_EDGE_DESTINATION_COLUMN)
+fn canonical_passthrough_child(plan: &dyn ExecutionPlan) -> Option<&dyn ExecutionPlan> {
+    if plan.downcast_ref::<RepartitionExec>().is_some()
+        || plan.downcast_ref::<SortExec>().is_some_and(|sort| sort.fetch().is_none())
+        || matches!(plan.name(), "CoalesceBatchesExec" | "CoalescePartitionsExec") && plan.fetch().is_none()
     {
-        Some(EdgeProjectionOrientation::Forward)
-    } else if column_matches_edge_role(source_input, input_indices.destination, CUGRAPH_EDGE_DESTINATION_COLUMN)
-        && column_matches_edge_role(destination_input, input_indices.source, CUGRAPH_EDGE_SOURCE_COLUMN)
-    {
-        Some(EdgeProjectionOrientation::Reverse)
-    } else {
-        None
+        let children = plan.children();
+        if let [child] = children.as_slice() {
+            return Some(child.as_ref());
+        }
+    }
+    None
+}
+
+fn projection_edge_orientation(projection: &ProjectionExec) -> Option<EdgeProjectionOrientation> {
+    let indices = edge_column_indices(projection.schema().as_ref())?;
+    let schema = projection.input().schema();
+    let columns = indices.map(|index| physical_column_index(projection.expr().get(index)?.expr.as_ref(), &schema));
+    edge_orientation(schema.as_ref(), columns)
+}
+
+fn edge_orientation(schema: &Schema, columns: [Option<usize>; 2]) -> Option<EdgeProjectionOrientation> {
+    let [source, destination] = edge_column_indices(schema)?;
+    match columns {
+        [Some(left), Some(right)] if left == source && right == destination => Some(EdgeProjectionOrientation::Forward),
+        [Some(left), Some(right)] if left == destination && right == source => Some(EdgeProjectionOrientation::Reverse),
+        _ => None,
     }
 }
 
-pub(super) fn projection_preserves_weight(projection: &ProjectionExec, spec: &CugraphAlgorithmSpec) -> bool {
-    if !spec.has_weight {
-        return true;
-    }
-    let weight_col = CUGRAPH_EDGE_WEIGHT_COLUMN;
-    let Some(weight_index) = unique_schema_column_index(projection.schema().as_ref(), weight_col) else {
-        return false;
-    };
-    let Some(input_weight_index) = unique_schema_column_index(projection.input().schema().as_ref(), weight_col) else {
-        return false;
-    };
-    projection
-        .expr()
-        .get(weight_index)
-        .and_then(|expr| physical_column(expr.expr.as_ref()))
-        .is_some_and(|column| column_matches_edge_role(column, input_weight_index, weight_col))
+fn edge_column_indices(schema: &Schema) -> Option<[usize; 2]> {
+    Some([
+        unique_schema_column_index(schema, CUGRAPH_EDGE_SOURCE_COLUMN)?,
+        unique_schema_column_index(schema, CUGRAPH_EDGE_DESTINATION_COLUMN)?,
+    ])
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct EdgeSchemaColumnIndices {
-    source: usize,
-    destination: usize,
+fn unique_schema_column_index(schema: &Schema, name: &str) -> Option<usize> {
+    let mut indices = schema.fields().iter().enumerate().filter(|(_, field)| field.name() == name);
+    let (index, _) = indices.next()?;
+    indices.next().is_none().then_some(index)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EdgeColumnRole {
-    Source,
-    Destination,
-}
-
-pub(super) fn unique_edge_schema_column_indices(
-    schema: &Schema,
-    _spec: &CugraphAlgorithmSpec,
-) -> Option<EdgeSchemaColumnIndices> {
-    let source = unique_schema_column_index(schema, CUGRAPH_EDGE_SOURCE_COLUMN)?;
-    let destination = unique_schema_column_index(schema, CUGRAPH_EDGE_DESTINATION_COLUMN)?;
-    (source != destination).then_some(EdgeSchemaColumnIndices { source, destination })
-}
-
-pub(super) fn unique_schema_column_index(schema: &Schema, column_name: &str) -> Option<usize> {
-    let mut matching_indices = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .filter_map(|(index, field)| same_edge_column(field.name(), column_name).then_some(index));
-    let index = matching_indices.next()?;
-    if matching_indices.next().is_some() {
-        return None;
-    }
-    Some(index)
-}
-
-pub(super) fn edge_column_role(
-    expr: &dyn PhysicalExpr,
-    input_indices: EdgeSchemaColumnIndices,
-    _spec: &CugraphAlgorithmSpec,
-) -> Option<EdgeColumnRole> {
-    let column = physical_column(expr)?;
-    if column_matches_edge_role(column, input_indices.source, CUGRAPH_EDGE_SOURCE_COLUMN) {
-        Some(EdgeColumnRole::Source)
-    } else if column_matches_edge_role(column, input_indices.destination, CUGRAPH_EDGE_DESTINATION_COLUMN) {
-        Some(EdgeColumnRole::Destination)
-    } else {
-        None
-    }
-}
-
-pub(super) fn column_matches_edge_role(column: &Column, index: usize, name: &str) -> bool {
-    column.index() == index && same_edge_column(column.name(), name)
-}
-
-pub(super) fn physical_column(expr: &dyn PhysicalExpr) -> Option<&Column> {
-    expr.downcast_ref::<Column>()
-}
-
-pub(super) fn same_edge_column(actual: &str, expected: &str) -> bool {
-    actual == expected
+fn physical_column_index(expr: &dyn PhysicalExpr, schema: &Schema) -> Option<usize> {
+    let column = expr.downcast_ref::<Column>()?;
+    (column.index() < schema.fields().len()).then_some(column.index())
 }

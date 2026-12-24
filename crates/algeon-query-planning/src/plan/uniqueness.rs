@@ -9,7 +9,7 @@ use arrow::datatypes::SchemaRef;
 
 use super::{JoinNode, JoinSide, JoinType, NodeId, PlanNode, QueryNode, WindowFunction};
 use crate::{
-    expr::{BinaryOp, Expr, LiteralValue, alias_wrapped_column, representation_cast_preserves_identity},
+    expr::{BinaryOp, Expr, LiteralValue, UnaryMathOp, alias_wrapped_column, representation_cast_preserves_identity},
     source::SourceNode,
 };
 
@@ -189,17 +189,18 @@ fn identity_source_column<'a>(expr: &'a Expr, input_schema: Option<&SchemaRef>) 
 }
 
 /// The input column whose distinct values `expr` preserves one to one: a
-/// column, an alias or representation cast of one, or an integer column plus
-/// or minus a non-null literal of its own type, possibly aliased. Integer `+`
-/// and `-` wrap
-/// (`website/docs/reference/native-evaluation-semantics.mdx#checked-operations`),
-/// so a fixed offset is a bijection on the type's values and keeps null as null.
+/// column, an alias or representation cast of one, a signed integer negation,
+/// or an integer column plus or minus a non-null literal of its own type.
+/// Wrapping negation and fixed offsets are bijections and preserve nulls.
 fn unique_source_column<'a>(expr: &'a Expr, input_schema: Option<&SchemaRef>) -> Option<&'a str> {
     if let Some(column) = identity_source_column(expr, input_schema) {
         return Some(column);
     }
     let (left, right) = match expr {
         Expr::Alias { expr, .. } => return unique_source_column(expr, input_schema),
+        Expr::UnaryMath { op: UnaryMathOp::Negate, expr, output_type } if output_type.is_signed_integer() => {
+            return unique_source_column(expr, input_schema);
+        },
         Expr::Binary { left, op: BinaryOp::Add | BinaryOp::Subtract, right, .. } => (left, right),
         _ => return None,
     };
@@ -216,15 +217,14 @@ fn unique_source_column<'a>(expr: &'a Expr, input_schema: Option<&SchemaRef>) ->
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{collections::BTreeSet, sync::Arc};
 
     use arrow::datatypes::{DataType, Field, Schema};
 
-    use super::*;
     use crate::{
-        expr::{AggregateSpec, ColumnRef, SortExpr},
-        plan::{JoinKey, JoinOutputColumn, JoinSpec, ProjectionOutput, QueryPlanBuilder, WindowSpec},
-        source::LocalParquetSource,
+        expr::{AggregateSpec, BinaryOp, ColumnRef, Expr, LiteralValue, SortExpr, UnaryMathOp},
+        plan::{JoinKey, JoinOutputColumn, JoinSpec, JoinType, ProjectionOutput, QueryPlanBuilder, WindowSpec},
+        source::{LocalParquetSource, SourceNode},
     };
 
     fn endpoint_source() -> LocalParquetSource {
@@ -252,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_offset_of_a_grouped_key_keeps_the_key() {
+    fn integer_projection_of_a_grouped_key_keeps_the_key() {
         let column = || Expr::column("value");
         let int64 = |value| Expr::literal(LiteralValue::Int64(value));
         for nullable in [false, true] {
@@ -262,6 +262,7 @@ mod tests {
                 ("literal + column", Expr::binary(int64(i64::MAX), BinaryOp::Add, column()), true),
                 ("column - literal", Expr::binary(column(), BinaryOp::Subtract, int64(7)), true),
                 ("literal - column", Expr::binary(int64(-7), BinaryOp::Subtract, column()), true),
+                ("-column", Expr::unary_math(UnaryMathOp::Negate, column(), DataType::Int64), true),
                 ("column * literal", Expr::binary(column(), BinaryOp::Multiply, int64(2)), false),
                 (
                     "literal of another width",

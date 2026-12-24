@@ -431,6 +431,8 @@ binary(/_cpu$/)
     | cugraph_sql::exec::tests::graph_residency_translates_parallel_datafusion_parquet_scan_without_order_contract
     | cugraph_sql::exec::tests::graph_vertex_footer_bound_is_read_from_the_complete_datafusion_parquet_scan
     | cugraph_sql::exec::tests::simple_directed_footer_omits_python_edge_normalization_only_for_the_proven_rowset
+    | cugraph_sql::exec::tests::distinct_edge_subquery_marks_undirected_edge_normalization_with_distinct_pairs
+    | cugraph_sql::exec::tests::declared_edge_constraints_prove_distinct_pairs_on_their_projected_columns
     | cugraph_sql::exec::tests::simple_directed_footer_does_not_cross_a_rowset_changing_limit
     | cugraph_sql::exec::tests::cugraph_algo_exec_bypasses_graph_residency_for_datafusion_parquet_scan_limit
     | cugraph_sql::exec::tests::cugraph_algo_exec_bypasses_graph_residency_for_logical_bfs_datafusion_parquet_edge_source
