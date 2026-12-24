@@ -144,6 +144,8 @@ The pinned fork is upstream `v26.12.00` plus the changes below on branch
 Upstream 26.12 adds `cuvsResourcesSetStreamPool` (NVIDIA/cuvs#2642) and the
 expanded L2 self-pair clamp fix (NVIDIA/cuvs#2841), which the 26.08 fork
 carried; the fork no longer carries either.
+Upstream 26.12 also orders the square-root step for fused brute-force kNN
+after the distance kernel on the same CUDA stream (NVIDIA/cuvs#2509).
 
 Features (C API):
 

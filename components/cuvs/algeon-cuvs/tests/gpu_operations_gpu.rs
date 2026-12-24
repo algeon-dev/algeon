@@ -500,6 +500,27 @@ fn brute_force_search_writes_caller_owned_device_buffers() {
     assert_eq!(&neighbors[..3], &[0, 1, 2]);
 }
 
+fn brute_force_l2_sqrt_is_stable_on_stream_pool() {
+    let (runtime, resources, _reservation) = resources();
+    let dataset = DeviceBuffer::from_slice(&resources, &[0.0_f32, 0.0, 10.0, 10.0, 3.0, 6.0]).expect("dataset");
+    let dataset = dataset.as_validated_matrix(&resources, 3, 2).expect("dataset matrix");
+    let query = DeviceBuffer::from_slice(&resources, &[3.0_f32, 4.0]).expect("query");
+    let query = query.as_validated_matrix(&resources, 1, 2).expect("query matrix");
+    let index = BruteForceIndex::build(&resources, &dataset, DistanceMetric::L2SqrtExpanded).expect("build");
+    let expected_distances = [2.0, 5.0, 85.0_f32.sqrt()];
+
+    for run in 1..=100 {
+        let mut neighbors = DeviceBuffer::<i64>::new(&resources, 3).expect("neighbors");
+        let mut distances = DeviceBuffer::<f32>::new(&resources, 3).expect("distances");
+        index
+            .search_into(&query, 3, &mut neighbors, &mut distances)
+            .unwrap_or_else(|error| panic!("search {run}: {error}"));
+        assert_eq!(i64_to_host(&runtime, neighbors), [2, 0, 1], "search {run}");
+        assert_eq!(f32_to_host(&runtime, distances), expected_distances, "search {run}");
+    }
+    index.close().expect("close index");
+}
+
 fn brute_force_ranks_equal_norm_near_unit_rows_by_distance() {
     let (runtime, resources, _reservation) = resources();
     let dataset = DeviceBuffer::from_slice(&resources, &[NEAR_UNIT_ROW[0], NEAR_UNIT_ROW[1], 1.0, 0.0]).unwrap();
@@ -2144,6 +2165,7 @@ fn ann_search_cases() {
             "brute_force_search_writes_caller_owned_device_buffers",
             brute_force_search_writes_caller_owned_device_buffers,
         ),
+        ("brute_force_l2_sqrt_is_stable_on_stream_pool", brute_force_l2_sqrt_is_stable_on_stream_pool),
         (
             "brute_force_ranks_equal_norm_near_unit_rows_by_distance",
             brute_force_ranks_equal_norm_near_unit_rows_by_distance,
