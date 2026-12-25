@@ -27,14 +27,14 @@ use super::{
     BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, JOIN_LEAF_READ_AHEAD_BOUNDARY, ResidentGpuFrame,
     Result, SourceChunk, SourceChunkBatch, SourceReadAhead, SourceReadUnit, abandon_join_leaf_reads,
     apply_join_leaf_source_stream_stages, attach_join_source_read_resource_facts, attach_source_batch_resource_facts,
-    fill_optional_join_leaf_reads, is_retryable_chunk_error, join_leaf_source_chunk_batches_for_execution,
-    observe_device_memory_bytes, read_join_leaf_source_batch_attempt, read_join_leaf_source_chunk_attempt,
+    fill_optional_join_leaf_reads, is_retryable_chunk_error, observe_device_memory_bytes, push_source_chunk_batches,
+    read_join_leaf_source_batch_attempt, read_join_leaf_source_chunk_attempt,
     read_serial::{
         committed_join_source_chunk_row_groups, read_join_leaf_source_batch_attempt_uncommitted,
         read_join_leaf_source_chunk_attempt_uncommitted,
     },
     record_dynamic_filter_reader_predicate_batch_rows, record_dynamic_filter_reader_predicate_rows,
-    source_chunk_batch_target_bytes, source_chunk_batches, start_next_required_join_leaf_read,
+    source_chunk_batches, start_next_required_join_leaf_read,
 };
 use crate::exec::{
     bounded::compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource},
@@ -54,7 +54,7 @@ pub(in crate::exec::bounded) fn bounded_join_leaf_local_parquet_source_frame_str
 ) -> ResidentFrameStreamPayload {
     // Batches follow the planned chunk cap, like the push path's batching
     // decision, so a pull never reads more than one planned batch at a time.
-    let batches = source_chunk_batches(execution.context(), &stream);
+    let batches = source_chunk_batches(&stream);
     let max_frame_bytes_hint = batches.iter().filter_map(|batch| batch.estimated_source_read_bytes).max();
     let total_bytes_hint = stream.estimated_source_read_bytes();
     let aggregate_num_rows = stream.estimated_source_rows().unwrap_or(0);
@@ -133,12 +133,7 @@ pub(super) fn stream_join_leaf_source_chunks_with_read_ahead<F>(
 where
     F: FnMut(ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
 {
-    let batches = join_leaf_source_chunk_batches_for_execution(
-        &stream.source,
-        &stream.chunks,
-        &stream.reader_dynamic_filters,
-        source_chunk_batch_target_bytes(execution.context().memory_control_policy()),
-    );
+    let batches = push_source_chunk_batches(execution.context().memory_control_policy(), stream, &stream.chunks);
     let read_ahead = (batches.len() > 1)
         .then(|| {
             SourceReadAhead::try_new(
@@ -224,7 +219,7 @@ fn read_join_leaf_unit_with_stages_and_read_ahead(
 
 /// Pushes every chunk of `stream` to `consume`, one batch at a time on the calling thread.
 ///
-/// Batches are cut against the memory-control batching target. A singleton batch takes the
+/// Batches are cut by `push_source_chunk_batches`. A singleton batch takes the
 /// chunk retry; a multi-chunk batch takes the batch-split retry. `consume` follows the
 /// retry contract in the module docs. Returns the first error that survives retry; frames
 /// already consumed stay with the consumer.
@@ -248,12 +243,7 @@ pub(super) fn stream_join_leaf_source_chunks_serial_from<F>(
 where
     F: FnMut(ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
 {
-    let batches = join_leaf_source_chunk_batches_for_execution(
-        &stream.source,
-        chunks,
-        &stream.reader_dynamic_filters,
-        source_chunk_batch_target_bytes(execution.context().memory_control_policy()),
-    );
+    let batches = push_source_chunk_batches(execution.context().memory_control_policy(), stream, chunks);
     let limits = stream_retry_limits(stream);
     RetryWork::new(
         "query_engine.exec.bounded.join_leaf_stream_split_retry",

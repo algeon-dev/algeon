@@ -8,43 +8,33 @@
 //! failed attempt records none.
 
 use super::{
-    BoundedExecutionAttempt, BoundedJoinLeafSourceStreamDynamicFilterStage, GpuDataFrame,
-    JOIN_LEAF_READ_AHEAD_BOUNDARY, LocalParquetSource, NodeId, Result, SourceChunk, SourceChunkBatch, SourceReadAhead,
-    SourceReadUnit, attach_join_source_read_resource_facts, join_leaf_source_chunk_batches_for_execution,
-    observe_device_memory_bytes, read_local_parquet_chunk_batch,
+    BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, BoundedJoinLeafSourceStreamDynamicFilterStage,
+    GpuDataFrame, JOIN_LEAF_READ_AHEAD_BOUNDARY, LocalParquetSource, NodeId, Result, SourceChunk, SourceChunkBatch,
+    SourceReadAhead, SourceReadUnit, attach_join_source_read_resource_facts, observe_device_memory_bytes,
+    push_source_chunk_batches, read_local_parquet_chunk_batch,
     read_local_parquet_chunk_with_reader_dynamic_filter_count, record_dynamic_filter_reader_predicate_batch_rows,
-    record_dynamic_filter_reader_predicate_rows, source_chunk_batch_target_bytes,
+    record_dynamic_filter_reader_predicate_rows,
 };
 use crate::exec::{
     retry::{RetryLimits, RetryWork},
     source::observed_chunk_row_group_count,
 };
 
-/// Cuts `source_chunks` into batches against the memory-control target and reads them
-/// in order. See `read_join_leaf_source_batches_serial`.
+/// Cuts the chunks of `stream` into batches (`push_source_chunk_batches`) and reads them in
+/// order. See `read_join_leaf_source_batches_serial`.
 pub(super) fn read_join_leaf_source_chunks_serial(
     execution: &mut BoundedExecutionAttempt<'_>,
-    source: &LocalParquetSource,
-    node_id: NodeId,
-    source_chunks: &[SourceChunk],
-    reader_dynamic_filters: &[BoundedJoinLeafSourceStreamDynamicFilterStage],
-    max_attempts: usize,
-    min_retry_chunk_row_groups: usize,
+    stream: &BoundedJoinLeafLocalParquetSourceStream,
 ) -> Result<Vec<(GpuDataFrame, u64)>> {
-    let batches = join_leaf_source_chunk_batches_for_execution(
-        source,
-        source_chunks,
-        reader_dynamic_filters,
-        source_chunk_batch_target_bytes(execution.context().memory_control_policy()),
-    );
+    let batches = push_source_chunk_batches(execution.context().memory_control_policy(), stream, &stream.chunks);
     read_join_leaf_source_batches_serial(
         execution,
-        source,
-        node_id,
+        &stream.source,
+        stream.node_id,
         batches,
-        reader_dynamic_filters,
-        max_attempts,
-        min_retry_chunk_row_groups,
+        &stream.reader_dynamic_filters,
+        stream.max_attempts,
+        stream.min_retry_chunk_row_groups,
     )
 }
 

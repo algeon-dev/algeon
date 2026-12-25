@@ -67,8 +67,8 @@ mod stream;
 
 use batching::{
     annotate_join_leaf_source_chunk_batching_reasons, join_leaf_source_batching_disabled_reason,
-    join_leaf_source_chunk_batches_for_execution, materialized_source_chunk_batches_for_execution,
-    source_chunk_batch_target_bytes, source_chunk_batches, stream_has_multi_source_batches,
+    materialized_source_chunk_batches_for_execution, push_source_chunk_batches, source_chunk_batches,
+    stream_has_multi_source_batches,
 };
 use concat::concatenate_join_source_chunks;
 use dynamic_filter::{
@@ -77,8 +77,8 @@ use dynamic_filter::{
     source_post_decode_dynamic_filter_stages, source_reader_predicate_dynamic_filter_stages,
 };
 pub(in crate::exec::bounded) use planning::{
-    plan_bounded_aggregate_input_local_parquet_source_stream, plan_bounded_join_leaf_local_parquet_source_stream,
-    plan_bounded_shared_join_aggregate_local_parquet_source_stream,
+    plan_bounded_aggregate_input_local_parquet_source_stream, plan_bounded_join_leaf_frame_local_parquet_source_stream,
+    plan_bounded_join_leaf_local_parquet_source_stream, plan_bounded_shared_join_aggregate_local_parquet_source_stream,
     plan_bounded_unary_chain_local_parquet_source_stream,
 };
 use read_serial::{
@@ -531,7 +531,7 @@ pub(in crate::exec::bounded) fn stream_bounded_join_leaf_local_parquet_source<F>
 where
     F: FnMut(ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
 {
-    if stream_has_multi_source_batches(execution.context(), &stream) {
+    if stream_has_multi_source_batches(&stream) {
         stream_join_leaf_source_chunks_with_read_ahead(execution, &stream, &mut consume)
     } else if execution.context().source_scheduler_policy().enables_prefetch() && stream.chunks.len() > 1 {
         stream_join_leaf_source_chunks_with_scheduler(execution, &stream, &mut consume)
@@ -591,27 +591,11 @@ fn read_join_leaf_source_stream_chunks(
             stream.max_attempts,
         ) {
             Ok(chunks) => chunks,
-            Err(error) if is_retryable_chunk_error(&error) => read_join_leaf_source_chunks_serial(
-                execution,
-                &stream.source,
-                stream.node_id,
-                &stream.chunks,
-                &stream.reader_dynamic_filters,
-                stream.max_attempts,
-                stream.min_retry_chunk_row_groups,
-            )?,
+            Err(error) if is_retryable_chunk_error(&error) => read_join_leaf_source_chunks_serial(execution, stream)?,
             Err(error) => return Err(error),
         }
     } else {
-        read_join_leaf_source_chunks_serial(
-            execution,
-            &stream.source,
-            stream.node_id,
-            &stream.chunks,
-            &stream.reader_dynamic_filters,
-            stream.max_attempts,
-            stream.min_retry_chunk_row_groups,
-        )?
+        read_join_leaf_source_chunks_serial(execution, stream)?
     };
     if !stream.stages.is_empty() {
         let chunk_count = chunks.len();

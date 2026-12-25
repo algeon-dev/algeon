@@ -48,6 +48,10 @@ A Parquet writer divides a file into **row groups**. The planner combines
 selected groups from one file into a **chunk** that targets a share of the
 [query's memory grant](./memory-and-query-lifetime.mdx#device-profiles-and-grants).
 It estimates decoded size because compressed strings can expand in memory.
+A local scan that streams into a join stops at 4 GiB per chunk unless
+[`max_source_chunk_bytes`](../reference/server-configuration.mdx#native-settings)
+sets the target, because the join output and the projection after it grow
+with the chunk.
 
 The reader can batch compatible chunks into one cuDF table. Rows and list
 elements must fit cuDF's column limit. A single oversized group fails with

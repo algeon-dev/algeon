@@ -36,7 +36,9 @@
 //! form until its last partition is joined or deferred. The partition outputs of one piece,
 //! together with the deferred batches it caused to be joined, are concatenated into one frame. A
 //! downstream consumer therefore sees at most as many frames as this join sees probe pieces, plus
-//! one for the batches joined at the end of the input.
+//! one for the batches joined at the end of the input. The lazy source is the exception when the
+//! query cap rejects that concatenation: its outputs are already joined, so it delivers them in
+//! smaller groups (`piece_outputs.rs`).
 
 use std::sync::Arc;
 
@@ -50,10 +52,10 @@ use super::{
     JoinMaterializationTxn, JoinNode, JoinSide, JoinStrategy, KeyedHashJoinStrategyOptions, NodeId,
     PARTITIONED_HASH_EQUI_STRATEGY, PartitionedHashEquiJoinFrameStreamProbeState, PartitionedJoinDriverPlan,
     PartitionedJoinHashTables, PartitionedJoinPartitionOutput, PartitionedJoinProbeChunk, PartitionedJoinSide,
-    ResidentFrameStreamPayload, ResidentFrameStreamSource, ResidentGpuFrame, Result, RetainedPartitionHashTables,
-    StreamedPartitionedJoinSummary, VecDeque, bounded_invariant_violation, compiled_join_input_columns,
-    compiled_keyed_equality_hash_join_options, concatenate_streamed_hash_join_outputs, cudf_query_error,
-    hash_partition_join_side, join_keys_for_side, materialize_partitioned_join_partition_with_retry,
+    ProbePieceOutputs, ResidentFrameStreamPayload, ResidentFrameStreamSource, ResidentGpuFrame, Result,
+    RetainedPartitionHashTables, StreamedPartitionedJoinSummary, VecDeque, bounded_invariant_violation,
+    compiled_join_input_columns, compiled_keyed_equality_hash_join_options, concatenate_streamed_hash_join_outputs,
+    cudf_query_error, hash_partition_join_side, join_keys_for_side, materialize_partitioned_join_partition_with_retry,
     observe_device_memory_bytes, partition_row_range, partitioned_join_partition_count,
     partitioned_join_target_bytes_for_context, partitioned_streaming_probe_supported,
     prepare_bounded_join_side_input_from_resident_frame, probe_compiled_keyed_equality_join_indices, probe_side,
@@ -307,18 +309,21 @@ enum ProbeDeferral<'a> {
     Export(&'a mut DeferredProbeSlices),
 }
 
-/// Joins one hash-partitioned probe piece against the build partitions and returns the piece's
-/// output as one frame, or `None` when the piece produced no output because all of its rows were
-/// deferred.
+/// Joins one hash-partitioned probe piece against the build partitions and passes the piece's
+/// partition outputs, in partition order, to `deliver`, whose result it returns. The list is empty
+/// when all of the piece's rows were deferred.
 ///
 /// Each partition with a kept table, and every partition when `deferral` is `Off`, runs under the
 /// driver's retry. A partition without a kept table otherwise has its rows copied out and deferred;
 /// with `Held`, the batches the arriving slices push past the deferred share are joined here and
-/// their outputs belong to this piece's frame. The partition outputs are concatenated, so the
-/// concatenation holds the piece's output twice at its peak. Table builds are added to `summary`
-/// whatever the outcome; the output counters and the deferred slices only once the piece's frame
-/// exists, because a leaf chunk that fails is read again in smaller pieces.
-fn join_partitioned_probe_piece(
+/// their outputs belong to this piece. Table builds are added to `summary` whatever the outcome;
+/// the output counters and the deferred slices only once `deliver` returned the piece's output,
+/// because a leaf chunk whose consumer fails is read again in smaller pieces.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bounded execution passes operator-occurrence inputs explicitly beside the attempt state"
+)]
+fn join_partitioned_probe_piece<T>(
     execution: &mut BoundedExecutionAttempt<'_>,
     plan: PartitionedJoinDriverPlan<'_>,
     build_partitioned: &PartitionedJoinSide,
@@ -326,7 +331,8 @@ fn join_partitioned_probe_piece(
     probe_partitioned: &PartitionedJoinSide,
     mut deferral: ProbeDeferral<'_>,
     summary: &mut StreamedPartitionedJoinSummary,
-) -> Result<Option<ResidentGpuFrame>> {
+    deliver: impl FnOnce(&mut BoundedExecutionAttempt<'_>, Vec<ResidentGpuFrame>) -> Result<T>,
+) -> Result<T> {
     let (left_partitioned, right_partitioned) = match plan.node.spec.build_side {
         JoinSide::Left => (build_partitioned, probe_partitioned),
         JoinSide::Right => (probe_partitioned, build_partitioned),
@@ -406,7 +412,9 @@ fn join_partitioned_probe_piece(
     }
     summary.record_hash_table_builds(hash_table_builds);
     joined?;
-    let frame = commit_partitioned_probe_outputs(execution, plan.node_id, outputs, summary)?;
+    let mut committed = summary.clone();
+    let delivered = deliver(execution, record_partition_outputs(outputs, &mut committed))?;
+    *summary = committed;
     match &mut deferral {
         ProbeDeferral::Held(deferred) => {
             if let Some(admission) = admission {
@@ -420,7 +428,7 @@ fn join_partitioned_probe_piece(
         },
         ProbeDeferral::Off => {},
     }
-    Ok(frame)
+    Ok(delivered)
 }
 
 /// Joins one batch of deferred probe slices of `partition` against that build partition, with a
@@ -511,44 +519,48 @@ fn concatenate_deferred_probe_slices(
     Ok(BoundedJoinSideFrame { frame, rows, bytes })
 }
 
-/// Joins every batch still deferred at the end of the probe input and returns their outputs as one
-/// frame, or `None` when nothing was held.
+/// Joins every batch still deferred at the end of the probe input, adds their outputs to `summary`
+/// and returns the output frames, in partition order.
 fn join_deferred_probe_remainder(
     execution: &mut BoundedExecutionAttempt<'_>,
     plan: PartitionedJoinDriverPlan<'_>,
     build_partitioned: &PartitionedJoinSide,
     deferred: DeferredProbePartitions,
     summary: &mut StreamedPartitionedJoinSummary,
-) -> Result<Option<ResidentGpuFrame>> {
+) -> Result<Vec<ResidentGpuFrame>> {
     let mut hash_table_builds = 0;
     let outputs = deferred.join_all(|partition, slices| {
         join_deferred_probe_batch(execution, plan, build_partitioned, partition, slices, &mut hash_table_builds)
     });
     summary.record_hash_table_builds(hash_table_builds);
-    commit_partitioned_probe_outputs(execution, plan.node_id, outputs?, summary)
+    Ok(record_partition_outputs(outputs?, summary))
 }
 
-/// Concatenates partition outputs into one frame and adds them to `summary` once the frame exists.
-fn commit_partitioned_probe_outputs(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
+/// Adds the partition outputs to `summary` and returns their frames, in partition order.
+fn record_partition_outputs(
     outputs: Vec<PartitionedJoinPartitionOutput>,
     summary: &mut StreamedPartitionedJoinSummary,
+) -> Vec<ResidentGpuFrame> {
+    outputs
+        .into_iter()
+        .map(|output| {
+            summary.record_output(&output);
+            output.frame
+        })
+        .collect()
+}
+
+/// Concatenates a piece's partition outputs into one frame, which holds the piece's output twice
+/// at its peak. `None` when the piece produced no output.
+fn concatenate_piece_outputs(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
+    outputs: Vec<ResidentGpuFrame>,
 ) -> Result<Option<ResidentGpuFrame>> {
     if outputs.is_empty() {
         return Ok(None);
     }
-    let mut committed = summary.clone();
-    let frames = outputs
-        .into_iter()
-        .map(|output| {
-            committed.record_output(&output);
-            output.frame
-        })
-        .collect::<Vec<_>>();
-    let frame = concatenate_streamed_hash_join_outputs(execution, node_id, frames)?;
-    *summary = committed;
-    Ok(Some(frame))
+    concatenate_streamed_hash_join_outputs(execution, node_id, outputs).map(Some)
 }
 
 /// Partitions the resident build frame once and joins a deferred Parquet leaf chunk by chunk.
@@ -660,6 +672,7 @@ pub(in crate::exec::bounded::join::compiled) fn execute_compiled_partitioned_has
             &probe_partitioned,
             deferred.as_mut().map_or(ProbeDeferral::Off, ProbeDeferral::Held),
             &mut summary,
+            |execution, outputs| concatenate_piece_outputs(execution, node_id, outputs),
         );
         release_partitioned_join_side(probe_partitioned);
         outputs.extend(output?);
@@ -669,6 +682,7 @@ pub(in crate::exec::bounded::join::compiled) fn execute_compiled_partitioned_has
     let remainder = match (stream_result, deferred) {
         (Ok(()), Some(deferred)) => {
             join_deferred_probe_remainder(execution, plan, &build_partitioned, deferred, &mut summary)
+                .and_then(|outputs| concatenate_piece_outputs(execution, node_id, outputs))
         },
         (Ok(()), None) => Ok(None),
         (Err(error), _) => Err(error),
@@ -872,7 +886,9 @@ pub(in crate::exec::bounded::join::compiled) fn partitioned_hash_equi_join_frame
 }
 
 /// Producer behind a lazy partitioned probe. Each pull yields one frame: the output of the next
-/// probe piece that produced any, or at the end of the input the batches still deferred.
+/// probe piece that produced any, or at the end of the input the batches still deferred. A piece
+/// whose output the query cap does not let it copy into one frame takes several pulls
+/// (`ProbePieceOutputs`).
 ///
 /// Per probe piece, `load_next_probe_piece` reads the next chunk, prepares it and hash-partitions
 /// it, and `join_partitioned_probe_piece` joins it against the build partitions. The first piece
@@ -882,11 +898,12 @@ pub(in crate::exec::bounded::join::compiled) fn partitioned_hash_equi_join_frame
 /// resource limit is split into row ranges (`pending_probe_chunk`) and its pieces are partitioned
 /// and joined in order.
 ///
-/// The source retains the build partitions, the kept tables, the deferred slices and the unread
-/// inputs until `release`. The owning payload calls it after the stream drains, on early stop and
-/// on error, and the source also releases itself at exhaustion and on its own errors. A source that
-/// `reports_metrics` records the join metric row once, at exhaustion; a lane's source leaves its
-/// summary to the coordinator and returns its deferred slices to it.
+/// The source retains the build partitions, the kept tables, the deferred slices, the outputs it
+/// has not delivered and the unread inputs until `release`. The owning payload calls it after the
+/// stream drains, on early stop and on error, and the source also releases itself at exhaustion
+/// and on its own errors. A source that `reports_metrics` records the join metric row once, at
+/// exhaustion; a lane's source leaves its summary to the coordinator and returns its deferred
+/// slices to it.
 struct PartitionedHashEquiJoinProbeStreamSource {
     node_id: NodeId,
     node: JoinNode,
@@ -902,6 +919,8 @@ struct PartitionedHashEquiJoinProbeStreamSource {
     probe_columns: Vec<String>,
     probe_keys: Vec<String>,
     pending_probe_chunk: Option<PartitionedJoinProbeChunk>,
+    /// Outputs of the last joined piece, or of the deferred batches, not delivered yet.
+    pending_outputs: Option<ProbePieceOutputs>,
     deferral: ProbeSourceDeferral,
     summary: StreamedPartitionedJoinSummary,
     reports_metrics: bool,
@@ -950,6 +969,7 @@ impl PartitionedHashEquiJoinProbeStreamSource {
             probe_columns: probe.probe_columns,
             probe_keys: probe.probe_keys,
             pending_probe_chunk: None,
+            pending_outputs: None,
             deferral: ProbeSourceDeferral::Undecided,
             summary: StreamedPartitionedJoinSummary::new(
                 probe.partition_count,
@@ -1033,13 +1053,15 @@ impl PartitionedHashEquiJoinProbeStreamSource {
         Some(Ok(probe_partitioned))
     }
 
-    /// Joins one partitioned probe piece, deciding the kept tables and the deferral at the first
-    /// piece. Another piece can follow while a retry range or an input frame remains.
+    /// Joins one partitioned probe piece and returns its partition outputs, deciding the kept
+    /// tables and the deferral at the first piece. Another piece can follow while a retry range or
+    /// an input frame remains. Nothing reads this piece again, so its counters and deferred slices
+    /// are published with the joins, before the outputs are delivered.
     fn join_probe_piece(
         &mut self,
         execution: &mut BoundedExecutionAttempt<'_>,
         probe_partitioned: &PartitionedJoinSide,
-    ) -> Result<Option<ResidentGpuFrame>> {
+    ) -> Result<Vec<ResidentGpuFrame>> {
         let more_pieces =
             self.pending_probe_chunk.is_some() || self.inputs.as_ref().is_some_and(|inputs| !inputs.is_empty());
         let build_partitioned =
@@ -1074,15 +1096,17 @@ impl PartitionedHashEquiJoinProbeStreamSource {
             probe_partitioned,
             self.deferral.piece_deferral(),
             &mut self.summary,
+            |_, outputs| Ok(outputs),
         )
     }
 
-    /// Joins the batches still held once the input is exhausted. Deferral ends here, so a later
-    /// call returns `None`. Slices a lane exports stay in place for the lane to return.
+    /// Joins the batches still held once the input is exhausted and returns their outputs.
+    /// Deferral ends here, so a later call returns `None`. Slices a lane exports stay in place for
+    /// the lane to return.
     fn join_deferred_remainder(
         &mut self,
         execution: &mut BoundedExecutionAttempt<'_>,
-    ) -> Result<Option<ResidentGpuFrame>> {
+    ) -> Result<Option<Vec<ResidentGpuFrame>>> {
         let deferred = match std::mem::replace(&mut self.deferral, ProbeSourceDeferral::Off) {
             ProbeSourceDeferral::Held(deferred) => deferred,
             other => {
@@ -1100,7 +1124,7 @@ impl PartitionedHashEquiJoinProbeStreamSource {
             partition_count: self.partition_count,
             partition_target_bytes: self.partition_target_bytes,
         };
-        join_deferred_probe_remainder(execution, plan, build_partitioned, deferred, &mut self.summary)
+        join_deferred_probe_remainder(execution, plan, build_partitioned, deferred, &mut self.summary).map(Some)
     }
 }
 
@@ -1113,11 +1137,25 @@ impl ResidentFrameStreamSource for PartitionedHashEquiJoinProbeStreamSource {
                 self.release(execution);
                 return Some(Err(error));
             }
-            let output = match self.load_next_probe_piece(execution) {
+            if let Some(outputs) = &mut self.pending_outputs {
+                let output = outputs.next_frame(execution, self.node_id);
+                if outputs.is_drained() {
+                    self.pending_outputs = None;
+                }
+                match output {
+                    Some(Ok(output)) => return Some(Ok(output)),
+                    Some(Err(error)) => {
+                        self.release(execution);
+                        return Some(Err(error));
+                    },
+                    None => {},
+                }
+            }
+            let outputs = match self.load_next_probe_piece(execution) {
                 Some(Ok(probe_partitioned)) => {
-                    let output = self.join_probe_piece(execution, &probe_partitioned);
+                    let outputs = self.join_probe_piece(execution, &probe_partitioned);
                     release_partitioned_join_side(probe_partitioned);
-                    output
+                    outputs
                 },
                 Some(Err(error)) => Err(error),
                 None => match self.join_deferred_remainder(execution) {
@@ -1126,12 +1164,12 @@ impl ResidentFrameStreamSource for PartitionedHashEquiJoinProbeStreamSource {
                         self.release(execution);
                         return None;
                     },
-                    output => output,
+                    Ok(Some(outputs)) => Ok(outputs),
+                    Err(error) => Err(error),
                 },
             };
-            match output {
-                Ok(Some(output)) => return Some(Ok(output)),
-                Ok(None) => {},
+            match outputs {
+                Ok(outputs) => self.pending_outputs = ProbePieceOutputs::new(outputs),
                 Err(error) => {
                     self.release(execution);
                     return Some(Err(error));
@@ -1142,6 +1180,7 @@ impl ResidentFrameStreamSource for PartitionedHashEquiJoinProbeStreamSource {
 
     fn release(&mut self, execution: &mut BoundedExecutionAttempt<'_>) {
         self.pending_probe_chunk = None;
+        self.pending_outputs = None;
         if !matches!(self.deferral, ProbeSourceDeferral::Export(_)) {
             self.deferral = ProbeSourceDeferral::Off;
         }

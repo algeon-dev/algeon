@@ -2,12 +2,12 @@ use query_runtime::metrics::{JoinOperatorMetrics, OperatorMetrics};
 
 use super::{
     BoundedExecutionAttempt, BoundedJoinSideFrame, BoundedRootHashJoinBuildState, BoundedRootHashJoinProbeState,
-    CommittedPartial, Exec, GpuDataFrame, Instant, JoinNode, JoinSide, NodeId, ResidentFrameStreamPayload,
-    ResidentGpuFrame, Result, cudf_query_error, join_side_output_upper_bound_bytes, materialize_join_output_projection,
-    observe_device_memory_bytes, probe::reusable_hash_join_execution_strategy,
-    projected_output_columns_for_retained_sizing, release_bounded_root_hash_join_build_state,
-    reusable_hash_join_stream_target_output_bytes, side_metric, state::validate_root_hash_join,
-    stream::RootHashJoinMaterializeStreamSource, sum_bounds,
+    CommittedPartial, DataFrame, Exec, GpuDataFrame, Instant, JoinNode, JoinSide, NodeId, ResidentFrameStreamPayload,
+    ResidentGpuFrame, Result, cudf_query_error, materialize_join_output_projection, observe_device_memory_bytes,
+    probe::{RootHashJoinOutputBound, reusable_hash_join_execution_strategy},
+    release_bounded_root_hash_join_build_state, reusable_hash_join_stream_target_output_bytes, side_metric,
+    state::validate_root_hash_join,
+    stream::{RootHashJoinMaterializeStreamSource, next_join_stream_slice_rows},
 };
 use crate::exec::retry::RetryWork;
 
@@ -24,7 +24,7 @@ pub(in crate::exec::bounded) fn execute_bounded_root_hash_join_materialize(
 ) -> Result<CommittedPartial> {
     validate_root_hash_join(node)?;
     let timer = state.build.timer;
-    let BoundedRootHashJoinProbeState { build, probe, indices, gather_map_bytes, .. } = state;
+    let BoundedRootHashJoinProbeState { build, probe, indices, gather_map_bytes, output_reservation_bytes, .. } = state;
     let output = materialize_bounded_root_hash_join_probe_chunk(
         execution,
         node_id,
@@ -33,6 +33,7 @@ pub(in crate::exec::bounded) fn execute_bounded_root_hash_join_materialize(
         probe,
         indices,
         gather_map_bytes,
+        output_reservation_bytes,
         timer,
     )?;
     release_bounded_root_hash_join_build_state(build);
@@ -68,8 +69,9 @@ pub(in crate::exec::bounded) fn execute_bounded_root_hash_join_materialize_prese
 
 /// Gathers every output row in one call and records the join operator metrics.
 ///
-/// The probe frame and gather maps are consumed and drop when the call returns. `build` is
-/// borrowed and stays with the caller.
+/// `output_reservation_bytes` is the bound of the whole output from the probe, reported in the
+/// metrics. The probe frame and gather maps are consumed and drop when the call returns. `build`
+/// is borrowed and stays with the caller.
 #[expect(
     clippy::too_many_arguments,
     reason = "bounded execution passes operator-occurrence inputs explicitly beside the attempt state"
@@ -82,6 +84,7 @@ pub(in crate::exec::bounded::join::hash) fn materialize_bounded_root_hash_join_p
     probe: BoundedJoinSideFrame,
     indices: cudf::DataFrameHashJoinPairIndices,
     gather_map_bytes: u64,
+    output_reservation_bytes: Option<u64>,
     timer: Instant,
 ) -> Result<CommittedPartial> {
     let exec_runtime = execution.context().runtime()?;
@@ -104,36 +107,6 @@ pub(in crate::exec::bounded::join::hash) fn materialize_bounded_root_hash_join_p
     } else {
         (indices.build().clone(), indices.probe().clone())
     };
-    let left_projection = projected_output_columns_for_retained_sizing(&node.spec.output_projection, JoinSide::Left);
-    let right_projection = projected_output_columns_for_retained_sizing(&node.spec.output_projection, JoinSide::Right);
-    let expected_output_rows = indices.build().len() as u64;
-    let left_output_bytes = match join_side_output_upper_bound_bytes(
-        execution,
-        node_id,
-        &left.frame,
-        expected_output_rows,
-        &left_projection,
-        JoinSide::Left,
-    ) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    let right_output_bytes = match join_side_output_upper_bound_bytes(
-        execution,
-        node_id,
-        &right.frame,
-        expected_output_rows,
-        &right_projection,
-        JoinSide::Right,
-    ) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    let output_reservation_bytes = sum_bounds(left_output_bytes, right_output_bytes);
     let output = match materialize_join_output_projection(
         &left.frame,
         &right.frame,
@@ -197,75 +170,129 @@ pub(in crate::exec::bounded::join::hash) struct RootHashJoinStreamChunkOutput {
     pub(in crate::exec::bounded::join::hash) output_rows: u64,
 }
 
-/// Gathers output rows `offset..offset + len` of the gather maps, splitting the slice when
-/// the query cap rejects an allocation.
+/// The paired gather maps of one probe call, and how much of their output is gathered.
 ///
-/// Only `QueryMemoryLimitExceeded` shrinks the work (`resource_failure_recovery`). The slice
-/// is halved and each half is retried until a one-row slice fails. Physical device exhaustion
-/// and other errors return at once. There is no attempt limit: depth is bounded by the slice
-/// length, and the policy's `max_retry_attempts` does not apply here. A retry re-slices the
-/// borrowed gather maps, which are unchanged, and recomputes nothing upstream. When a later
-/// half fails, the frames of earlier halves are dropped and the call returns no frames. A
-/// successful call returns the halves in row order and holds more than one frame only after a
-/// split.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bounded execution passes operator-occurrence inputs explicitly beside the attempt state"
-)]
-pub(in crate::exec::bounded::join::hash) fn materialize_bounded_root_hash_join_index_slice(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    node: &JoinNode,
-    left: &BoundedJoinSideFrame,
-    right: &BoundedJoinSideFrame,
-    left_indices: &cudf::DataFrameJoinIndices,
-    right_indices: &cudf::DataFrameJoinIndices,
+/// The output is gathered in slices of rows, in map order, one slice per call. A slice starts at
+/// the stream target (`next_join_stream_slice_rows`). When the query cap rejects it, half the rows
+/// are tried, down to one row, and the rows left out wait for the next call. A rejected slice
+/// leaves no frame behind, and what the consumer frees between two calls counts for the next
+/// slice. Later slices take at most the rows of the last slice the cap cut, so a cap that admits
+/// fewer rows than the target is not asked for the target again on every call.
+///
+/// Only `QueryMemoryLimitExceeded` cuts a slice (`resource_failure_recovery`); physical device
+/// exhaustion and other errors return at once. There is no attempt limit: the depth is bounded by
+/// the slice length, and the policy's `max_retry_attempts` does not apply here. Every allocation of
+/// a try follows the slice length: the two map slices and the gathered columns. A retry re-slices
+/// the maps, which are unchanged, and recomputes nothing upstream.
+pub(in crate::exec::bounded::join::hash) struct RootHashJoinGatherMaps {
+    /// Keeps the paired maps allocated; `left` and `right` order the same maps by plan side.
+    _indices: cudf::DataFrameHashJoinPairIndices,
+    left: cudf::DataFrameJoinIndices,
+    right: cudf::DataFrameJoinIndices,
+    /// Bound of the whole output, which sizes the slices; `None` without a byte bound.
+    output_reservation_bytes: Option<u64>,
+    output_len: usize,
+    /// Output rows gathered so far.
     offset: usize,
-    len: usize,
-    overrides: Exec<'_>,
-) -> Result<Vec<RootHashJoinStreamChunkOutput>> {
-    RetryWork::new("query_engine.exec.bounded.hash_join_slice_retry", [(offset, len)]).run_to_end(
-        execution,
-        |execution, &(offset, len)| {
-            materialize_bounded_root_hash_join_index_slice_once(
-                execution,
-                node_id,
-                node,
-                left,
-                right,
-                left_indices,
-                right_indices,
-                offset,
-                len,
-                overrides,
-            )
-        },
-        |_, (offset, len), error| {
-            if len <= 1 {
-                return Err(error);
-            }
-            let left_len = len / 2;
-            Ok(vec![(offset, left_len), (offset + left_len, len - left_len)])
-        },
-    )
+    /// Rows of the last slice the cap cut.
+    slice_rows_limit: Option<usize>,
 }
 
-/// One attempt at a slice, without retry: slices both gather maps, bounds the output for
-/// `len` rows and gathers the projected columns.
-///
-/// The output row count must equal `len` (checked in debug builds).
+impl RootHashJoinGatherMaps {
+    pub(in crate::exec::bounded::join::hash) fn new(
+        build: &BoundedRootHashJoinBuildState,
+        indices: cudf::DataFrameHashJoinPairIndices,
+        output_reservation_bytes: Option<u64>,
+    ) -> Self {
+        let (left, right) = if build.left_indices_from_probe {
+            (indices.probe().clone(), indices.build().clone())
+        } else {
+            (indices.build().clone(), indices.probe().clone())
+        };
+        Self {
+            output_len: indices.build().len(),
+            _indices: indices,
+            left,
+            right,
+            output_reservation_bytes,
+            offset: 0,
+            slice_rows_limit: None,
+        }
+    }
+
+    pub(in crate::exec::bounded::join::hash) fn output_len(&self) -> usize {
+        self.output_len
+    }
+
+    /// Whether every output row is gathered. Maps without entries are gathered from the start.
+    pub(in crate::exec::bounded::join::hash) fn is_gathered(&self) -> bool {
+        self.offset >= self.output_len
+    }
+
+    /// Gathers the next slice of the output. Gathered maps give a frame without rows, which
+    /// carries the output schema.
+    ///
+    /// `left` and `right` are the frames the maps index, and `bound` is their output bound. An
+    /// error leaves the gathered rows where they were, so a further call tries the same slice.
+    pub(in crate::exec::bounded::join::hash) fn next_slice(
+        &mut self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        node: &JoinNode,
+        left: &DataFrame,
+        right: &DataFrame,
+        bound: &RootHashJoinOutputBound,
+        overrides: Exec<'_>,
+    ) -> Result<RootHashJoinStreamChunkOutput> {
+        let take = if self.is_gathered() {
+            0
+        } else {
+            let rows =
+                next_join_stream_slice_rows(execution, self.output_reservation_bytes, self.output_len, self.offset);
+            self.slice_rows_limit.map_or(rows, |limit| rows.min(limit))
+        };
+        let offset = self.offset;
+        let (left_indices, right_indices) = (&self.left, &self.right);
+        let output = RetryWork::new("query_engine.exec.bounded.hash_join_slice_retry", [take])
+            .next(
+                execution,
+                |execution, &rows| {
+                    materialize_bounded_root_hash_join_index_slice_once(
+                        execution,
+                        node,
+                        left,
+                        right,
+                        left_indices,
+                        right_indices,
+                        bound,
+                        offset,
+                        rows,
+                        overrides,
+                    )
+                },
+                |_, rows, error| if rows <= 1 { Err(error) } else { Ok(vec![rows / 2]) },
+            )
+            .expect("the slice retry holds a unit until one is gathered or the work ends")?;
+        let rows = output.output_rows as usize;
+        if rows < take {
+            self.slice_rows_limit = Some(rows);
+        }
+        self.offset += rows;
+        Ok(output)
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "bounded execution passes operator-occurrence inputs explicitly beside the attempt state"
 )]
-pub(in crate::exec::bounded::join::hash) fn materialize_bounded_root_hash_join_index_slice_once(
+fn materialize_bounded_root_hash_join_index_slice_once(
     execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
     node: &JoinNode,
-    left: &BoundedJoinSideFrame,
-    right: &BoundedJoinSideFrame,
+    left: &DataFrame,
+    right: &DataFrame,
     left_indices: &cudf::DataFrameJoinIndices,
     right_indices: &cudf::DataFrameJoinIndices,
+    bound: &RootHashJoinOutputBound,
     offset: usize,
     len: usize,
     overrides: Exec<'_>,
@@ -293,67 +320,24 @@ pub(in crate::exec::bounded::join::hash) fn materialize_bounded_root_hash_join_i
         },
     };
     let expected_output_rows = len as u64;
-    let left_projection = projected_output_columns_for_retained_sizing(&node.spec.output_projection, JoinSide::Left);
-    let right_projection = projected_output_columns_for_retained_sizing(&node.spec.output_projection, JoinSide::Right);
-    let left_output_bytes = match join_side_output_upper_bound_bytes(
-        execution,
-        node_id,
-        &left.frame,
-        expected_output_rows,
-        &left_projection,
-        JoinSide::Left,
-    ) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    let right_output_bytes = match join_side_output_upper_bound_bytes(
-        execution,
-        node_id,
-        &right.frame,
-        expected_output_rows,
-        &right_projection,
-        JoinSide::Right,
-    ) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    let output_reservation_bytes = sum_bounds(left_output_bytes, right_output_bytes);
-    let output = match materialize_join_output_projection(
-        &left.frame,
-        &right.frame,
+    let output_reservation_bytes = bound.bytes(expected_output_rows)?;
+    let output = materialize_join_output_projection(
+        left,
+        right,
         &left_slice,
         &right_slice,
         overrides,
         &node.spec.output_projection,
         node.spec.join_type.clone(),
         node.spec.datafusion_order_preserved_side,
-    ) {
-        Ok(output) => output,
-        Err(error) => {
-            return Err(error);
-        },
-    };
+    )?;
     let output_rows = output.num_rows() as u64;
     debug_assert_eq!(output_rows, expected_output_rows);
-    let output_bytes = match observe_device_memory_bytes(&GpuDataFrame::new(output.clone()), execution.metrics()) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Err(error);
-        },
-    };
+    let output_bytes = observe_device_memory_bytes(&GpuDataFrame::new(output.clone()), execution.metrics())?;
     Ok(RootHashJoinStreamChunkOutput {
         frame: ResidentGpuFrame::with_device_bytes(GpuDataFrame::new(output), output_bytes),
         output_reservation_bytes,
         output_bytes,
         output_rows,
     })
-}
-
-/// Frees already gathered slices before an error propagates.
-pub(in crate::exec::bounded::join::hash) fn release_root_hash_join_stream_outputs(mut outputs: Vec<ResidentGpuFrame>) {
-    outputs.clear();
 }

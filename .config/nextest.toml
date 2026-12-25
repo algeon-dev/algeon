@@ -263,6 +263,7 @@ binary(/_cpu$/)
     | compiled::tests
     | compiled::partitioned::driver::tests)
     | compiled::(scheduler::tests
+    | frame_stream::projection_rows::tests
     | topology_tests
     | execution_tests::fixtures_plans))
     | graph_algorithm
@@ -274,6 +275,7 @@ binary(/_cpu$/)
     | lakehouse_cache::(cache
     | policy)::tests)))::
   /))
+| (binary_id(algeon-query-engine) & test(/^exec::bounded::join::hash::probe_chunk::tests::the_ranges_that_replace_a_range_follow_its_matches_across_the_gather_map_row_limit$/))
 | (binary_id(algeon) & test(/^cugraph_sql::exec::singleflight::tests::singleflight_tests::requests_with_different_sources_or_output_caps_never_form_a_leader_follower_group$/))
 | (binary_id(algeon) & test(/^server::(auth|coordinator|diagnostics|error|io_lifecycle|observability|session|workspace)::|^server::flight::(frame_limiter|metadata|ownership|prepared|status)::/))
 | (binary_id(algeon) & test(/(?x)

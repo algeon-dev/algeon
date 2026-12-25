@@ -87,7 +87,7 @@ pub(super) fn sum_bounds(left: Option<u64>, right: Option<u64>) -> Option<u64> {
 /// Upper bound on the bytes `columns` of `frame` retain after a gather of
 /// `expected_output_rows` rows, or `None` when a column has no closed-form bound.
 ///
-/// Single-row-count form of `join_side_output_upper_bound_bytes_for_row_counts`.
+/// One-off form of [`JoinSideOutputBound`], with its cost and its errors.
 pub(super) fn join_side_output_upper_bound_bytes(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
@@ -96,68 +96,71 @@ pub(super) fn join_side_output_upper_bound_bytes(
     columns: &[String],
     side: JoinSide,
 ) -> Result<Option<u64>> {
-    let bounds = join_side_output_upper_bound_bytes_for_row_counts(
-        execution,
-        node_id,
-        frame,
-        &[expected_output_rows],
-        columns,
-        side,
-    )?;
-    Ok(bounds.into_iter().next().flatten())
+    JoinSideOutputBound::new(execution, node_id, frame, columns, side)?.bytes(expected_output_rows)
 }
 
-/// Bounds the retained bytes of `columns` of `frame` for each entry of
-/// `expected_output_row_counts`, in the same order.
+/// What bounds the bytes a gather of one join side retains, read from the side's frame once and
+/// applied to any output row count.
 ///
-/// Hidden DataFusion order columns of `frame` are added to `columns`, because the gathered
-/// output carries them. Each column's bound input is computed once and reused for every row
-/// count. A string column needs its longest value, found by a device reduction over the
-/// whole column (byte counts, then a maximum) under a budget token on the attempt context;
-/// this call can allocate on the query domain. A list column is bounded by the whole
-/// input column per gathered row. A column with no bound turns every entry into `None`.
-/// Errors carry `node_id`, `side` and `expected_output_rows` facts where known.
-pub(super) fn join_side_output_upper_bound_bytes_for_row_counts(
-    execution: &mut BoundedExecutionAttempt<'_>,
+/// The bound holds for a gather from any subset of the frame's rows, because each column's input
+/// is a maximum over the whole column.
+pub(super) struct JoinSideOutputBound {
     node_id: NodeId,
-    frame: &DataFrame,
-    expected_output_row_counts: &[u64],
-    columns: &[String],
     side: JoinSide,
-) -> Result<Vec<Option<u64>>> {
-    let mut columns = columns.to_vec();
-    join_side_projection_with_order(frame, &mut columns);
-    if columns.is_empty() {
-        return Ok(vec![Some(0); expected_output_row_counts.len()]);
+    /// `None` when a column has no closed-form bound.
+    columns: Option<Vec<JoinOutputColumnBound>>,
+}
+
+impl JoinSideOutputBound {
+    /// Reads the bound inputs of `columns` of `frame`, each source column once.
+    ///
+    /// Hidden DataFusion order columns of `frame` are added to `columns`, because the gathered
+    /// output carries them. A string column needs its longest value, found by a device reduction
+    /// over the whole column (byte counts, then a maximum) under a budget token on the attempt
+    /// context; this call can allocate on the query domain, and the request does not depend on
+    /// the output row count. A list column is bounded by the whole input column per gathered row.
+    pub(super) fn new(
+        execution: &mut BoundedExecutionAttempt<'_>,
+        node_id: NodeId,
+        frame: &DataFrame,
+        columns: &[String],
+        side: JoinSide,
+    ) -> Result<Self> {
+        let mut columns = columns.to_vec();
+        join_side_projection_with_order(frame, &mut columns);
+        let mut bounds = Vec::with_capacity(columns.len());
+        let mut column_cache: BTreeMap<String, JoinOutputColumnBound> = BTreeMap::new();
+        for column in columns {
+            let bound = if let Some(bound) = column_cache.get(column.as_str()) {
+                bound.clone()
+            } else {
+                let Some(bound) =
+                    join_output_upper_bound_column_for_frame_column(execution, node_id, frame, column.as_str(), side)?
+                else {
+                    return Ok(Self { node_id, side, columns: None });
+                };
+                column_cache.insert(column, bound.clone());
+                bound
+            };
+            bounds.push(bound);
+        }
+        Ok(Self { node_id, side, columns: Some(bounds) })
     }
 
-    let mut upper_bound_columns = Vec::with_capacity(columns.len());
-    let mut column_cache: BTreeMap<String, JoinOutputColumnBound> = BTreeMap::new();
-    for column in columns {
-        let upper_bound = if let Some(upper_bound) = column_cache.get(column.as_str()) {
-            upper_bound.clone()
-        } else {
-            let Some(upper_bound) =
-                join_output_upper_bound_column_for_frame_column(execution, node_id, frame, column.as_str(), side)?
-            else {
-                return Ok(vec![None; expected_output_row_counts.len()]);
-            };
-            column_cache.insert(column.clone(), upper_bound.clone());
-            upper_bound
+    /// Upper bound on the bytes a gather of `expected_output_rows` rows retains, or `None` when a
+    /// column, or the sum, has no bound. A side with no columns retains nothing. Errors carry
+    /// `node_id`, `side` and `expected_output_rows` facts.
+    pub(super) fn bytes(&self, expected_output_rows: u64) -> Result<Option<u64>> {
+        let Some(columns) = &self.columns else {
+            return Ok(None);
         };
-        upper_bound_columns.push(upper_bound);
-    }
-    expected_output_row_counts
-        .iter()
-        .map(|expected_output_rows| {
-            join_output_columns_upper_bound_bytes(*expected_output_rows, &upper_bound_columns).map_err(|error| {
-                error
-                    .with_fact_if_absent("node_id", node_id)
-                    .with_fact_if_absent("side", side)
-                    .with_fact_if_absent("expected_output_rows", *expected_output_rows)
-            })
+        join_output_columns_upper_bound_bytes(expected_output_rows, columns).map_err(|error| {
+            error
+                .with_fact_if_absent("node_id", self.node_id)
+                .with_fact_if_absent("side", self.side)
+                .with_fact_if_absent("expected_output_rows", expected_output_rows)
         })
-        .collect()
+    }
 }
 
 /// Per-column input to the output bound. Lists have their own rule because a gathered
