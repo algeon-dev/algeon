@@ -1726,7 +1726,7 @@ fn floating_delta(server: Option<f64>, in_process: f64) -> serde_json::Value {
             "server": server,
             "in_process": in_process,
             "server_minus_in_process": server - in_process,
-            "percent_of_in_process": (in_process != 0.0).then(|| (server - in_process) * 100.0 / in_process),
+            "percent_of_in_process": (in_process != 0.0).then_some((server - in_process) * 100.0 / in_process),
         }),
         None => serde_json::json!({
             "server": serde_json::Value::Null,
@@ -1744,7 +1744,7 @@ fn latency_delta(server: Option<u64>, in_process: u64) -> serde_json::Value {
             "in_process": in_process,
             "server_minus_in_process": i128::from(server) - i128::from(in_process),
             "percent_of_in_process": (in_process != 0)
-                .then(|| (server as f64 - in_process as f64) * 100.0 / in_process as f64),
+                .then_some((server as f64 - in_process as f64) * 100.0 / in_process as f64),
         }),
         None => serde_json::json!({
             "server": serde_json::Value::Null,

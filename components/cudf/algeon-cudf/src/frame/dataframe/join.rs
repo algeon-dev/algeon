@@ -775,22 +775,6 @@ impl DataFrameHashJoinPairIndices {
     }
 }
 
-#[cfg(test)]
-mod gather_map_bound_tests {
-    use super::*;
-
-    #[test]
-    fn hash_join_pair_bound_caps_at_the_largest_representable_output() {
-        let maximum =
-            DataFrameHashJoinPairIndices::reservation_upper_bound_bytes_for_row_bound(JOIN_GATHER_MAP_MAX_ROWS);
-        let above =
-            DataFrameHashJoinPairIndices::reservation_upper_bound_bytes_for_row_bound(JOIN_GATHER_MAP_MAX_ROWS + 1);
-
-        assert_eq!(above, maximum);
-        assert!(DataFrameHashJoinPairIndices::reservation_size_bytes_for_len(JOIN_GATHER_MAP_MAX_ROWS + 1).is_err());
-    }
-}
-
 /// Materialized probe/build sides from a reusable DataFrame hash-join probe.
 #[derive(Debug, Clone)]
 pub struct DataFrameHashJoinMaterialized {
@@ -1077,5 +1061,21 @@ impl DataFrameMixedSingleSideJoinSizeData<'_> {
             .materialize_indices_in(ctx)
             .map_err(|error| error.reanchor("dataframe::mixed_single_side_join_size_data::materialize_indices"))?;
         Ok(DataFrameJoinIndices::new(Series::from_column(raw.indices)?))
+    }
+}
+
+#[cfg(test)]
+mod gather_map_bound_tests {
+    use super::*;
+
+    #[test]
+    fn hash_join_pair_bound_caps_at_the_largest_representable_output() {
+        let maximum =
+            DataFrameHashJoinPairIndices::reservation_upper_bound_bytes_for_row_bound(JOIN_GATHER_MAP_MAX_ROWS);
+        let above =
+            DataFrameHashJoinPairIndices::reservation_upper_bound_bytes_for_row_bound(JOIN_GATHER_MAP_MAX_ROWS + 1);
+
+        assert_eq!(above, maximum);
+        assert!(DataFrameHashJoinPairIndices::reservation_size_bytes_for_len(JOIN_GATHER_MAP_MAX_ROWS + 1).is_err());
     }
 }

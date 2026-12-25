@@ -53,10 +53,8 @@ fn chunk(index: usize, row_groups: usize, bytes: u64, rows: Option<u64>) -> Sour
 
 /// A queue over `chunks` under a budget of `budget_mib`.
 fn queue(chunks: &[SourceChunk], lanes: usize, budget_mib: u64) -> SourceQueue {
-    let measure = planned_bytes(chunks).map_or_else(
-        || InputMeasure::Chunks { whole: chunks.len() as u64 },
-        |whole| InputMeasure::PlannedBytes { whole },
-    );
+    let measure = planned_bytes(chunks)
+        .map_or(InputMeasure::Chunks { whole: chunks.len() as u64 }, |whole| InputMeasure::PlannedBytes { whole });
     SourceQueue {
         streams: VecDeque::from([QueuedSourceStream {
             stream_index: 0,
