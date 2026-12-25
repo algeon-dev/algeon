@@ -1133,17 +1133,33 @@ fn host_batch_cursor_prepares_and_copies_row_ranges_without_device_allocations()
         Field::new("id", ArrowDataType::Int64, false),
         Field::new("name", ArrowDataType::Utf8, false),
         Field::new("values", values.data_type().clone(), false),
+        Field::new("masked", ArrowDataType::Int32, true),
     ]));
+    let masked = (0..rows).map(|row| i32::try_from(row).unwrap()).collect::<Vec<_>>();
     let host = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
             Arc::new(Int64Array::from_iter_values((0..rows).map(|row| i64::try_from(row).unwrap()))) as Arc<dyn Array>,
             Arc::new(StringArray::from_iter_values((0..rows).map(|row| "n".repeat(row % 17)))),
             Arc::new(values),
+            Arc::new(Int32Array::from(masked.clone())),
         ],
     )
     .unwrap();
-    let gpu = GpuRecordBatch::new(DataFrame::from_record_batch(&runtime, &host).unwrap(), Arc::clone(&schema)).unwrap();
+    // An Arrow import drops a mask without null rows, so the masked column is
+    // adopted from buffers.
+    let imported = DataFrame::from_record_batch(&runtime, &host.project(&[0, 1, 2]).unwrap()).unwrap();
+    let masked = runtime
+        .column_from_device_buffer_nullable(
+            runtime.device_buffer_from_host_data(&masked).unwrap(),
+            runtime.device_buffer_from_host_data(&[u8::MAX; 64]).unwrap(),
+            0,
+            rows,
+            TypeId::Int32,
+        )
+        .unwrap();
+    let frame = imported.with_column("masked", masked).unwrap();
+    let gpu = GpuRecordBatch::new(frame, Arc::clone(&schema)).unwrap();
     let mut cursor = gpu
         .into_host_batch_cursor(HostBatchCursorConfig {
             target_materialization_bytes: 1024,
@@ -1153,16 +1169,22 @@ fn host_batch_cursor_prepares_and_copies_row_ranges_without_device_allocations()
         .unwrap();
 
     let before = allocation_count(&stats);
+    unsafe { test_support::cudf_test_stream_synchronize_reset() };
     let mut batches = Vec::new();
     while let Some(prepared) = cursor.prepare_next_batch().unwrap() {
         batches.push(cursor.materialize_prepared_batch(prepared).unwrap());
     }
+    let mut separate_synchronizations = 0;
+    let status = unsafe { test_support::cudf_test_stream_synchronize_call_count(&mut separate_synchronizations) };
+    assert_eq!(status, cudf_sys::CUDF_SUCCESS);
 
     assert_eq!(
         allocation_count(&stats) - before,
         0,
-        "sizing and copying row ranges must read views of the retained columns, not device copies"
+        "sizing and copying row ranges must read views of the retained columns, not device copies, \
+         and must not normalize a null mask that has no null row"
     );
+    assert_eq!(separate_synchronizations, 0, "each host copy waits for its own stream once, inside the copy");
     assert!(batches.len() > 2, "the target must split the result into several row ranges");
     assert_eq!(concat_batches(&schema, &batches).unwrap(), host);
 }

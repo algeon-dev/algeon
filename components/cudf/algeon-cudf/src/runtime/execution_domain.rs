@@ -269,8 +269,9 @@ impl ExecutionDomain {
     /// This is a host fence (`cudaStreamSynchronize`). The calling CPU
     /// thread blocks until all GPU work enqueued on the stream completes.
     ///
-    /// Use this before copying device data to the host (e.g. `to_host()`,
-    /// `Scalar::value()`). For cross-stream device-to-device ordering between
+    /// Use this before a host read that is not itself ordered on this stream
+    /// (e.g. `Scalar::value()`). A host copy enqueued on this stream follows
+    /// earlier work without it. For cross-stream device-to-device ordering between
     /// operations, use [`insert_stream_dependency`](Self::insert_stream_dependency).
     pub(crate) fn synchronize_for_host_visibility(&self, operation: &'static str) -> Result<()> {
         self.stream

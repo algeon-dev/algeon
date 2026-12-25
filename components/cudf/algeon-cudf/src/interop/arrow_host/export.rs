@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use arrow::{
-    array::{Array, BooleanArray, Decimal128Array, ListArray, PrimitiveArray, StringBuilder},
+    array::{Array, ArrowNativeTypeOp, BooleanArray, Decimal128Array, ListArray, PrimitiveArray, StringBuilder},
     buffer::{BooleanBuffer, Buffer, NullBuffer, OffsetBuffer, ScalarBuffer},
     datatypes::{
         ArrowNativeType, ArrowPrimitiveType, DataType as ArrowDataType, Date32Type, Decimal32Type, Decimal64Type,
@@ -119,17 +119,19 @@ pub(super) fn map_arrow_ffi_export_error(operation: &'static str, error: ArrowEr
 }
 
 /// Arrow null buffer for the active range of `cv`, or `None` when the view has
-/// no null mask or no null row.
+/// no null row. A null mask without null rows is not copied.
 ///
 /// cuDF and Arrow both pack validity least-significant-bit first, and the host
 /// copy starts the active range at bit 0, so the bytes become the Arrow buffer
 /// without unpacking.
 fn host_null_buffer(cv: &ColumnView<'_>) -> Result<Option<NullBuffer>> {
+    if cv.null_count()? == 0 {
+        return Ok(None);
+    }
     let Some(mask) = cv.to_host_null_mask_bytes()? else {
         return Ok(None);
     };
-    let nulls = NullBuffer::new(BooleanBuffer::new(Buffer::from_vec(mask), 0, cv.len()?));
-    Ok((nulls.null_count() > 0).then_some(nulls))
+    Ok(Some(NullBuffer::new(BooleanBuffer::new(Buffer::from_vec(mask), 0, cv.len()?))))
 }
 
 fn numeric_to_arrow<T>(cv: &ColumnView<'_>) -> Result<Arc<dyn Array>>
@@ -362,6 +364,13 @@ fn check_decimal_precision<A: DecimalType>(
     scale: i8,
     operation: &'static str,
 ) -> Result<()> {
+    // Comparing every slot without an early exit costs less than testing rows
+    // one by one, so rows are looked up only when some slot is out of range.
+    let max = A::MAX_FOR_EACH_PRECISION[usize::from(precision)];
+    let min = max.neg_wrapping();
+    if !values.iter().fold(false, |found, value| found | (*value > max) | (*value < min)) {
+        return Ok(());
+    }
     let out_of_range = |row: &usize| !A::is_valid_decimal_precision(values[*row], precision);
     let first_out_of_range = match nulls {
         Some(nulls) => nulls.valid_indices().find(out_of_range),

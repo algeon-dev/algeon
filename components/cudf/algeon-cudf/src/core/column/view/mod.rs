@@ -138,10 +138,6 @@ impl<'a> ColumnView<'a> {
         self.domain.debug_mr_value()
     }
 
-    fn synchronize_host_visibility(&self, operation: &'static str) -> Result<()> {
-        self.domain.synchronize_for_host_visibility(operation)
-    }
-
     /// Returns the data type of this column.
     pub fn data_type(&self) -> Result<DataType> {
         // Raw discriminant: validated by `DataType::from_raw_parts` so an
@@ -421,8 +417,6 @@ impl<'a> ColumnView<'a> {
         })?;
         let mut buf = Vec::<T>::with_capacity(len);
 
-        self.synchronize_host_visibility(operation)?;
-
         let exec_options = self.domain.enter_execution()?;
         // SAFETY: buf owns capacity for `len` elements, `buf_size` bytes, and
         // the native copy writes exactly `len` elements of the checked element
@@ -494,8 +488,6 @@ impl<'a> ColumnView<'a> {
         let size = self.len()?;
         let mut buf = vec![0u8; size];
 
-        self.synchronize_host_visibility("column_view::to_raw_bytes")?;
-
         let exec_options = self.domain.enter_execution()?;
         error::check_status_in(
             unsafe {
@@ -562,8 +554,6 @@ impl<'a> ColumnView<'a> {
         })?;
         let mut buf = vec![0u8; buf_size];
 
-        self.synchronize_host_visibility("column_view::to_fixed_width_host_bytes")?;
-
         let exec_options = self.domain.enter_execution()?;
         error::check_status_in(
             unsafe {
@@ -590,8 +580,6 @@ impl<'a> ColumnView<'a> {
         // cudf pads null masks to 64-byte boundaries; round the allocation up to that boundary.
         let alloc_bytes = mask_bytes.div_ceil(64) * 64;
         let mut mask = vec![0u8; alloc_bytes];
-
-        self.synchronize_host_visibility(operation)?;
 
         // SAFETY: mask buffer is large enough (padded to 64-byte boundaries).
         // self.handle is valid and nullable (checked above).
