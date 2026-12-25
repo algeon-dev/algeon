@@ -258,6 +258,7 @@ impl CompiledGpuTaskExecutor<'_> {
                         node,
                         build,
                         frame,
+                        output_consumer,
                     )
                 }),
             CompiledGpuResourcePayload::ResidentFrame { frame, .. } => {
@@ -268,6 +269,7 @@ impl CompiledGpuTaskExecutor<'_> {
                         node,
                         build,
                         frame,
+                        output_consumer,
                     )
                 })
             },

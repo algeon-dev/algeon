@@ -24,6 +24,7 @@ pub(in crate::exec::bounded) struct BoundedPartitionTargetPolicy {
     reusable_hash_join_stream_max_target_bytes: u64,
     reusable_hash_join_stream_budget_divisor: u64,
     reusable_hash_join_stream_live_divisor: u64,
+    reusable_hash_join_gather_map_budget_divisor: u64,
 }
 
 impl BoundedPartitionTargetPolicy {
@@ -34,6 +35,7 @@ impl BoundedPartitionTargetPolicy {
     pub(in crate::exec::bounded) const DEFAULT_REUSABLE_HASH_JOIN_STREAM_MAX_TARGET_BYTES: u64 = 512 * 1024 * 1024;
     pub(in crate::exec::bounded) const DEFAULT_REUSABLE_HASH_JOIN_STREAM_BUDGET_DIVISOR: u64 = 8;
     pub(in crate::exec::bounded) const DEFAULT_REUSABLE_HASH_JOIN_STREAM_LIVE_DIVISOR: u64 = 16;
+    pub(in crate::exec::bounded) const DEFAULT_REUSABLE_HASH_JOIN_GATHER_MAP_BUDGET_DIVISOR: u64 = 4;
 
     /// Input bytes one hash partition of a grouped aggregate should hold. Each
     /// partition is aggregated whole by libcudf groupby, whose hash table and
@@ -98,6 +100,17 @@ impl BoundedPartitionTargetPolicy {
         let live_target = remaining_bytes.saturating_div(self.reusable_hash_join_stream_live_divisor);
         if live_target == 0 { policy_target } else { policy_target.min(live_target) }
     }
+
+    /// Bytes the two gather maps of one probe row range of a reusable hash join may take.
+    ///
+    /// The maps hold one entry per match and stay resident while the range's output is gathered
+    /// slice by slice, beside the build, the probe chunk and what the consumer holds. A probe
+    /// whose matches need more is cut into row ranges before any map is allocated. The share
+    /// follows the attempt's cap and has no ceiling: a larger cap takes a larger probe in one
+    /// call, which is what a probe with few matches per row already does.
+    pub(in crate::exec::bounded) fn reusable_hash_join_gather_map_target_bytes(self, device_budget_bytes: u64) -> u64 {
+        (device_budget_bytes / self.reusable_hash_join_gather_map_budget_divisor).max(1)
+    }
 }
 
 impl Default for BoundedPartitionTargetPolicy {
@@ -110,6 +123,7 @@ impl Default for BoundedPartitionTargetPolicy {
             reusable_hash_join_stream_max_target_bytes: Self::DEFAULT_REUSABLE_HASH_JOIN_STREAM_MAX_TARGET_BYTES,
             reusable_hash_join_stream_budget_divisor: Self::DEFAULT_REUSABLE_HASH_JOIN_STREAM_BUDGET_DIVISOR,
             reusable_hash_join_stream_live_divisor: Self::DEFAULT_REUSABLE_HASH_JOIN_STREAM_LIVE_DIVISOR,
+            reusable_hash_join_gather_map_budget_divisor: Self::DEFAULT_REUSABLE_HASH_JOIN_GATHER_MAP_BUDGET_DIVISOR,
         }
     }
 }

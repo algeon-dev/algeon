@@ -21,15 +21,20 @@ use query_planning::{
 use query_runtime::runtime::{BatchPin, StoredBatch, resident::GpuDataFrame};
 
 use crate::exec::{
-    ExecutionMetrics,
     bounded::{
         BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourcePrefetch, BoundedJoinLeafLocalParquetSourceStream,
-        ResidentGpuFrame, execute_bounded_projection, join::bounded_join_leaf_local_parquet_source_frame_stream,
+        ResidentGpuFrame, join::bounded_join_leaf_local_parquet_source_frame_stream,
         materialize_bounded_join_leaf_local_parquet_source_stream, run_budgeted, union_branch_with_output_names,
     },
     operators::{PreparedDynamicFilter, execute_filter_with_budget},
     retry::run_step,
 };
+
+mod projection_rows;
+#[cfg(test)]
+mod tests;
+
+use projection_rows::{ProjectionInputFrame, ProjectionRowFeedback};
 
 /// Frames a compiled consumer pulls in order.
 ///
@@ -343,17 +348,33 @@ enum UnaryMappedResidentFrameStreamOperator {
 /// Lazy source that applies one filter or projection to each frame of an
 /// input stream as it is pulled, so the operator output is never fully
 /// resident unless a consumer collects it.
+///
+/// A filter yields one frame per input frame. A projection yields one frame
+/// per input frame unless the query cap rejects it; the input frame then stays
+/// in `projecting` and each pull yields the projection of one row range
+/// (`projection_rows`).
 struct UnaryMappedResidentFrameStreamSource {
     node_id: NodeId,
     /// `None` after release. Taken by value so the input's own producer is
     /// released through the attempt; a plain drop would skip that release.
     input: Option<ResidentFrameStreamPayload>,
     operator: UnaryMappedResidentFrameStreamOperator,
+    /// The input frame of a projection while some of its rows are undelivered.
+    projecting: Option<ProjectionInputFrame>,
+    row_feedback: ProjectionRowFeedback,
 }
 
 impl UnaryMappedResidentFrameStreamSource {
     fn from_filter(node_id: NodeId, input: ResidentFrameStreamPayload, filter: FilterNode) -> Self {
-        Self { node_id, input: Some(input), operator: UnaryMappedResidentFrameStreamOperator::Filter(filter) }
+        Self::new(node_id, input, UnaryMappedResidentFrameStreamOperator::Filter(filter))
+    }
+
+    fn new(
+        node_id: NodeId,
+        input: ResidentFrameStreamPayload,
+        operator: UnaryMappedResidentFrameStreamOperator,
+    ) -> Self {
+        Self { node_id, input: Some(input), operator, projecting: None, row_feedback: ProjectionRowFeedback::default() }
     }
 
     fn from_dynamic_filter(
@@ -363,84 +384,105 @@ impl UnaryMappedResidentFrameStreamSource {
         route: DynamicFilterRoute,
         dynamic_filter: DynamicFilter,
     ) -> Self {
-        Self {
+        Self::new(
             node_id,
-            input: Some(input),
-            operator: UnaryMappedResidentFrameStreamOperator::DynamicFilter { filter, route, dynamic_filter },
-        }
+            input,
+            UnaryMappedResidentFrameStreamOperator::DynamicFilter { filter, route, dynamic_filter },
+        )
     }
 
     fn from_projection(node_id: NodeId, input: ResidentFrameStreamPayload, projection: ProjectionNode) -> Self {
-        Self { node_id, input: Some(input), operator: UnaryMappedResidentFrameStreamOperator::Projection(projection) }
-    }
-
-    fn execute(
-        &self,
-        execution: &mut BoundedExecutionAttempt<'_>,
-        input: ResidentGpuFrame,
-    ) -> Result<ResidentGpuFrame> {
-        match &self.operator {
-            UnaryMappedResidentFrameStreamOperator::DynamicFilter { filter, .. } => run_budgeted(
-                execution,
-                self.node_id,
-                "compiled_filter",
-                input.frame,
-                |context, input, token, metrics| filter.execute(context, input, token, metrics),
-            ),
-            UnaryMappedResidentFrameStreamOperator::Filter(filter) => run_budgeted(
-                execution,
-                self.node_id,
-                "compiled_filter",
-                input.frame,
-                |context, input, token, metrics| execute_filter_with_budget(context, filter, input, token, metrics),
-            ),
-            UnaryMappedResidentFrameStreamOperator::Projection(projection) => {
-                execute_bounded_projection(execution, self.node_id, "compiled_projection", projection, input)
-            },
-        }
-    }
-
-    fn record_metrics(&self, input_rows: u64, output: &ResidentGpuFrame, metrics: &ExecutionMetrics) {
-        if let UnaryMappedResidentFrameStreamOperator::DynamicFilter { route, dynamic_filter, .. } = &self.operator {
-            metrics.record_dynamic_filter_post_decode_rows(
-                route,
-                dynamic_filter,
-                Some(input_rows),
-                Some(output.frame.num_rows() as u64),
-            );
-        }
+        Self::new(node_id, input, UnaryMappedResidentFrameStreamOperator::Projection(projection))
     }
 }
 
 impl ResidentFrameStreamSource for UnaryMappedResidentFrameStreamSource {
+    /// The alias starts at the rows this cursor has not delivered, including the rest of a
+    /// frame whose projection is being delivered in row ranges.
     fn alias(&self) -> Option<Box<dyn ResidentFrameStreamSource>> {
         Some(Box::new(Self {
             node_id: self.node_id,
             input: Some(self.input.as_ref()?.try_alias()?),
             operator: self.operator.clone(),
+            projecting: self.projecting.as_ref().map(ProjectionInputFrame::alias),
+            row_feedback: self.row_feedback,
         }))
     }
 
+    /// A projection yields the next undelivered row range: the rest of the frame in `projecting`,
+    /// or the next input frame. The input frame is pulled outside the row-range retry, so a
+    /// failure of the input is returned as it is and never retried as a projection failure.
     fn next_frame(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Option<Result<ResidentGpuFrame>> {
-        let input = self.input.as_mut()?;
-        match input.next_frame(execution) {
-            Some(Ok(frame)) => {
-                let input_rows = frame.frame.num_rows() as u64;
-                Some(self.execute(execution, frame).inspect(|output| {
-                    self.record_metrics(input_rows, output, execution.metrics());
-                }))
-            },
-            Some(Err(error)) => Some(Err(error)),
-            None => {
-                // Exhaustion releases the input at once so its retained
-                // storage does not wait for the owning payload's release.
-                self.release(execution);
-                None
-            },
+        let Self { node_id, input, operator, projecting, row_feedback } = self;
+        let input = input.as_mut()?;
+        let output = loop {
+            if let Some(frame) = projecting
+                && let UnaryMappedResidentFrameStreamOperator::Projection(projection) = operator
+            {
+                let output = frame.next_output(execution, *node_id, projection);
+                if frame.is_drained() {
+                    // The frame is dropped before the consumer takes its last output, so an output
+                    // column that aliases an input column has one owner again.
+                    let delivered = projecting.take().filter(|_| matches!(output, Some(Ok(_))));
+                    if let Some(delivered) = delivered {
+                        row_feedback.observe(delivered.smallest_split_rows());
+                    }
+                }
+                if output.is_some() {
+                    break output;
+                }
+            }
+            let frame = match input.next_frame(execution) {
+                Some(Ok(frame)) => frame,
+                Some(Err(error)) => break Some(Err(error)),
+                None => break None,
+            };
+            let input_rows = frame.frame.num_rows() as u64;
+            match operator {
+                UnaryMappedResidentFrameStreamOperator::Projection(_) => {
+                    *projecting = Some(ProjectionInputFrame::new(frame, row_feedback.max_rows()));
+                },
+                UnaryMappedResidentFrameStreamOperator::Filter(filter) => {
+                    break Some(run_budgeted(
+                        execution,
+                        *node_id,
+                        "compiled_filter",
+                        frame.frame,
+                        |context, input, token, metrics| {
+                            execute_filter_with_budget(context, filter, input, token, metrics)
+                        },
+                    ));
+                },
+                UnaryMappedResidentFrameStreamOperator::DynamicFilter { filter, route, dynamic_filter } => {
+                    let output = run_budgeted(
+                        execution,
+                        *node_id,
+                        "compiled_filter",
+                        frame.frame,
+                        |context, input, token, metrics| filter.execute(context, input, token, metrics),
+                    );
+                    if let Ok(output) = &output {
+                        execution.metrics().record_dynamic_filter_post_decode_rows(
+                            route,
+                            dynamic_filter,
+                            Some(input_rows),
+                            Some(output.frame.num_rows() as u64),
+                        );
+                    }
+                    break Some(output);
+                },
+            }
+        };
+        if output.is_none() {
+            // Exhaustion releases the input at once so its retained
+            // storage does not wait for the owning payload's release.
+            self.release(execution);
         }
+        output
     }
 
     fn release(&mut self, execution: &mut BoundedExecutionAttempt<'_>) {
+        self.projecting = None;
         if let Some(input) = self.input.take() {
             input.release_all(execution);
         }

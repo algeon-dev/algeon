@@ -6,10 +6,15 @@
 //! number of chunks their consumer may run at once on execution lanes, and every such chunk keeps
 //! its own model slots live. Planning may load Parquet footers on the calling thread. The stream
 //! starts with no stages or dynamic filters; later builders add them. The aggregate variants also
-//! cap chunk sizes from the aggregate input hints. Every planned chunk is counted in the
-//! source metrics, and the retry limits of the context are copied into the stream.
+//! cap chunk sizes from the aggregate input hints. A join leaf that stays deferred for its
+//! consumers to pull names a preferred chunk size; the leaf that is materialized into one frame
+//! does not, because its peak is the whole leaf whatever the chunk size. Every planned chunk is
+//! counted in the source metrics, and the retry limits of the context are copied into the stream.
 
-use query_planning::{chunk::row_group::RowGroupMetadata, pipeline::AggregateInputHints};
+use query_planning::{
+    chunk::{STREAMED_JOIN_PREFERRED_SOURCE_CHUNK_BYTES, row_group::RowGroupMetadata},
+    pipeline::AggregateInputHints,
+};
 
 use super::{
     BoundedJoinLeafLocalParquetSourceStream, ExecutionContext, ExecutionMetrics, LocalParquetSource, NodeId, Result,
@@ -21,7 +26,27 @@ use crate::{
     rapids_backend::rapids_analysis_context, source_chunk::SourceMetadataCache,
 };
 
+/// Plans a join leaf whose chunks its consumers pull (`SourceOutput::JoinLeafStream`).
 pub(in crate::exec::bounded) fn plan_bounded_join_leaf_local_parquet_source_stream(
+    context: &ExecutionContext,
+    source: &LocalParquetSource,
+    node_id: NodeId,
+    has_source_adjacent_stages: bool,
+    metrics: &ExecutionMetrics,
+) -> Result<BoundedJoinLeafLocalParquetSourceStream> {
+    plan_bounded_local_parquet_source_stream(
+        context,
+        source,
+        node_id,
+        SourceTaskMemoryModel::join_leaf_stream(has_source_adjacent_stages)
+            .with_preferred_chunk_bytes(STREAMED_JOIN_PREFERRED_SOURCE_CHUNK_BYTES),
+        None,
+        metrics,
+    )
+}
+
+/// Plans a join leaf that its source task materializes into one frame (`SourceOutput::JoinLeafFrame`).
+pub(in crate::exec::bounded) fn plan_bounded_join_leaf_frame_local_parquet_source_stream(
     context: &ExecutionContext,
     source: &LocalParquetSource,
     node_id: NodeId,

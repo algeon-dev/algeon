@@ -13,8 +13,8 @@ use crate::exec::bounded::{
     },
     execute_bounded_gpu_resident_source, execute_bounded_literal_batch_source, execute_bounded_local_parquet_source,
     materialize_bounded_join_leaf_local_parquet_source_stream,
-    plan_bounded_aggregate_input_local_parquet_source_stream, plan_bounded_join_leaf_local_parquet_source_stream,
-    plan_bounded_shared_join_aggregate_local_parquet_source_stream,
+    plan_bounded_aggregate_input_local_parquet_source_stream, plan_bounded_join_leaf_frame_local_parquet_source_stream,
+    plan_bounded_join_leaf_local_parquet_source_stream, plan_bounded_shared_join_aggregate_local_parquet_source_stream,
     plan_bounded_unary_chain_local_parquet_source_stream, try_start_bounded_join_leaf_local_parquet_source_prefetch,
 };
 
@@ -95,7 +95,7 @@ impl CompiledGpuTaskExecutor<'_> {
                     .map(CompiledGpuResource::new);
             },
             SourceOutput::JoinLeafFrame { adjacent_stages } => {
-                let mut stream = plan_bounded_join_leaf_local_parquet_source_stream(
+                let mut stream = plan_bounded_join_leaf_frame_local_parquet_source_stream(
                     context,
                     source,
                     node_id,

@@ -34,8 +34,8 @@ use super::{
     BoundedPartitionTargetPolicy, BoundedRootHashJoinBuildState, BoundedRootHashJoinProbeState, DataFrame,
     DropDuplicatesOptions, DuplicateKeepOption, Exec, ExecutionContext, ExecutionMetrics, Expr, GpuDataFrame,
     GpuFilteredJoinBuildHandle, JoinNode, JoinOutputColumn, JoinSide, JoinType, MemoryControlPolicy, NodeId,
-    NullAwareAntiProbe, QueryError, QueryErrorCode, ResidentGpuFrame, Result, RetryFacts,
-    attach_budget_token_failure_facts, bounded_invariant_violation,
+    NullAwareAntiProbe, QueryError, QueryErrorCode, ResidentGpuFrame, Result, RetryFacts, RootHashJoinProbeChunk,
+    RootHashJoinProbeChunkOutputHints, attach_budget_token_failure_facts, bounded_invariant_violation,
     bounded_join_leaf_local_parquet_source_frame_stream,
     common::{
         BoundedJoinSideFrame, join_side_output_upper_bound_bytes, prepare_bounded_join_side_input_from_resident_frame,
@@ -52,8 +52,9 @@ use super::{
     null_aware_anti_probe_input, observe_device_memory_bytes, parallel_hash_probe_frame_stream, probe_side,
     projected_input_columns, projected_output_columns, release_bounded_root_hash_join_build_state,
     release_bounded_root_hash_join_probe_state, reorder_projected_cross_join_output, residual_input_columns,
-    serial_probe_reason, side_metric, stream_bounded_join_leaf_local_parquet_source,
-    stream_bounded_join_leaf_local_parquet_source_serial, validate_executable_join_subset,
+    reusable_hash_join_single_pass_inner_probe_supported, serial_probe_reason, side_metric,
+    stream_bounded_join_leaf_local_parquet_source, stream_bounded_join_leaf_local_parquet_source_serial,
+    validate_executable_join_subset,
 };
 use crate::exec::bounded::compiled::{
     ResidentFrameStreamPayload, ResidentFrameStreamSource, lanes::AggregateLaneDispatch,
@@ -237,9 +238,14 @@ pub(in crate::exec::bounded) struct BoundedCompiledLeftMatchJoinProbeState {
     operator_time: std::time::Duration,
 }
 
+/// A reusable hash build and the probe input that its consumer's pulls join, chunk by chunk.
 pub(in crate::exec::bounded) struct RootHashJoinFrameStreamProbeState {
     build: BoundedRootHashJoinBuildState,
+    /// The probe chunks not started yet.
     inputs: ResidentFrameStreamPayload,
+    /// A chunk the probe task started, with its matches counted and no gather map allocated: the
+    /// single resident probe frame of `pulled_hash_probe`. It is delivered before `inputs`.
+    started: Option<Box<RootHashJoinProbeChunk>>,
 }
 
 /// Join shapes whose probe chunks are independent of one another.
@@ -253,6 +259,20 @@ pub(in crate::exec::bounded) struct RootHashJoinFrameStreamProbeState {
 pub(in crate::exec::bounded) fn stateless_streaming_probe_supported(node: &JoinNode) -> bool {
     matches!(node.spec.join_type, JoinType::Inner)
         || (node.spec.join_type == JoinType::Left && node.spec.build_side == JoinSide::Right)
+}
+
+/// Whether a single resident probe frame of a reusable hash build is joined on its consumer's
+/// pulls (`RootHashJoinProbeChunk`), and not by one probe call over the whole frame.
+///
+/// The pulled form needs independent probe rows and a consumer that takes the output frame by
+/// frame. It is used where the matches per probe row have no bound: the two-pass probe, whose
+/// gather maps can exceed the query cap however small the frame is. The single-pass probe keeps
+/// the one call, because its maps hold at most one entry per probe row of a frame that is already
+/// resident.
+fn pulled_hash_probe(node: &JoinNode, build: &BoundedRootHashJoinBuildState, output: JoinOutputConsumer) -> bool {
+    output.is_stream()
+        && stateless_streaming_probe_supported(node)
+        && !reusable_hash_join_single_pass_inner_probe_supported(node, build)
 }
 
 /// How the join's materialize output is read, from the compiled resource
@@ -531,76 +551,97 @@ impl StreamedPartitionedJoinSummary {
     }
 }
 
+/// The lazy output stream of a pulled hash probe. Its size hints come from the started chunk,
+/// whose matches are counted, and otherwise from the probe input, which is all that is known
+/// before a chunk is probed.
 fn root_hash_join_frame_stream_probe_to_payload(
+    execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
     node: &JoinNode,
     probe: RootHashJoinFrameStreamProbeState,
-) -> ResidentFrameStreamPayload {
-    let max_frame_bytes_hint = probe.inputs.max_frame_bytes_hint();
-    let total_bytes_hint = probe.inputs.total_bytes_hint();
-    let aggregate_num_rows = probe.inputs.num_rows();
+) -> Result<ResidentFrameStreamPayload> {
+    let RootHashJoinFrameStreamProbeState { build, inputs, started } = probe;
+    let hints = match started.as_ref().map(|chunk| chunk.output_hints(execution)) {
+        Some(Ok(hints)) => hints,
+        Some(Err(error)) => {
+            inputs.release_all(execution);
+            release_bounded_root_hash_join_build_state(build);
+            return Err(error);
+        },
+        None => None,
+    };
+    let (max_frame_bytes_hint, total_bytes_hint, aggregate_num_rows) = match hints {
+        Some(RootHashJoinProbeChunkOutputHints { max_frame_bytes, total_bytes, rows }) => {
+            (max_frame_bytes, total_bytes, rows)
+        },
+        None => (inputs.max_frame_bytes_hint(), inputs.total_bytes_hint(), inputs.num_rows()),
+    };
     let num_columns = node.spec.output_projection.len();
     let source = RootHashJoinProbeStreamSource {
         node_id,
         node: node.clone(),
-        build: Some(probe.build),
-        inputs: Some(probe.inputs),
-        pending_outputs: VecDeque::new(),
+        build: Some(build),
+        inputs: Some(inputs),
+        chunk: started,
     };
-    ResidentFrameStreamPayload::from_producer(
+    Ok(ResidentFrameStreamPayload::from_producer(
         max_frame_bytes_hint,
         total_bytes_hint,
         aggregate_num_rows,
         num_columns,
         Box::new(source),
-    )
+    ))
 }
 
 /// Lazy producer that probes a reusable hash build with each pulled input
-/// frame. One input chunk can yield several output slices, queued in
-/// `pending_outputs` and yielded before the next input is pulled. The
-/// build and the input stream are released when the input is exhausted and
-/// again, idempotently, by the payload's `release`.
+/// frame. One input chunk yields its output frames one per pull
+/// (`RootHashJoinProbeChunk`), and the next input is pulled when the chunk is
+/// delivered. The build, the chunk and the input stream are released when the
+/// input is exhausted, after an error, and again, idempotently, by the
+/// payload's `release`.
 struct RootHashJoinProbeStreamSource {
     node_id: NodeId,
     node: JoinNode,
     build: Option<BoundedRootHashJoinBuildState>,
     inputs: Option<ResidentFrameStreamPayload>,
-    pending_outputs: VecDeque<ResidentGpuFrame>,
+    /// The chunk being delivered.
+    chunk: Option<Box<RootHashJoinProbeChunk>>,
+}
+
+impl RootHashJoinProbeStreamSource {
+    /// The next output frame, or `None` once the input is exhausted or the source was released.
+    fn next_output(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Option<Result<ResidentGpuFrame>> {
+        loop {
+            let build = self.build.as_ref()?;
+            if let Some(chunk) = &mut self.chunk {
+                if let Some(output) = chunk.next_frame(execution, self.node_id, &self.node, build) {
+                    return Some(output);
+                }
+                self.chunk = None;
+            }
+            let input = match self.inputs.as_mut()?.next_frame(execution)? {
+                Ok(input) => input,
+                Err(error) => return Some(Err(error)),
+            };
+            match RootHashJoinProbeChunk::start(execution, self.node_id, &self.node, build, input) {
+                Ok(chunk) => self.chunk = Some(Box::new(chunk)),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    }
 }
 
 impl ResidentFrameStreamSource for RootHashJoinProbeStreamSource {
     fn next_frame(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Option<Result<ResidentGpuFrame>> {
-        loop {
-            if let Some(output) = self.pending_outputs.pop_front() {
-                return Some(Ok(output));
-            }
-            let inputs = self.inputs.as_mut()?;
-            let input = match inputs.next_frame(execution) {
-                Some(Ok(input)) => input,
-                Some(Err(error)) => return Some(Err(error)),
-                None => {
-                    self.release(execution);
-                    return None;
-                },
-            };
-            let build = self.build.as_ref().expect("root hash join build state released before stream end");
-            let outputs = match execute_bounded_root_hash_join_probe_chunk_stream_from_resident_frame(
-                execution,
-                self.node_id,
-                &self.node,
-                build,
-                input,
-            ) {
-                Ok(outputs) => outputs,
-                Err(error) => return Some(Err(error)),
-            };
-            self.pending_outputs.extend(outputs);
+        let output = self.next_output(execution);
+        if !matches!(output, Some(Ok(_))) {
+            self.release(execution);
         }
+        output
     }
 
     fn release(&mut self, execution: &mut BoundedExecutionAttempt<'_>) {
-        self.pending_outputs.clear();
+        self.chunk = None;
         if let Some(input) = self.inputs.take() {
             input.release_all(execution);
         }
@@ -657,17 +698,35 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_build_from_residen
 
 /// Runs the probe task over one resident probe frame.
 ///
-/// Partitioned builds and left-match semi/anti builds are forwarded to the frame
-/// stream path wrapped as a one-frame stream, so each of those strategies has
-/// one probe implementation. On `Err` the build state has been released.
+/// `output` says how the join output is consumed. A reusable hash build whose
+/// probe is pulled (`pulled_hash_probe`) only counts the frame's matches here;
+/// its gather maps are allocated on the consumer's pulls, one probe row range
+/// at a time. Partitioned builds and left-match semi/anti builds are forwarded
+/// to the frame stream path wrapped as a one-frame stream, so each of those
+/// strategies has one probe implementation. On `Err` the build state has been
+/// released.
 pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_resident_frame(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
     node: &JoinNode,
     build: BoundedCompiledJoinBuildState,
     input: ResidentGpuFrame,
+    output: JoinOutputConsumer,
 ) -> Result<BoundedCompiledJoinProbeState> {
     match build {
+        BoundedCompiledJoinBuildState::Hash(build) if pulled_hash_probe(node, &build, output) => {
+            match RootHashJoinProbeChunk::start(execution, node_id, node, &build, input) {
+                Ok(chunk) => Ok(BoundedCompiledJoinProbeState::HashLazyStream(RootHashJoinFrameStreamProbeState {
+                    build,
+                    inputs: ResidentFrameStreamPayload::new(Vec::new()),
+                    started: Some(Box::new(chunk)),
+                })),
+                Err(error) => {
+                    release_bounded_root_hash_join_build_state(build);
+                    Err(error)
+                },
+            }
+        },
         BoundedCompiledJoinBuildState::Hash(build) => {
             execute_bounded_root_hash_join_probe_from_resident_frame(execution, node_id, node, build, input)
                 .map(BoundedCompiledJoinProbeState::Hash)
@@ -729,7 +788,7 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_stream(
 ) -> Result<BoundedCompiledJoinProbeState> {
     if stream.chunk_count() == 0 {
         let input = materialize_bounded_join_leaf_local_parquet_source_stream(execution, stream)?;
-        return execute_bounded_compiled_join_probe_from_resident_frame(execution, node_id, node, build, input);
+        return execute_bounded_compiled_join_probe_from_resident_frame(execution, node_id, node, build, input, output);
     }
 
     let lazy_probe_supported = match &build {
@@ -813,6 +872,7 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_stream(
                 node,
                 BoundedCompiledJoinBuildState::Prepared(build),
                 input,
+                output,
             )
         },
         BoundedCompiledJoinBuildState::Prepared(build)
@@ -822,7 +882,7 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_stream(
         },
         other => {
             let input = materialize_bounded_join_leaf_local_parquet_source_stream(execution, stream)?;
-            execute_bounded_compiled_join_probe_from_resident_frame(execution, node_id, node, other, input)
+            execute_bounded_compiled_join_probe_from_resident_frame(execution, node_id, node, other, input, output)
         },
     }
 }
@@ -865,7 +925,11 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_frame_s
                     },
                 }
             } else {
-                Ok(BoundedCompiledJoinProbeState::HashLazyStream(RootHashJoinFrameStreamProbeState { build, inputs }))
+                Ok(BoundedCompiledJoinProbeState::HashLazyStream(RootHashJoinFrameStreamProbeState {
+                    build,
+                    inputs,
+                    started: None,
+                }))
             }
         },
         BoundedCompiledJoinBuildState::Filtered(build) => {
@@ -962,7 +1026,7 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_frame_s
                     return Err(error);
                 },
             };
-            execute_bounded_compiled_join_probe_from_resident_frame(execution, node_id, node, other, input)
+            execute_bounded_compiled_join_probe_from_resident_frame(execution, node_id, node, other, input, output)
         },
     }
 }
@@ -988,7 +1052,7 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_materialize(
             concatenate_streamed_hash_join_outputs(execution, node_id, outputs)
         },
         BoundedCompiledJoinProbeState::HashLazyStream(probe) => {
-            let stream = root_hash_join_frame_stream_probe_to_payload(node_id, node, probe);
+            let stream = root_hash_join_frame_stream_probe_to_payload(execution, node_id, node, probe)?;
             let outputs = stream.into_remaining_frames_owned(execution)?;
             concatenate_streamed_hash_join_outputs(execution, node_id, outputs)
         },
@@ -1078,7 +1142,7 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_materialize_preser
             execute_bounded_root_hash_join_materialize_preserving_stream(execution, node_id, node, probe)?,
         )),
         BoundedCompiledJoinProbeState::HashLazyStream(probe) => Ok(BoundedCompiledJoinMaterializeOutput::LazyStream(
-            root_hash_join_frame_stream_probe_to_payload(node_id, node, probe),
+            root_hash_join_frame_stream_probe_to_payload(execution, node_id, node, probe)?,
         )),
         BoundedCompiledJoinProbeState::FilteredStreamed { build, outputs } => {
             release_compiled_filtered_join_build_state(build);
@@ -1201,6 +1265,7 @@ pub(in crate::exec::bounded) fn release_bounded_compiled_join_probe_state(
             release_bounded_root_hash_join_build_state(build);
         },
         BoundedCompiledJoinProbeState::HashLazyStream(probe) => {
+            // A started chunk drops with the rest of `probe` when this arm ends.
             probe.inputs.release_all(execution);
             release_bounded_root_hash_join_build_state(probe.build);
         },
@@ -1251,23 +1316,30 @@ fn concatenate_streamed_hash_join_outputs(
     if outputs.len() == 1 {
         return Ok(outputs.pop().expect("single streamed join output checked"));
     }
-    if outputs.is_empty() {
+    concatenate_streamed_hash_join_output_copies(execution, node_id, outputs.iter())
+}
+
+/// Copies `outputs` into one frame and leaves them resident, so a caller whose concatenation the
+/// query cap rejects can deliver them in smaller groups. The copy holds the outputs twice at its
+/// peak. An empty list is a plan error, as in [`concatenate_streamed_hash_join_outputs`].
+fn concatenate_streamed_hash_join_output_copies<'a>(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
+    outputs: impl ExactSizeIterator<Item = &'a ResidentGpuFrame>,
+) -> Result<ResidentGpuFrame> {
+    let chunk_count = outputs.len();
+    let mut frames = outputs.map(|output| output.frame.frame());
+    let Some(first_frame) = frames.next() else {
         return Err(QueryError::new(
             QueryErrorCode::InvalidPlan,
             "query_engine.bounded.join.streamed_hash_output",
             "streamed hash join probe produced no output chunks",
         )
         .with_fact("node_id", node_id));
-    }
+    };
+    let rest_frame_refs = frames.collect::<Vec<_>>();
 
     execution.check_cancellation("query_engine.bounded.join.streamed_hash_output_concat")?;
-    let chunk_count = outputs.len();
-    let mut frames = Vec::with_capacity(outputs.len());
-    for output in outputs {
-        frames.push(output.frame.into_frame());
-    }
-    let first_frame = frames.remove(0);
-    let rest_frame_refs = frames.iter().collect::<Vec<_>>();
     let exec_runtime = execution.context().runtime()?;
     let overrides = exec_runtime.exec();
     let timer = Instant::now();
@@ -1286,12 +1358,7 @@ fn concatenate_streamed_hash_join_outputs(
     execution.metrics().add_operator_time(timer.elapsed());
 
     let output_frame = GpuDataFrame::new(output);
-    let output_bytes = match observe_device_memory_bytes(&output_frame, execution.metrics()) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Err(error);
-        },
-    };
+    let output_bytes = observe_device_memory_bytes(&output_frame, execution.metrics())?;
     Ok(ResidentGpuFrame::with_device_bytes(output_frame, output_bytes))
 }
 

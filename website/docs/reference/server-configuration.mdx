@@ -370,11 +370,16 @@ and partition settings.
 | `statistical_aggregate_execution_mode` | `gpu_native_tolerant` (or `datafusion_exact_host_welford`) |
 
 All four numeric limits must be positive. `max_source_chunk_bytes` targets
-decoded bytes. `max_row_groups_per_chunk` counts row groups per file.
+decoded bytes. When it is unset, the target is a share of the admitted grant,
+and a local scan that streams into a join under `parquet_throughput` reads at
+most 4 GiB per chunk. A configured value turns the 4 GiB limit off. A value
+at or below the grant applies as the smaller of itself and that share.
+`max_row_groups_per_chunk` counts row groups per file.
 With `parquet_throughput` and the default value of 1, up to 1,024 groups can
 fit in a chunk. `conservative` uses the configured count.
-`max_retry_attempts` bounds attempts to split a chunk by row group on
-allocation pressure. `max_source_reads_in_flight` bounds concurrent reads.
+`max_retry_attempts` bounds attempts to split a chunk by row group, or a
+projected frame by row range, on allocation pressure.
+`max_source_reads_in_flight` bounds concurrent reads.
 See [chunk planning](../design/gpu-execution.mdx#cuda-streams-and-dependencies)
 and [admission](#admission) for the grant and source work limits.
 

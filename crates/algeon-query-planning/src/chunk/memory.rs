@@ -7,6 +7,10 @@
 /// that widen their input, such as a projection adding columns, are not
 /// modeled. The model is a planning heuristic. It does not record the
 /// executor's allocations.
+///
+/// A consumer may also name a preferred chunk size
+/// ([`with_preferred_chunk_bytes`](Self::with_preferred_chunk_bytes)), above
+/// which a larger chunk gives it no throughput.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceTaskMemoryModel {
     source_read_slots: u64,
@@ -15,6 +19,7 @@ pub struct SourceTaskMemoryModel {
     retained_output_slots: u64,
     source_read_preflight_slack_slots: u64,
     concurrent_chunks: u64,
+    preferred_chunk_bytes: Option<u64>,
 }
 
 impl SourceTaskMemoryModel {
@@ -30,6 +35,7 @@ impl SourceTaskMemoryModel {
             retained_output_slots: 1,
             source_read_preflight_slack_slots: 1,
             concurrent_chunks: 1,
+            preferred_chunk_bytes: None,
         }
     }
 
@@ -42,6 +48,7 @@ impl SourceTaskMemoryModel {
             retained_output_slots: 2,
             source_read_preflight_slack_slots: 1,
             concurrent_chunks: 1,
+            preferred_chunk_bytes: None,
         }
     }
 
@@ -54,6 +61,7 @@ impl SourceTaskMemoryModel {
             retained_output_slots: 2,
             source_read_preflight_slack_slots: 1,
             concurrent_chunks: 1,
+            preferred_chunk_bytes: None,
         }
     }
 
@@ -73,6 +81,7 @@ impl SourceTaskMemoryModel {
             retained_output_slots: 1,
             source_read_preflight_slack_slots: 1,
             concurrent_chunks: 1,
+            preferred_chunk_bytes: None,
         }
     }
 
@@ -106,6 +115,22 @@ impl SourceTaskMemoryModel {
     pub const fn with_concurrent_chunks(mut self, chunks: usize) -> Self {
         self.concurrent_chunks = if chunks > 1 { chunks as u64 } else { 1 };
         self
+    }
+
+    /// Returns this model for a consumer that gains no throughput from a
+    /// chunk whose decoded bytes exceed `bytes`.
+    ///
+    /// The slots stay the same.
+    /// [`SourceChunkPlanningPolicy::for_source_task_with_mode_and_options`](super::SourceChunkPlanningPolicy::for_source_task_with_mode_and_options)
+    /// says when the preference bounds the chunk target.
+    pub const fn with_preferred_chunk_bytes(mut self, bytes: u64) -> Self {
+        self.preferred_chunk_bytes = Some(bytes);
+        self
+    }
+
+    /// Returns the consumer's preferred chunk size, when it named one.
+    pub(crate) const fn preferred_chunk_bytes(self) -> Option<u64> {
+        self.preferred_chunk_bytes
     }
 
     /// Returns the number of chunks the consumer asked to run at once.

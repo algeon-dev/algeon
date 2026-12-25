@@ -82,6 +82,34 @@ fn source_chunk_planning_zero_error(field: &'static str, value: impl std::fmt::D
 /// The floor lies between the fastest call size and the first slower one.
 const MIN_CONCURRENT_SOURCE_CHUNK_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Chunk size that a join input pulled chunk by chunk prefers over a larger
+/// grant-derived target. Like every chunk target it bounds the decoded bytes
+/// planned from file metadata: MerRec events chunks planned at 3.99 GiB
+/// decoded to at most 3.51 GiB.
+///
+/// Such a join holds each chunk next to its partitioned copy, its join outputs
+/// and the projections above them, so the attempt's peak grows with the chunk.
+/// Its latency stops improving at about 4 GiB. Measured at TPC-H SF100 with a
+/// 90 GiB grant, against the 15 and 18 GiB chunks the grant derives:
+///
+/// - This preference, all 22 queries: 0.7% longer in total. The largest peak
+///   fell from 54 to 30 GiB and belongs to an aggregate source, which the
+///   preference does not bound.
+/// - A preference of 2 GiB, 21 queries (q11 did not run) and one narrow join:
+///   9% longer. The added time follows the number of reader calls. A cost of
+///   about 11 ms per call is inferred from the read times of q19 and has not
+///   been profiled.
+/// - 4 GiB configured for every source, the same 21 queries and join: 1.5%
+///   longer, largest peak 25 GiB.
+///
+/// On the MerRec scale fixture (an 84.7 GB events file joined with items) 2 and
+/// 4 GiB chunks ran within 4% of each other and peaked at 13 to 31 GiB, while
+/// the grant-derived chunks peaked at 75 GiB or exceeded the grant.
+pub const STREAMED_JOIN_PREFERRED_SOURCE_CHUNK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Planning reason of a policy whose one-row-group cap throughput planning raised.
+const PARQUET_THROUGHPUT_ADMITTED: &str = "parquet_throughput_admitted";
+
 /// Policy that controls how a local Parquet source is split into chunks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceChunkPlanningPolicy {
@@ -100,6 +128,7 @@ pub struct SourceChunkPlanningPolicy {
     source_chunk_planning_mode: SourceChunkPlanningMode,
     source_chunk_planning_reason: &'static str,
     concurrent_chunks: usize,
+    preferred_chunk_bytes: Option<u64>,
 }
 
 impl SourceChunkPlanningPolicy {
@@ -110,7 +139,16 @@ impl SourceChunkPlanningPolicy {
             source_chunk_planning_mode: SourceChunkPlanningMode::Conservative,
             source_chunk_planning_reason: "explicit_policy",
             concurrent_chunks: 1,
+            preferred_chunk_bytes: None,
         }
+    }
+
+    /// The consumer's preferred chunk size when it bounds this policy, in
+    /// which case `max_source_chunk_bytes` is at most this value. `None` when
+    /// the consumer named no preference or the preference did not apply; see
+    /// [`for_source_task_with_mode_and_options`](Self::for_source_task_with_mode_and_options).
+    pub fn preferred_chunk_bytes(self) -> Option<u64> {
+        self.preferred_chunk_bytes
     }
 
     /// Number of chunks the target was sized to run at once. The consumer
@@ -171,6 +209,15 @@ impl SourceChunkPlanningPolicy {
     /// metadata chunk planning sizes that file with, merged from source facts
     /// and the footer the engine loaded. A `None` slot means no row-group
     /// metadata is available for that file, which keeps the conservative cap.
+    ///
+    /// A preferred chunk size of the model
+    /// ([`SourceTaskMemoryModel::with_preferred_chunk_bytes`]) lowers the
+    /// byte target when three conditions hold: `max_source_chunk_bytes` is
+    /// unset, throughput planning raised the one-row-group cap, and every file
+    /// is read from local storage. A configured target keeps its planning and
+    /// retry meaning at any size. Chunks of one row group are sized by the
+    /// file's writer. A remote read pays for each request, which the
+    /// measurements behind a preference do not cover.
     pub fn for_source_task_with_mode_and_options(
         source: &LocalParquetSource,
         file_metadata: &[Option<RowGroupMetadata>],
@@ -179,7 +226,9 @@ impl SourceChunkPlanningPolicy {
         mode: SourceChunkPlanningMode,
         options: SourceChunkPlanningOptions,
     ) -> Self {
-        Self::for_source_task(memory_policy, model).with_source_planning_mode(source, file_metadata, mode, options)
+        Self::for_source_task(memory_policy, model)
+            .with_source_planning_mode(source, file_metadata, mode, options)
+            .with_consumer_chunk_preference(source, memory_policy, model)
     }
 
     /// Derives a source policy from memory policy and source planning mode.
@@ -236,7 +285,27 @@ impl SourceChunkPlanningPolicy {
         }
         self.max_row_groups_per_chunk =
             self.max_row_groups_per_chunk.max(options.parquet_throughput_max_row_groups_per_chunk());
-        self.source_chunk_planning_reason = "parquet_throughput_admitted";
+        self.source_chunk_planning_reason = PARQUET_THROUGHPUT_ADMITTED;
+        self
+    }
+
+    fn with_consumer_chunk_preference(
+        mut self,
+        source: &LocalParquetSource,
+        memory_policy: MemoryControlPolicy,
+        model: SourceTaskMemoryModel,
+    ) -> Self {
+        let Some(preferred) = model.preferred_chunk_bytes() else {
+            return self;
+        };
+        let target_unset = memory_policy.max_source_chunk_bytes == MemoryControlPolicy::DEFAULT_MAX_SOURCE_CHUNK_BYTES;
+        let widened = self.source_chunk_planning_reason == PARQUET_THROUGHPUT_ADMITTED;
+        let local =
+            source.files.iter().all(|file| file.resolved_source.read_strategy() != ParquetReadStrategy::RemoteDirect);
+        if target_unset && widened && local {
+            self.max_source_chunk_bytes = self.max_source_chunk_bytes.map(|target| target.min(preferred.max(1)));
+            self.preferred_chunk_bytes = Some(preferred);
+        }
         self
     }
 }
@@ -249,6 +318,7 @@ impl Default for SourceChunkPlanningPolicy {
             source_chunk_planning_mode: SourceChunkPlanningMode::Conservative,
             source_chunk_planning_reason: "unbounded_policy",
             concurrent_chunks: 1,
+            preferred_chunk_bytes: None,
         }
     }
 }
@@ -392,6 +462,104 @@ mod tests {
             assert_eq!(policy.concurrent_chunks(), planned, "grant {grant}, {requested} chunks requested");
             assert_eq!(policy.max_source_chunk_bytes, Some(target), "grant {grant}, {requested} chunks requested");
         }
+    }
+
+    /// A local file of seven row groups with the byte metadata throughput planning needs.
+    fn local_source() -> LocalParquetSource {
+        let file = LocalParquetFile::new("/tmp/policy-preference.parquet")
+            .with_row_group_bytes(vec![1024; 7])
+            .with_projected_row_group_bytes(vec![512; 7], vec![1024; 7])
+            .with_row_group_rows(vec![1; 7]);
+        remote_source(file)
+    }
+
+    fn preferring_join_policy(
+        source: &LocalParquetSource,
+        memory_policy: MemoryControlPolicy,
+        mode: SourceChunkPlanningMode,
+    ) -> SourceChunkPlanningPolicy {
+        let file_metadata = source.files.iter().map(|file| source_row_group_metadata(file, None)).collect::<Vec<_>>();
+        SourceChunkPlanningPolicy::for_source_task_with_mode_and_options(
+            source,
+            &file_metadata,
+            memory_policy,
+            SourceTaskMemoryModel::join_leaf_stream(false)
+                .with_preferred_chunk_bytes(STREAMED_JOIN_PREFERRED_SOURCE_CHUNK_BYTES),
+            mode,
+            SourceChunkPlanningOptions::default(),
+        )
+    }
+
+    #[test]
+    fn a_preferred_chunk_size_bounds_only_an_unset_target_of_widened_local_chunks() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let throughput = SourceChunkPlanningMode::ParquetThroughput;
+        let local = local_source();
+        let preferred = STREAMED_JOIN_PREFERRED_SOURCE_CHUNK_BYTES;
+
+        // The grant derives 18, 4.8 and 2 GiB for five slots; the preference bounds the first two.
+        for (grant, target) in [(90 * GIB, preferred), (24 * GIB, preferred), (10 * GIB, 2 * GIB)] {
+            let policy = preferring_join_policy(&local, default_target_policy(grant), throughput);
+            assert_eq!(policy.max_source_chunk_bytes, Some(target), "grant {grant}");
+            assert_eq!(policy.preferred_chunk_bytes(), Some(preferred), "grant {grant}");
+            assert_eq!(policy.max_row_groups_per_chunk, PARQUET_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK);
+        }
+        let small_grant = preferring_join_policy(&local, default_target_policy(5 * GIB), throughput);
+        assert_eq!(small_grant.max_source_chunk_bytes, Some(GIB), "a grant-derived target below the preference stays");
+
+        // A configured target keeps its meaning whether it is below, above the preference or above the grant.
+        for (configured, target) in [(GIB, GIB), (8 * GIB, 8 * GIB), (32 * GIB, 18 * GIB), (128 * GIB, 128 * GIB)] {
+            let memory_policy =
+                MemoryControlPolicy { max_source_chunk_bytes: configured, ..default_target_policy(90 * GIB) };
+            let policy = preferring_join_policy(&local, memory_policy, throughput);
+            assert_eq!(policy.max_source_chunk_bytes, Some(target), "configured {configured}");
+            assert_eq!(policy.preferred_chunk_bytes(), None, "configured {configured}");
+        }
+
+        let unwidened = [
+            (
+                "conservative mode",
+                preferring_join_policy(&local, default_target_policy(90 * GIB), SourceChunkPlanningMode::Conservative),
+            ),
+            (
+                "a configured row-group cap",
+                preferring_join_policy(
+                    &local,
+                    MemoryControlPolicy { max_row_groups_per_chunk: 64, ..default_target_policy(90 * GIB) },
+                    throughput,
+                ),
+            ),
+            (
+                "a remote file",
+                preferring_join_policy(
+                    &remote_source(
+                        remote_file()
+                            .with_row_group_bytes(vec![1024; 7])
+                            .with_projected_row_group_bytes(vec![512; 7], vec![1024; 7])
+                            .with_row_group_rows(vec![1; 7]),
+                    ),
+                    default_target_policy(90 * GIB),
+                    throughput,
+                ),
+            ),
+        ];
+        for (case, policy) in unwidened {
+            assert_eq!(policy.max_source_chunk_bytes, Some(18 * GIB), "{case}");
+            assert_eq!(policy.preferred_chunk_bytes(), None, "{case}");
+        }
+
+        // A consumer that names no preference keeps the grant-derived target.
+        let file_metadata = local.files.iter().map(|file| source_row_group_metadata(file, None)).collect::<Vec<_>>();
+        let frame = SourceChunkPlanningPolicy::for_source_task_with_mode_and_options(
+            &local,
+            &file_metadata,
+            default_target_policy(90 * GIB),
+            SourceTaskMemoryModel::join_leaf_stream(false),
+            throughput,
+            SourceChunkPlanningOptions::default(),
+        );
+        assert_eq!(frame.max_source_chunk_bytes, Some(18 * GIB));
+        assert_eq!(frame.preferred_chunk_bytes(), None);
     }
 
     #[test]

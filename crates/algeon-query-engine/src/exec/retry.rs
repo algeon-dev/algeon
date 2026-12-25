@@ -78,6 +78,9 @@ pub(in crate::exec) fn record_retryable_resource_error(error: &QueryError, metri
 /// attempt to end, when one is running, because only work of the same attempt returns memory to
 /// its cap. Each query-cap rejection counts in `retry_resource_exhausted_count`, and each unit that
 /// `shrink` replaced counts in `retry_count`.
+///
+/// A clone is an independent cursor over the same pending units.
+#[derive(Clone)]
 pub(in crate::exec) struct RetryWork<U> {
     /// Operation named by a cancellation error from this boundary.
     stage: &'static str,

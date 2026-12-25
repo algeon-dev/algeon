@@ -84,8 +84,8 @@ pub(in crate::exec::bounded) use join::{
     execute_bounded_compiled_join_materialize_preserving_stream, execute_bounded_compiled_join_probe_from_frame_stream,
     execute_bounded_compiled_join_probe_from_resident_frame, execute_bounded_compiled_join_probe_from_stream,
     materialize_bounded_join_leaf_local_parquet_source_stream, partitioned_join_build_commitment,
-    plan_bounded_aggregate_input_local_parquet_source_stream, plan_bounded_join_leaf_local_parquet_source_stream,
-    plan_bounded_shared_join_aggregate_local_parquet_source_stream,
+    plan_bounded_aggregate_input_local_parquet_source_stream, plan_bounded_join_leaf_frame_local_parquet_source_stream,
+    plan_bounded_join_leaf_local_parquet_source_stream, plan_bounded_shared_join_aggregate_local_parquet_source_stream,
     plan_bounded_unary_chain_local_parquet_source_stream, release_bounded_compiled_join_probe_state,
     stateless_streaming_probe_supported, try_start_bounded_join_leaf_local_parquet_source_prefetch,
 };

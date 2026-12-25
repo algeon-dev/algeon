@@ -57,7 +57,23 @@ outside this limit.
 
 If a request exceeds the grant, an operator can move eligible batches to
 host memory, wait for other work in the attempt to finish or retry a smaller
-piece. For example, a scan can split a chunk along row-group boundaries.
+piece. For example, a scan can split a chunk along row-group boundaries, a
+projection over streamed frames can deliver a frame in row ranges, and a
+partitioned join that streams its output can deliver the output of one probe
+chunk in several frames.
+
+When a reusable hash join streams its output with a two-pass probe, the
+first pass counts matches before allocating row indices. If the two index
+arrays would use more than a quarter of the grant or each would exceed the
+[GPU column row limit](../reference/data-type-support.md#list-column-limits),
+the join splits independent probe rows into ranges. It frees each range's
+indices after gathering its last output frame.
+
+A consumer pulling these frames can release one before requesting the next.
+Before a range delivers its first frame, the join can retry the range in
+halves. After that, only the remaining output slices can shrink. A join that
+tracks unmatched build rows across the probe input, such as a full outer
+join, probes its whole input in one call, and its indices have to fit.
 
 **The final result still has to fit.** A scan can run out of space on its
 last chunk because the GPU holds the full result before sending the first
@@ -133,7 +149,7 @@ removed.
 Each GPU task checks before it starts. A join task also checks before each of
 its segments:
 
-- a probe chunk
+- a probe chunk, and each row range of a hash join probe chunk
 - hash-partitioning one input chunk, and copying or concatenating one partition
 - a hash table over one build partition
 - joining one partition, or one output slice

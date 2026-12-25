@@ -1,5 +1,7 @@
 use super::{
-    BoundedJoinSideFrame, GpuHashJoinBuildHandle, Instant, JoinNode, JoinSide, Result, release_bounded_join_side_frame,
+    BoundedJoinSideFrame, GpuHashJoinBuildHandle, Instant, JoinNode, JoinSide, Result,
+    probe::RootHashJoinOutputBound,
+    release_bounded_join_side_frame,
     stream::{proportional_join_stream_bytes, reusable_hash_join_stream_chunk_rows},
     sum_bounds, validate_executable_join_subset,
 };
@@ -52,6 +54,9 @@ pub(in crate::exec::bounded) struct BoundedRootHashJoinProbeState {
     pub(in crate::exec::bounded::join::hash) indices: cudf::DataFrameHashJoinPairIndices,
     /// Device bytes of `indices`, read right after the probe.
     pub(in crate::exec::bounded::join::hash) gather_map_bytes: u64,
+    /// Bounds any slice of the output; the two fields below are its values for the whole output
+    /// and for one row.
+    pub(in crate::exec::bounded::join::hash) output_bound: RootHashJoinOutputBound,
     /// Upper bound on the bytes of the full materialized output, or `None` when a column
     /// has no closed-form bound. This sizes slices and is reported in metrics; it is not
     /// a reservation against the grant, whose cap the query allocator enforces.
@@ -61,31 +66,43 @@ pub(in crate::exec::bounded) struct BoundedRootHashJoinProbeState {
 }
 
 impl BoundedRootHashJoinProbeState {
-    /// Device bytes one materialized slice can need, or `None` when the output
-    /// has no byte bound.
-    ///
-    /// Sums three terms: the slice's share of the output bound, the one-row bound (the
-    /// bound is not linear in row count because of offset and padding terms), and the
-    /// gather-map bytes a slice of that length reserves. The materialized stream reports
-    /// this as its largest frame hint. An empty probe result needs no bytes.
+    /// Device bytes one materialized slice can need; see [`root_hash_join_slice_admission_bytes`].
+    /// The materialized stream reports this as its largest frame hint.
     pub(in crate::exec::bounded) fn materialize_admission_bytes(&self, stream_target_bytes: u64) -> Option<u64> {
-        let output_rows = self.indices.build().len() as u64;
-        if output_rows == 0 {
-            return Some(0);
-        }
-        let chunk_rows = reusable_hash_join_stream_chunk_rows(
-            output_rows,
+        root_hash_join_slice_admission_bytes(
+            self.indices.build().len() as u64,
             self.output_reservation_bytes,
-            stream_target_bytes.max(1),
-        );
-        let chunk_output_bytes = sum_bounds(
-            proportional_join_stream_bytes(self.output_reservation_bytes, chunk_rows as u64, output_rows),
             self.minimum_output_reservation_bytes,
-        );
-        let slice_gather_map_bytes =
-            cudf::DataFrameJoinPairIndices::reservation_size_bytes_for_len(chunk_rows).ok().map(|bytes| bytes as u64);
-        sum_bounds(chunk_output_bytes, slice_gather_map_bytes)
+            stream_target_bytes,
+        )
     }
+}
+
+/// Device bytes one materialized slice of an output of `output_rows` rows can need, or `None` when
+/// the output has no byte bound.
+///
+/// Sums three terms: the slice's share of `output_reservation_bytes`, the bound of the whole
+/// output; `minimum_output_reservation_bytes`, the one-row bound (the bound is not linear in row
+/// count because of offset and padding terms); and the gather-map bytes a slice of that length
+/// reserves. An empty output needs no bytes.
+pub(in crate::exec::bounded::join::hash) fn root_hash_join_slice_admission_bytes(
+    output_rows: u64,
+    output_reservation_bytes: Option<u64>,
+    minimum_output_reservation_bytes: Option<u64>,
+    stream_target_bytes: u64,
+) -> Option<u64> {
+    if output_rows == 0 {
+        return Some(0);
+    }
+    let chunk_rows =
+        reusable_hash_join_stream_chunk_rows(output_rows, output_reservation_bytes, stream_target_bytes.max(1));
+    let chunk_output_bytes = sum_bounds(
+        proportional_join_stream_bytes(output_reservation_bytes, chunk_rows as u64, output_rows),
+        minimum_output_reservation_bytes,
+    );
+    let slice_gather_map_bytes =
+        cudf::DataFrameJoinPairIndices::reservation_size_bytes_for_len(chunk_rows).ok().map(|bytes| bytes as u64);
+    sum_bounds(chunk_output_bytes, slice_gather_map_bytes)
 }
 
 /// Drops the build frame and the hash table handle. Other clones of the handle, such as

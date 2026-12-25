@@ -323,9 +323,11 @@ pub fn algeon::cugraph_sql::CugraphAlgoExec::apply_expressions(&self, &mut dyn c
 pub fn algeon::cugraph_sql::CugraphAlgoExec::benefits_from_input_partitioning(&self) -> alloc::vec::Vec<bool>
 pub fn algeon::cugraph_sql::CugraphAlgoExec::children(&self) -> alloc::vec::Vec<&alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>>
 pub fn algeon::cugraph_sql::CugraphAlgoExec::execute(&self, usize, alloc::sync::Arc<datafusion_execution::task::TaskContext>) -> datafusion_common::error::Result<datafusion_execution::stream::SendableRecordBatchStream>
+pub fn algeon::cugraph_sql::CugraphAlgoExec::input_distribution_requirements(&self) -> datafusion_physical_plan::distribution_requirements::InputDistributionRequirements
 pub fn algeon::cugraph_sql::CugraphAlgoExec::metrics(&self) -> core::option::Option<datafusion_physical_expr_common::metrics::MetricsSet>
 pub fn algeon::cugraph_sql::CugraphAlgoExec::name(&self) -> &str
 pub fn algeon::cugraph_sql::CugraphAlgoExec::properties(&self) -> &alloc::sync::Arc<datafusion_physical_plan::execution_plan::PlanProperties>
+pub fn algeon::cugraph_sql::CugraphAlgoExec::required_input_ordering(&self) -> alloc::vec::Vec<core::option::Option<datafusion_physical_expr_common::sort_expr::OrderingRequirements>>
 pub fn algeon::cugraph_sql::CugraphAlgoExec::with_new_children(alloc::sync::Arc<Self>, alloc::vec::Vec<alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>>) -> datafusion_common::error::Result<alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>>
 pub struct algeon::cugraph_sql::CugraphAlgorithmSpec
 pub algeon::cugraph_sql::CugraphAlgorithmSpec::algorithm: algeon::cugraph_sql::CugraphAlgorithm
