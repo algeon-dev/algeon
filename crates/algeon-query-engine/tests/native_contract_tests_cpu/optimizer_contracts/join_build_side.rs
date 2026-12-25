@@ -278,6 +278,47 @@ fn join_build_side_selection_switches_inner_equi_join_to_small_left_input() {
 }
 
 #[test]
+fn inner_join_build_side_selection_counts_the_hash_table_of_each_side() {
+    const MIB: u64 = 1024 * 1024;
+    // Three hundred million rows of a few repeated keys encode to fewer bytes
+    // than the 56 million unique rows they join, but need a larger hash table.
+    let unique = (854 * MIB, 56_000_000);
+    let repeated = (395 * MIB, 300_000_000);
+    for (label, left, right, build_side) in [
+        ("repeated keys on the right", unique, repeated, JoinSide::Left),
+        ("repeated keys on the left", repeated, unique, JoinSide::Right),
+        ("a wide payload outweighs its smaller table", (6_000 * MIB, 56_000_000), repeated, JoinSide::Right),
+        ("equal rows leave the bytes to decide", (256 * MIB, 1_000), (128 * MIB, 1_000), JoinSide::Right),
+        ("an overflowing table falls back to bytes", (128 * MIB, u64::MAX / 2), (256 * MIB, 1_000), JoinSide::Left),
+    ] {
+        for current in [JoinSide::Left, JoinSide::Right] {
+            let result =
+                optimize_join_build_side_only(estimated_inner_join_plan(current, left.0, left.1, right.0, right.1));
+
+            assert_eq!(root_join_build_side(&result.plan), build_side, "{label}, current={current}");
+            let candidate = &result.diagnostics.join_build_side_selection.candidates[0];
+            assert_eq!(candidate.selection_basis, Some(JoinBuildSideSelectionBasis::ConservativeBytes), "{label}");
+            assert_eq!(candidate.applied, current != build_side, "{label}, current={current}");
+        }
+    }
+
+    // Semi and anti joins build no such table, so input bytes still decide.
+    for join_type in [JoinType::LeftSemi, JoinType::LEFT_ANTI] {
+        let plan = estimated_semi_anti_join_plan(
+            join_type.clone(),
+            None,
+            JoinSide::Right,
+            unique.0,
+            unique.1,
+            repeated.0,
+            repeated.1,
+        );
+        let result = optimize_join_build_side_only(plan);
+        assert_eq!(root_join_build_side(&result.plan), JoinSide::Right, "{join_type}");
+    }
+}
+
+#[test]
 fn join_build_side_selection_prefers_grouped_aggregate_keyset_side_when_size_is_unknown() {
     let mut builder = QueryPlanBuilder::new();
     let raw_keyset =

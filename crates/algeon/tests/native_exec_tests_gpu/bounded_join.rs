@@ -202,6 +202,10 @@ fn bounded_join_cases_1() {
             native_optimizer_rule_builds_join_fed_side_from_advisory_statistics_and_matches_cpu_results,
         ),
         (
+            "native_optimizer_rule_builds_unique_side_when_repeated_keys_encode_smaller_and_matches_cpu_results",
+            native_optimizer_rule_builds_unique_side_when_repeated_keys_encode_smaller_and_matches_cpu_results,
+        ),
+        (
             "native_optimizer_rule_keeps_results_correct_when_advisory_build_side_is_misestimated",
             native_optimizer_rule_keeps_results_correct_when_advisory_build_side_is_misestimated,
         ),
@@ -564,6 +568,76 @@ fn native_optimizer_rule_keeps_results_correct_when_advisory_build_side_is_mises
     let total: i64 = native_rows.iter().map(|(_, total)| *total).sum();
     let fact_total: i64 = (0..2_000_i64).sum();
     assert_eq!(total, fact_total * 50);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// One key holds nine tenths of `edges`, so Parquet encodes its four million
+/// rows in fewer bytes than the unique `vertices` rows. A hash table over them
+/// does not fit the 128 MiB query grant; one over `vertices` does.
+fn native_optimizer_rule_builds_unique_side_when_repeated_keys_encode_smaller_and_matches_cpu_results() {
+    let dir = unique_temp_dir("algeon-datafusion-native-exec-repeated-key-build-side");
+    let vertices = dir.join("vertices.parquet");
+    let edges = dir.join("edges.parquet");
+    let vertex_rows = 500_000_i64;
+    let vertex_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("asset_id", DataType::Int64, false),
+    ]));
+    write_batch(
+        &vertices,
+        Arc::clone(&vertex_schema),
+        RecordBatch::try_new(
+            vertex_schema,
+            vec![
+                Arc::new(Int64Array::from_iter((0..vertex_rows).map(|id| (id != 5).then_some(id)))),
+                Arc::new(Int64Array::from_iter_values((0..vertex_rows).map(|id| id * 7 + 1))),
+            ],
+        )
+        .unwrap(),
+    );
+    let edge_schema = Arc::new(Schema::new(vec![Field::new("subject_id", DataType::Int64, true)]));
+    let subjects = Int64Array::from_iter((0..4_000_000_i64).map(|row| {
+        let subject = if row % 10 < 9 { 0 } else { 1 + row / 10 % 63 };
+        (row % 97 != 0).then_some(subject)
+    }));
+    write_batch(&edges, Arc::clone(&edge_schema), RecordBatch::try_new(edge_schema, vec![Arc::new(subjects)]).unwrap());
+
+    let plan = single_partition_sql_plan_with_parquet_tables(
+        &[("vertices", &vertices), ("edges", &edges)],
+        "SELECT COUNT(DISTINCT v.asset_id) AS subjects, COUNT(*) AS pairs
+         FROM vertices v JOIN edges e ON v.id = e.subject_id",
+    );
+    let rule = AlgeonNativePhysicalOptimizerRule::new(native_optimizer_config());
+    let (optimized, diagnostics) =
+        rule.optimize_with_diagnostics(Arc::clone(&plan), &ConfigOptions::default()).unwrap();
+    let diagnostics = diagnostics.expect("native optimizer should record a planning report");
+    assert_eq!(diagnostics.report.selected_count(), 1, "outcomes={:?}", diagnostics.report.outcomes());
+    let selection = &diagnostics.native_optimizer.join_build_side_selection;
+    let [candidate] = selection.candidates.as_slice() else {
+        panic!("the inner join should be the only candidate: {selection:?}");
+    };
+    let (unique, repeated) = if candidate.left_estimated_rows == Some(vertex_rows as u64) {
+        (
+            (JoinSide::Left, candidate.left_estimated_bytes),
+            (candidate.right_estimated_rows, candidate.right_estimated_bytes),
+        )
+    } else {
+        (
+            (JoinSide::Right, candidate.right_estimated_bytes),
+            (candidate.left_estimated_rows, candidate.left_estimated_bytes),
+        )
+    };
+    assert_eq!(repeated.0, Some(4_000_000));
+    assert!(repeated.1 < unique.1, "the repeated keys must encode smaller: {candidate:?}");
+    assert_eq!(candidate.selection_basis, Some(JoinBuildSideSelectionBasis::ConservativeBytes));
+    assert_eq!(candidate.after_build_side.unwrap_or(candidate.before_build_side), unique.0);
+
+    let counts = |plan| {
+        let batches = block_on(collect(plan, Arc::new(TaskContext::default()))).unwrap();
+        (int64_array(&batches[0], 0).value(0), int64_array(&batches[0], 1).value(0))
+    };
+    assert_eq!(counts(optimized), counts(plan));
 
     fs::remove_dir_all(dir).unwrap();
 }
