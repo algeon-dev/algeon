@@ -325,6 +325,18 @@ fn hash_join_pre_build_reservation_matches_larger_build_table() {
             .unwrap();
 
     assert_hash_join_pre_build_matches_built_size(&build, &["k0", "k1"], hash_join_options());
+
+    // Join build-side selection in the query planner charges 16 bytes per build
+    // row whether or not keys repeat (`HASH_JOIN_TABLE_BYTES_PER_ROW`).
+    let rows = 1 << 16;
+    for distinct in [1, 64, rows] {
+        let keys = (0..rows).map(|row| row % distinct).collect::<Vec<i32>>();
+        let build = id_frame(runtime.series(&keys).unwrap());
+        let hash_join = build.on(Exec::RETAINED).build_hash_join(["id"], hash_join_options()).unwrap();
+        let bytes = hash_join.device_allocated_size_bytes().unwrap();
+        let table_bytes = 16 * rows as usize;
+        assert!((table_bytes..table_bytes + 1024).contains(&bytes), "distinct={distinct}: {bytes}");
+    }
 }
 
 fn hash_join_pre_build_reservation_matches_non_nullable_string_build_artifact() {

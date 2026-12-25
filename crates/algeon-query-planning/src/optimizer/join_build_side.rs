@@ -9,8 +9,12 @@
 //! a left join or a right-building semi join has one executable orientation.
 //! Evidence is consulted in the order [`JoinBuildSideSelectionBasis`] lists:
 //! conservative estimates, the small thresholds, frontend advisories, then a
-//! grouped-aggregate keyset. A conservative estimate is never replaced by an
-//! advisory one. Rejection reasons and the selection basis are report contracts.
+//! grouped-aggregate keyset. For an inner join the conservative byte estimate
+//! covers what the build keeps resident: the input and a hash table that grows
+//! with its rows. Parquet encodes a repeated key column in few bytes, so input
+//! bytes alone would build on the side with more rows. A conservative estimate
+//! is never replaced by an advisory one. Rejection reasons and the selection
+//! basis are report contracts.
 //!
 //! The small thresholds also accept a proved row bound, under which an inner
 //! join emits at most the product of its inputs' bounds. A product is a sound
@@ -29,6 +33,11 @@ use crate::{
         advisory_output_rows, estimated_output_bytes, estimated_output_rows,
     },
 };
+
+/// Device bytes a cuDF hash join keeps per build row beside the build input:
+/// two 4-byte slots at the default load factor of 0.5, one 4-byte group offset
+/// and one 4-byte row index. Repeated keys cost the same as distinct ones.
+const HASH_JOIN_TABLE_BYTES_PER_ROW: u64 = 16;
 
 /// Stable rule name used in optimizer diagnostics.
 pub const JOIN_BUILD_SIDE_SELECTION_RULE_NAME: &str = "join_build_side_selection";
@@ -164,7 +173,9 @@ pub struct JoinBuildSideSelectionCandidateDiagnostics {
 /// Evidence class that decided a build side, in the order the pass consults it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinBuildSideSelectionBasis {
-    /// Both sides had conservative byte estimates and one was smaller.
+    /// Both sides had conservative byte estimates and one was smaller. An inner
+    /// join whose sides both have row estimates adds the hash table's bytes for
+    /// those rows to each side before comparing.
     ConservativeBytes,
     /// Both sides had conservative row estimates and one was smaller.
     ConservativeRows,
@@ -240,7 +251,7 @@ pub(crate) fn optimize_join_build_side_selection(
         let left = SideEstimate::for_join_side(&plan, join, JoinSide::Left);
         let right = SideEstimate::for_join_side(&plan, join, JoinSide::Right);
         let before = join.spec.build_side;
-        let selected = select_build_side(before, left, right, options);
+        let selected = select_build_side(&join.spec.join_type, before, left, right, options);
         let mut candidate = JoinBuildSideSelectionCandidateDiagnostics {
             rule_name: JOIN_BUILD_SIDE_SELECTION_RULE_NAME,
             candidate_node_id: node.id,
@@ -307,11 +318,18 @@ fn join_build_side_selection_supported(node_id: NodeId, join: &JoinNode, inputs:
 }
 
 fn select_build_side(
+    join_type: &JoinType,
     current: JoinSide,
     left: SideEstimate,
     right: SideEstimate,
     options: &JoinBuildSideSelectionOptions,
 ) -> Option<(JoinSide, JoinBuildSideSelectionBasis)> {
+    // Semi and anti joins build a different table, so only inner joins count it.
+    if *join_type == JoinType::Inner
+        && let Some(side) = smaller_known_side(left.hash_build_bytes(), right.hash_build_bytes())
+    {
+        return Some((side, JoinBuildSideSelectionBasis::ConservativeBytes));
+    }
     if let Some(side) = smaller_known_side(left.bytes, right.bytes) {
         return Some((side, JoinBuildSideSelectionBasis::ConservativeBytes));
     }
@@ -403,6 +421,12 @@ impl SideEstimate {
             advisory_bytes: advisory_output_bytes(plan, node_id),
             has_grouped_aggregate_keyset: join_side_keys_are_grouped_aggregate_keyset(plan, join, side),
         }
+    }
+
+    /// Bytes an inner hash join keeps resident when it builds on this side: the
+    /// input and its hash table. Unknown without both estimates or on overflow.
+    fn hash_build_bytes(self) -> Option<u64> {
+        self.rows?.checked_mul(HASH_JOIN_TABLE_BYTES_PER_ROW)?.checked_add(self.bytes?)
     }
 
     /// `proved_rows` equals `rows` whenever `rows` is known, so it covers the
