@@ -261,7 +261,7 @@ impl InputMeasure {
             total_chunks += stream.chunks().len() as u64;
             total_bytes = total_bytes.and_then(|acc| planned_bytes(stream.chunks()).map(|b| acc + b));
         }
-        total_bytes.map_or_else(|| Self::Chunks { whole: total_chunks }, |whole| Self::PlannedBytes { whole })
+        total_bytes.map_or(Self::Chunks { whole: total_chunks }, |whole| Self::PlannedBytes { whole })
     }
 
     fn share_of(self, chunks: &[SourceChunk]) -> InputShare {

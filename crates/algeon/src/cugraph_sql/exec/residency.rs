@@ -58,8 +58,8 @@ pub(super) fn cugraph_datafusion_edge_plan_residency_analysis(
     if let Some(plan) = &lowering.plan {
         return Ok(graph_residency_descriptor_for_edge_plan(plan, native_spec));
     }
-    Ok(direct_parquet_descriptor.map_or_else(
-        || GraphResidencyPlanAnalysis::Bypass(GraphSourceFingerprintBypassReason::NonLocalParquetSource),
+    Ok(direct_parquet_descriptor.map_or(
+        GraphResidencyPlanAnalysis::Bypass(GraphSourceFingerprintBypassReason::NonLocalParquetSource),
         GraphResidencyPlanAnalysis::Keyable,
     ))
 }

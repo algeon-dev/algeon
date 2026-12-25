@@ -642,7 +642,7 @@ fn pearson(left: &[f64], right: &[f64]) -> Option<f64> {
         right_variance += (right - right_mean).powi(2);
     }
     let scale = (left_variance * right_variance).sqrt();
-    (scale > 0.0).then(|| covariance / scale)
+    (scale > 0.0).then_some(covariance / scale)
 }
 
 fn cells_match(column: &str, actual: Cell, expected: Cell) -> bool {
