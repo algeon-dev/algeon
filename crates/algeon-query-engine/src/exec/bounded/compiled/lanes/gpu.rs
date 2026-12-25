@@ -23,10 +23,13 @@ use query_planning::{
     chunk::{SourceChunk, SourceChunkBatch, plan_source_chunk_batches},
     error::{QueryErrorCode, Result},
     execution_contracts::SourceChunkPlanningMode,
-    expr::{AggregateExpr, AggregateFunction, AggregateSpec, ColumnRef, Expr, LimitSpec},
+    expr::{AggregateExpr, AggregateFunction, AggregateSpec, BinaryOp, ColumnRef, Expr, LimitSpec, LiteralValue},
     mode::StatisticalAggregateExecutionMode,
     pipeline::{CompiledPipeline, PipelineTaskKind, ResidentDataForm},
-    plan::{JoinKey, JoinOutputColumn, JoinSide, JoinSpec, JoinType, ProjectionOutput, QueryPlan, QueryPlanBuilder},
+    plan::{
+        FilterNode, JoinKey, JoinOutputColumn, JoinSide, JoinSpec, JoinType, ProjectionOutput, QueryPlan,
+        QueryPlanBuilder,
+    },
     policy::PlanningPolicy,
     source::{LiteralBatchSource, LocalParquetFile, LocalParquetSource, SourceNode},
 };
@@ -1708,13 +1711,14 @@ fn parquet_union_with_every_row_group_pruned_reaches_joins_as_an_empty_input() {
     assert_eq!(run(&inner_join_probe, "inner join, union probe"), vec![None]);
 }
 
-/// Writes `files` one-row-group Parquet files of 100 key/value rows, the
+/// Writes `files` one-row-group Parquet files of `rows` key/value rows, the
 /// layout a Spark writer leaves on S3, and returns a source that declares
 /// `row_group_bytes` for each, so every file is one chunk and several chunks
 /// share a batch.
 fn single_row_group_files_source(
     dir: &Path,
     files: usize,
+    rows: usize,
     row_group_bytes: u64,
     schema: &Arc<Schema>,
 ) -> (Vec<PathBuf>, LocalParquetSource) {
@@ -1723,16 +1727,16 @@ fn single_row_group_files_source(
         .iter()
         .enumerate()
         .map(|(index, path)| {
-            let first = i32::try_from(index * 100).unwrap();
-            let keys = (first..first + 100).collect::<Vec<i32>>();
+            let first = i32::try_from(index * rows).unwrap();
+            let keys = (first..).take(rows).collect::<Vec<i32>>();
             let values = keys.iter().copied().map(i64::from).collect::<Vec<i64>>();
-            write_row_grouped_key_value_parquet(path, &keys, &values, 100);
+            write_row_grouped_key_value_parquet(path, &keys, &values, rows);
             LocalParquetFile::new(path)
                 .with_file_size_bytes(std::fs::metadata(path).unwrap().len())
                 .with_row_group_bytes(vec![row_group_bytes])
                 .with_projected_row_group_bytes(vec![row_group_bytes], vec![row_group_bytes])
                 .with_row_group_decoded_bytes(vec![row_group_bytes])
-                .with_row_group_rows(vec![100])
+                .with_row_group_rows(vec![rows as u64])
         })
         .collect();
     (paths, LocalParquetSource::from_files(files, Arc::clone(schema), vec!["k".into(), "v".into()]))
@@ -1760,13 +1764,13 @@ fn multi_chunk_join_leaf_read_ahead_prefetches_and_releases_on_early_stop() {
     let dir = unique_temp_dir("query-engine-join-leaf-read-ahead");
     let schema =
         Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false), Field::new("v", DataType::Int64, true)]));
-    let (paths, _) = single_row_group_files_source(&dir, 1, 1, &schema);
+    let (paths, _) = single_row_group_files_source(&dir, 1, 100, 1, &schema);
     let plan = row_grouped_count_plan(&paths[0], &schema);
     let test_context = backend.admit(&plan, None).expect("multi-file plan admits");
     let context: &ExecutionContext = test_context.context.context();
     let capacity = context.attempt_stream_provider_route().expect("fork route").lane_capacity();
     let source_node_id = NodeId::from_index_for_test(0);
-    let (_, source) = single_row_group_files_source(&dir, 12, read_ahead_chunk_bytes(context), &schema);
+    let (_, source) = single_row_group_files_source(&dir, 12, 100, read_ahead_chunk_bytes(context), &schema);
 
     // 1. Full drain with read-ahead reads every batch (1,200 rows) and records prefetches.
     let metrics = ExecutionMetrics::detached("join-leaf-read-ahead-full");
@@ -1816,6 +1820,71 @@ fn multi_chunk_join_leaf_read_ahead_prefetches_and_releases_on_early_stop() {
     assert_eq!(reacquired.len(), capacity);
 }
 
+/// Materializing a filtered join leaf reads its batches ahead of the filter. Under a cap that
+/// holds one batch's read but not two, the reads that do not fit are discarded and read again:
+/// every row arrives once and no batch is cut.
+#[test]
+fn filtered_join_leaf_materialization_reads_ahead_within_the_cap() {
+    use query_planning::plan::NodeId;
+
+    use crate::exec::bounded::{
+        BoundedExecutionAttempt, materialize_bounded_join_leaf_local_parquet_source_stream,
+        plan_bounded_join_leaf_local_parquet_source_stream,
+    };
+
+    const FILES: usize = 12;
+    const KEPT_ROWS: i32 = 1_000;
+
+    let backend = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    let schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false), Field::new("v", DataType::Int64, true)]));
+    let source_node_id = NodeId::from_index_for_test(0);
+    // A batch of four 250,000-row files decodes to 12 MB and holds its 12 MB of pages while it does.
+    for (label, rows, cap_bytes) in [("roomy", 2_000, None), ("tight", 250_000, Some(32 * 1024 * 1024))] {
+        let dir = unique_temp_dir("query-engine-filtered-join-leaf-read-ahead");
+        let (paths, _) = single_row_group_files_source(&dir, 1, rows, 1, &schema);
+        let plan = row_grouped_count_plan(&paths[0], &schema);
+        let test_context = backend.admit(&plan, cap_bytes).expect("multi-file plan admits");
+        let context: &ExecutionContext = test_context.context.context();
+        let (_, source) = single_row_group_files_source(&dir, FILES, rows, read_ahead_chunk_bytes(context), &schema);
+        let metrics = ExecutionMetrics::detached("filtered-join-leaf-read-ahead");
+        let metrics_context = metrics.scope_context(context).expect("metrics scope applies");
+        let mut execution =
+            BoundedExecutionAttempt::new(&metrics_context, metrics_context.device_budget_bytes(), &metrics);
+        // The last rows of the leaf, so a batch lost or read twice changes the count.
+        let first_kept = i32::try_from(FILES * rows).unwrap() - KEPT_ROWS;
+        let leaf = plan_bounded_join_leaf_local_parquet_source_stream(
+            &metrics_context,
+            &source,
+            source_node_id,
+            false,
+            &metrics,
+        )
+        .expect("leaf plans")
+        .with_filter_stage(
+            NodeId::from_index_for_test(1),
+            FilterNode {
+                input: source_node_id,
+                predicate: Expr::binary(
+                    Expr::column("k"),
+                    BinaryOp::GtEq,
+                    Expr::literal(LiteralValue::Int32(first_kept)),
+                ),
+            },
+        );
+
+        let frame = materialize_bounded_join_leaf_local_parquet_source_stream(&mut execution, leaf)
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+
+        assert_eq!(frame.frame.num_rows(), KEPT_ROWS as usize, "{label}");
+        let facts = metrics.snapshot();
+        assert!(facts.source_read_prefetches_started > 0, "{label}: the filtered leaf must read ahead");
+        assert_eq!(facts.source_read_prefetches_abandoned > 0, cap_bytes.is_some(), "{label}");
+        assert_eq!(facts.retry_count, 0, "{label}: a discarded read is repeated whole");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// The batches a join leaf over `source` reads, cut the way its pull stream
 /// cuts them: up to four of the fixture's chunks per batch.
 fn read_ahead_test_batches(context: &ExecutionContext, chunks: &[SourceChunk]) -> Vec<SourceChunkBatch> {
@@ -1841,7 +1910,7 @@ fn join_leaf_read_ahead_joins_its_pending_read_and_keeps_non_retryable_failures(
     let dir = unique_temp_dir("query-engine-join-leaf-read-ahead-failures");
     let schema =
         Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false), Field::new("v", DataType::Int64, true)]));
-    let (paths, _) = single_row_group_files_source(&dir, 1, 1, &schema);
+    let (paths, _) = single_row_group_files_source(&dir, 1, 100, 1, &schema);
     let plan = row_grouped_count_plan(&paths[0], &schema);
     let source_node_id = NodeId::from_index_for_test(0);
 
@@ -1851,7 +1920,7 @@ fn join_leaf_read_ahead_joins_its_pending_read_and_keeps_non_retryable_failures(
         let test_context =
             backend.admit_with_cancellation(&plan, None, cancellation.clone()).expect("multi-file plan admits");
         let context: &ExecutionContext = test_context.context.context();
-        let (_, source) = single_row_group_files_source(&dir, 12, read_ahead_chunk_bytes(context), &schema);
+        let (_, source) = single_row_group_files_source(&dir, 12, 100, read_ahead_chunk_bytes(context), &schema);
         let metrics = ExecutionMetrics::detached("join-leaf-read-ahead-cancel");
         let metrics_context = metrics.scope_context(context).expect("metrics scope applies");
         let execution = BoundedExecutionAttempt::new(&metrics_context, metrics_context.device_budget_bytes(), &metrics);
@@ -1894,7 +1963,7 @@ fn join_leaf_read_ahead_joins_its_pending_read_and_keeps_non_retryable_failures(
     // 2. A prefetched batch whose readiness fails.
     let test_context = backend.admit(&plan, None).expect("multi-file plan admits");
     let context: &ExecutionContext = test_context.context.context();
-    let (_, source) = single_row_group_files_source(&dir, 12, read_ahead_chunk_bytes(context), &schema);
+    let (_, source) = single_row_group_files_source(&dir, 12, 100, read_ahead_chunk_bytes(context), &schema);
     let metrics = ExecutionMetrics::detached("join-leaf-read-ahead-readiness-failure");
     let metrics_context = metrics.scope_context(context).expect("metrics scope applies");
     let execution = BoundedExecutionAttempt::new(&metrics_context, metrics_context.device_budget_bytes(), &metrics);

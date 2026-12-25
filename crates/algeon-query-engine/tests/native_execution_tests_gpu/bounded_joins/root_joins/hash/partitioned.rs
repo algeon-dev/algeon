@@ -84,6 +84,10 @@ fn partitioned_counted_large_build_cases() {
             bounded_native_query_routes_large_keyed_inner_residual_build_to_partitioned_mixed_join,
         ),
         (
+            "bounded_joins::root_joins::hash::partitioned::bounded_native_query_reads_filtered_partitioned_mixed_probe_ahead",
+            bounded_native_query_reads_filtered_partitioned_mixed_probe_ahead,
+        ),
+        (
             "bounded_joins::root_joins::hash::partitioned::bounded_native_query_streams_partitioned_mixed_join_into_grouped_aggregate",
             bounded_native_query_streams_partitioned_mixed_join_into_grouped_aggregate,
         ),
@@ -474,6 +478,86 @@ fn bounded_native_query_routes_large_keyed_inner_residual_build_to_partitioned_m
     };
     assert_eq!(batch.num_rows(), 1);
     assert_eq!(batch.num_columns(), 3);
+    assert_eq!(int32_array(batch, 0).values().as_ref(), &[2]);
+    assert_eq!(int32_array(batch, 1).values().as_ref(), &[25]);
+    assert_eq!(string_array(batch, 2).iter().collect::<Vec<_>>(), vec![Some("two")]);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The partitioned mixed join materializes its probe leaf before it partitions it. A filter on that
+/// probe runs per source batch, and the leaf still starts each batch's read ahead of the filter.
+fn bounded_native_query_reads_filtered_partitioned_mixed_probe_ahead() {
+    let context = backend_context_with_grant_and_planning_policy(
+        8 * 1024 * 1024 * 1024,
+        planning_policy_with_large_build_rows(3),
+    );
+    let runtime = context.runtime().unwrap();
+    let dir = unique_temp_dir("query-engine-bounded-partitioned-mixed-filtered-probe-read-ahead");
+    let left_path = dir.join("lineitem.parquet");
+    let right_path = dir.join("orders.parquet");
+    let left_schema = write_row_grouped_join_left_parquet(&left_path);
+    let right_schema = write_join_right_parquet(&runtime, &right_path);
+    let output_schema = Arc::new(Schema::new(vec![
+        Field::new("order_id", DataType::Int32, false),
+        Field::new("qty", DataType::Int32, false),
+        Field::new("category", DataType::Utf8, false),
+    ]));
+
+    // Each row group is declared as large as the source chunk cap, so it is read as its own batch.
+    let row_group_bytes = vec![BackendTestPolicy::default().max_source_chunk_bytes; 4];
+    let left_source = LocalParquetSource::from_files(
+        vec![
+            LocalParquetFile::new(&left_path)
+                .with_file_size_bytes(fs::metadata(&left_path).unwrap().len())
+                .with_row_group_bytes(row_group_bytes.clone())
+                .with_projected_row_group_bytes(row_group_bytes.clone(), row_group_bytes.clone())
+                .with_row_group_decoded_bytes(row_group_bytes)
+                .with_row_group_rows(vec![1; 4]),
+        ],
+        Arc::clone(&left_schema),
+        vec!["order_id".to_string(), "qty".to_string()],
+    );
+
+    let mut builder = QueryPlanBuilder::new();
+    let left = builder.add_source(SourceNode::LocalParquet(left_source));
+    let filtered_left = builder
+        .add_filter(left, Expr::binary(Expr::column("qty"), BinaryOp::Gt, Expr::literal(LiteralValue::Int32(15))))
+        .unwrap();
+    let right = builder.add_source(SourceNode::LocalParquet(join_right_source(
+        &right_path,
+        &right_schema,
+        &["order_id", "category"],
+    )));
+    let join = builder
+        .add_join(
+            filtered_left,
+            right,
+            JoinSpec::new(JoinType::Inner, vec![join_order_id_key()])
+                .with_residual_predicate(qty_gt_right_order_id_times_ten())
+                .with_output_projection(vec![
+                    JoinOutputColumn::left(ColumnRef::input(0, "order_id", "order_id"), "order_id"),
+                    JoinOutputColumn::left(ColumnRef::input(0, "qty", "qty"), "qty"),
+                    JoinOutputColumn::right(ColumnRef::input(1, "category", "category"), "category"),
+                ])
+                .with_build_side(JoinSide::Right),
+            Arc::clone(&output_schema),
+        )
+        .unwrap();
+    let plan = builder.finish_with_host_sink(join).unwrap();
+
+    let result = execute_query_plan(&context, &plan).unwrap();
+    let metrics = result.metrics();
+    let join_metrics =
+        metrics.operators.iter().find_map(|operator| operator.join.as_ref()).expect("join metrics should be recorded");
+    assert_eq!(join_metrics.execution_strategy, "bounded_partitioned_mixed_keyed_residual_join");
+    assert!(metrics.source_read_prefetches_started > 0, "the filtered probe must read ahead");
+    assert_eq!(metrics.source_read_prefetches_completed, metrics.source_read_prefetches_started);
+    assert_eq!(metrics.source_chunks_committed, metrics.source_chunks_planned);
+
+    let QueryOutput::HostArrow(batch) = result.output() else {
+        panic!("host sink should materialize one RecordBatch");
+    };
     assert_eq!(int32_array(batch, 0).values().as_ref(), &[2]);
     assert_eq!(int32_array(batch, 1).values().as_ref(), &[25]);
     assert_eq!(string_array(batch, 2).iter().collect::<Vec<_>>(), vec![Some("two")]);
