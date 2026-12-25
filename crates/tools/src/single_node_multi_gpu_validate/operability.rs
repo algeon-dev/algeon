@@ -379,7 +379,7 @@ impl AttributionCompleteness {
             attributable_attempts,
             unattributable_attempts,
             attributable_fraction: (non_success_attempts != 0)
-                .then(|| attributable_attempts as f64 / non_success_attempts as f64),
+                .then_some(attributable_attempts as f64 / non_success_attempts as f64),
             by_outcome: by_outcome
                 .into_iter()
                 .map(|(outcome, (non_success_attempts, attributable_attempts))| OutcomeAttributionSummary {

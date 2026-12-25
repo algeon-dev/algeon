@@ -62,6 +62,13 @@ impl CopyServer {
         Self { client: connect_with_retry(addr).await, dir, ctx, server, shutdown }
     }
 
+    /// Stops the server and waits for the drain, which releases the one GPU backend a process can
+    /// own. A test that starts another server needs that; an aborted server releases it later.
+    async fn stop(self) {
+        self.shutdown.cancel();
+        timeout(Duration::from_secs(30), self.server).await.expect("the drain ends").unwrap().unwrap();
+    }
+
     fn path(&self, relative: &str) -> PathBuf {
         self.dir.path().join(relative)
     }
@@ -188,7 +195,7 @@ async fn an_allowed_target_does_not_admit_a_write_inside_explain() {
         let schema = coverage[0].schema();
         assert_eq!(coverage_string(&coverage[0], &schema, "row_kind", 0), "summary");
         assert_eq!(coverage_string(&coverage[0], &schema, "gpu_path", 0), "native");
-        server.server.abort();
+        server.stop().await;
     }
 }
 
@@ -616,7 +623,7 @@ async fn a_copy_that_fails_aborts_its_s3_upload() {
         server.refused(COPY_TO_S3, code, "").await;
         wait_for(&s3.uploads, 1).await;
         wait_for(&s3.aborts, 1).await;
-        server.server.abort();
+        server.stop().await;
     }
 }
 

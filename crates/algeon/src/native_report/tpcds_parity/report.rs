@@ -414,45 +414,6 @@ fn format_optional_usize(value: Option<usize>) -> String {
     value.map_or_else(|| "none".to_string(), |value| value.to_string())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tpcds_parity_row_fields_match_columns() {
-        let row = NativeTpcdsParityRow {
-            query_id: "q01".to_string(),
-            cpu_planning_status: ParityStageStatus::Succeeded,
-            cpu_runtime_status: ParityStageStatus::Succeeded,
-            native_planning_outcome: Some(CandidateOutcomeKind::NotSupported),
-            native_reason_code: Some("unsupported_operator".to_string()),
-            native_unsupported_category: Some("operator_join".to_string()),
-            final_disposition: Some(FinalPlanDisposition::DataFusion),
-            native_plan_fragment_count: Some(0),
-            host_datafusion_boundary_count: Some(0),
-            native_runtime_started: false,
-            native_runtime_outcome: NativeDataFusionRuntimeOutcome::NotStarted,
-            parity_status: ParityStatus::NativeRejected,
-            parity_detail: None,
-            cpu_output_rows: Some(0),
-            native_output_rows: None,
-            cpu_output_batches: Some(0),
-            native_output_batches: None,
-            cpu_output_fingerprint: None,
-            native_output_fingerprint: None,
-            comparison_mode: ParityComparisonMode::NotApplicable,
-            duckdb_output: NativeTpcdsParityExternalOutputSummary::not_configured(),
-            native_retry_count: None,
-            native_runtime_failure: None,
-        };
-        assert_eq!(row.fields().len(), NATIVE_TPCDS_PARITY_TSV_HEADER.split('\t').count());
-        assert_eq!(
-            row.to_tsv_line(),
-            "q01\tsucceeded\tsucceeded\tnot_supported\tunsupported_operator\toperator_join\tdatafusion\t0\t0\tfalse\tnot_started\tnative_rejected\tnone\t0\tnone\t0\tnone\tnone\tnone\tnot_applicable\tnot_configured\tnot_compared\tnone\tnone\tnone\tnone\tnone\tnone"
-        );
-    }
-}
-
 /// Workload-item input for the parity report, pairing the CPU and native
 /// execution outcomes for one TPC-DS query.
 #[derive(Debug, Clone)]
@@ -808,4 +769,43 @@ fn derive_parity_outcome(
         ParityCompareOptions::strict_native(),
     );
     (result.status, result.mode, result.detail, Some(result.cpu_fingerprint), Some(result.native_fingerprint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tpcds_parity_row_fields_match_columns() {
+        let row = NativeTpcdsParityRow {
+            query_id: "q01".to_string(),
+            cpu_planning_status: ParityStageStatus::Succeeded,
+            cpu_runtime_status: ParityStageStatus::Succeeded,
+            native_planning_outcome: Some(CandidateOutcomeKind::NotSupported),
+            native_reason_code: Some("unsupported_operator".to_string()),
+            native_unsupported_category: Some("operator_join".to_string()),
+            final_disposition: Some(FinalPlanDisposition::DataFusion),
+            native_plan_fragment_count: Some(0),
+            host_datafusion_boundary_count: Some(0),
+            native_runtime_started: false,
+            native_runtime_outcome: NativeDataFusionRuntimeOutcome::NotStarted,
+            parity_status: ParityStatus::NativeRejected,
+            parity_detail: None,
+            cpu_output_rows: Some(0),
+            native_output_rows: None,
+            cpu_output_batches: Some(0),
+            native_output_batches: None,
+            cpu_output_fingerprint: None,
+            native_output_fingerprint: None,
+            comparison_mode: ParityComparisonMode::NotApplicable,
+            duckdb_output: NativeTpcdsParityExternalOutputSummary::not_configured(),
+            native_retry_count: None,
+            native_runtime_failure: None,
+        };
+        assert_eq!(row.fields().len(), NATIVE_TPCDS_PARITY_TSV_HEADER.split('\t').count());
+        assert_eq!(
+            row.to_tsv_line(),
+            "q01\tsucceeded\tsucceeded\tnot_supported\tunsupported_operator\toperator_join\tdatafusion\t0\t0\tfalse\tnot_started\tnative_rejected\tnone\t0\tnone\t0\tnone\tnone\tnone\tnot_applicable\tnot_configured\tnot_compared\tnone\tnone\tnone\tnone\tnone\tnone"
+        );
+    }
 }

@@ -866,7 +866,10 @@ mod tests {
         observability::{AttemptOutcome, QueryAttemptReport},
         runtime::{DeviceCapabilities, GpuDeviceMemoryLimit},
     };
-    use tokio::{runtime::Builder as TestRuntimeBuilder, time::timeout};
+    use tokio::{
+        runtime::Builder as TestRuntimeBuilder,
+        time::{sleep, timeout},
+    };
 
     use super::*;
     use crate::{
@@ -1269,7 +1272,15 @@ mod tests {
                 .await
                 .expect("the grant must be returned once the attempt ends")
                 .expect("released capacity must admit a replacement attempt");
-        assert_eq!(backend.backend().diagnostics().unwrap().admission.active_queries, 1);
+        // The first attempt returns its grant before its admission ticket, so the snapshot can still
+        // count it when the replacement is admitted.
+        timeout(Duration::from_secs(5), async {
+            while backend.backend().diagnostics().unwrap().admission.active_queries != 1 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("only the replacement stays active");
         drop(replacement);
     }
 

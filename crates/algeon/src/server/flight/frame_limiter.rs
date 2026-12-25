@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
-    pin::Pin,
+    pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll},
 };
@@ -326,7 +326,7 @@ where K: ArrowDictionaryKeyType {
 
 fn probe_max_encoded_len(batch: &RecordBatch) -> Result<usize, FlightError> {
     let input = iter([Ok(batch.clone())]);
-    let mut encoder = Box::pin(
+    let mut encoder = pin!(
         FlightDataEncoderBuilder::new().with_schema(batch.schema()).with_max_flight_data_size(usize::MAX).build(input),
     );
     let mut context = Context::from_waker(noop_waker_ref());

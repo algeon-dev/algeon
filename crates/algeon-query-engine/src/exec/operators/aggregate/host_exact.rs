@@ -314,7 +314,7 @@ impl HostAggregateState {
     fn evaluate_f64(&self) -> Option<f64> {
         match self {
             Self::Float { value, seen } => seen.then_some(*value),
-            Self::Avg { sum, count } => (*count > 0).then(|| *sum / *count as f64),
+            Self::Avg { sum, count } => (*count > 0).then_some(*sum / *count as f64),
             // Variance is undefined for `count <= ddof`; DataFusion yields NULL there.
             Self::Welford { function, count, m2, .. } => {
                 let ddof = function.statistical_ddof().expect("statistical state must carry ddof") as u64;
@@ -663,164 +663,6 @@ fn add_filtered_materialization_facts(
         if let Some(value) = extra_strategy_facts.get(key) {
             facts.insert(key, value.clone());
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use arrow::datatypes::{Field, Schema};
-
-    use super::*;
-
-    #[test]
-    fn filtered_materialization_facts_preserve_original_filter_count_for_exact_host_rows() {
-        let mut facts = BTreeMap::from([
-            ("aggregate_filter_count", "0".to_string()),
-            ("selected_strategy", "datafusion_exact_host_welford".to_string()),
-        ]);
-        let extra_strategy_facts = BTreeMap::from([
-            ("aggregate_filter_count", "1".to_string()),
-            ("filtered_input_materialization_strategy", "single_pass_with_columns".to_string()),
-            ("filtered_input_unsupported_stateful_merge", "true".to_string()),
-        ]);
-
-        add_filtered_materialization_facts(&mut facts, &extra_strategy_facts);
-
-        assert_eq!(facts.get("aggregate_filter_count").map(String::as_str), Some("1"));
-        assert_eq!(
-            facts.get("filtered_input_materialization_strategy").map(String::as_str),
-            Some("single_pass_with_columns")
-        );
-        assert_eq!(facts.get("filtered_input_unsupported_stateful_merge").map(String::as_str), Some("true"));
-    }
-
-    fn run_exact_host_aggregate(spec: &AggregateSpec, batch: &RecordBatch, output_fields: Vec<Field>) -> RecordBatch {
-        let output_schema = Arc::new(Schema::new(output_fields));
-        let metrics = ExecutionMetrics::detached("exact-host-aggregate");
-        execute_datafusion_exact_host_aggregate_batch(None, spec, batch, &output_schema, &metrics, None)
-            .expect("exact host aggregate executes")
-    }
-
-    fn output_column<T: 'static>(batch: &RecordBatch, index: usize) -> &T {
-        batch.column(index).as_any().downcast_ref::<T>().expect("output column has the declared type")
-    }
-
-    #[test]
-    fn exact_host_integer_aggregates_keep_datafusion_integer_semantics() {
-        let beyond_f64_integers = (1_i64 << 53) + 1;
-        let input_schema = Arc::new(Schema::new(vec![
-            Field::new("key", ArrowDataType::Int32, false),
-            Field::new("amount", ArrowDataType::Int64, false),
-            Field::new("quantity", ArrowDataType::Int32, false),
-            Field::new("units", ArrowDataType::UInt64, false),
-            Field::new("label", ArrowDataType::Utf8, true),
-            Field::new("price", ArrowDataType::Float64, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            input_schema,
-            vec![
-                Arc::new(Int32Array::from(vec![1, 1, 2, 2])),
-                Arc::new(Int64Array::from(vec![beyond_f64_integers, 2, i64::MAX, 1])),
-                Arc::new(Int32Array::from(vec![7, -3, i32::MIN, 5])),
-                Arc::new(UInt64Array::from(vec![u64::MAX, 2, 1, 1])),
-                Arc::new(StringArray::from(vec![Some("a"), None, Some("b"), Some("c")])),
-                Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 5.0])),
-            ],
-        )
-        .unwrap();
-        let spec = AggregateSpec::new(
-            vec![Expr::column("key")],
-            vec![
-                AggregateExpr::new(AggregateFunction::Sum, Expr::column("amount"), "amount_sum"),
-                AggregateExpr::new(AggregateFunction::Max, Expr::column("amount"), "amount_max"),
-                AggregateExpr::new(AggregateFunction::Min, Expr::column("quantity"), "quantity_min"),
-                AggregateExpr::new(AggregateFunction::Sum, Expr::column("units"), "units_sum"),
-                AggregateExpr::new(AggregateFunction::Count, Expr::column("label"), "label_count"),
-                AggregateExpr::new(AggregateFunction::StddevSamp, Expr::column("price"), "price_stddev"),
-            ],
-        );
-
-        let output = run_exact_host_aggregate(
-            &spec,
-            &batch,
-            vec![
-                Field::new("key", ArrowDataType::Int32, false),
-                Field::new("amount_sum", ArrowDataType::Int64, true),
-                Field::new("amount_max", ArrowDataType::Int64, true),
-                Field::new("quantity_min", ArrowDataType::Int32, true),
-                Field::new("units_sum", ArrowDataType::UInt64, true),
-                Field::new("label_count", ArrowDataType::Int64, false),
-                Field::new("price_stddev", ArrowDataType::Float64, true),
-            ],
-        );
-
-        assert_eq!(output_column::<Int32Array>(&output, 0).values().as_ref(), &[1, 2]);
-        // DataFusion sums signed and unsigned integers with wrapping arithmetic.
-        assert_eq!(output_column::<Int64Array>(&output, 1).values().as_ref(), &[beyond_f64_integers + 2, i64::MIN]);
-        assert_eq!(output_column::<Int64Array>(&output, 2).values().as_ref(), &[beyond_f64_integers, i64::MAX]);
-        assert_eq!(output_column::<Int32Array>(&output, 3).values().as_ref(), &[-3, i32::MIN]);
-        assert_eq!(output_column::<UInt64Array>(&output, 4).values().as_ref(), &[1, 2]);
-        assert_eq!(output_column::<Int64Array>(&output, 5).values().as_ref(), &[1, 2]);
-        assert_eq!(output_column::<Float64Array>(&output, 6).values().as_ref(), &[0.5_f64.sqrt(), 2.0_f64.sqrt()]);
-    }
-
-    #[test]
-    fn exact_host_float_min_max_follow_datafusion_nan_ordering() {
-        let min_max = |group_exprs: Vec<Expr>| {
-            AggregateSpec::new(
-                group_exprs,
-                vec![
-                    AggregateExpr::new(AggregateFunction::Min, Expr::column("value"), "value_min"),
-                    AggregateExpr::new(AggregateFunction::Max, Expr::column("value"), "value_max"),
-                ],
-            )
-        };
-        let value_fields = || {
-            vec![
-                Field::new("value_min", ArrowDataType::Float64, true),
-                Field::new("value_max", ArrowDataType::Float64, true),
-            ]
-        };
-        let bits = |array: &Float64Array| array.iter().map(|value| value.map(f64::to_bits)).collect::<Vec<_>>();
-        let expected = |values: &[f64]| values.iter().map(|value| Some(value.to_bits())).collect::<Vec<_>>();
-
-        // Grouped DataFusion MIN/MAX starts each group at the finite type bound
-        // and replaces the current value on any unordered comparison.
-        let grouped_batch = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![
-                Field::new("key", ArrowDataType::Int32, false),
-                Field::new("value", ArrowDataType::Float64, true),
-            ])),
-            vec![
-                Arc::new(Int32Array::from(vec![1, 1, 1, 2, 3, 3, 4, 4])),
-                Arc::new(Float64Array::from(vec![
-                    Some(1.0),
-                    Some(f64::NAN),
-                    Some(2.0),
-                    Some(f64::NEG_INFINITY),
-                    Some(-0.0),
-                    Some(0.0),
-                    Some(f64::INFINITY),
-                    None,
-                ])),
-            ],
-        )
-        .unwrap();
-        let mut grouped_fields = vec![Field::new("key", ArrowDataType::Int32, false)];
-        grouped_fields.extend(value_fields());
-        let grouped = run_exact_host_aggregate(&min_max(vec![Expr::column("key")]), &grouped_batch, grouped_fields);
-        assert_eq!(bits(output_column(&grouped, 1)), expected(&[2.0, f64::NEG_INFINITY, -0.0, f64::MAX]));
-        assert_eq!(bits(output_column(&grouped, 2)), expected(&[2.0, f64::MIN, -0.0, f64::INFINITY]));
-
-        // Global DataFusion MIN/MAX uses IEEE 754 total order.
-        let global_batch = RecordBatch::try_new(
-            Arc::new(Schema::new(vec![Field::new("value", ArrowDataType::Float64, true)])),
-            vec![Arc::new(Float64Array::from(vec![1.0, f64::NAN, 2.0]))],
-        )
-        .unwrap();
-        let global = run_exact_host_aggregate(&min_max(Vec::new()), &global_batch, value_fields());
-        assert_eq!(bits(output_column(&global, 0)), expected(&[1.0]));
-        assert!(output_column::<Float64Array>(&global, 1).value(0).is_nan());
     }
 }
 
@@ -1280,5 +1122,163 @@ fn host_aggregate_output_array(
         ArrowDataType::UInt64 => Arc::new(states.map(HostAggregateState::evaluate_u64).collect::<UInt64Array>()),
         ArrowDataType::Float64 => Arc::new(states.map(HostAggregateState::evaluate_f64).collect::<Float64Array>()),
         data_type => unreachable!("exact host accumulator selection admitted aggregate output type {data_type:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::datatypes::{Field, Schema};
+
+    use super::*;
+
+    #[test]
+    fn filtered_materialization_facts_preserve_original_filter_count_for_exact_host_rows() {
+        let mut facts = BTreeMap::from([
+            ("aggregate_filter_count", "0".to_string()),
+            ("selected_strategy", "datafusion_exact_host_welford".to_string()),
+        ]);
+        let extra_strategy_facts = BTreeMap::from([
+            ("aggregate_filter_count", "1".to_string()),
+            ("filtered_input_materialization_strategy", "single_pass_with_columns".to_string()),
+            ("filtered_input_unsupported_stateful_merge", "true".to_string()),
+        ]);
+
+        add_filtered_materialization_facts(&mut facts, &extra_strategy_facts);
+
+        assert_eq!(facts.get("aggregate_filter_count").map(String::as_str), Some("1"));
+        assert_eq!(
+            facts.get("filtered_input_materialization_strategy").map(String::as_str),
+            Some("single_pass_with_columns")
+        );
+        assert_eq!(facts.get("filtered_input_unsupported_stateful_merge").map(String::as_str), Some("true"));
+    }
+
+    fn run_exact_host_aggregate(spec: &AggregateSpec, batch: &RecordBatch, output_fields: Vec<Field>) -> RecordBatch {
+        let output_schema = Arc::new(Schema::new(output_fields));
+        let metrics = ExecutionMetrics::detached("exact-host-aggregate");
+        execute_datafusion_exact_host_aggregate_batch(None, spec, batch, &output_schema, &metrics, None)
+            .expect("exact host aggregate executes")
+    }
+
+    fn output_column<T: 'static>(batch: &RecordBatch, index: usize) -> &T {
+        batch.column(index).as_any().downcast_ref::<T>().expect("output column has the declared type")
+    }
+
+    #[test]
+    fn exact_host_integer_aggregates_keep_datafusion_integer_semantics() {
+        let beyond_f64_integers = (1_i64 << 53) + 1;
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("key", ArrowDataType::Int32, false),
+            Field::new("amount", ArrowDataType::Int64, false),
+            Field::new("quantity", ArrowDataType::Int32, false),
+            Field::new("units", ArrowDataType::UInt64, false),
+            Field::new("label", ArrowDataType::Utf8, true),
+            Field::new("price", ArrowDataType::Float64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            input_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1, 1, 2, 2])),
+                Arc::new(Int64Array::from(vec![beyond_f64_integers, 2, i64::MAX, 1])),
+                Arc::new(Int32Array::from(vec![7, -3, i32::MIN, 5])),
+                Arc::new(UInt64Array::from(vec![u64::MAX, 2, 1, 1])),
+                Arc::new(StringArray::from(vec![Some("a"), None, Some("b"), Some("c")])),
+                Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 5.0])),
+            ],
+        )
+        .unwrap();
+        let spec = AggregateSpec::new(
+            vec![Expr::column("key")],
+            vec![
+                AggregateExpr::new(AggregateFunction::Sum, Expr::column("amount"), "amount_sum"),
+                AggregateExpr::new(AggregateFunction::Max, Expr::column("amount"), "amount_max"),
+                AggregateExpr::new(AggregateFunction::Min, Expr::column("quantity"), "quantity_min"),
+                AggregateExpr::new(AggregateFunction::Sum, Expr::column("units"), "units_sum"),
+                AggregateExpr::new(AggregateFunction::Count, Expr::column("label"), "label_count"),
+                AggregateExpr::new(AggregateFunction::StddevSamp, Expr::column("price"), "price_stddev"),
+            ],
+        );
+
+        let output = run_exact_host_aggregate(
+            &spec,
+            &batch,
+            vec![
+                Field::new("key", ArrowDataType::Int32, false),
+                Field::new("amount_sum", ArrowDataType::Int64, true),
+                Field::new("amount_max", ArrowDataType::Int64, true),
+                Field::new("quantity_min", ArrowDataType::Int32, true),
+                Field::new("units_sum", ArrowDataType::UInt64, true),
+                Field::new("label_count", ArrowDataType::Int64, false),
+                Field::new("price_stddev", ArrowDataType::Float64, true),
+            ],
+        );
+
+        assert_eq!(output_column::<Int32Array>(&output, 0).values().as_ref(), &[1, 2]);
+        // DataFusion sums signed and unsigned integers with wrapping arithmetic.
+        assert_eq!(output_column::<Int64Array>(&output, 1).values().as_ref(), &[beyond_f64_integers + 2, i64::MIN]);
+        assert_eq!(output_column::<Int64Array>(&output, 2).values().as_ref(), &[beyond_f64_integers, i64::MAX]);
+        assert_eq!(output_column::<Int32Array>(&output, 3).values().as_ref(), &[-3, i32::MIN]);
+        assert_eq!(output_column::<UInt64Array>(&output, 4).values().as_ref(), &[1, 2]);
+        assert_eq!(output_column::<Int64Array>(&output, 5).values().as_ref(), &[1, 2]);
+        assert_eq!(output_column::<Float64Array>(&output, 6).values().as_ref(), &[0.5_f64.sqrt(), 2.0_f64.sqrt()]);
+    }
+
+    #[test]
+    fn exact_host_float_min_max_follow_datafusion_nan_ordering() {
+        let min_max = |group_exprs: Vec<Expr>| {
+            AggregateSpec::new(
+                group_exprs,
+                vec![
+                    AggregateExpr::new(AggregateFunction::Min, Expr::column("value"), "value_min"),
+                    AggregateExpr::new(AggregateFunction::Max, Expr::column("value"), "value_max"),
+                ],
+            )
+        };
+        let value_fields = || {
+            vec![
+                Field::new("value_min", ArrowDataType::Float64, true),
+                Field::new("value_max", ArrowDataType::Float64, true),
+            ]
+        };
+        let bits = |array: &Float64Array| array.iter().map(|value| value.map(f64::to_bits)).collect::<Vec<_>>();
+        let expected = |values: &[f64]| values.iter().map(|value| Some(value.to_bits())).collect::<Vec<_>>();
+
+        // Grouped DataFusion MIN/MAX starts each group at the finite type bound
+        // and replaces the current value on any unordered comparison.
+        let grouped_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("key", ArrowDataType::Int32, false),
+                Field::new("value", ArrowDataType::Float64, true),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 1, 1, 2, 3, 3, 4, 4])),
+                Arc::new(Float64Array::from(vec![
+                    Some(1.0),
+                    Some(f64::NAN),
+                    Some(2.0),
+                    Some(f64::NEG_INFINITY),
+                    Some(-0.0),
+                    Some(0.0),
+                    Some(f64::INFINITY),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap();
+        let mut grouped_fields = vec![Field::new("key", ArrowDataType::Int32, false)];
+        grouped_fields.extend(value_fields());
+        let grouped = run_exact_host_aggregate(&min_max(vec![Expr::column("key")]), &grouped_batch, grouped_fields);
+        assert_eq!(bits(output_column(&grouped, 1)), expected(&[2.0, f64::NEG_INFINITY, -0.0, f64::MAX]));
+        assert_eq!(bits(output_column(&grouped, 2)), expected(&[2.0, f64::MIN, -0.0, f64::INFINITY]));
+
+        // Global DataFusion MIN/MAX uses IEEE 754 total order.
+        let global_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("value", ArrowDataType::Float64, true)])),
+            vec![Arc::new(Float64Array::from(vec![1.0, f64::NAN, 2.0]))],
+        )
+        .unwrap();
+        let global = run_exact_host_aggregate(&min_max(Vec::new()), &global_batch, value_fields());
+        assert_eq!(bits(output_column(&global, 0)), expected(&[1.0]));
+        assert!(output_column::<Float64Array>(&global, 1).value(0).is_nan());
     }
 }

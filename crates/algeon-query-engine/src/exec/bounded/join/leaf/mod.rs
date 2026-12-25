@@ -485,9 +485,10 @@ fn join_leaf_source_prefetch_remote_reader_admitted(source: &LocalParquetSource)
 }
 
 /// Reads the whole leaf into one resident frame, for consumers that need both
-/// join inputs at once. Chunks are read through the serial or scheduled driver
-/// and concatenated once at the end, so the peak holds every decoded chunk
-/// plus the concatenation.
+/// join inputs at once. Chunks are concatenated once at the end, so the peak
+/// holds every chunk plus the concatenation. A leaf with stages runs them per
+/// batch, so it keeps only their outputs, and reads one batch ahead of them
+/// when permits and grant headroom allow.
 pub(in crate::exec::bounded) fn materialize_bounded_join_leaf_local_parquet_source_stream(
     execution: &mut BoundedExecutionAttempt<'_>,
     stream: BoundedJoinLeafLocalParquetSourceStream,
@@ -504,7 +505,7 @@ pub(in crate::exec::bounded) fn materialize_bounded_join_leaf_local_parquet_sour
     }
     if stream.has_stages() {
         let mut chunks = Vec::with_capacity(stream.chunk_count());
-        let stream_result = stream_join_leaf_source_chunks_serial(execution, &stream, &mut |input, _| {
+        let stream_result = stream_join_leaf_source_chunks_with_read_ahead(execution, &stream, &mut |input, _| {
             let device_bytes = input.device_bytes();
             chunks.push((input.frame, device_bytes));
             Ok(())
