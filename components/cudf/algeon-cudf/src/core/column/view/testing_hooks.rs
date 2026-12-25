@@ -68,11 +68,9 @@ pub(crate) fn column_view_copy_fixed_width_to_host_for_benchmark(
         return Ok(0);
     }
 
-    // Match the production fixed-width host-materialization contract:
-    // establish host visibility first, then use the same FFI copy whose
-    // selected stream is synchronized before it returns. Only the destination
+    // The same FFI copy as production fixed-width host materialization, which
+    // synchronizes the selected stream before it returns. Only the destination
     // allocation kind differs between benchmark lanes.
-    view.synchronize_host_visibility(operation)?;
     let exec_options = view.domain.enter_execution()?;
     error::check_status_in(
         unsafe {
