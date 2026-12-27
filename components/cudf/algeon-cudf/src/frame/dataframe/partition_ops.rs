@@ -34,10 +34,15 @@ impl HashPartitionedDataFrame {
 }
 
 impl DataFrame {
+    /// Seed of the row hash that [`FrameOps::hash_partition_by`](super::FrameOps::hash_partition_by)
+    /// uses: libcudf's `DEFAULT_HASH_SEED`.
+    pub const DEFAULT_HASH_PARTITION_SEED: u32 = 0;
+
     pub(crate) fn hash_partition_by_in_context<I, S>(
         &self,
         by: I,
         num_partitions: usize,
+        seed: u32,
         ctx: Exec<'_>,
     ) -> Result<HashPartitionedDataFrame>
     where
@@ -45,13 +50,14 @@ impl DataFrame {
         S: AsRef<str>,
     {
         let output_domain = ctx.resolve_output_domain(&self.domain)?;
-        self.hash_partition_by_impl(by, num_partitions, output_domain, "dataframe::hash_partition_by")
+        self.hash_partition_by_impl(by, num_partitions, seed, output_domain, "dataframe::hash_partition_by")
     }
 
     fn hash_partition_by_impl<I, S>(
         &self,
         by: I,
         num_partitions: usize,
+        seed: u32,
         output_domain: Arc<ExecutionDomain>,
         operation: &'static str,
     ) -> Result<HashPartitionedDataFrame>
@@ -69,6 +75,7 @@ impl DataFrame {
             &tv,
             &key_indices,
             num_partitions,
+            seed,
             &output_domain,
             execution.exec_options(),
             operation,
