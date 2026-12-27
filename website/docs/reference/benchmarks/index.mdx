@@ -321,7 +321,8 @@ registration run before the timer starts.
 - Storage: local NVMe Parquet files. GPU reads use KvikIO compatibility mode
   with Algeon's default 64 I/O threads, without GPUDirect Storage. CPU reads
   use DataFusion's Arrow Parquet reader.
-- DataFusion version `55.1`.
+- DataFusion: {tpchBenchmark.environment.dataFusionVersion} for TPC-H and
+  {tpcdsSf100Benchmark.environment.dataFusionVersion} for TPC-DS.
 
 Both paths used the OS page cache. These runs did not measure cold storage.
 The GPU cache was disabled (`cache_cap_bytes = 0`), so every iteration read,
@@ -395,6 +396,12 @@ on the GPU path and the queries whose output matched the CPU path.
 Times sum the median time of each query, planning included. The planning share
 is the summed planning time divided by the summed time.
 
+Each GPU query ran alone under a [memory limit](../../design/memory-and-query-lifetime.mdx#device-profiles-and-grants)
+of {tpchDatasets[0].memoryLimits[0].limitBytes / 2 ** 30} GiB, and the "Memory limits" tab repeats the queries under smaller
+ones. A smaller limit means smaller source chunks and more join partitions, and
+some queries read a table twice instead of holding one scan for both uses. The
+server's default gives each of its two active queries about half of the GPU.
+
 <TpchBenchmark />
 
 #### TPC-H Parquet layout
@@ -467,16 +474,18 @@ planning and execution through result collection, including reads and GPU
 result transfer; `planning_ms` and `execution_ms` split it.
 
 GPU runs use the `sf100_gpu_throughput` profile with
-`parquet_throughput` source planning, an explicit 32 GiB
-`max_source_chunk_bytes` target and at most 1,024 row groups per chunk.
+`parquet_throughput` source planning and at most 1,024 row groups per chunk.
+The TPC-DS runs set an explicit 32 GiB `max_source_chunk_bytes` target; the
+TPC-H runs leave it unset, as the server does by default.
 The byte target groups source data; the query's separate
 [memory grant](../../design/memory-and-query-lifetime.mdx#device-profiles-and-grants) limits
 device allocations. This benchmark profile sets its row-group cap directly.
 The server's [default chunk policy](../../reference/server-configuration.mdx#native-settings)
 derives its byte target from the admitted grant. Statistical aggregates use
 [`gpu_native_tolerant`](../../reference/server-configuration.mdx#native-settings).
-Each query runs as the only attempt, with the whole device as its grant and
-two source lanes taken from the profile's `max_source_reads_in_flight`; the
+Each query runs as the only attempt, with
+two source lanes taken from the profile's `max_source_reads_in_flight`. The
+grant is the memory limit above for TPC-H and the whole device for TPC-DS. The
 server defaults to two attempts and `source_work_per_attempt = 1`.
 
 The datasets were generated with these recorded commands:
@@ -497,11 +506,12 @@ python3 scripts/dev/relational_benchmarks_driver.py \
   --host-facts host-facts.json run-all
 ```
 
-`run-all` runs the stages `build`, `tpch sf100`, `tpcds`, `tpch sf500`,
-`server-load` and `website` in order. Each stage writes `DONE` or `STOP` with
+`run-all` runs the stages `build`, `tpch sf100`, `tpch-memory sf100`, `tpcds`,
+`tpch sf500`, `tpch-memory sf500`, `server-load` and `website` in order. Each stage writes `DONE` or `STOP` with
 its reasons. The `website` stage writes the three data files only when the
 worktree stayed clean and the binaries unchanged, every TPC-H row ran on the
-GPU path with matched results and {timing.iterations} samples, the TPC-DS parity report has no mismatch,
+GPU path with matched results and {timing.iterations} samples, every query under a smaller
+memory limit returned the same result or exceeded that limit, the TPC-DS parity report has no mismatch,
 every measured TPC-DS iteration succeeded, `describe_layout` found no difference
 between a manifest and its footers, and no server-load run stopped.
 `website --only tpch` checks the build and TPC-H stages alone and writes only

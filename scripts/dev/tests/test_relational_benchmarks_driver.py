@@ -33,11 +33,20 @@ def tpch_tsv(query, *, parity="matched", samples=5, fingerprint="output-fnv1a64:
         "tpch_benchmark_wall_time_boundary": "sql_planning_and_collect",
     }
     header = ["query_id", "planning_outcome", "runtime_outcome", "parity_status", "cpu_wall_ms_samples",
-              "native_wall_ms_samples", "output_fingerprint", "cpu_output_rows", "native_output_rows"]
+              "native_wall_ms_samples", "native_output_fingerprint", "cpu_output_rows", "native_output_rows"]
     series = ",".join(["1.000"] * samples)
     row = [query, "selected", "succeeded", parity, series, series, fingerprint, str(rows), str(rows)]
     lines = [f"# {key}={value}" for key, value in preamble.items()] + ["\t".join(header), "\t".join(row)]
     return "\n".join(lines) + "\n"
+
+
+def memory_tsv(query, *, limit_gib=8, failure="none", fingerprint="output-fnv1a64:1"):
+    header = ["query_id", "planning_outcome", "runtime_outcome", "runtime_failure_code", "native_wall_ms_samples",
+              "native_output_fingerprint"]
+    outcome = "succeeded" if failure == "none" else "failed"
+    row = [query, "selected", outcome, failure, ",".join(["1.000"] * 5), fingerprint]
+    limit = f"# tpch_benchmark_native_device_budget_bytes={limit_gib << 30}"
+    return "\n".join([limit, "\t".join(header), "\t".join(row)]) + "\n"
 
 
 class CheckTests(unittest.TestCase):
@@ -60,8 +69,12 @@ class CheckTests(unittest.TestCase):
         for dataset_id, scale_factor in DRIVER.TPCH_DATASETS.items():
             directory = self.write_dataset(dataset_id, manifest={**TPCHGEN_MANIFEST, "scale_factor": scale_factor})
             (directory / "DONE").write_text("")
+            memory = DRIVER.stage_dir("tpch-memory", dataset_id)
+            memory.mkdir(parents=True)
+            (memory / "DONE").write_text("")
         with mock.patch.object(DRIVER, "load_build", return_value={}), \
-                mock.patch.object(DRIVER, "build_drift", return_value=[]):
+                mock.patch.object(DRIVER, "build_drift", return_value=[]), \
+                mock.patch.object(DRIVER, "check_tpch_memory", return_value=[]):
             self.assertEqual(DRIVER.check_all(only="tpch"), [])
             self.assertEqual(DRIVER.check_all(), ["tpcds has not finished", "server-load has not finished"])
 
@@ -72,6 +85,21 @@ class CheckTests(unittest.TestCase):
     def test_a_mismatched_row_blocks_publication(self):
         self.write_dataset("sf100", q09={"parity": "mismatched"})
         self.assertEqual(DRIVER.check_tpch_dataset("sf100"), ["q09: parity_status=mismatched, expected matched"])
+
+    def test_a_memory_limit_run_may_only_fail_on_its_limit(self):
+        reference = self.write_dataset("sf100") / "q09.tsv"
+        path = Path(self.tmp.name) / "q09.tsv"
+        cases = [
+            ({}, []),
+            ({"failure": "query_memory_limit_exceeded"}, []),
+            ({"failure": "device_out_of_memory"}, ["8gib q09: failed with device_out_of_memory"]),
+            ({"fingerprint": "output-fnv1a64:2"}, ["8gib q09: the output differs from the sf100 run"]),
+            ({"limit_gib": 12}, [f"8gib q09: ran with the limit {12 << 30}"]),
+        ]
+        for tsv, reasons in cases:
+            with self.subTest(tsv=tsv):
+                path.write_text(memory_tsv("q09", **tsv))
+                self.assertEqual(DRIVER.check_tpch_memory_query(path, "q09", 8, reference), reasons)
 
     def test_an_iceberg_run_blocks_publication(self):
         self.write_dataset("sf100", q05={"provenance": "iceberg_catalog"})
