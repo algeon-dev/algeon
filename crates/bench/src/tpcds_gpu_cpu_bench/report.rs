@@ -373,11 +373,9 @@ impl TaskHighWaterSummary {
         self.max_retained_bytes = self.max_retained_bytes.max(row.max_retained_bytes.unwrap_or(0));
     }
 
-    fn merge_synthetic_high_water(&mut self, task_count: usize, bytes: Option<usize>) {
+    /// Counts tasks that report no allocator peak of their own.
+    fn add_tasks(&mut self, task_count: usize) {
         self.task_count = self.task_count.saturating_add(task_count);
-        if let Some(bytes) = bytes {
-            self.max_observed_peak_bytes = self.max_observed_peak_bytes.max(bytes);
-        }
     }
 }
 
@@ -411,18 +409,10 @@ fn task_high_water_summaries(
             row.build_partition_batch_count.unwrap_or(0).saturating_add(row.probe_partition_batch_count.unwrap_or(0))
         })
         .sum::<usize>();
-    let partition_bytes = metrics
-        .join_strategy_rows
-        .iter()
-        .flat_map(|row| [row.build_partitioned_bytes, row.probe_partitioned_bytes])
-        .flatten()
-        .max();
-    summaries.entry("partition").or_default().merge_synthetic_high_water(partition_task_count, partition_bytes);
-
-    summaries.entry("final_merge").or_default().merge_synthetic_high_water(
-        metrics.final_merge_attempts,
-        (metrics.partial_aggregate_retained_bytes > 0).then_some(metrics.partial_aggregate_retained_bytes),
-    );
+    // A join strategy row carries the bytes it partitioned over the whole join, and the aggregate metrics
+    // carry retained partial states. Neither is an allocator peak, so these classes gain task counts only.
+    summaries.entry("partition").or_default().add_tasks(partition_task_count);
+    summaries.entry("final_merge").or_default().add_tasks(metrics.final_merge_attempts);
 
     summaries
 }
@@ -556,6 +546,7 @@ fn optional_f64_text(value: Option<f64>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use algeon::native_report::NativeJoinStrategyMetricRow;
     use workloads::tpcds::TPCDS_QUERIES;
 
     use super::*;
@@ -582,6 +573,43 @@ mod tests {
         assert_eq!(bottleneck.runtime_operator_class, "not_run");
         assert_eq!(TSV_COLUMNS.join("\t"), TSV_HEADER);
         assert_eq!(TSV_HEADER.split('\t').count(), row_fields(query, 0, false, &outcome, Engine::CpuDataFusion).len());
+    }
+
+    #[test]
+    fn partitioned_and_retained_byte_totals_are_not_reported_as_peak_memory() {
+        let outcome = IterOutcome {
+            planning: Some(Duration::from_millis(1)),
+            execution: Some(Duration::from_millis(1)),
+            outcome: "succeeded",
+            planning_outcome: "selected=1 not_selected=0".to_string(),
+            output_batches: Some(1),
+            output_rows: Some(2),
+            output_bytes: Some(3),
+            retry_count: Some(0),
+            native_runtime_started: true,
+            native_metrics: Some(Box::new(NativeDataFusionExecutionMetrics {
+                join_strategy_rows: vec![NativeJoinStrategyMetricRow {
+                    probe_partition_batch_count: Some(3),
+                    build_partitioned_bytes: Some(1_000),
+                    probe_partitioned_bytes: Some(9_000),
+                    ..Default::default()
+                }],
+                task_runtime_rows: vec![NativeTaskRuntimeMetricRow {
+                    compiled_task_id: "t0".to_string(),
+                    operator_kind: "aggregate".to_string(),
+                    elapsed_ns: 1,
+                    max_observed_peak_bytes: Some(64),
+                    max_retained_bytes: None,
+                }],
+                partial_aggregate_retained_bytes: 2_000,
+                ..Default::default()
+            })),
+            timing_metrics: NativeTimingMetrics::default(),
+            failure: None,
+        };
+        let bottleneck = BottleneckSummary::from_outcome(&outcome);
+        assert_eq!(bottleneck.peak_memory_operator_class, "aggregate");
+        assert_eq!(bottleneck.peak_memory_operator_class_bytes, 64);
     }
 
     #[test]
