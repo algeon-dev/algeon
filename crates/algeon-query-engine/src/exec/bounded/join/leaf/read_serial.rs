@@ -1,136 +1,17 @@
-//! Serial reads of join leaf chunks and batches that return frames to the caller.
+//! Single read attempts of a join leaf batch or chunk on the calling thread.
 //!
-//! These functions run on the calling thread and carry the split retry for the
-//! materializing path. That path has no consumer. A retryable (query-cap) error splits a batch
-//! in two, or a single chunk by row groups, and reads the halves in order. A failed call
-//! returns no frames, because a half that succeeded before a later half failed is dropped
-//! with the partial result. Source commit metrics are recorded when a decode succeeds; a
-//! failed attempt records none.
+//! An attempt checks cancellation, records the source chunk attempt, decodes under a budget token
+//! and observes the device bytes of the frame. The committing forms record the source commit once
+//! the decode succeeds; a failed attempt records none. Sizing, read-ahead and the split retry
+//! belong to the loops in `stream`.
 
 use super::{
-    BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, BoundedJoinLeafSourceStreamDynamicFilterStage,
-    GpuDataFrame, JOIN_LEAF_READ_AHEAD_BOUNDARY, LocalParquetSource, NodeId, Result, SourceChunk, SourceChunkBatch,
-    SourceReadAhead, SourceReadUnit, attach_join_source_read_resource_facts, observe_device_memory_bytes,
-    push_source_chunk_batches, read_local_parquet_chunk_batch,
-    read_local_parquet_chunk_with_reader_dynamic_filter_count, record_dynamic_filter_reader_predicate_batch_rows,
-    record_dynamic_filter_reader_predicate_rows,
+    BoundedExecutionAttempt, BoundedJoinLeafSourceStreamDynamicFilterStage, GpuDataFrame, LocalParquetSource, NodeId,
+    Result, SourceChunk, SourceChunkBatch, attach_join_source_read_resource_facts, observe_device_memory_bytes,
+    read_local_parquet_chunk_batch, read_local_parquet_chunk_with_reader_dynamic_filter_count,
+    record_dynamic_filter_reader_predicate_batch_rows, record_dynamic_filter_reader_predicate_rows,
 };
-use crate::exec::{
-    retry::{RetryLimits, RetryWork},
-    source::observed_chunk_row_group_count,
-};
-
-/// Cuts the chunks of `stream` into batches (`push_source_chunk_batches`) and reads them in
-/// order. See `read_join_leaf_source_batches_serial`.
-pub(super) fn read_join_leaf_source_chunks_serial(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    stream: &BoundedJoinLeafLocalParquetSourceStream,
-) -> Result<Vec<(GpuDataFrame, u64)>> {
-    let batches = push_source_chunk_batches(execution.context().memory_control_policy(), stream, &stream.chunks);
-    read_join_leaf_source_batches_serial(
-        execution,
-        &stream.source,
-        stream.node_id,
-        batches,
-        &stream.reader_dynamic_filters,
-        stream.max_attempts,
-        stream.min_retry_chunk_row_groups,
-    )
-}
-
-/// Reads each batch in order and returns every frame with its observed device bytes.
-///
-/// A multi-chunk batch splits in two on a query-cap rejection without counting against
-/// `max_attempts`; a single chunk splits by row group at `attempt + 1` while its attempt is below
-/// `max_attempts`. Pieces read in source order. The first error that survives retry is returned
-/// and the frames read so far are dropped.
-pub(super) fn read_join_leaf_source_batches_serial(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    source: &LocalParquetSource,
-    node_id: NodeId,
-    batches: Vec<SourceChunkBatch>,
-    reader_dynamic_filters: &[BoundedJoinLeafSourceStreamDynamicFilterStage],
-    max_attempts: usize,
-    min_retry_chunk_row_groups: usize,
-) -> Result<Vec<(GpuDataFrame, u64)>> {
-    let read_ahead = (batches.len() > 1)
-        .then(|| {
-            SourceReadAhead::try_new(
-                execution,
-                Some(execution.context().memory_control_policy().max_source_chunk_bytes),
-                JOIN_LEAF_READ_AHEAD_BOUNDARY,
-            )
-        })
-        .flatten();
-    let limits = RetryLimits { max_attempts, min_split_row_groups: min_retry_chunk_row_groups };
-    let mut work = RetryWork::new(
-        "query_engine.exec.bounded.join_leaf_source_split_retry",
-        batches.into_iter().map(SourceReadUnit::of),
-    );
-    let mut outputs = Vec::new();
-    while let Some(result) = work.next_with_peek(
-        execution,
-        |execution, unit, next| {
-            if let Some(read_ahead) = read_ahead.as_ref()
-                && let Some(prefetched) = read_ahead.take_and_prefetch_next(
-                    execution,
-                    source,
-                    unit.chunks(),
-                    next.map(SourceReadUnit::to_batch),
-                    reader_dynamic_filters.len(),
-                )?
-            {
-                let observed_bytes = observe_device_memory_bytes(&prefetched.frame, execution.metrics())?;
-                match unit {
-                    SourceReadUnit::Batch(batch) => {
-                        record_dynamic_filter_reader_predicate_batch_rows(
-                            reader_dynamic_filters,
-                            batch,
-                            &prefetched.frame,
-                            execution.metrics(),
-                        );
-                        execution.metrics().record_source_chunk_commit_count(
-                            batch.chunk_count() as u64,
-                            prefetched.observed_row_group_count.unwrap_or_else(|| batch.row_group_count() as u64),
-                        );
-                    },
-                    SourceReadUnit::Chunk { chunk, .. } => {
-                        record_dynamic_filter_reader_predicate_rows(
-                            reader_dynamic_filters,
-                            chunk,
-                            &prefetched.frame,
-                            execution.metrics(),
-                        );
-                        execution.metrics().record_source_chunk_commit(
-                            prefetched
-                                .observed_row_group_count
-                                .unwrap_or_else(|| committed_join_source_chunk_row_groups(chunk)),
-                        );
-                    },
-                }
-                return Ok((prefetched.frame, observed_bytes));
-            }
-            match unit {
-                SourceReadUnit::Batch(batch) => {
-                    read_join_leaf_source_batch_attempt(execution, source, batch, reader_dynamic_filters)
-                },
-                SourceReadUnit::Chunk { chunk, attempt } => read_join_leaf_source_chunk_attempt(
-                    execution,
-                    source,
-                    node_id,
-                    chunk,
-                    reader_dynamic_filters,
-                    *attempt,
-                    max_attempts,
-                ),
-            }
-        },
-        |execution, unit, error| unit.shrink(execution, error, limits),
-    ) {
-        outputs.push(result?);
-    }
-    Ok(outputs)
-}
+use crate::exec::source::observed_chunk_row_group_count;
 
 /// One read of a batch that records the commit of all its chunks once the decode succeeds.
 pub(super) fn read_join_leaf_source_batch_attempt(

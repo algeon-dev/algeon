@@ -25,7 +25,7 @@
 use arrow::datatypes::Schema;
 
 use crate::{
-    capability::{classify_join, join_input_schemas},
+    capability::{classify_join, hash_join_build_resident_bytes, join_input_schemas},
     error::{QueryError, QueryErrorCode, Result},
     expr::{ColumnRef, Expr},
     plan::{
@@ -33,11 +33,6 @@ use crate::{
         advisory_output_rows, estimated_output_bytes, estimated_output_rows,
     },
 };
-
-/// Device bytes a cuDF hash join keeps per build row beside the build input:
-/// two 4-byte slots at the default load factor of 0.5, one 4-byte group offset
-/// and one 4-byte row index. Repeated keys cost the same as distinct ones.
-const HASH_JOIN_TABLE_BYTES_PER_ROW: u64 = 16;
 
 /// Stable rule name used in optimizer diagnostics.
 pub const JOIN_BUILD_SIDE_SELECTION_RULE_NAME: &str = "join_build_side_selection";
@@ -423,10 +418,11 @@ impl SideEstimate {
         }
     }
 
-    /// Bytes an inner hash join keeps resident when it builds on this side: the
-    /// input and its hash table. Unknown without both estimates or on overflow.
+    /// Bytes an inner hash join keeps resident when it builds on this side
+    /// (`hash_join_build_resident_bytes`). Unknown without both estimates or on
+    /// overflow.
     fn hash_build_bytes(self) -> Option<u64> {
-        self.rows?.checked_mul(HASH_JOIN_TABLE_BYTES_PER_ROW)?.checked_add(self.bytes?)
+        hash_join_build_resident_bytes(self.rows?, self.bytes?)
     }
 
     /// `proved_rows` equals `rows` whenever `rows` is known, so it covers the

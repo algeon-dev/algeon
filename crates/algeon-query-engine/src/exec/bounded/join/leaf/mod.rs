@@ -5,15 +5,13 @@
 //! the stream description (`BoundedJoinLeafLocalParquetSourceStream`), the
 //! stages that stay after decoding because the reader cannot evaluate them,
 //! the dynamic-filter rewrite that narrows row groups from a completed build
-//! side, and the choice between the three read drivers in `stream`,
-//! `read_serial` and `scheduler`.
+//! side, and the entry points of the read loop in `stream`.
 //!
-//! Serial reads decode on the coordinator; scheduled reads run as source-read
-//! jobs under the attempt's auxiliary permits and the coordinator blocks in
-//! `finish` for each one. A chunk's source commit is published only after its
-//! consumer accepted the frame on the serial path; the scheduler path commits
-//! at decode time and the retry contract in `stream` says what each consumer
-//! must discard on error.
+//! Every consumer reads a leaf through that one loop. A unit is decoded on the
+//! coordinator unless a read started ahead of the consumer already holds it.
+//! Such a read runs as a source-read job under one of the attempt's auxiliary
+//! permits, and the coordinator blocks in `finish` for it. The retry contract
+//! in `stream` says what each consumer must discard on error.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,10 +33,9 @@ use super::{
     BoundedExecutionAttempt, BoundedSourceBatchingPolicy, ExecutionContext, ExecutionMetrics, FilterNode, GpuDataFrame,
     Instant, JOIN_LEAF_READ_AHEAD_BOUNDARY, LocalParquetSource, MemoryControlPolicy, NodeId, ProjectionNode,
     QueryError, ResidentGpuFrame, Result, SourceChunk, SourceChunkBatch, SourceChunkPlanningPolicy, SourceReadAhead,
-    SourceReadUnit, SourceTaskMemoryModel, annotate_source_chunk_batching_reasons,
-    apply_source_adjacent_aggregate_chunk_caps, cudf_query_error, is_retryable_chunk_error,
-    join_leaf_prefetch_admitted, observe_device_memory_bytes, plan_source_chunk_batches,
-    read_ahead_failure_leaves_required_read, record_bounded_parquet_source_metrics, validate_local_parquet_source,
+    SourceReadSizing, SourceReadUnit, SourceRunStart, SourceTaskMemoryModel, annotate_source_chunk_batching_reasons,
+    apply_source_adjacent_aggregate_chunk_caps, cudf_query_error, observe_device_memory_bytes,
+    plan_source_chunk_batches, record_bounded_parquet_source_metrics, validate_local_parquet_source,
 };
 use crate::{
     chunk::{plan_local_parquet_source_chunks_with_metadata_cache_and_context, source_footer_metadata},
@@ -68,7 +65,6 @@ mod stream;
 use batching::{
     annotate_join_leaf_source_chunk_batching_reasons, join_leaf_source_batching_disabled_reason,
     materialized_source_chunk_batches_for_execution, push_source_chunk_batches, source_chunk_batches,
-    stream_has_multi_source_batches,
 };
 use concat::concatenate_join_source_chunks;
 use dynamic_filter::{
@@ -81,19 +77,13 @@ pub(in crate::exec::bounded) use planning::{
     plan_bounded_join_leaf_local_parquet_source_stream, plan_bounded_shared_join_aggregate_local_parquet_source_stream,
     plan_bounded_unary_chain_local_parquet_source_stream,
 };
-use read_serial::{
-    read_join_leaf_source_batch_attempt, read_join_leaf_source_batches_serial, read_join_leaf_source_chunk_attempt,
-    read_join_leaf_source_chunks_serial,
-};
-use scheduler::{
-    abandon_join_leaf_reads, fill_optional_join_leaf_reads, read_join_leaf_source_chunks_with_scheduler,
-    start_join_leaf_prefetch_source_read, start_next_required_join_leaf_read,
-};
+use read_serial::{read_join_leaf_source_batch_attempt, read_join_leaf_source_chunk_attempt};
+use scheduler::start_join_leaf_prefetch_source_read;
 use stages::apply_join_leaf_source_stream_stages;
 pub(in crate::exec::bounded) use stream::bounded_join_leaf_local_parquet_source_frame_stream;
 use stream::{
-    UncommittedSourceRead, read_uncommitted_source_batch, stream_join_leaf_source_chunks_serial,
-    stream_join_leaf_source_chunks_with_read_ahead, stream_join_leaf_source_chunks_with_scheduler, stream_retry_limits,
+    UncommittedSourceRead, read_uncommitted_source_batch, stream_join_leaf_source_batches_with_read_ahead,
+    stream_join_leaf_source_chunks_serial, stream_join_leaf_source_chunks_with_read_ahead, stream_retry_limits,
 };
 
 /// Names the join source read as the failing boundary so a resource error
@@ -225,6 +215,19 @@ impl BoundedJoinLeafLocalParquetSourceStream {
                     .or(chunk.known_file_bytes)?,
             )
         })
+    }
+
+    /// Estimated read bytes of the largest batch a push loop or a serial read cuts under `policy`
+    /// (`push_source_chunk_batches`): the most such a read hands its consumer at once. `None` when
+    /// no batch carries an estimate.
+    pub(in crate::exec::bounded) fn largest_push_batch_estimated_source_read_bytes(
+        &self,
+        policy: MemoryControlPolicy,
+    ) -> Option<u64> {
+        push_source_chunk_batches(policy, self, &self.chunks)
+            .iter()
+            .filter_map(|batch| batch.estimated_source_read_bytes)
+            .max()
     }
 
     pub(in crate::exec::bounded) fn estimated_source_rows(&self) -> Option<u64> {
@@ -432,11 +435,8 @@ impl BoundedJoinLeafLocalParquetSourcePrefetch {
         self,
         execution: &mut BoundedExecutionAttempt<'_>,
     ) -> Result<ResidentGpuFrame> {
-        let is_prefetch = self.scheduled.is_prefetch();
         let output = self.scheduled.finish()?;
-        if is_prefetch {
-            execution.metrics().record_source_read_prefetch_completed();
-        }
+        execution.metrics().record_source_read_prefetch_completed();
         let device_bytes = observe_device_memory_bytes(&output.frame, execution.metrics())?;
         execution.metrics().record_source_chunk_commit(
             output
@@ -486,9 +486,13 @@ fn join_leaf_source_prefetch_remote_reader_admitted(source: &LocalParquetSource)
 
 /// Reads the whole leaf into one resident frame, for consumers that need both
 /// join inputs at once. Chunks are concatenated once at the end, so the peak
-/// holds every chunk plus the concatenation. A leaf with stages runs them per
-/// batch, so it keeps only their outputs, and reads one batch ahead of them
-/// when permits and grant headroom allow.
+/// holds every chunk plus the concatenation. The stages run per unit, so a
+/// leaf with stages keeps only their outputs. One unit is read ahead of the
+/// stages when permits and grant headroom allow.
+///
+/// A leaf without stages reads the batches cut for a materialized output
+/// (`materialized_source_chunk_batches_for_execution`); one with stages reads
+/// the push batches.
 pub(in crate::exec::bounded) fn materialize_bounded_join_leaf_local_parquet_source_stream(
     execution: &mut BoundedExecutionAttempt<'_>,
     stream: BoundedJoinLeafLocalParquetSourceStream,
@@ -503,27 +507,23 @@ pub(in crate::exec::bounded) fn materialize_bounded_join_leaf_local_parquet_sour
         }
         return Ok(empty);
     }
-    if stream.has_stages() {
-        let mut chunks = Vec::with_capacity(stream.chunk_count());
-        let stream_result = stream_join_leaf_source_chunks_with_read_ahead(execution, &stream, &mut |input, _| {
-            let device_bytes = input.device_bytes();
-            chunks.push((input.frame, device_bytes));
-            Ok(())
-        });
-        stream_result?;
-        return concatenate_join_source_chunks(execution, node_id, chunks);
-    }
-
-    let chunks = read_join_leaf_source_stream_chunks(execution, &stream)?;
+    let batches = if stream.has_stages() {
+        push_source_chunk_batches(execution.context().memory_control_policy(), &stream, &stream.chunks)
+    } else {
+        materialized_source_chunk_batches_for_execution(&stream)
+    };
+    let mut chunks = Vec::with_capacity(stream.chunk_count());
+    stream_join_leaf_source_batches_with_read_ahead(execution, &stream, batches, &mut |input, _| {
+        let device_bytes = input.device_bytes();
+        chunks.push((input.frame, device_bytes));
+        Ok(())
+    })?;
     concatenate_join_source_chunks(execution, node_id, chunks)
 }
 
-/// Pushes the leaf's chunks to `consume` in chunk order, choosing the driver.
-///
-/// Multi-chunk batches read serially because the scheduler issues one chunk
-/// per job; otherwise a multi-chunk leaf with prefetch enabled uses the
-/// scheduler, which keeps one read ahead of the consumer. Frames `consume`
-/// already accepted stay with the consumer on error.
+/// Pushes the leaf's chunks to `consume` in chunk order, keeping one unit read
+/// ahead of `consume` when the context allows it. Frames `consume` already
+/// accepted stay with the consumer on error.
 pub(in crate::exec::bounded) fn stream_bounded_join_leaf_local_parquet_source<F>(
     execution: &mut BoundedExecutionAttempt<'_>,
     stream: BoundedJoinLeafLocalParquetSourceStream,
@@ -532,15 +532,12 @@ pub(in crate::exec::bounded) fn stream_bounded_join_leaf_local_parquet_source<F>
 where
     F: FnMut(ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
 {
-    if stream_has_multi_source_batches(&stream) {
-        stream_join_leaf_source_chunks_with_read_ahead(execution, &stream, &mut consume)
-    } else if execution.context().source_scheduler_policy().enables_prefetch() && stream.chunks.len() > 1 {
-        stream_join_leaf_source_chunks_with_scheduler(execution, &stream, &mut consume)
-    } else {
-        stream_join_leaf_source_chunks_serial(execution, &stream, &mut consume)
-    }
+    stream_join_leaf_source_chunks_with_read_ahead(execution, &stream, &mut consume)
 }
 
+/// Pushes the leaf's chunks to `consume` in chunk order, one read at a time with none read
+/// ahead. The reads are sized and retried as in
+/// [`stream_bounded_join_leaf_local_parquet_source`].
 pub(in crate::exec::bounded) fn stream_bounded_join_leaf_local_parquet_source_serial<F>(
     execution: &mut BoundedExecutionAttempt<'_>,
     stream: BoundedJoinLeafLocalParquetSourceStream,
@@ -550,78 +547,6 @@ where
     F: FnMut(ResidentGpuFrame, &mut BoundedExecutionAttempt<'_>) -> Result<()>,
 {
     stream_join_leaf_source_chunks_serial(execution, &stream, &mut consume)
-}
-
-/// Reads every chunk and returns the decoded frames with their device bytes.
-///
-/// The scheduler never splits a chunk, so a retryable chunk error on that
-/// path restarts the whole read serially, where the split retry applies. The
-/// stages run after all chunks are resident; the input frame of each stage is
-/// dropped as its output replaces it.
-fn read_join_leaf_source_stream_chunks(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    stream: &BoundedJoinLeafLocalParquetSourceStream,
-) -> Result<Vec<(GpuDataFrame, u64)>> {
-    if stream.chunks.is_empty() {
-        let mut empty = empty_join_leaf_source_frame(execution, stream)?;
-        if !stream.stages.is_empty() {
-            empty = apply_join_leaf_source_stream_stages(execution, stream, empty)?;
-        }
-        let device_bytes = empty.device_bytes();
-        return Ok(vec![(empty.frame, device_bytes)]);
-    }
-
-    let materialized_batches = materialized_source_chunk_batches_for_execution(stream);
-    let mut chunks = if materialized_batches.iter().any(|batch| batch.chunk_count() > 1) {
-        read_join_leaf_source_batches_serial(
-            execution,
-            &stream.source,
-            stream.node_id,
-            materialized_batches,
-            &stream.reader_dynamic_filters,
-            stream.max_attempts,
-            stream.min_retry_chunk_row_groups,
-        )?
-    } else if execution.context().source_scheduler_policy().enables_prefetch() && stream.chunks.len() > 1 {
-        match read_join_leaf_source_chunks_with_scheduler(
-            execution,
-            &stream.source,
-            stream.node_id,
-            &stream.chunks,
-            &stream.reader_dynamic_filters,
-            stream.max_attempts,
-        ) {
-            Ok(chunks) => chunks,
-            Err(error) if is_retryable_chunk_error(&error) => read_join_leaf_source_chunks_serial(execution, stream)?,
-            Err(error) => return Err(error),
-        }
-    } else {
-        read_join_leaf_source_chunks_serial(execution, stream)?
-    };
-    if !stream.stages.is_empty() {
-        let chunk_count = chunks.len();
-        let mut pending = chunks;
-        let mut transformed = Vec::with_capacity(chunk_count);
-        while !pending.is_empty() {
-            let (frame, input_device_bytes) = pending.remove(0);
-            let output = apply_join_leaf_source_stream_stages(
-                execution,
-                stream,
-                ResidentGpuFrame::with_device_bytes(frame, input_device_bytes),
-            );
-            match output {
-                Ok(output) => {
-                    let device_bytes = output.device_bytes();
-                    transformed.push((output.frame, device_bytes));
-                },
-                Err(error) => {
-                    return Err(error);
-                },
-            }
-        }
-        chunks = transformed;
-    }
-    Ok(chunks)
 }
 
 /// The leaf's zero-row frame with the source's execution schema. Reading the

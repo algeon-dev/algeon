@@ -37,8 +37,8 @@ use super::{
         object_store::SourceObjectStoreRegistry,
     },
     ActivatedDeferredResidentPhase, AdmittedPlanIdentities, AttemptAuxiliaryPermit, AttemptAuxiliarySlots,
-    AttemptJobActivity, ExecutionCancellation, QueryResourceAnchor, QueryResourceEpoch, QueryServiceEpoch,
-    ReadAheadRegistry,
+    AttemptJobActivity, ExecutionCancellation, PendingDeviceBytes, QueryResourceAnchor, QueryResourceEpoch,
+    QueryServiceEpoch, ReadAheadRegistry,
 };
 use crate::{
     attempt::AttemptHandle,
@@ -112,6 +112,7 @@ pub(super) struct StandaloneQuery {
     pub(super) job_activity: Arc<AttemptJobActivity>,
     pub(super) parquet_footers: ParquetFooterCache,
     pub(super) read_ahead: ReadAheadRegistry,
+    pub(super) pending_device: PendingDeviceBytes,
     /// Present when the standalone context owns its runtime observation; the
     /// context then terminalizes the query itself.
     pub(super) observation_owner: Option<RuntimeObservationOwner>,
@@ -190,6 +191,9 @@ pub(in crate::runtime) struct AdmittedAttempt {
     /// starts empty.
     pub(in crate::runtime) parquet_footers: ParquetFooterCache,
     pub(in crate::runtime) read_ahead: ReadAheadRegistry,
+    /// Device bytes the attempt's work announced before allocating them; a retry attempt starts
+    /// with none.
+    pub(in crate::runtime) pending_device: PendingDeviceBytes,
     /// Batches waiting between steps of any fragment of the attempt; a retry
     /// attempt starts empty. Declared before the allocation domain so its
     /// frames release into the domain before the domain drops.

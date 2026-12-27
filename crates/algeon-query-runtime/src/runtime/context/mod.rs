@@ -54,6 +54,7 @@ mod epoch;
 mod job_activity;
 mod lakehouse;
 mod leases;
+mod pending_device;
 mod read_ahead;
 mod scope;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -68,6 +69,8 @@ pub(crate) use epoch::{
 };
 pub(crate) use job_activity::AttemptJobActivity;
 pub use job_activity::{AttemptJob, AttemptJobsEnded};
+pub use pending_device::PendingDeviceAllocation;
+pub(in crate::runtime) use pending_device::PendingDeviceBytes;
 pub(in crate::runtime) use read_ahead::ReadAheadRegistry;
 pub use read_ahead::ReadAheadRelease;
 use scope::QueryScope;
@@ -629,6 +632,13 @@ impl ExecutionContext {
         Ok(ended)
     }
 
+    /// Returns whether a job of this context's attempt other than `waiter`
+    /// ended after `since` or is running now. Does not wait.
+    #[doc(hidden)]
+    pub fn attempt_job_ended_or_running(&self, waiter: Option<&AttemptJob>, since: AttemptJobsEnded) -> bool {
+        self.job_activity().job_ended_or_running(waiter, since)
+    }
+
     /// The batches that wait between steps of this context's attempt. Every
     /// context of one attempt, of any fragment or lane, reaches the same store.
     #[doc(hidden)]
@@ -671,6 +681,28 @@ impl ExecutionContext {
     #[doc(hidden)]
     pub fn release_read_ahead(&self) -> bool {
         self.read_ahead_registry().release_all()
+    }
+
+    /// Announces `bytes` of device memory that work of this context's attempt has decided to
+    /// allocate and has not allocated yet. They count in `pending_device_bytes` until the
+    /// returned announcement drops.
+    #[doc(hidden)]
+    pub fn announce_pending_device_bytes(&self, bytes: u64) -> PendingDeviceAllocation {
+        self.pending_device().announce(bytes)
+    }
+
+    /// Device bytes announced for this context's attempt and not withdrawn. Work that sizes
+    /// itself to the attempt's free device bytes subtracts them from what the allocator has free.
+    #[doc(hidden)]
+    pub fn pending_device_bytes(&self) -> u64 {
+        self.pending_device().total()
+    }
+
+    fn pending_device(&self) -> &PendingDeviceBytes {
+        match &self.query {
+            QueryScope::Standalone(query) => &query.pending_device,
+            QueryScope::Admitted(attempt) => &attempt.pending_device,
+        }
     }
 
     fn read_ahead_registry(&self) -> &ReadAheadRegistry {

@@ -18,7 +18,10 @@
 //! partitions without a kept table (`hash_tables.rs`). A resident join holds both partitioned
 //! sides until the last pair is joined.
 
-use query_planning::{capability::keyed_hash_join_observed_build_is_large, error::ResourceBoundary};
+use query_planning::{
+    capability::{hash_join_build_resident_bytes, keyed_hash_join_observed_build_is_large},
+    error::ResourceBoundary,
+};
 
 use super::{
     BTreeMap, BoundedCompiledJoinMaterializeOutput, BoundedCompiledJoinProbeState,
@@ -137,7 +140,8 @@ pub(super) fn validate_partitioned_mixed_keyed_residual_join(node: &JoinNode) ->
     .with_fact("output_projection_len", node.spec.output_projection.len()))
 }
 
-/// Partition count for a join of two inputs of the given device sizes.
+/// Partition count for a join of two inputs of the given resident sizes. A hash join's build side
+/// counts its hash table (`hash_join_build_bytes`).
 ///
 /// The count rises with the larger input's size relative to the partitioned-join byte target and is
 /// clamped to the range 2 to 1024. The upper bound is also the ceiling for retry repartitioning in
@@ -148,6 +152,36 @@ pub(super) fn partitioned_join_partition_count(context: &ExecutionContext, left_
     let basis = left_bytes.max(right_bytes).max(1);
     let partitions = basis.saturating_add(target_partition_bytes.saturating_sub(1)) / target_partition_bytes.max(1);
     partitions.clamp(2, 1024) as usize
+}
+
+/// Bytes a hash join keeps resident for a build side of `rows` rows and `bytes` device bytes: the
+/// input and its hash table, by the definition build-side selection uses
+/// (`hash_join_build_resident_bytes`). A build partition holds its share of both, so the partition
+/// count is sized on the sum. Saturates on overflow.
+pub(super) fn hash_join_build_bytes(rows: u64, bytes: u64) -> u64 {
+    hash_join_build_resident_bytes(rows, bytes).unwrap_or(u64::MAX)
+}
+
+/// Partition count for a hash join whose probe side arrives in pieces.
+///
+/// Each piece is joined on its own against the partitioned build side, so the probe's total size
+/// bounds no single join and does not enter the count. The build side counts its hash table.
+/// `largest_probe_piece_bytes` is the largest piece the probe input announces. `None` means no
+/// piece size is known, as when a build commits to partitions before its probe starts, and leaves
+/// the build size to decide. The result is at least the minimum the row policy sets for hash frame
+/// streams.
+pub(super) fn streamed_probe_join_partition_count(
+    context: &ExecutionContext,
+    build_rows: u64,
+    build_bytes: u64,
+    largest_probe_piece_bytes: Option<u64>,
+) -> usize {
+    partitioned_join_partition_count(
+        context,
+        hash_join_build_bytes(build_rows, build_bytes),
+        largest_probe_piece_bytes.unwrap_or(0),
+    )
+    .max(BoundedPartitionRowPolicy::default().hash_frame_stream_min_partitions())
 }
 
 /// Partition count for a mixed residual join: the larger of the byte-based count and the row-based
@@ -200,7 +234,14 @@ pub(super) fn partitioned_join_reusable_rejected_reason(
     }
 }
 
+/// Seed of the row hash for the first split of a join's inputs. Every split of the build side and
+/// of a probe piece uses it, so equal keys meet in the same partition.
+pub(super) const JOIN_PARTITION_HASH_SEED: u32 = DataFrame::DEFAULT_HASH_PARTITION_SEED;
+
 /// Hash-partitions one resident side on `keys` into one contiguous frame plus partition offsets.
+///
+/// `seed` seeds the row hash. Both sides of one split take the same seed, and the two-way split
+/// of a retry takes another one than the split that made its input (`driver.rs`).
 ///
 /// Consumes `input`. The input frame and the partitioned copy are both live during the call and the
 /// input drops when it returns. A resource failure carries the side and the `join_hash_partition`
@@ -211,12 +252,15 @@ pub(super) fn hash_partition_join_side(
     input: BoundedJoinSideFrame,
     keys: &[String],
     partition_count: usize,
+    seed: u32,
     overrides: Exec<'_>,
 ) -> Result<PartitionedJoinSide> {
     execution.check_cancellation("query_engine.bounded.join.hash_partition")?;
     let BoundedJoinSideFrame { frame, .. } = input;
-    let partitioned =
-        match frame.on(overrides).hash_partition_by(keys.iter().map(String::as_str), partition_count).map_err(|error| {
+    let partitioned = match frame
+        .on(overrides)
+        .hash_partition_by_seeded(keys.iter().map(String::as_str), partition_count, seed)
+        .map_err(|error| {
             with_partition_side(
                 cudf_query_error(
                     "query_engine.bounded.join.hash_partition",
@@ -229,11 +273,11 @@ pub(super) fn hash_partition_join_side(
             .with_fact("key_count", keys.len())
             .with_fact("partition_count", partition_count)
         }) {
-            Ok(partitioned) => partitioned,
-            Err(error) => {
-                return Err(error);
-            },
-        };
+        Ok(partitioned) => partitioned,
+        Err(error) => {
+            return Err(error);
+        },
+    };
     let (partitioned, offsets) = partitioned.into_parts();
     let partitioned_frame = GpuDataFrame::new(partitioned.clone());
     let partitioned_bytes = match observe_device_memory_bytes(&partitioned_frame, execution.metrics()) {
@@ -429,4 +473,26 @@ pub(super) fn join_keys_for_side(node: &JoinNode, side: JoinSide) -> Vec<String>
             JoinSide::Right => key.right.name().to_string(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use query_runtime::runtime::StandaloneConfig;
+
+    use super::*;
+
+    /// A build side whose hash table is as large as its rows needs twice the partitions its rows
+    /// alone would, and the probe adds partitions only through a piece larger than the build.
+    #[test]
+    fn a_streamed_probe_join_is_partitioned_by_its_build_side_and_hash_table() {
+        let context = ExecutionContext::standalone(StandaloneConfig::default()).expect("standalone execution context");
+        let target = partitioned_join_target_bytes_for_context(&context);
+        let build_bytes = 4 * target;
+        let table_bytes_per_row = hash_join_build_bytes(1, 0);
+        let build_rows = build_bytes / table_bytes_per_row;
+
+        assert_eq!(streamed_probe_join_partition_count(&context, build_rows, build_bytes, None), 8);
+        assert_eq!(streamed_probe_join_partition_count(&context, build_rows, build_bytes, Some(target)), 8);
+        assert_eq!(streamed_probe_join_partition_count(&context, build_rows, build_bytes, Some(12 * target)), 12);
+    }
 }

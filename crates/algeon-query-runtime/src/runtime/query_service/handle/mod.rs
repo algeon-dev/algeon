@@ -27,7 +27,10 @@ use crate::{
     observability::{AttemptAdmissionWaitFact, RuntimeStreamLeaseScope},
     runtime::{
         AttemptBatchStore, GpuExecutorLease, StreamPermitClass,
-        context::{AttemptAuxiliaryPermit, AttemptJobActivity, QueryServiceResourceEpoch, ReadAheadRegistry},
+        context::{
+            AttemptAuxiliaryPermit, AttemptJobActivity, PendingDeviceBytes, QueryServiceResourceEpoch,
+            ReadAheadRegistry,
+        },
         gpu::{DeviceContext, GrantIdentity},
         gpu_execution_pool::GpuExecutionJobClass,
         service_stream::StreamSlot,
@@ -473,6 +476,7 @@ impl QueryHandle {
             job_activity: AttemptJobActivity::new(),
             parquet_footers: ParquetFooterCache::new(),
             read_ahead: ReadAheadRegistry::default(),
+            pending_device: PendingDeviceBytes::default(),
             batches: AttemptBatchStore::new(
                 memory_control_policy.device_budget_bytes,
                 device_runtime.host_spill_pool.clone(),

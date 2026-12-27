@@ -13,13 +13,16 @@ use std::{
 /// One optional read an attempt started ahead of its consumer.
 pub trait ReadAheadRelease: Send + Sync {
     /// Joins and discards the read if it is still outstanding, and keeps its
-    /// owner from starting another. Returns whether a pending read was
-    /// released. Repeated calls return `false`.
+    /// owner from starting another until the owner's consumer has made
+    /// progress. Returns whether a pending read was released. A call that
+    /// finds none returns `false`.
     fn release(&self) -> bool;
 }
 
-/// The attempt's registered reads. Entries are weak, so an owner that drops its
-/// read ahead leaves only a dead entry behind, pruned on the next registration.
+/// The attempt's registered reads. An entry stays for the life of its owner,
+/// which may start reads again after a release. Entries are weak, so an owner
+/// that drops its read ahead leaves only a dead entry behind, pruned on the
+/// next registration or release.
 #[derive(Default)]
 pub(in crate::runtime) struct ReadAheadRegistry {
     entries: Mutex<Vec<Weak<dyn ReadAheadRelease>>>,
@@ -40,12 +43,16 @@ impl ReadAheadRegistry {
     }
 
     /// Releases every live entry and returns whether any entry released an
-    /// active read. The entries are taken out of the lock first, because a
+    /// active read. The entries are copied out of the lock first, because a
     /// release joins a worker and records observations.
     pub(super) fn release_all(&self) -> bool {
-        let entries = std::mem::take(&mut *self.entries.lock().unwrap_or_else(PoisonError::into_inner));
+        let live = {
+            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+            entries.retain(|entry| entry.strong_count() > 0);
+            entries.clone()
+        };
         let mut released_any = false;
-        for entry in entries {
+        for entry in live {
             if let Some(entry) = entry.upgrade() {
                 released_any |= entry.release();
             }
@@ -63,6 +70,7 @@ mod tests {
 
     use super::*;
 
+    /// An owner with one pending read, which each release takes.
     struct CountingRelease(AtomicUsize);
 
     impl ReadAheadRelease for CountingRelease {
@@ -72,7 +80,7 @@ mod tests {
     }
 
     #[test]
-    fn release_reaches_live_entries_once_and_skips_dropped_ones() {
+    fn release_reaches_live_entries_every_time_and_skips_dropped_ones() {
         let registry = ReadAheadRegistry::default();
         let live = Arc::new(CountingRelease(AtomicUsize::new(0)));
         let dropped = Arc::new(CountingRelease(AtomicUsize::new(0)));
@@ -84,7 +92,7 @@ mod tests {
         assert!(registry.release_all());
         assert!(!registry.release_all());
 
-        assert_eq!(live.0.load(Ordering::Relaxed), 1, "a released entry leaves the registry");
+        assert_eq!(live.0.load(Ordering::Relaxed), 2, "an owner that may read again stays registered");
         assert!(dropped_weak.upgrade().is_none());
     }
 }

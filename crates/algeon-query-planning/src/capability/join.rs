@@ -667,6 +667,24 @@ pub fn keyed_hash_join_build_is_large(
         || input.build_side_bytes.is_some_and(|bytes| bytes >= options.large_keyed_hash_build_bytes_threshold)
 }
 
+/// Device bytes a cuDF hash join keeps per build row beside the build input:
+/// two 4-byte slots at the default load factor of 0.5, one 4-byte group offset
+/// and one 4-byte row index. Repeated keys cost the same as distinct ones.
+pub const HASH_JOIN_TABLE_BYTES_PER_ROW: u64 = 16;
+
+/// Bytes a hash join keeps resident when it builds on an input of `rows` rows
+/// and `bytes` device bytes: the input and its hash table. `None` on overflow.
+///
+/// Build-side selection compares the two inputs by this size, and the
+/// partitioned hash join sizes its partitions by it, so the side chosen as
+/// the build is also the one the partition count is computed for.
+pub const fn hash_join_build_resident_bytes(rows: u64, bytes: u64) -> Option<u64> {
+    match rows.checked_mul(HASH_JOIN_TABLE_BYTES_PER_ROW) {
+        Some(table_bytes) => table_bytes.checked_add(bytes),
+        None => None,
+    }
+}
+
 /// Whether build rows and bytes actually counted, without any estimate, reach
 /// the large-build thresholds.
 pub fn keyed_hash_join_observed_build_is_large(rows: u64, bytes: u64, options: &KeyedHashJoinStrategyOptions) -> bool {

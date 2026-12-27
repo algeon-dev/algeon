@@ -53,6 +53,14 @@ A local scan that streams into a join stops at 4 GiB per chunk unless
 sets the target, because the join output and the projection after it grow
 with the chunk.
 
+The planner sizes chunks before the query runs. By the time a join reads its
+second input, the first input and its hash tables already occupy part of the
+grant. Before each read, the scan compares the chunk's estimated working set
+with the free bytes of the grant and reads a chunk that does not fit in equal
+parts along row-group boundaries. A join counts the tables it is about to
+keep as used before it builds them. The scan also reads the next chunk ahead
+while the join works on the current one, when both fit.
+
 The reader can batch compatible chunks into one cuDF table. Rows and list
 elements must fit cuDF's column limit. A single oversized group fails with
 `size_overflow`. KvikIO splits the stored bytes into **I/O tasks**.

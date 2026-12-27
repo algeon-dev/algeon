@@ -22,14 +22,6 @@ use super::{
 };
 use crate::{exec::source::partition_columns_allow_chunk_batching, rapids_backend::rapids_analysis_context};
 
-/// Whether the planned-cap batching groups any chunks. A stream that does is read serially,
-/// because the scheduler reads one chunk per job.
-pub(super) fn stream_has_multi_source_batches(stream: &BoundedJoinLeafLocalParquetSourceStream) -> bool {
-    stream.source.partition_columns.is_empty()
-        && source_chunk_batching_reader_predicate_supported(&stream.source)
-        && source_chunk_batches(stream).iter().any(|batch| batch.chunk_count() > 1)
-}
-
 /// Batches the pull stream reads, cut against the stream's planned chunk cap.
 pub(super) fn source_chunk_batches(stream: &BoundedJoinLeafLocalParquetSourceStream) -> Vec<SourceChunkBatch> {
     join_leaf_source_chunk_batches_for_execution(

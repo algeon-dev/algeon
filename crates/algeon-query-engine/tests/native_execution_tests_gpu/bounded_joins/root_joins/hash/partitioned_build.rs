@@ -593,11 +593,11 @@ fn bounded_native_query_releases_attempt_memory_when_cancelled_during_build_reco
     };
     assert_eq!(batch.num_rows(), 2 * 8 * rows_per_row_group);
 
-    // Every 8-row-group chunk is 4 MiB decoded, so under a 14 MiB cap a build
-    // chunk halves beside the scheduled reads. The job held below is a running
-    // peer of the attempt that never ends, so the first retry after a halving
-    // waits until the deadline. Release of committed build partitions on a
-    // failed build is covered by
+    // The build decodes to 16 MiB and the cap is 14 MiB. The leaf reads its
+    // chunks in parts that fit the free bytes until the cap rejects a single
+    // row group. The job held below is a running peer of the attempt that
+    // never ends, so the retry of that row group waits for it until the deadline. Release
+    // of committed build partitions on a failed build is covered by
     // `bounded_native_query_reports_typed_failure_when_a_skewed_build_partition_cannot_shrink`.
     let cancellation = ExecutionCancellation::with_deadline(Some(Instant::now() + Duration::from_secs(2)));
     let context =

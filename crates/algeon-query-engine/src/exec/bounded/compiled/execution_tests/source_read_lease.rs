@@ -18,9 +18,15 @@ use super::*;
 
 type ExecutionParts = (Result<QueryOutput>, SealedRuntimeObservationSnapshot);
 
+/// Rows per row group of the left leaf. A row group decodes to twice the chunk target of the
+/// context, so each is its own read batch and the leaf starts the read of the second one ahead
+/// of its consumer.
+const LEFT_ROWS_PER_ROW_GROUP: usize = 16 * 1024;
+
 /// A hash join over two local Parquet leaves, executing on a standalone context
-/// whose one-stream service pool the test has exhausted. The join's first source
-/// read is blocked in its stream-lease wait once `start` returns.
+/// whose one-stream service pool the test has exhausted. The read the left leaf
+/// starts ahead of its consumer is blocked in its stream-lease wait once `start`
+/// returns, and no source read has run before it.
 struct JoinBehindStreamLease {
     owner: RuntimeObservationOwner,
     execution: JoinHandle<ExecutionParts>,
@@ -36,7 +42,7 @@ impl JoinBehindStreamLease {
         let dir = unique_temp_dir("query-engine-source-read-lease");
         let left_path = dir.join("left.parquet");
         let right_path = dir.join("right.parquet");
-        write_join_parquets(&left_path, &right_path);
+        write_two_row_group_join_parquets(&left_path, &right_path, LEFT_ROWS_PER_ROW_GROUP);
         let plan = root_join_data_plan(&left_path, &right_path);
         let observed = RuntimeObservedExecutionContext::standalone(
             StandaloneConfig {
@@ -44,9 +50,9 @@ impl JoinBehindStreamLease {
                 service_stream_pool: Some(pool.clone()),
                 memory_control_policy: MemoryControlPolicy {
                     device_budget_bytes: 256 * 1024 * 1024,
-                    // A byte target below any two row groups keeps each row group its own
-                    // read batch, so the multi-chunk leaves read through the source scheduler.
-                    max_source_chunk_bytes: 1,
+                    // The smallest chunk target under which a read may start ahead of its
+                    // consumer.
+                    max_source_chunk_bytes: ::cudf::DataFrame::minimum_parquet_source_read_budget_bytes() as u64,
                     max_row_groups_per_chunk: 1,
                     max_retry_attempts: 1,
                     min_retry_chunk_row_groups: 1,
@@ -113,7 +119,7 @@ fn source_read_lease_wait_precedes_enqueue_and_is_not_queue_time() {
     };
     let mut rows = int32_values(&batch, 0).into_iter().zip(int32_values(&batch, 1)).collect::<Vec<_>>();
     rows.sort();
-    assert_eq!(rows, vec![(Some(2), Some(200)), (Some(4), Some(400))]);
+    assert_eq!(rows, vec![(Some(1), Some(100)), (Some(LEFT_ROWS_PER_ROW_GROUP as i32 + 1), Some(200))]);
     let states = source_read_states(snapshot.events());
     assert_eq!(states.first(), Some(&SourceReadLifecycleState::Enqueued));
     let queue_waits = states

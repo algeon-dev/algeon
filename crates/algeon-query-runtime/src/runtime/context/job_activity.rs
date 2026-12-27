@@ -125,6 +125,15 @@ impl AttemptJobActivity {
         }
     }
 
+    /// Returns whether a job other than `waiter` ended after `since` or is running now, without
+    /// waiting. `false` means no job of the attempt has returned memory since that point and none
+    /// can.
+    pub(crate) fn job_ended_or_running(&self, waiter: Option<&AttemptJob>, since: AttemptJobsEnded) -> bool {
+        debug_assert!(waiter.is_none_or(|job| std::ptr::eq(Arc::as_ptr(&job.activity), self)));
+        let counts = self.counts();
+        counts.ended != since.0 || counts.running > usize::from(waiter.is_some())
+    }
+
     fn counts(&self) -> MutexGuard<'_, JobCounts> {
         // The counts change in single arithmetic steps, so a poisoned guard
         // still holds consistent values.

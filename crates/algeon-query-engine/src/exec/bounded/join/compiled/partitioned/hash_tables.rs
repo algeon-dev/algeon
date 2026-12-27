@@ -28,18 +28,25 @@
 //! Execution lanes hold nothing: they return their slices to the coordinator, which holds and joins
 //! them (`DeferredProbeSlices`).
 //!
+//! A lazy probe owns its build partitions before its first probe piece exists, and that piece may
+//! come from a source that sizes its reads to the attempt's free device bytes. The probe therefore
+//! charges the tables it may keep when it takes the build partitions and announces their bytes
+//! (`PartitionedJoinHashTables::announced`, `ExecutionContext::announce_pending_device_bytes`).
+//! It withdraws the announcement once the set is decided.
+//!
 //! The tables are built on the coordinator's stream and are only read afterwards, so execution
 //! lanes probe them concurrently on their own streams (`RetainedPartitionHashTables`). They are
 //! released, and their charges returned, with the probe state that owns the build partitions.
 
 use std::sync::Arc;
 
-use query_runtime::runtime::{HoldCharge, resident::GpuHashJoinBuildHandle};
+use query_runtime::runtime::{HoldCharge, PendingDeviceAllocation, resident::GpuHashJoinBuildHandle};
 
 use super::{
-    BoundedExecutionAttempt, BoundedJoinSideFrame, GpuDataFrame, JoinNode, JoinSide, PartitionedJoinPartitionOutput,
-    PartitionedJoinSide, Result, StreamedPartitionedJoinSummary, bounded_invariant_violation,
-    compiled_keyed_equality_hash_join_options, cudf_query_error, join_keys_for_side, observe_device_memory_bytes,
+    BoundedExecutionAttempt, BoundedJoinSideFrame, DataFrame, GpuDataFrame, JoinNode, JoinSide,
+    PartitionedJoinPartitionOutput, PartitionedJoinSide, Result, StreamedPartitionedJoinSummary,
+    bounded_invariant_violation, compiled_keyed_equality_hash_join_options, cudf_query_error, join_keys_for_side,
+    observe_device_memory_bytes,
 };
 use crate::exec::{
     bounded::{
@@ -53,7 +60,11 @@ use crate::exec::{
 /// retained share. Undecided until the first probe piece; after that the set does not change.
 pub(in crate::exec::bounded::join::compiled) struct PartitionedJoinHashTables {
     tables: Option<RetainedPartitionHashTables>,
-    charges: Vec<HoldCharge>,
+    /// The charge of each build partition whose table is kept or, while undecided, may be kept.
+    /// Empty until the partitions are charged.
+    charges: Vec<Option<HoldCharge>>,
+    /// The bytes charged for an undecided set, announced to the attempt until the set is decided.
+    announced: Option<PendingDeviceAllocation>,
 }
 
 /// Read-only view of the kept tables, indexed by build partition. `None` marks a partition joined
@@ -69,21 +80,38 @@ impl RetainedPartitionHashTables {
 
 impl PartitionedJoinHashTables {
     pub(super) fn undecided() -> Self {
-        Self { tables: None, charges: Vec::new() }
+        Self { tables: None, charges: Vec::new(), announced: None }
+    }
+
+    /// An undecided set over `build_partitioned` that charges the tables it may keep now and
+    /// announces their bytes, so that the reads of the first probe pieces leave room for them.
+    pub(super) fn announced(
+        execution: &BoundedExecutionAttempt<'_>,
+        node: &JoinNode,
+        build_side: JoinSide,
+        build_partitioned: &PartitionedJoinSide,
+    ) -> Result<Self> {
+        let PartitionedJoinSide::Split { partitions, .. } = build_partitioned else {
+            return Ok(Self::undecided());
+        };
+        let (charges, charged_bytes) = charge_kept_tables(execution, node, build_side, partitions)?;
+        let announced = Some(execution.context().announce_pending_device_bytes(charged_bytes));
+        Ok(Self { tables: None, charges, announced })
     }
 
     /// A decided set over tables another owner keeps, for a lane that probes them. It holds no
     /// charge.
     pub(super) fn shared(tables: RetainedPartitionHashTables) -> Self {
-        Self { tables: Some(tables), charges: Vec::new() }
+        Self { tables: Some(tables), charges: Vec::new(), announced: None }
     }
 
     /// Returns the kept tables, deciding them on the first call.
     ///
     /// With `retain` false, which a probe of one piece passes, no table is kept. Otherwise each
-    /// partition in order is sized, charged and built while it fits. The builds and the kept bytes
-    /// are recorded in `summary`. A retryable allocation failure keeps the tables built so far and
-    /// keeps none after it; any other failure is returned and leaves the set undecided.
+    /// partition in order is sized and charged, unless `announced` already did that, and the table
+    /// of each charged partition is built. The builds and the kept bytes are recorded in `summary`.
+    /// A retryable allocation failure keeps the tables built so far and keeps none after it; any
+    /// other failure is returned and leaves the set undecided.
     pub(super) fn decide(
         &mut self,
         execution: &mut BoundedExecutionAttempt<'_>,
@@ -102,40 +130,22 @@ impl PartitionedJoinHashTables {
                 "partitioned_join_build_not_split",
             ));
         };
+        if !retain {
+            self.charges.clear();
+        } else if self.charges.is_empty() {
+            self.charges = charge_kept_tables(execution, node, build_side, partitions)?.0;
+        }
         let mut tables = vec![None; partitions.len()];
-        let mut charges = Vec::new();
         if retain {
             let build_keys = join_keys_for_side(node, build_side);
             let hash_options = compiled_keyed_equality_hash_join_options(node);
             let exec_runtime = execution.context().runtime()?;
             let overrides = exec_runtime.exec();
             for (partition, frame) in partitions.iter().enumerate() {
-                execution.check_cancellation("query_engine.bounded.join.partition_hash_table_build")?;
-                let table_bytes = frame
-                    .on(overrides)
-                    .hash_join_pre_build_reservation_size_bytes(&build_keys, hash_options)
-                    .map_err(|error| {
-                        cudf_query_error(
-                            "query_engine.bounded.join.partition_hash_table_size",
-                            "failed to size a partitioned join build partition hash table",
-                            error,
-                        )
-                        .with_fact("partition", partition)
-                        .with_fact("build_side", build_side)
-                    })?;
-                let key_frame = frame.select(&build_keys).map_err(|error| {
-                    cudf_query_error(
-                        "query_engine.bounded.join.partition_hash_table_keys",
-                        "failed to select the key columns of a partitioned join build partition",
-                        error,
-                    )
-                    .with_fact("partition", partition)
-                })?;
-                let key_bytes = observe_device_memory_bytes(&GpuDataFrame::new(key_frame), execution.metrics())?;
-                let Some(charge) = execution.charge_retained_join_table((table_bytes as u64).saturating_add(key_bytes))
-                else {
+                if self.charges[partition].is_none() {
                     continue;
-                };
+                }
+                execution.check_cancellation("query_engine.bounded.join.partition_hash_table_build")?;
                 match build_bounded_hash_join(
                     execution,
                     node,
@@ -149,10 +159,10 @@ impl PartitionedJoinHashTables {
                     Ok((hash_join, hash_table_bytes)) => {
                         summary.record_retained_hash_table(hash_table_bytes);
                         tables[partition] = Some(hash_join);
-                        charges.push(charge);
                     },
                     Err(error) if is_retryable_resource_error(&error) => {
                         record_retryable_resource_error(&error, execution.metrics());
+                        self.charges[partition..].fill_with(|| None);
                         break;
                     },
                     Err(error) => return Err(error.with_fact_if_absent("partition", partition)),
@@ -161,9 +171,58 @@ impl PartitionedJoinHashTables {
         }
         let tables = RetainedPartitionHashTables(tables.into());
         self.tables = Some(tables.clone());
-        self.charges = charges;
+        // The kept tables are allocated now and the others will not be kept.
+        self.announced = None;
         Ok(tables)
     }
+}
+
+/// Charges the attempt's retained share for a kept table over each build partition, in partition
+/// order, and returns the charges with their total bytes. `None` marks a partition whose table
+/// does not fit under the share. A table is charged at its pre-build reservation size plus the key
+/// columns it copies.
+fn charge_kept_tables(
+    execution: &BoundedExecutionAttempt<'_>,
+    node: &JoinNode,
+    build_side: JoinSide,
+    partitions: &[DataFrame],
+) -> Result<(Vec<Option<HoldCharge>>, u64)> {
+    let build_keys = join_keys_for_side(node, build_side);
+    let hash_options = compiled_keyed_equality_hash_join_options(node);
+    let exec_runtime = execution.context().runtime()?;
+    let overrides = exec_runtime.exec();
+    let mut charged_bytes = 0u64;
+    let mut charges = Vec::with_capacity(partitions.len());
+    for (partition, frame) in partitions.iter().enumerate() {
+        let table_bytes = frame
+            .on(overrides)
+            .hash_join_pre_build_reservation_size_bytes(&build_keys, hash_options)
+            .map_err(|error| {
+                cudf_query_error(
+                    "query_engine.bounded.join.partition_hash_table_size",
+                    "failed to size a partitioned join build partition hash table",
+                    error,
+                )
+                .with_fact("partition", partition)
+                .with_fact("build_side", build_side)
+            })?;
+        let key_frame = frame.select(&build_keys).map_err(|error| {
+            cudf_query_error(
+                "query_engine.bounded.join.partition_hash_table_keys",
+                "failed to select the key columns of a partitioned join build partition",
+                error,
+            )
+            .with_fact("partition", partition)
+        })?;
+        let key_bytes = observe_device_memory_bytes(&GpuDataFrame::new(key_frame), execution.metrics())?;
+        let bytes = (table_bytes as u64).saturating_add(key_bytes);
+        let charge = execution.charge_retained_join_table(bytes);
+        if charge.is_some() {
+            charged_bytes = charged_bytes.saturating_add(bytes);
+        }
+        charges.push(charge);
+    }
+    Ok((charges, charged_bytes))
 }
 
 /// Probe slices of the partitions without a kept table, indexed by build partition. Each slice is a

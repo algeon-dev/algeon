@@ -5,7 +5,7 @@ use query_runtime::observability::SourceReadFact;
 
 use super::{
     BoundedExecutionAttempt, BoundedSourceBatchingPolicy, ExecutionContext, GpuDataFrame, LocalParquetSource, NodeId,
-    QueryError, ResidentGpuFrame, Result, ScheduledLocalParquetReadOutput, SourceChunk, SourceReadUnit,
+    QueryError, ResidentGpuFrame, Result, ScheduledLocalParquetReadOutput, SourceChunk, SourceReadUnit, SourceRunStart,
     cudf_query_error, observe_device_memory_bytes, plan_source_chunk_batches, read_local_parquet_chunk,
     read_local_parquet_chunk_batch,
 };
@@ -82,18 +82,22 @@ fn read_local_parquet_chunks_serial(
 ) -> Result<Vec<ScheduledLocalParquetReadOutput>> {
     let batches = generic_source_chunk_batches(execution.context(), source, chunks);
     let limits = RetryLimits::of(execution.context());
+    let run_start = SourceRunStart::default();
     RetryWork::new("query_engine.exec.bounded.serial_source_chunk_retry", batches.into_iter().map(SourceReadUnit::of))
         .run_to_end(
             execution,
-            |execution, unit| match unit {
-                SourceReadUnit::Batch(batch) => {
-                    read_local_parquet_chunk_batch_required_only(execution, source, batch, memory_boundary)
-                },
-                SourceReadUnit::Chunk { chunk, .. } => {
-                    read_local_parquet_chunk_required_only(execution, source, chunk, memory_boundary)
-                },
+            |execution, unit| {
+                run_start.mark(execution);
+                match unit {
+                    SourceReadUnit::Batch(batch) => {
+                        read_local_parquet_chunk_batch_required_only(execution, source, batch, memory_boundary)
+                    },
+                    SourceReadUnit::Chunk { chunk, .. } => {
+                        read_local_parquet_chunk_required_only(execution, source, chunk, memory_boundary)
+                    },
+                }
             },
-            |execution, unit, error| unit.shrink(execution, error, limits),
+            |execution, unit, error| unit.shrink(execution, error, limits, &run_start),
         )
 }
 

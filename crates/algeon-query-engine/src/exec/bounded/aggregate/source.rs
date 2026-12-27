@@ -29,7 +29,7 @@ use crate::{
     chunk::next_source_chunk_batch,
     exec::{
         bounded::{
-            chunks::{shrink_source_batch, split_chunk_at},
+            chunks::{SourceRunStart, equal_part_row_groups, shrink_source_batch, split_chunk_at},
             compiled::{
                 CompiledGpuResource,
                 lanes::{AggregateLaneDispatch, LaneHandoff, LaneOutput},
@@ -202,10 +202,12 @@ fn stage_batch(
     let task_id = target.task_id("source_adjacent_raw_batch", batch.batch_index);
     let limits = stream.retry_limits();
     let window = execution.metrics().open_budget_window();
+    let run_start = SourceRunStart::default();
     let pieces = RetryWork::new("query_engine.exec.bounded.aggregate_source_batch_split_retry", [(batch, 1)])
         .run_to_end(
             execution,
             |execution, (batch, attempt)| {
+                run_start.mark(execution);
                 let read = stream.read_uncommitted_batch(execution, batch, *attempt)?;
                 let staged_bytes = read.rows.device_bytes();
                 let source = source_facts(stream, batch, *attempt, read.row_groups);
@@ -220,7 +222,9 @@ fn stage_batch(
                     row_groups: read.row_groups,
                 })
             },
-            |execution, (batch, attempt), error| shrink_source_batch(execution, batch, attempt, error, limits),
+            |execution, (batch, attempt), error| {
+                shrink_source_batch(execution, batch, attempt, error, limits, &run_start)
+            },
         );
     execution.metrics().close_budget_window(task_id, window);
     pieces
@@ -460,10 +464,8 @@ impl SourceQueue {
         let Some(front_stream) = self.streams.front_mut() else { return };
         let Some(front) = front_stream.chunks.front() else { return };
         let Some(rows) = front.known_row_count.filter(|&rows| rows > max_rows) else { return };
-        let row_groups = front.row_group_indexes.len();
-        let fitting = (row_groups as u128 * u128::from(max_rows) / u128::from(rows)).max(1) as usize;
-        let parts = row_groups.div_ceil(fitting).max(1);
-        if let Some((head, rest)) = split_chunk_at(front, row_groups.div_ceil(parts)) {
+        let part_row_groups = equal_part_row_groups(front.row_group_indexes.len(), max_rows, rows);
+        if let Some((head, rest)) = split_chunk_at(front, part_row_groups) {
             front_stream.chunks.pop_front();
             front_stream.chunks.push_front(rest);
             front_stream.chunks.push_front(head);

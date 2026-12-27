@@ -11,13 +11,13 @@
 
 use super::{
     BoundedCompiledPartitionedJoinBuildState, BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream,
-    BoundedJoinSideFrame, BoundedPartitionRowPolicy, DataFrame, GpuDataFrame, JoinNode, JoinSide, JoinStrategy,
+    BoundedJoinSideFrame, DataFrame, GpuDataFrame, JOIN_PARTITION_HASH_SEED, JoinNode, JoinSide, JoinStrategy,
     KeyedHashJoinStrategyOptions, NodeId, PartitionedJoinSide, QueryError, QueryErrorCode, ResidentFrameStreamPayload,
     ResidentGpuFrame, Result, compiled_join_input_columns, cudf_query_error, hash_partition_join_side,
     join_keys_for_side, materialize_bounded_join_leaf_local_parquet_source_stream, observe_device_memory_bytes,
-    partitioned_join_partition_count, partitioned_join_target_bytes_for_context,
-    prepare_bounded_join_side_input_from_resident_frame, release_bounded_join_side_frame,
-    stream_bounded_join_leaf_local_parquet_source,
+    partitioned_join_target_bytes_for_context, prepare_bounded_join_side_input_from_resident_frame,
+    release_bounded_join_side_frame, stream_bounded_join_leaf_local_parquet_source,
+    streamed_probe_join_partition_count,
 };
 
 /// Decision to consume the rest of a build input stream partition by partition.
@@ -56,18 +56,18 @@ type PartitionedJoinBuildSettle<'a> = &'a mut dyn FnMut(
     BoundedJoinBuildStreamObservation,
 ) -> Result<Option<PartitionedJoinBuildCommitment>>;
 
-/// Sizes a commitment from the build bytes consumed so far and the probe size estimate, where an
-/// unknown size counts as zero. The byte-based partition count is raised to the minimum the row
-/// policy sets for hash frame streams.
+/// Sizes a commitment from the build size basis: the largest row and byte counts the strategy
+/// owner knows for the build side, estimated or observed. The probe has not started when a build
+/// commits and it will arrive in pieces, so no probe size enters the count
+/// (`streamed_probe_join_partition_count`).
 pub(in crate::exec::bounded) fn partitioned_join_build_commitment(
     execution: &BoundedExecutionAttempt<'_>,
     strategy_options: KeyedHashJoinStrategyOptions,
-    build_basis_bytes: Option<u64>,
-    probe_bytes: Option<u64>,
+    build_basis_rows: u64,
+    build_basis_bytes: u64,
 ) -> PartitionedJoinBuildCommitment {
     let partition_count =
-        partitioned_join_partition_count(execution.context(), build_basis_bytes.unwrap_or(0), probe_bytes.unwrap_or(0))
-            .max(BoundedPartitionRowPolicy::default().hash_frame_stream_min_partitions());
+        streamed_probe_join_partition_count(execution.context(), build_basis_rows, build_basis_bytes, None);
     PartitionedJoinBuildCommitment {
         strategy_options,
         partition_count,
@@ -361,8 +361,15 @@ impl PartitionedJoinBuildAccumulator {
         let chunk_index = self.chunks;
         let input_rows = input.rows;
         let input_bytes = input.bytes;
-        let partitioned =
-            hash_partition_join_side(execution, self.side, input, &self.keys, partition_count, overrides)?;
+        let partitioned = hash_partition_join_side(
+            execution,
+            self.side,
+            input,
+            &self.keys,
+            partition_count,
+            JOIN_PARTITION_HASH_SEED,
+            overrides,
+        )?;
         let PartitionedJoinSide::Contiguous { frame, offsets, .. } = partitioned else {
             unreachable!("hash partitioning a build chunk yields a contiguous partitioned frame")
         };

@@ -1,9 +1,12 @@
+use query_planning::error::{QueryError, ResourceBoundary};
+
 use super::{
     BoundedExecutionAttempt, BoundedRootHashJoinBuildState, DataFrame, Exec, GpuHashJoinBuildHandle, Instant, JoinNode,
     JoinSide, ResidentGpuFrame, Result, cudf_query_error, lower_null_equality,
     prepare_bounded_join_side_input_from_resident_frame, probe_side, projected_input_columns,
     state::validate_root_hash_join,
 };
+use crate::exec::retry::{ResourceFailureRecovery, resource_failure_recovery};
 
 /// Narrows `input` to the build columns and builds the reusable hash table over its keys.
 ///
@@ -68,13 +71,40 @@ fn single_key_build_is_unique(frame: &DataFrame, build_keys: &[String], override
     series.on(overrides).nunique().ok().is_some_and(|unique_count| unique_count == frame.num_rows())
 }
 
+/// Converts a failed cuDF hash table build over the `build_side` input of `node`.
+///
+/// The table is the build side's working set, so a resource failure carries that side as its typed
+/// boundary. A partitioned join reads it to repartition the pair: splitting the probe rows would
+/// build the same table again.
+fn hash_table_build_error(error: cudf::Error, node: &JoinNode, build_side: JoinSide) -> QueryError {
+    let error = cudf_query_error(
+        "query_engine.bounded.join.build_hash_join",
+        "failed to build bounded native reusable hash join",
+        error,
+    )
+    .with_fact("join_type", &node.spec.join_type)
+    .with_fact("key_count", node.spec.keys.len())
+    .with_fact("build_side", build_side);
+    if resource_failure_recovery(&error) == ResourceFailureRecovery::NotResource {
+        return error;
+    }
+    error.with_resource_boundary(ResourceBoundary {
+        memory_boundary: "join_hash_table_build",
+        stage: "join_hash_table_build",
+        node_id: None,
+        side: Some(build_side),
+        resume: None,
+    })
+}
+
 /// Builds the cuDF hash table over `build_keys` of `build` and wraps it in a handle checked
 /// against the execution context's device.
 ///
 /// Returns the handle and the table's device bytes. `record_hash_join_metrics` is true for
 /// the reusable root hash join; it counts one hash-join build and its table bytes. The
 /// compiled equality preflight builds a table only to size a probe and passes `false`.
-/// Errors carry `join_type`, `key_count` and `build_side` facts.
+/// Errors carry `join_type`, `key_count` and `build_side` facts, and a resource failure names the
+/// build side as its typed boundary (`hash_table_build_error`).
 #[expect(
     clippy::too_many_arguments,
     reason = "bounded execution passes operator-occurrence inputs explicitly beside the attempt state"
@@ -91,16 +121,7 @@ pub(in crate::exec::bounded::join) fn build_bounded_hash_join(
 ) -> Result<(GpuHashJoinBuildHandle, u64)> {
     let hash_join = match build.on(overrides).build_hash_join(build_keys, hash_options) {
         Ok(hash_join) => hash_join,
-        Err(error) => {
-            return Err(cudf_query_error(
-                "query_engine.bounded.join.build_hash_join",
-                "failed to build bounded native reusable hash join",
-                error,
-            )
-            .with_fact("join_type", &node.spec.join_type)
-            .with_fact("key_count", node.spec.keys.len())
-            .with_fact("build_side", build_side));
-        },
+        Err(error) => return Err(hash_table_build_error(error, node, build_side)),
     };
     let hash_join = match GpuHashJoinBuildHandle::new(execution.context(), hash_join, node.spec.null_equality) {
         Ok(hash_join) => hash_join,
@@ -117,4 +138,51 @@ pub(in crate::exec::bounded::join) fn build_bounded_hash_join(
         execution.metrics().record_hash_join_hash_table_bytes(hash_table_bytes);
     }
     Ok((hash_join, hash_table_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use cudf::{CudfErrorDetail, CudfErrorFailureSource, testing::error as cudf_error};
+    use query_planning::plan::{JoinSpec, JoinType, NodeId};
+
+    use super::*;
+
+    fn build_failure(
+        code: cudf::ErrorCode,
+        failure_source: CudfErrorFailureSource,
+        build_side: JoinSide,
+    ) -> QueryError {
+        let source = cudf_error::with_ffi_detail_for_test(
+            cudf_error::new_with_for_test(code, "cudf.test.build_hash_join", "synthetic"),
+            CudfErrorDetail {
+                status: 0,
+                failure_source,
+                domain_id: 0,
+                member_id: 0,
+                generation: 0,
+                requested_bytes: 4096,
+                alignment: 256,
+                cuda_error: -1,
+                message: "synthetic hash table build failure".to_string(),
+            },
+        );
+        let node = JoinNode {
+            inputs: [NodeId::from_index_for_test(1), NodeId::from_index_for_test(2)],
+            spec: JoinSpec::new(JoinType::Inner, Vec::new()).with_build_side(build_side),
+        };
+        hash_table_build_error(source, &node, build_side)
+    }
+
+    #[test]
+    fn hash_table_resource_failures_name_the_build_side() {
+        for build_side in [JoinSide::Left, JoinSide::Right] {
+            for failure_source in [CudfErrorFailureSource::ReservationLimit, CudfErrorFailureSource::Physical] {
+                let error = build_failure(cudf::ErrorCode::OutOfMemory, failure_source, build_side);
+                assert_eq!(error.context().boundary.and_then(|boundary| boundary.side), Some(build_side), "{error:?}");
+            }
+            let not_resource =
+                build_failure(cudf::ErrorCode::TypeMismatch, CudfErrorFailureSource::Unknown, build_side);
+            assert!(not_resource.context().boundary.is_none(), "{not_resource:?}");
+        }
+    }
 }

@@ -272,10 +272,12 @@ fn assert_build_stops(partitioned: bool, cancel_at: usize, operation: &str) {
             &node,
             BoundedJoinBuildInputStream::Frames(CancellingFrames::payload(cancel_at)),
             true,
-            &mut |execution, _| {
+            &mut |execution, observation| {
                 chunks += 1;
                 let options = PlanningPolicy::default().keyed_hash_join;
-                Ok(partitioned.then(|| partitioned_join_build_commitment(execution, options, None, None)))
+                Ok(partitioned.then(|| {
+                    partitioned_join_build_commitment(execution, options, observation.rows, observation.bytes)
+                }))
             },
         );
         assert_eq!(chunks, if partitioned { 1 } else { cancel_at }, "chunks accumulated before the stop");

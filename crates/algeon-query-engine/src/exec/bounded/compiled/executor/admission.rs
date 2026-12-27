@@ -92,20 +92,20 @@ pub(super) fn settle_partitioned_join_build(
         JoinSide::Left => node.inputs[0],
         JoinSide::Right => node.inputs[1],
     };
-    let build_basis_bytes = [estimated_output_bytes(plan, build_input), estimate.bytes, Some(observation.bytes)]
+    // Estimates bound the build from above and the observation from below, so the largest of each
+    // is the size the partitions have to hold.
+    let build_basis_rows = facts.estimated_build_rows.map_or(observation.rows, |rows| rows.max(observation.rows));
+    let build_basis_bytes = [estimated_output_bytes(plan, build_input), estimate.bytes]
         .into_iter()
         .flatten()
-        .max();
-    let commitment =
-        partitioned_join_build_commitment(execution, options, build_basis_bytes, plan_facts.probe_side_bytes);
+        .fold(observation.bytes, u64::max);
+    let commitment = partitioned_join_build_commitment(execution, options, build_basis_rows, build_basis_bytes);
     let mut facts = choice.evidence().map(JoinStrategyEvidence::facts).unwrap_or_default();
     facts.insert("build_consumption", "partitioned_input_stream".to_string());
     facts.insert("partition_count", commitment.partition_count.to_string());
     facts.insert("partition_target_bytes", commitment.partition_target_bytes.to_string());
-    facts.insert(
-        "build_partition_basis_bytes",
-        build_basis_bytes.map_or_else(|| "none".to_string(), |bytes| bytes.to_string()),
-    );
+    facts.insert("build_partition_basis_rows", build_basis_rows.to_string());
+    facts.insert("build_partition_basis_bytes", build_basis_bytes.to_string());
     facts.insert("build_chunks_before_commitment", observation.chunks.to_string());
     execution.metrics().record_join_strategy_decision(node_id, &facts);
     Ok(Some(commitment))
