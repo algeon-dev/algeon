@@ -16,7 +16,7 @@ use arrow::{
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
-use cudf::testing::{event::EventSynchronizeFault, stream::StreamSynchronizeBlock};
+use cudf::testing::{event::EventSynchronizeFault, memory::PhysicalAllocationFault, stream::StreamSynchronizeBlock};
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 use query_planning::{
     admission::{AttemptCapabilityEvidence, admit},
@@ -1995,4 +1995,61 @@ fn join_leaf_read_ahead_joins_its_pending_read_and_keeps_non_retryable_failures(
         .map(|_| context.try_acquire_attempt_work_lease(|| None).expect("lease reacquire ok"))
         .collect::<Vec<_>>();
     assert!(reacquired.iter().all(Option::is_some), "the failed prefetch released its auxiliary permit");
+}
+
+/// A read-ahead that exhausts the device leaves its batch to the inline read and
+/// ends the read-ahead, so optional work does not fail the query.
+#[test]
+fn join_leaf_read_ahead_that_exhausts_the_device_leaves_its_batch_to_the_inline_read() {
+    use query_planning::plan::NodeId;
+
+    use crate::exec::bounded::{
+        BoundedExecutionAttempt, JOIN_LEAF_READ_AHEAD_BOUNDARY, SourceReadAhead,
+        plan_bounded_join_leaf_local_parquet_source_stream,
+    };
+
+    let backend = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    let dir = unique_temp_dir("query-engine-join-leaf-read-ahead-exhausted");
+    let schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false), Field::new("v", DataType::Int64, true)]));
+    let (paths, _) = single_row_group_files_source(&dir, 1, 100, 1, &schema);
+    let test_context =
+        backend.admit(&row_grouped_count_plan(&paths[0], &schema), None).expect("multi-file plan admits");
+    let context: &ExecutionContext = test_context.context.context();
+    let (_, source) = single_row_group_files_source(&dir, 12, 100, read_ahead_chunk_bytes(context), &schema);
+    let metrics = ExecutionMetrics::detached("join-leaf-read-ahead-exhausted");
+    let metrics_context = metrics.scope_context(context).expect("metrics scope applies");
+    let execution = BoundedExecutionAttempt::new(&metrics_context, metrics_context.device_budget_bytes(), &metrics);
+    let leaf = plan_bounded_join_leaf_local_parquet_source_stream(
+        &metrics_context,
+        &source,
+        NodeId::from_index_for_test(0),
+        false,
+        &metrics,
+    )
+    .expect("leaf plans");
+    let batches = read_ahead_test_batches(context, leaf.chunks());
+    let read_ahead = SourceReadAhead::try_new(&execution, None, JOIN_LEAF_READ_AHEAD_BOUNDARY)
+        .expect("prefetch is enabled on the attempt root");
+    let domain = context.attempt_allocation_domain_usage().expect("domain usage reads").expect("admitted attempt");
+    let fault = PhysicalAllocationFault::inject(domain.domain_id);
+    let take = |batch: usize, next: Option<usize>| {
+        read_ahead
+            .take_and_prefetch_next(
+                &execution,
+                &source,
+                &batches[batch].chunks,
+                next.map(|next| batches[next].clone()),
+                0,
+            )
+            .unwrap_or_else(|error| panic!("batch {batch}: {error}"))
+    };
+
+    assert!(take(0, Some(1)).is_none(), "the first batch is read inline by the caller");
+    assert!(take(1, None).is_none(), "the batch whose read-ahead failed is read inline by the caller");
+    drop(fault);
+    assert!(take(1, Some(2)).is_none());
+    assert!(take(2, None).is_none(), "no read starts ahead after the device was exhausted");
+    let facts = metrics.snapshot();
+    assert_eq!((facts.source_read_prefetches_started, facts.source_read_prefetches_abandoned), (1, 1));
 }

@@ -108,6 +108,32 @@ pub mod event {
     }
 }
 
+pub mod memory {
+    use cudf_sys::test_support::{
+        cudf_test_query_domain_fail_allocation_after, cudf_test_query_domain_reset_allocation_failure,
+    };
+
+    /// Fails the next allocation of one query memory domain as physical device
+    /// exhaustion. Dropping clears a fault that no allocation has taken.
+    #[must_use = "the fault clears when the guard drops"]
+    pub struct PhysicalAllocationFault(());
+
+    impl PhysicalAllocationFault {
+        pub fn inject(domain_id: u64) -> Self {
+            // SAFETY: the hook only sets process-wide test fault state.
+            unsafe { cudf_test_query_domain_fail_allocation_after(domain_id, 0) };
+            Self(())
+        }
+    }
+
+    impl Drop for PhysicalAllocationFault {
+        fn drop(&mut self) {
+            // SAFETY: the hook only clears process-wide test fault state.
+            unsafe { cudf_test_query_domain_reset_allocation_failure() };
+        }
+    }
+}
+
 pub mod stream {
     use cudf_sys::test_support::{cudf_test_stream_block_synchronize, cudf_test_stream_unblock_synchronize};
 

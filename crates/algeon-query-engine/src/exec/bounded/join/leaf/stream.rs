@@ -13,8 +13,8 @@
 //! inline and never takes a second permit.
 //!
 //! Retry. A chunk error is retryable only when it is a query-cap rejection
-//! (`QueryMemoryLimitExceeded`, via `is_retryable_chunk_error`); physical device exhaustion and
-//! every other code return unchanged. A retryable failure of a single chunk splits it by row
+//! (`QueryMemoryLimitExceeded`, via `is_retryable_chunk_error`); every other code returns
+//! unchanged, except that a prefetch that exhausts the device is read again serially. A retryable failure of a single chunk splits it by row
 //! groups, up to `max_attempts` and down to `min_retry_chunk_row_groups`;
 //! when no split is left the error carries `chunk_retry_facts`. A multi-chunk batch splits in
 //! two without counting attempts. The retried unit includes the post-decode stages and, in
@@ -28,7 +28,7 @@ use super::{
     Result, SourceChunk, SourceChunkBatch, SourceReadAhead, SourceReadUnit, abandon_join_leaf_reads,
     apply_join_leaf_source_stream_stages, attach_join_source_read_resource_facts, attach_source_batch_resource_facts,
     fill_optional_join_leaf_reads, is_retryable_chunk_error, observe_device_memory_bytes, push_source_chunk_batches,
-    read_join_leaf_source_batch_attempt, read_join_leaf_source_chunk_attempt,
+    read_ahead_failure_leaves_required_read, read_join_leaf_source_batch_attempt, read_join_leaf_source_chunk_attempt,
     read_serial::{
         committed_join_source_chunk_row_groups, read_join_leaf_source_batch_attempt_uncommitted,
         read_join_leaf_source_chunk_attempt_uncommitted,
@@ -398,7 +398,10 @@ where
         let is_prefetch = scheduled.is_prefetch();
         let output = match scheduled.finish() {
             Ok(output) => output,
-            Err(error) if is_retryable_chunk_error(&error) => {
+            Err(error)
+                if is_retryable_chunk_error(&error)
+                    || (is_prefetch && read_ahead_failure_leaves_required_read(&error)) =>
+            {
                 if is_prefetch {
                     execution.metrics().record_source_read_prefetch_abandoned();
                 }

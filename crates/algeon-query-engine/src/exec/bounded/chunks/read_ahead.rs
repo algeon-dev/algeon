@@ -11,8 +11,9 @@
 //!
 //! Read-ahead is strictly optional work: admission checks device grant
 //! headroom, missing permits skip cleanly, a prefetch rejected by the query
-//! memory cap is dropped and read inline with full split-retry, any other
-//! prefetch failure is returned as the batch's error, cancellation stops
+//! memory cap is dropped and read inline with full split-retry, one that
+//! exhausts the device is dropped, read inline and ends the read-ahead, any
+//! other prefetch failure is returned as the batch's error, cancellation stops
 //! promptly, and
 //! `ExecutionContext::release_read_ahead` (called on any query-cap retry) or
 //! `Drop` joins and discards any pending read.
@@ -27,7 +28,9 @@ use query_runtime::runtime::ReadAheadRelease;
 
 use super::{
     BoundedExecutionAttempt, ExecutionContext, ExecutionMetrics, LocalParquetSource, Result, SourceChunk,
-    SourceChunkBatch, retry::is_retryable_chunk_error, source_budget::source_read_ahead_admitted,
+    SourceChunkBatch,
+    retry::{is_retryable_chunk_error, read_ahead_failure_leaves_required_read},
+    source_budget::source_read_ahead_admitted,
 };
 use crate::exec::source::{ScheduledLocalParquetRead, ScheduledLocalParquetReadOutput, ScheduledSourceRead};
 
@@ -175,6 +178,14 @@ impl SourceReadAhead {
                 Err(error) if is_retryable_chunk_error(&error) => {
                     self.slot.metrics.record_source_read_prefetch_abandoned();
                     self.abandon_pending();
+                    return Ok(None);
+                },
+                // The device had no room for the optional read, which the headroom check
+                // against the grant cannot see. Read this batch inline and stop reading ahead,
+                // because each further failure would first synchronize the whole device.
+                Err(error) if read_ahead_failure_leaves_required_read(&error) => {
+                    self.slot.metrics.record_source_read_prefetch_abandoned();
+                    self.release();
                     return Ok(None);
                 },
                 // Any other failure (worker panic, readiness synchronize,

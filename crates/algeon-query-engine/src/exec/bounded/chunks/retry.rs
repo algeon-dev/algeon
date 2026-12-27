@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use query_planning::chunk::assembly::proportional_bytes;
+use query_planning::{chunk::assembly::proportional_bytes, error::QueryErrorCode};
 use query_runtime::observability::SourceReadFact;
 
 use super::{BoundedExecutionAttempt, QueryError, Result, RetryFacts, SourceChunk, SourceChunkBatch};
@@ -8,6 +8,17 @@ use crate::exec::retry::{RetryLimits, is_retryable_resource_error};
 
 pub(in crate::exec::bounded) fn is_retryable_chunk_error(error: &QueryError) -> bool {
     is_retryable_resource_error(error)
+}
+
+/// Whether the chunks of a read started ahead of its consumer are read again when they are needed.
+///
+/// Such a read runs beside the work of the chunks before it. When it finds no memory, the attempt
+/// can still complete without it, because by the time its chunks are needed that work has ended
+/// and released its memory. This holds for a query-cap rejection and for an exhausted device. The
+/// required read that follows gets no such second chance: physical exhaustion ends the attempt
+/// there (`ResourceFailureRecovery::Terminal`).
+pub(in crate::exec::bounded) fn read_ahead_failure_leaves_required_read(error: &QueryError) -> bool {
+    is_retryable_chunk_error(error) || error.code() == QueryErrorCode::DeviceOutOfMemory
 }
 
 /// One unit of a serial source read: a multi-chunk batch, or one chunk at its retry attempt.

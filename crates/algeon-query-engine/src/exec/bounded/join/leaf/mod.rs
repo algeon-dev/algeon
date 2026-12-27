@@ -38,7 +38,7 @@ use super::{
     SourceReadUnit, SourceTaskMemoryModel, annotate_source_chunk_batching_reasons,
     apply_source_adjacent_aggregate_chunk_caps, cudf_query_error, is_retryable_chunk_error,
     join_leaf_prefetch_admitted, observe_device_memory_bytes, plan_source_chunk_batches,
-    record_bounded_parquet_source_metrics, validate_local_parquet_source,
+    read_ahead_failure_leaves_required_read, record_bounded_parquet_source_metrics, validate_local_parquet_source,
 };
 use crate::{
     chunk::{plan_local_parquet_source_chunks_with_metadata_cache_and_context, source_footer_metadata},

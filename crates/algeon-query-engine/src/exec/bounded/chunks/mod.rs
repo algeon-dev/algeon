@@ -15,6 +15,9 @@ mod source_budget;
 mod source_read;
 
 pub(super) use read_ahead::{JOIN_LEAF_READ_AHEAD_BOUNDARY, SourceReadAhead};
-pub(super) use retry::{SourceReadUnit, is_retryable_chunk_error, shrink_source_batch, split_chunk_at};
+pub(super) use retry::{
+    SourceReadUnit, is_retryable_chunk_error, read_ahead_failure_leaves_required_read, shrink_source_batch,
+    split_chunk_at,
+};
 pub(super) use source_budget::join_leaf_prefetch_admitted;
 pub(super) use source_read::{concatenate_source_read_outputs, read_local_parquet_chunks_required_only};
