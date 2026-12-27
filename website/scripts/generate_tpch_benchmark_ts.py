@@ -9,13 +9,15 @@ Usage:
 The run directory comes from scripts/dev/relational_benchmarks_driver.py. For each of the
 datasets sf100 and sf500 it holds tpch/ID/q01.tsv to q22.tsv (one bench process per
 query), layout.json (fixture/tpc/describe_layout.py) and page-cache.json, and
-tpch-memory/ID/LIMITgib/q01.tsv to q22.tsv for the GPU path under each smaller per-attempt
-memory limit. environment.json covers the whole run. The driver has checked every row.
+tpch-memory/ID/LIMITgib/ with q01.tsv to q22.tsv and page-cache.json for the GPU path under
+each per-attempt memory limit. environment.json covers the whole run. The driver has checked
+every row.
 
 The generator refuses a TSV from a bench binary that predates the planning boundary, a TSV
 that read another source than a local Parquet root, a preamble that differs between the 22
-files of a dataset, a config that differs between datasets, and a layout that disagrees
-with the TSV's dataset metadata.
+files of a dataset, a config that differs between datasets, a layout that disagrees
+with the TSV's dataset metadata, and memory limits whose largest is not the limit of the
+tpch/ID run.
 """
 from __future__ import annotations
 
@@ -206,11 +208,13 @@ def memory_limit_row(r: dict[str, str]) -> dict:
     }
 
 
-def load_memory_limits(run_dir: Path, dataset_id: str) -> list[dict]:
-    """The GPU path under each per-attempt memory limit, largest limit first. The first is the main run."""
+def load_memory_limits(run_dir: Path, dataset_id: str, main_limit_bytes: int) -> list[dict]:
+    """The GPU path under each per-attempt memory limit, largest limit first.
+
+    The page takes the limit of the main run from the first entry, so that entry must have
+    `main_limit_bytes`."""
     limits = []
-    smaller = (path for path in (run_dir / "tpch-memory" / dataset_id).iterdir() if path.is_dir())
-    for directory in (run_dir / "tpch" / dataset_id, *smaller):
+    for directory in (path for path in (run_dir / "tpch-memory" / dataset_id).iterdir() if path.is_dir()):
         loaded = [load_tsv(directory / f"{query}.tsv") for query in QUERY_IDS]
         budgets = {int(required_meta(meta, "tpch_benchmark_native_device_budget_bytes", directory)) for meta, _ in loaded}
         if len(budgets) != 1:
@@ -223,10 +227,15 @@ def load_memory_limits(run_dir: Path, dataset_id: str) -> list[dict]:
                 "completedCount": len(completed),
                 "gpuTotalMs": round(sum(row["gpuMs"] for row in completed), 3) if len(completed) == len(rows) else None,
                 "maxPeakGpuMemoryBytes": max(row["peakGpuMemoryBytes"] for row in completed),
+                "pageCache": page_cache_record(json.loads((directory / "page-cache.json").read_text())),
                 "rows": rows,
             }
         )
-    return sorted(limits, key=lambda limit: -limit["limitBytes"])
+    limits.sort(key=lambda limit: -limit["limitBytes"])
+    if not limits or limits[0]["limitBytes"] != main_limit_bytes:
+        fail(f"{dataset_id}: the largest tpch-memory limit is {limits[0]['limitBytes'] if limits else None}, "
+             f"expected the main run's {main_limit_bytes}")
+    return limits
 
 
 def summarize(rows: list[dict[str, str]], website_rows: list[dict]) -> dict:
@@ -329,6 +338,7 @@ export type TpchMemoryLimit = {
   /** Null when a query exceeded the limit. */
   gpuTotalMs: number | null;
   maxPeakGpuMemoryBytes: number;
+  pageCache: {totalBytes: number; residentFractionBefore: number; residentFractionAfter: number};
   rows: readonly {
     queryId: string;
     gpuMs: number | null;
@@ -362,7 +372,7 @@ def main() -> None:
                 "pageCache": page_cache_record(page_cache),
                 "summary": summarize(rows, website_rows),
                 "rows": website_rows,
-                "memoryLimits": load_memory_limits(args.run_dir, dataset_id),
+                "memoryLimits": load_memory_limits(args.run_dir, dataset_id, configs[dataset_id]["nativeDeviceBudgetBytes"]),
             }
         )
     first = DATASETS[0][0]

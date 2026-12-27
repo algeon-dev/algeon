@@ -17,7 +17,10 @@ use super::{
     DataFusionResult, ExecutionPlan, FinalPlanDisposition, MetricsSet, NativeDataFusionExecutionMetrics,
     NativeDataFusionPlanningReport, NativeDataFusionPlanningRow, NativeDataFusionPlanningWorkloadItem,
     NativeOptimizerConfig, NativeTpchBenchmarkConfig, NativeTpchRuntimeResources, NativeTpchTimingMetrics, RecordBatch,
-    SessionConfig, SessionContext, SessionStateBuilder, TaskContext, TpchQuery, collect, dataset::BenchmarkTables,
+    SessionConfig, SessionContext, SessionStateBuilder, TaskContext, TpchQuery,
+    artifacts::{ObservedExecution, PendingObservation, write_measured_plan},
+    collect,
+    dataset::BenchmarkTables,
     get_record_batch_memory_size, plan_error, plan_with_native_diagnostics, tpch_report_session_config, validation,
 };
 use crate::report_workload::tpch::tpch_tuned_cpu_session_config;
@@ -366,7 +369,7 @@ pub(super) async fn run_native_query_iterations(
     expected_planning_row: &NativeDataFusionPlanningRow,
     resources: &NativeTpchRuntimeResources,
     artifact_dir: Option<&std::path::Path>,
-    pending_observations: &mut Vec<(String, ObservationCapture)>,
+    pending_observations: &mut Vec<PendingObservation>,
 ) -> Result<TimedNativeQueryRun, NativeRunFailure> {
     let execution_runtime_env = tables.execution_runtime_env();
     for _ in 0..config.warmup_iterations {
@@ -374,9 +377,16 @@ pub(super) async fn run_native_query_iterations(
         if planned.planning_row.outcome == Some(CandidateOutcomeKind::Selected) {
             validate_replanned_native_row(query.id, expected_planning_row, &planned.planning_row)
                 .map_err(native_not_started)?;
-            let _ = collect_native_plan_once(planned.plan, resources, None, execution_runtime_env.as_ref())
-                .await
-                .map_err(native_started)?;
+            let capture = artifact_dir.map(|_| ObservationCapture::default());
+            let _ = collect_observed_native_plan(
+                query.id,
+                planned.plan,
+                resources,
+                capture.as_ref(),
+                execution_runtime_env.as_ref(),
+                pending_observations,
+            )
+            .await?;
         } else {
             return Err(NativeRunFailure {
                 runtime_started: false,
@@ -394,7 +404,7 @@ pub(super) async fn run_native_query_iterations(
     let mut measured_metrics = Vec::with_capacity(config.iterations);
     for iteration in 0..config.iterations {
         let iteration_started = Instant::now();
-        let observation_capture = (iteration == 0 && artifact_dir.is_some()).then(|| Arc::new(Mutex::new(None)));
+        let observation_capture = artifact_dir.map(|_| ObservationCapture::default());
         let planned = plan_native_query(tables, query, config, resources).await.map_err(native_not_started)?;
         setup_samples.push(planned.setup);
         planning_samples.push(planned.planning);
@@ -409,23 +419,29 @@ pub(super) async fn run_native_query_iterations(
             .map_err(native_not_started)?;
         let schema = planned.plan.schema();
         let started = Instant::now();
-        let (batches, metrics) = collect_native_plan_once(
+        let (batches, metrics) = collect_observed_native_plan(
+            query.id,
             Arc::clone(&planned.plan),
             resources,
             observation_capture.as_ref(),
             execution_runtime_env.as_ref(),
+            pending_observations,
         )
-        .await
-        .map_err(native_started)?;
+        .await?;
         execution_samples.push(started.elapsed());
         final_measurement =
             Some(measure_output(schema, planned.row_ordering.clone(), batches).map_err(native_started)?);
         iteration_wall_samples.push(iteration_started.elapsed());
         measured_metrics.push(metrics);
-        if let (Some(dir), Some(capture)) = (artifact_dir, observation_capture) {
-            super::artifacts::write_measured_plan(dir, query.id, &planned, planning_samples[0])
-                .map_err(native_started)?;
-            pending_observations.push((query.id.to_string(), capture));
+        if iteration == 0
+            && let (Some(dir), Some(capture)) = (artifact_dir, observation_capture)
+        {
+            write_measured_plan(dir, query.id, &planned, planning_samples[0]).map_err(native_started)?;
+            pending_observations.push(PendingObservation {
+                query_id: query.id.to_string(),
+                execution: ObservedExecution::FirstMeasured,
+                capture,
+            });
         }
     }
     let metrics = aggregate_native_execution_metrics(&measured_metrics);
@@ -508,6 +524,27 @@ fn execution_task_context(runtime_env: Option<&Arc<RuntimeEnv>>) -> Arc<TaskCont
     Arc::new(match runtime_env {
         Some(runtime_env) => context.with_runtime(Arc::clone(runtime_env)),
         None => context,
+    })
+}
+
+/// Runs `plan` once and keeps the observation capture of a failed execution in
+/// `pending_observations`. Every execution is captured when artifacts are
+/// enabled, because which one fails is only known afterwards.
+pub(super) async fn collect_observed_native_plan(
+    query_id: &str,
+    plan: Arc<dyn ExecutionPlan>,
+    resources: &NativeTpchRuntimeResources,
+    capture: Option<&ObservationCapture>,
+    runtime_env: Option<&Arc<RuntimeEnv>>,
+    pending_observations: &mut Vec<PendingObservation>,
+) -> Result<(Vec<RecordBatch>, MetricsSet), NativeRunFailure> {
+    collect_native_plan_once(plan, resources, capture, runtime_env).await.map_err(|error| {
+        pending_observations.extend(capture.map(|capture| PendingObservation {
+            query_id: query_id.to_string(),
+            execution: ObservedExecution::Failed,
+            capture: Arc::clone(capture),
+        }));
+        native_started(error)
     })
 }
 

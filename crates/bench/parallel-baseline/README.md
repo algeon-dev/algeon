@@ -91,7 +91,12 @@ execution-only means; they correspond to `native_execution_ms`, not to
 physical plan and sealed runtime observation, plus ten per-iteration setup (session and
 table registration), planning (SQL to physical plan), execution,
 `cpu_wall_ms` and `native_wall_ms` (planning plus execution), and full
-benchmark-iteration wall samples. The wall fields exclude setup and end before
+benchmark-iteration wall samples. A query whose warm-up or measured execution
+fails also leaves that execution's observation as
+`<query>.failed.observation.jsonl`; the first measured one, when it succeeded,
+is `<query>.observation.jsonl`. The attempt report in the last line of either
+file holds the allocator event and pool usage
+(`attempt_report.resource_evidence`). The wall fields exclude setup and end before
 output fingerprint work; the iteration-wall field ends after fingerprinting.
 Neither includes an external
 client/network boundary. All six retained planning rows report zero host

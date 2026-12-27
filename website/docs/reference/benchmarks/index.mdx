@@ -397,8 +397,8 @@ Times sum the median time of each query, planning included. The planning share
 is the summed planning time divided by the summed time.
 
 Each GPU query ran alone under a [memory limit](../../design/memory-and-query-lifetime.mdx#device-profiles-and-grants)
-of {tpchDatasets[0].memoryLimits[0].limitBytes / 2 ** 30} GiB, and the "Memory limits" tab repeats the queries under smaller
-ones. A smaller limit means smaller source chunks and more join partitions, and
+of {tpchDatasets[0].memoryLimits[0].limitBytes / 2 ** 30} GiB. The "Memory limits" tab repeats the
+GPU runs under that limit and smaller ones. A smaller limit means smaller source chunks and more join partitions, and
 some queries read a table twice instead of holding one scan for both uses. The
 server's default gives each of its two active queries about half of the GPU.
 
@@ -473,18 +473,17 @@ precedes its {timing.iterations} measured iterations. `wall_ms` of a measured ro
 planning and execution through result collection, including reads and GPU
 result transfer; `planning_ms` and `execution_ms` split it.
 
-GPU runs use the `sf100_gpu_throughput` profile with
-`parquet_throughput` source planning and at most 1,024 row groups per chunk.
-The TPC-DS runs set an explicit 32 GiB `max_source_chunk_bytes` target; the
-TPC-H runs leave it unset, as the server does by default.
+The TPC-H runs use the server's
+[default source chunk settings](../../reference/server-configuration.mdx#native-settings).
+The TPC-DS runs use the `sf100_gpu_throughput` benchmark profile:
+`parquet_throughput` source planning, at most 1,024 row groups per chunk and a
+32 GiB `max_source_chunk_bytes` target.
 The byte target groups source data; the query's separate
 [memory grant](../../design/memory-and-query-lifetime.mdx#device-profiles-and-grants) limits
-device allocations. This benchmark profile sets its row-group cap directly.
-The server's [default chunk policy](../../reference/server-configuration.mdx#native-settings)
-derives its byte target from the admitted grant. Statistical aggregates use
+device allocations. Statistical aggregates use
 [`gpu_native_tolerant`](../../reference/server-configuration.mdx#native-settings).
 Each query runs as the only attempt, with
-two source lanes taken from the profile's `max_source_reads_in_flight`. The
+two source lanes, the value of `max_source_reads_in_flight`. The
 grant is the memory limit above for TPC-H and the whole device for TPC-DS. The
 server defaults to two attempts and `source_work_per_attempt = 1`.
 

@@ -1,7 +1,55 @@
 use algeon::error::ErrorCode;
+use query_runtime::observability::{
+    AttemptOutcome, QueryBoundaryKind, RuntimeObservationConfig, RuntimeObservationOwner, RuntimeObservationPayload,
+};
 
 use super::*;
-use crate::tpch_benchmark::{config::DEFAULT_PARITY_FLOAT_TOLERANCE, reports::bounded_status};
+use crate::tpch_benchmark::{
+    artifacts::ObservedExecution, config::DEFAULT_PARITY_FLOAT_TOLERANCE, reports::bounded_status,
+};
+
+#[tokio::test]
+async fn failed_execution_keeps_its_observation_apart_from_the_first_measured_one() {
+    let ctx = SessionContext::new();
+    let plan = ctx
+        .sql("SELECT 1 / (x - x) FROM (VALUES (1), (2)) AS t(x)")
+        .await
+        .unwrap()
+        .create_physical_plan()
+        .await
+        .unwrap();
+    let capture = execution::ObservationCapture::default();
+    let mut pending = Vec::new();
+
+    execution::collect_observed_native_plan(
+        "q09",
+        plan,
+        &NativeTpchRuntimeResources::unavailable(),
+        Some(&capture),
+        None,
+        &mut pending,
+    )
+    .await
+    .expect_err("the division by zero must fail the execution");
+
+    let failed = pending.pop().expect("a failed execution keeps its capture");
+    assert_eq!(failed.execution, ObservedExecution::Failed);
+
+    // The backend seals the attempt after the failure is returned. The record
+    // exceeds the one-byte limit, so this observation is truncated.
+    let owner = RuntimeObservationOwner::new("q09", None, RuntimeObservationConfig::bounded(1, 1));
+    owner.handle().record(|| RuntimeObservationPayload::QueryBoundary { boundary: QueryBoundaryKind::Failed });
+    *capture.lock().unwrap() = owner.seal(AttemptOutcome::Dropped);
+
+    let dir = unique_temp_dir("algeon-tpch-failed-observation-test");
+    failed.write(&dir).expect("write the failed observation");
+    assert!(!dir.join("q09.observation.jsonl").exists());
+    let text = fs::read_to_string(dir.join("q09.failed.observation.jsonl")).expect("read the failed observation");
+    let footer = text.lines().last().unwrap();
+    assert!(footer.contains("\"terminal\":{\"kind\":\"dropped\"}"), "{footer}");
+    assert!(footer.contains("\"truncated\":true"), "{footer}");
+    fs::remove_dir_all(dir).expect("remove observation directory");
+}
 
 #[test]
 fn accepted_row_preserves_native_not_started_failure_status() {
