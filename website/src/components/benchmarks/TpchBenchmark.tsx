@@ -201,8 +201,10 @@ function TpchDatasetCharts({dataset, config}: {dataset: TpchDataset; config: Tpc
             </TabItem>
             <TabItem value="memory" label="Memory pressure">
               <p className={styles.chartCaption}>
-                Peak GPU memory allocated by each query, under the {limitLabel(mainLimit)} limit and under the smallest measured limit
-                that all {summary.queryCount} queries fit in.
+                Peak GPU memory allocated by each query under the {limitLabel(mainLimit)} limit
+                {smallestComplete === mainLimit
+                  ? '.'
+                  : `, and under ${limitLabel(smallestComplete)}, the smallest measured limit that all ${summary.queryCount} queries fit in.`}
               </p>
               <div className={styles.chart}>
                 <ResponsiveContainer width="100%" height="100%">
@@ -217,7 +219,7 @@ function TpchDatasetCharts({dataset, config}: {dataset: TpchDataset; config: Tpc
                       cursor={tooltipCursorStyle}
                       formatter={(value) => formatGiBShort(Number(value))}
                     />
-                    <Legend />
+                    <Legend itemSorter={null} />
                     {memorySeries.map(({name, color}) => (
                       <Bar key={name} dataKey={name} fill={color} />
                     ))}
