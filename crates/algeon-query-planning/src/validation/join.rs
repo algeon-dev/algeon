@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
     backend::AnalysisContext,
-    capability::{JoinForm, ast_residual_type, classify_join, expr_family},
+    capability::{JoinForm, classify_join, expr_family, join_residual_refusal},
     datatypes::is_supported_arrow_cast,
     expr::{BinaryOp, ColumnQualifier, ColumnRef, DatePart, LiteralValue, UnaryMathOp},
     plan::{JoinNode, JoinOutputColumn, JoinSide, JoinType, NodeId},
@@ -150,7 +150,7 @@ pub(crate) fn validate_join_capability(
         require_boolean(&predicate_type, "join residual predicate")?;
         validate_join_residual_column_sides(predicate)?;
         let inputs = [left_schema.as_ref(), right_schema.as_ref()];
-        if let Err(refusal) = ast_residual_type(predicate, &inputs)
+        if let Some(refusal) = join_residual_refusal(join, &inputs)
             && !matches!(classify_join(node_id, join, &inputs), Ok(JoinForm::KeyedEquiPostFilter))
         {
             return Err(QueryError::new(

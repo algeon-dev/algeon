@@ -808,6 +808,47 @@ async fn joins_that_divide_by_signed_zeros_match_datafusion() {
     sessions.close().await;
 }
 
+/// The GPU memory that holds unfinished results bounds how deep a condition can
+/// nest. Each one here needs `depth` results at once.
+#[tokio::test]
+async fn deeply_nested_join_conditions_run_or_are_rejected_at_planning() {
+    let _serial = super::root_gpu_fixture::lock();
+    let nested =
+        |depth: usize| (1..depth).fold("l.v - r.v".to_string(), |inner, _| format!("l.v + r.v - ({inner})")) + " > 1";
+    let (keyless, keyed) = (21, 24);
+    let depths = [keyless, keyless + 1, keyed, keyed + 1];
+    let allow_nesting = |sessions: &Sessions| {
+        let contexts = [sessions.gpu.clone(), sessions.cpu.clone()];
+        async move {
+            for context in contexts {
+                context.sql("SET datafusion.sql_parser.recursion_limit = 500").await.unwrap().collect().await.unwrap();
+            }
+        }
+    };
+
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    allow_nesting(&sessions).await;
+    for depth in depths {
+        let (rejected, run) = joins_on(&nested(depth)).into_iter().enumerate().partition::<Vec<_>, _>(|(index, _)| {
+            // A keyed inner or semi join then filters its matched pairs, and
+            // cuDF has no such limit for a keyed FULL join.
+            if *index < 6 { depth > keyless } else { depth > keyed && ![6, 9, 10].contains(index) }
+        });
+        sessions.assert_parity(&run.iter().map(|(_, (sql, _))| sql.as_str()).collect::<Vec<_>>()).await;
+        for (_, (sql, _)) in rejected {
+            let error = sessions.on_gpu(&sql.replace("{t}", "t")).await.expect_err(&sql);
+            assert!(error.contains("join_residual_nesting_exceeds_kernel_memory"), "{sql}: {error}");
+        }
+    }
+    sessions.close().await;
+
+    let sessions = Sessions::new(GpuExecutionMode::NativePreferred).await;
+    allow_nesting(&sessions).await;
+    let joins = depths.map(|depth| joins_on(&nested(depth))).into_iter().flatten().collect::<Vec<_>>();
+    sessions.assert_parity(&joins.iter().map(|(sql, _)| sql.as_str()).collect::<Vec<_>>()).await;
+    sessions.close().await;
+}
+
 /// NaN is the largest float: `max` returns it and `min` skips it.
 #[tokio::test]
 async fn window_min_and_max_order_nan_last() {

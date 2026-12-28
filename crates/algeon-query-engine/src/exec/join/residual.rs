@@ -21,7 +21,10 @@ use cudf::{
     ScalarValue, TimestampResolution,
     ops::ast::{AstExpression, AstOperator},
 };
-use query_planning::expr::{ColumnQualifier, fixed_day_date_offset};
+use query_planning::{
+    capability::order_join_ast_operands,
+    expr::{ColumnQualifier, fixed_day_date_offset},
+};
 
 use super::{
     ArrowDataType, BinaryOp, ExecutionContext, Expr, JoinNode, JoinSide, LiteralValue, QueryError, QueryErrorCode,
@@ -281,74 +284,8 @@ pub(in crate::exec) fn lower_join_residual_predicate(
             "join residual lowering requires a residual predicate",
         ));
     };
-    let (predicate, _) = deeper_operand_first(predicate.clone());
+    let (predicate, _) = order_join_ast_operands(predicate.clone());
     lower_join_ast_expr(context, &predicate, residual_columns)
-}
-
-/// `expr` with the operands of each `AND` and `OR` ordered so that the one
-/// that needs more intermediates comes first, and the number `expr` needs.
-///
-/// cuDF evaluates operands left to right and keeps the result of every
-/// operator still waiting for its other operand in shared memory, 16 bytes
-/// for each of a block's 128 threads. A GPU block has 48 KiB by default, so a
-/// predicate that needs more than about 24 at once cannot start its kernel.
-/// `a OR (b AND (c OR ...))` needs one more per level as written and at most
-/// two in this order. Both operators are commutative in three-valued logic.
-fn deeper_operand_first(expr: Expr) -> (Expr, usize) {
-    let unary = |inner: Box<Expr>| {
-        let (inner, intermediates) = deeper_operand_first(*inner);
-        (Box::new(inner), intermediates.max(1))
-    };
-    let ordered = |left: usize, right: usize| left.max(usize::from(left > 0) + right).max(1);
-    match expr {
-        Expr::Column(_) | Expr::Literal(_) => (expr, 0),
-        Expr::Not(inner) => {
-            let (inner, intermediates) = unary(inner);
-            (Expr::Not(inner), intermediates)
-        },
-        Expr::IsNull(inner) => {
-            let (inner, intermediates) = unary(inner);
-            (Expr::IsNull(inner), intermediates)
-        },
-        Expr::IsNotNull(inner) => {
-            let (inner, intermediates) = unary(inner);
-            (Expr::IsNotNull(inner), intermediates)
-        },
-        Expr::Cast { expr, target_type } => {
-            let (expr, intermediates) = unary(expr);
-            (Expr::Cast { expr, target_type }, intermediates)
-        },
-        Expr::InList { expr, list, negated } => {
-            // `list` holds literals, and each comparison but the first runs
-            // while the result of the earlier ones waits.
-            let (expr, intermediates) = unary(expr);
-            let waiting = usize::from(list.len() > 1);
-            (Expr::InList { expr, list, negated }, waiting + intermediates)
-        },
-        Expr::Binary { left, op, right, output_type } => {
-            let (mut left, mut left_needs) = deeper_operand_first(*left);
-            let (mut right, mut right_needs) = deeper_operand_first(*right);
-            if matches!(op, BinaryOp::And | BinaryOp::Or) && right_needs > left_needs {
-                std::mem::swap(&mut left, &mut right);
-                std::mem::swap(&mut left_needs, &mut right_needs);
-            }
-            let binary = Expr::Binary { left: Box::new(left), op, right: Box::new(right), output_type };
-            (binary, ordered(left_needs, right_needs))
-        },
-        Expr::IsDistinctFrom { left, right } => {
-            let (left, left_needs) = deeper_operand_first(*left);
-            let (right, right_needs) = deeper_operand_first(*right);
-            (Expr::is_distinct_from(left, right), ordered(left_needs, right_needs))
-        },
-        Expr::IsNotDistinctFrom { left, right } => {
-            let (left, left_needs) = deeper_operand_first(*left);
-            let (right, right_needs) = deeper_operand_first(*right);
-            (Expr::is_not_distinct_from(left, right), ordered(left_needs, right_needs))
-        },
-        // Lowering drops an alias and rejects every other form.
-        Expr::Alias { expr, .. } => deeper_operand_first(*expr),
-        expr => (expr, 0),
-    }
 }
 
 fn lower_join_ast_expr(
@@ -716,27 +653,5 @@ mod tests {
         assert_eq!(error.message(), "bad qualifier");
         assert_eq!(error.fact_value("column"), Some("bad_key"));
         assert_eq!(error.fact_value("qualifier"), Some("input2"));
-    }
-
-    /// `a OR (b AND (c OR (d AND e)))` keeps one more waiting result per level.
-    #[test]
-    fn nested_conditions_evaluate_the_deeper_operand_first() {
-        let condition = |name: &str| {
-            Expr::binary(Expr::input_column(0, name, name), BinaryOp::Lt, Expr::input_column(1, name, name))
-        };
-        let nest = |inner_first: bool| {
-            ["d", "c", "b", "a"].iter().enumerate().fold(condition("e"), |inner, (level, name)| {
-                let op = if level % 2 == 0 { BinaryOp::And } else { BinaryOp::Or };
-                if inner_first {
-                    Expr::binary(inner, op, condition(name))
-                } else {
-                    Expr::binary(condition(name), op, inner)
-                }
-            })
-        };
-        let (ordered, intermediates) = deeper_operand_first(nest(false));
-        assert_eq!(intermediates, 2);
-        assert_eq!(ordered.columns().last().unwrap().name(), "a");
-        assert_eq!(deeper_operand_first(nest(true)).0, nest(true));
     }
 }

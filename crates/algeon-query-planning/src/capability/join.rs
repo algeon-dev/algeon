@@ -10,7 +10,7 @@
 use arrow::datatypes::{DataType, Schema};
 
 use super::{
-    ast_residual::ast_residual_type,
+    ast_residual::join_residual_refusal,
     join_strategy::{JoinStrategy, JoinStrategyChoice, JoinStrategyEvidence},
     rejection::{Reason, Rejection, RejectionOwner},
 };
@@ -363,7 +363,7 @@ impl JoinForm {
 /// join's inputs in order ([`join_input_schemas`]), which type the residual.
 ///
 /// A residual runs while matching when the join AST evaluates all of it
-/// ([`ast_residual_type`]). Otherwise it runs as a filter over the matched
+/// ([`join_residual_refusal`]). Otherwise it runs as a filter over the matched
 /// pairs. That keeps SQL semantics only for the joins
 /// [`keyed_join_filters_matched_pairs`] names, because for any other the set of
 /// unmatched rows would change. Those are rejected, and the rejection names the
@@ -394,7 +394,7 @@ pub(crate) fn classify_join(
     // Semi, anti, and mark joins output only left columns; node validation
     // rejects any other projection, so the forms below need not check it.
     let build_right = spec.build_side == JoinSide::Right;
-    let ast_refusal = spec.residual_predicate.as_ref().and_then(|residual| ast_residual_type(residual, inputs).err());
+    let ast_refusal = join_residual_refusal(join, inputs);
     let form = match (spec.keys.is_empty(), &spec.residual_predicate) {
         (false, None) => match spec.join_type {
             JoinType::Inner | JoinType::Full => Some(JoinForm::KeyedEqui),
@@ -1068,6 +1068,53 @@ mod tests {
                     [refused.to_string(), predicate.to_string()].contains(&rejection.facts["expression"]),
                     "{residual}: {rejection:?}"
                 );
+            }
+        }
+    }
+
+    /// Each level of `(l + 1) - ((r + 1) - ...)` holds one more result. The
+    /// limits are those of the kernels each join launches.
+    #[test]
+    fn residual_that_needs_more_results_than_the_kernel_holds_is_refused() {
+        let nested = |intermediates: usize| {
+            let one = || Expr::literal(LiteralValue::Int64(1));
+            let difference = (1..intermediates).fold(
+                Expr::binary(left_value(), BinaryOp::Subtract, right_value()),
+                |inner, level| {
+                    let value = if level % 2 == 0 { left_value() } else { right_value() };
+                    Expr::binary(Expr::binary(value, BinaryOp::Add, one()), BinaryOp::Subtract, inner)
+                },
+            );
+            Expr::binary(difference, BinaryOp::Gt, one())
+        };
+        for (join, form) in joins_evaluating_while_matching(&nested(1)) {
+            let limit = match (&join.spec.join_type, join.spec.keys.is_empty()) {
+                (_, true) => 21,
+                (JoinType::Full, false) => usize::MAX,
+                _ => 24,
+            };
+            let holding = |intermediates| {
+                let mut join = join.clone();
+                join.spec = join.spec.with_residual_predicate(nested(intermediates));
+                classify(&join, DataType::Int64)
+            };
+            assert_eq!(holding(limit.min(100)).ok(), Some(form), "{join:?}");
+            if limit == usize::MAX {
+                continue;
+            }
+            match holding(limit + 1) {
+                Ok(form) => {
+                    assert_eq!(form, JoinForm::KeyedEquiPostFilter, "{join:?}");
+                    assert!(keyed_join_filters_matched_pairs(&join.spec.join_type, join.spec.build_side));
+                },
+                Err(rejection) => {
+                    assert!(
+                        join.spec.keys.is_empty()
+                            || !keyed_join_filters_matched_pairs(&join.spec.join_type, join.spec.build_side)
+                    );
+                    assert_eq!(rejection.reason, Reason::UnsupportedJoinResidualExpressionCapability);
+                    assert_eq!(rejection.facts["rule"], "join_residual_nesting_exceeds_kernel_memory");
+                },
             }
         }
     }

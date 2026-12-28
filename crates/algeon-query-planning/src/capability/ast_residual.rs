@@ -14,8 +14,19 @@ use super::expr::{expr_family, expr_is_interval_arithmetic};
 use crate::{
     datatypes::{is_ast_arithmetic_type, is_ast_cast, is_ast_null_aware_comparison_type},
     expr::{BinaryOp, ColumnQualifier, Expr, LiteralValue, fixed_day_date_offset, input_column_type},
+    plan::{JoinNode, JoinType},
     validation::{is_integral_type, is_string_type},
 };
+
+/// Most intermediate results a residual may hold at once
+/// ([`order_join_ast_operands`]) in a keyed join. cuDF keeps them in the shared
+/// memory of a GPU block, 48 KiB, which its 128 threads divide. A result takes
+/// 16 bytes where a column can be NULL.
+const MAX_KEYED_INTERMEDIATES: usize = 48 * 1024 / (128 * 16);
+
+/// [`MAX_KEYED_INTERMEDIATES`] for a join without a key, whose kernel also
+/// keeps 4128 bytes of matched row indices in shared memory.
+const MAX_KEYLESS_INTERMEDIATES: usize = (48 * 1024 - 4128) / (128 * 16);
 
 /// Why the AST does not evaluate a residual.
 #[derive(Debug)]
@@ -34,6 +45,111 @@ impl AstResidualRefusal<'_> {
             ("expression_family", expr_family(self.expression).to_string()),
             ("expression", self.expression.to_string()),
         ]
+    }
+}
+
+/// Why `join` cannot evaluate its residual while it matches rows, or `None`
+/// when it can or has no residual. `inputs` are the schemas of its inputs in
+/// order.
+pub(crate) fn join_residual_refusal<'j>(join: &'j JoinNode, inputs: &[&Schema]) -> Option<AstResidualRefusal<'j>> {
+    let residual = join.spec.residual_predicate.as_ref()?;
+    if let Err(refusal) = ast_residual_type(residual, inputs) {
+        return Some(refusal);
+    }
+    let limit = match join.spec.join_type {
+        _ if join.spec.keys.is_empty() => MAX_KEYLESS_INTERMEDIATES,
+        // cuDF has no size pass for this one, and its index pass runs fewer
+        // threads per block for a residual that needs more memory.
+        JoinType::Full => return None,
+        _ => MAX_KEYED_INTERMEDIATES,
+    };
+    (order_join_ast_operands(residual.clone()).1 > limit)
+        .then_some(AstResidualRefusal { rule: "join_residual_nesting_exceeds_kernel_memory", expression: residual })
+}
+
+/// `expr` with the operands of each commutative operator ordered so that the
+/// one that needs more intermediates comes first, and the number `expr` needs.
+///
+/// cuDF evaluates operands left to right and holds the result of every
+/// operator that waits for its other operand. `a OR (b AND (c OR ...))` needs
+/// one more per level as written and at most two in this order. The engine
+/// lowers residuals in this order, so [`join_residual_refusal`] counts what
+/// the kernel allocates.
+#[doc(hidden)]
+pub fn order_join_ast_operands(expr: Expr) -> (Expr, usize) {
+    let unary = |inner: Box<Expr>| {
+        let (inner, intermediates) = order_join_ast_operands(*inner);
+        (Box::new(inner), intermediates.max(1))
+    };
+    // The left result waits while the right operand runs, unless it is a
+    // column or literal, which needs no intermediate.
+    let binary = |left: usize, right: usize| left.max(usize::from(left > 0) + right).max(1);
+    let commuted = |left: Box<Expr>, right: Box<Expr>| {
+        let left = order_join_ast_operands(*left);
+        let right = order_join_ast_operands(*right);
+        let ((left, left_needs), (right, right_needs)) = if right.1 > left.1 { (right, left) } else { (left, right) };
+        (Box::new(left), Box::new(right), binary(left_needs, right_needs))
+    };
+    match expr {
+        Expr::Not(inner) => {
+            let (inner, intermediates) = unary(inner);
+            (Expr::Not(inner), intermediates)
+        },
+        Expr::IsNull(inner) => {
+            let (inner, intermediates) = unary(inner);
+            (Expr::IsNull(inner), intermediates)
+        },
+        Expr::IsNotNull(inner) => {
+            let (inner, intermediates) = unary(inner);
+            (Expr::IsNotNull(inner), intermediates)
+        },
+        Expr::Cast { expr, target_type } => {
+            let (expr, intermediates) = unary(expr);
+            (Expr::Cast { expr, target_type }, intermediates)
+        },
+        Expr::InList { expr, list, negated } => {
+            // `list` holds literals, and each comparison but the first runs
+            // while the result of the earlier ones waits.
+            let (expr, intermediates) = unary(expr);
+            let waiting = usize::from(list.len() > 1);
+            (Expr::InList { expr, list, negated }, waiting + intermediates)
+        },
+        Expr::Binary {
+            left,
+            op:
+                op @ (BinaryOp::And
+                | BinaryOp::Or
+                | BinaryOp::Add
+                | BinaryOp::Multiply
+                | BinaryOp::BitwiseAnd
+                | BinaryOp::BitwiseOr
+                | BinaryOp::BitwiseXor
+                | BinaryOp::Eq
+                | BinaryOp::NotEq),
+            right,
+            output_type,
+        } => {
+            let (left, right, intermediates) = commuted(left, right);
+            (Expr::Binary { left, op, right, output_type }, intermediates)
+        },
+        Expr::Binary { left, op, right, output_type } => {
+            let (left, left_needs) = order_join_ast_operands(*left);
+            let (right, right_needs) = order_join_ast_operands(*right);
+            let expr = Expr::Binary { left: Box::new(left), op, right: Box::new(right), output_type };
+            (expr, binary(left_needs, right_needs))
+        },
+        Expr::IsDistinctFrom { left, right } => {
+            let (left, right, intermediates) = commuted(left, right);
+            (Expr::IsDistinctFrom { left, right }, intermediates)
+        },
+        Expr::IsNotDistinctFrom { left, right } => {
+            let (left, right, intermediates) = commuted(left, right);
+            (Expr::IsNotDistinctFrom { left, right }, intermediates)
+        },
+        // The AST has no alias.
+        Expr::Alias { expr, .. } => order_join_ast_operands(*expr),
+        // A column or literal, or an expression the AST does not evaluate.
+        expr => (expr, 0),
     }
 }
 
@@ -216,5 +332,32 @@ fn is_one_ast_type(left: &DataType, right: &DataType) -> bool {
         (DataType::Decimal128(_, _), DataType::Decimal128(_, _)) => true,
         (DataType::Timestamp(left_unit, _), DataType::Timestamp(right_unit, _)) => left_unit == right_unit,
         _ => left == right || (is_string_type(left) && is_string_type(right)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `a OR (b AND (c OR (d AND e)))` keeps one more waiting result per level.
+    #[test]
+    fn nested_conditions_evaluate_the_deeper_operand_first() {
+        let condition = |name: &str| {
+            Expr::binary(Expr::input_column(0, name, name), BinaryOp::Lt, Expr::input_column(1, name, name))
+        };
+        let nest = |inner_first: bool| {
+            ["d", "c", "b", "a"].iter().enumerate().fold(condition("e"), |inner, (level, name)| {
+                let op = if level % 2 == 0 { BinaryOp::And } else { BinaryOp::Or };
+                if inner_first {
+                    Expr::binary(inner, op, condition(name))
+                } else {
+                    Expr::binary(condition(name), op, inner)
+                }
+            })
+        };
+        let (ordered, intermediates) = order_join_ast_operands(nest(false));
+        assert_eq!(intermediates, 2);
+        assert_eq!(ordered.columns().last().unwrap().name(), "a");
+        assert_eq!(order_join_ast_operands(nest(true)).0, nest(true));
     }
 }
