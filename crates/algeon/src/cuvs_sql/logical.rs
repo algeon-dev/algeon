@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use super::{
     CuvsOperation, CuvsValidatedOptions, CuvsVectorRelationBinding, DenseVectorBinding,
-    error::{field_not_found, invalid_call, invalid_option, unsupported_type},
+    error::{invalid_call, invalid_option, relation_field, unsupported_type},
     options::{dense_relation_function, validate_options},
 };
 use crate::{
@@ -323,7 +323,7 @@ fn validate_relation_binding(
     binding: &CuvsVectorRelationBinding,
 ) -> Result<(DataType, Option<usize>, VectorElementType)> {
     let role = binding.relation_role().as_str();
-    let id = resolve_field(operation, schema, role, binding.id())?;
+    let id = relation_field(operation, role, schema, binding.id())?;
     if RelationIdType::from_data_type(id.data_type()).is_none() {
         return Err(unsupported_type(
             operation,
@@ -339,7 +339,7 @@ fn validate_relation_binding(
         DenseVectorBinding::Columns(columns) => {
             let mut element = None;
             for column in columns {
-                let field = resolve_field(operation, schema, role, column)?;
+                let field = relation_field(operation, role, schema, column)?;
                 let current = require_supported_vector_element(operation, role, column, field)?;
                 if element.is_some_and(|element| element != current) {
                     return Err(invalid_call(
@@ -355,7 +355,7 @@ fn validate_relation_binding(
             Ok((id_type, Some(columns.len()), element.expect("validated non-empty columns")))
         },
         DenseVectorBinding::VectorColumn(column) => {
-            let field = resolve_field(operation, schema, role, column)?;
+            let field = relation_field(operation, role, schema, column)?;
             match field.data_type() {
                 DataType::FixedSizeList(element, dimension) if *dimension > 0 => {
                     let element = require_supported_vector_element(operation, role, column, element)?;
@@ -375,15 +375,6 @@ fn validate_relation_binding(
             }
         },
     }
-}
-
-fn resolve_field<'a>(
-    operation: CuvsOperation,
-    schema: &'a DFSchema,
-    role: &'static str,
-    name: &str,
-) -> Result<&'a FieldRef> {
-    schema.field_with_unqualified_name(name).map_err(|_| field_not_found(operation, role, name))
 }
 
 fn supported_vector_elements(operation: CuvsOperation) -> String {

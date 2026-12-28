@@ -28,8 +28,9 @@ use futures::stream;
 use super::{
     CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_ID_COLUMN, CUGRAPH_EDGE_SOURCE_COLUMN, CUGRAPH_EDGE_WEIGHT_COLUMN,
     CugraphAlgorithmSpec, CugraphRelationRole, CugraphVertexIdDomain, PredicateSourceColumnRole,
-    error::{VERTEX_DTYPE_MISMATCH, missing_column, unsupported_column_type},
+    error::{missing_column, unsupported_column_type},
     input_types::{FLOAT_VALUE_DTYPES, accepted_edge_id_dtypes},
+    types::vertex_type_rejection,
     vertex_id_domain_for_call,
 };
 #[cfg(not(feature = "cugraph"))]
@@ -275,13 +276,14 @@ pub(super) fn validate_predicate_source_schema(
             | PredicateSourceColumnRole::FirstVertex
             | PredicateSourceColumnRole::SecondVertex => {
                 if !vertex_domain.accepts(field.data_type()) {
+                    let reason = vertex_type_rejection(field.data_type());
                     return Err(unsupported_column_type(
                         spec.algorithm,
                         relation_role,
                         name,
                         field.data_type(),
                         vertex_domain.compatible_dtypes(),
-                        VERTEX_DTYPE_MISMATCH,
+                        reason,
                         " to match the vertices of the edges relation",
                     ));
                 }

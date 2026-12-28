@@ -453,10 +453,8 @@ impl DenseRelationFunction {
                         format!("{} result already has the 'id' of '{}'", self.sql_function_name, part.role),
                     ));
                 }
-                let field = inputs[part.columns.input]
-                    .schema()
-                    .field_with_unqualified_name(column)
-                    .map_err(|_| self.errors.field_not_found(self.sql_function_name, part.role, column))?;
+                let schema = inputs[part.columns.input].schema();
+                let field = self.errors.relation_field(self.sql_function_name, part.role, schema, column)?;
                 if !is_supported_arrow_type(field.data_type()) {
                     return Err(self.errors.unsupported_type(
                         self.sql_function_name,
@@ -600,21 +598,18 @@ impl DenseRelationFunction {
         let schema = input.schema();
         let role = relation.role;
         let family = self.errors.family;
-        schema
-            .field_with_unqualified_name("id")
-            .map_err(|_| self.errors.field_not_found(self.sql_function_name, role, "id"))?;
+        self.errors.relation_field(self.sql_function_name, role, schema, "id")?;
         for column in passthrough_names(passthrough, role) {
-            schema
-                .field_with_unqualified_name(column)
-                .map_err(|_| self.errors.field_not_found(self.sql_function_name, role, column))?;
+            self.errors.relation_field(self.sql_function_name, role, schema, column)?;
         }
         let passes_through = |column: &str| passthrough_names(passthrough, role).any(|name| name == column);
-        let has_label = schema.field_with_unqualified_name("label").is_ok() && !passes_through("label");
+        let has_label = schema.has_column_with_unqualified_name("label") && !passes_through("label");
         match relation.label {
             LabelColumn::Required if !has_label => {
-                return Err(
-                    self.invalid_call("missing_label", format!("{family} {role} relation requires a 'label' column"))
-                );
+                return Err(self.errors.missing_label(self.sql_function_name, role));
+            },
+            LabelColumn::Required => {
+                self.errors.relation_field(self.sql_function_name, role, schema, "label")?;
             },
             LabelColumn::Forbidden if has_label => {
                 return Err(self.invalid_call(
@@ -622,7 +617,7 @@ impl DenseRelationFunction {
                     format!("{family} {role} relation must omit 'label'"),
                 ));
             },
-            LabelColumn::Required | LabelColumn::Forbidden | LabelColumn::Feature => {},
+            LabelColumn::Forbidden | LabelColumn::Feature => {},
         }
         let features = schema
             .fields()

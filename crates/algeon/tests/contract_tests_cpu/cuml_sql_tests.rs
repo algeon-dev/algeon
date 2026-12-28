@@ -18,7 +18,7 @@ use algeon::{
         CUML_TSVD_FUNCTION, CUML_UMAP_FUNCTION, CumlAlgoExec, CumlLogicalNode, CumlModelStoreConfig, CumlOperation,
         CumlSqlConfig, GpuOptionKind, MlRelationRole, cuml_options_json_schema,
     },
-    error::{DataFusionErrorExt, ErrorCode},
+    error::{ClientDetail, DataFusionErrorExt, ErrorCode},
     gpu_coverage::validate_query,
     planner::{GpuExecutionMode, NativeOptimizerConfig},
     session::AlgeonSessionStateBuilderExt,
@@ -756,6 +756,14 @@ async fn supervised_sql_bindings_check_labels_dimensions_and_predict_id_type() {
             "missing_label",
         ),
         (
+            "SELECT * FROM cuml_logistic_regression(training => (SELECT a.id, b.id, a.d0, a.d1, a.label FROM training_vectors a JOIN training_vectors b ON true), predict => (SELECT id, d0, d1 FROM vectors))",
+            "ambiguous_column",
+        ),
+        (
+            "SELECT * FROM cuml_logistic_regression(training => (SELECT a.id, a.d0, a.d1, a.label, b.label FROM training_vectors a JOIN training_vectors b ON true), predict => (SELECT id, d0, d1 FROM vectors))",
+            "ambiguous_column",
+        ),
+        (
             "SELECT * FROM cuml_logistic_regression(training => (SELECT id, d0, d1, label FROM training_vectors), predict => (SELECT id, d0, d1, label FROM training_vectors))",
             "predict_relation_has_label",
         ),
@@ -775,6 +783,21 @@ async fn supervised_sql_bindings_check_labels_dimensions_and_predict_id_type() {
         } else {
             assert_eq!(typed.fact_value("reason"), Some(reason), "{statement}: {error}");
         }
+        let field = match reason {
+            "missing_label" => "label",
+            "ambiguous_column" if statement.contains("b.label") => "label",
+            "ambiguous_column" => "id",
+            _ => continue,
+        };
+        assert_eq!(
+            typed.client_detail(),
+            Some(&ClientDetail::RelationFieldName {
+                function_name: CUML_LOGISTIC_REGRESSION_FUNCTION,
+                relation_role: "training",
+                field: field.to_string(),
+            }),
+            "{statement}"
+        );
     }
 }
 

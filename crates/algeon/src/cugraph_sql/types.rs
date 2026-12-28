@@ -878,8 +878,7 @@ pub(crate) fn vertex_id_domain_for_call(
         None => (supported_vertex_dtypes(), ""),
     };
     let endpoint_error = |field, actual: &DataType, accepted: &[DataType], requirement| {
-        let reason =
-            if supported_vertex_dtypes().contains(actual) { VERTEX_DTYPE_MISMATCH } else { "unsupported_vertex_dtype" };
+        let reason = vertex_type_rejection(actual);
         let role = CugraphRelationRole::Edges.as_str();
         unsupported_column_type(algorithm, role, field, actual, accepted, reason, requirement)
     };
@@ -902,6 +901,12 @@ pub(crate) fn vertex_id_domain_for_call(
         ));
     }
     Ok(domain)
+}
+
+/// The `reason` of a vertex column whose type the call does not accept: another
+/// call can accept the type, or none does.
+pub(crate) fn vertex_type_rejection(actual: &DataType) -> &'static str {
+    if supported_vertex_dtypes().contains(actual) { VERTEX_DTYPE_MISMATCH } else { "unsupported_vertex_dtype" }
 }
 
 /// Arrow dtypes of vertex columns that cuGraph indexes as integer vertex IDs.

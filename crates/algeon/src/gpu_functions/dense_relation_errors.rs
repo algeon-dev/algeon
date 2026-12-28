@@ -1,9 +1,10 @@
 //! Structured validation errors shared by dense-relation SQL families.
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, FieldRef};
+use datafusion::common::{DFSchema, DataFusionError, SchemaError};
 
 use super::REQUIRED_FEATURE_DISABLED;
-use crate::error::{COLUMN_NOT_FOUND, ClientDetail, Error, ErrorCode};
+use crate::error::{AMBIGUOUS_COLUMN, COLUMN_NOT_FOUND, ClientDetail, Error, ErrorCode, Result};
 
 pub(crate) struct DenseRelationErrorContext {
     pub(crate) family: &'static str,
@@ -59,23 +60,62 @@ impl DenseRelationErrorContext {
         .with_client_detail(ClientDetail::OrderingKey { name: key })
     }
 
-    /// Rejection of a relation without the column `field`. It has no remedy: the
-    /// name can come from an option, so either the relation or the option can
-    /// be the one to change.
-    pub(crate) fn field_not_found(&self, operation: &'static str, relation_role: &'static str, field: &str) -> Error {
-        Error::new(
-            ErrorCode::FieldNotFound,
-            self.validate_schema_operation,
-            format!("{} {relation_role} relation has no field with the requested name", self.family),
-        )
-        .with_log_safe_fact(self.operation_fact, operation)
-        .with_log_safe_fact("reason", COLUMN_NOT_FOUND)
-        .with_log_safe_fact("relation_role", relation_role)
-        .with_client_detail(ClientDetail::RelationFieldName {
-            function_name: operation,
-            relation_role,
-            field: field.to_string(),
+    /// The column `field` of a relation's `schema`, which has to be there once.
+    ///
+    /// The rejection has no remedy: the name can come from an option, so either
+    /// the relation or the option can be the one to change.
+    pub(crate) fn relation_field<'a>(
+        &self,
+        operation: &'static str,
+        relation_role: &'static str,
+        schema: &'a DFSchema,
+        field: &str,
+    ) -> Result<&'a FieldRef> {
+        schema.field_with_unqualified_name(field).map_err(|error| {
+            let (code, reason, problem) = if is_ambiguous_reference(&error) {
+                // The code of an ambiguous column name in the statement itself.
+                (ErrorCode::DataFusionPlanning, AMBIGUOUS_COLUMN, "more than one field")
+            } else {
+                (ErrorCode::FieldNotFound, COLUMN_NOT_FOUND, "no field")
+            };
+            let message = format!("{} {relation_role} relation has {problem} with the requested name", self.family);
+            self.rejected_field(
+                Error::new(code, self.validate_schema_operation, message),
+                operation,
+                relation_role,
+                field,
+                reason,
+            )
         })
+    }
+
+    /// Rejection of a training relation without its `label` column.
+    pub(crate) fn missing_label(&self, operation: &'static str, relation_role: &'static str) -> Error {
+        let error = Error::new(
+            ErrorCode::InvalidRequest,
+            self.validate_operation,
+            format!("{} {relation_role} relation requires a 'label' column", self.family),
+        );
+        self.rejected_field(error, operation, relation_role, "label", "missing_label")
+    }
+
+    fn rejected_field(
+        &self,
+        error: Error,
+        operation: &'static str,
+        relation_role: &'static str,
+        field: &str,
+        reason: &'static str,
+    ) -> Error {
+        error
+            .with_log_safe_fact(self.operation_fact, operation)
+            .with_log_safe_fact("reason", reason)
+            .with_log_safe_fact("relation_role", relation_role)
+            .with_client_detail(ClientDetail::RelationFieldName {
+                function_name: operation,
+                relation_role,
+                field: field.to_string(),
+            })
     }
 
     pub(crate) fn unsupported_type(
@@ -115,4 +155,12 @@ impl DenseRelationErrorContext {
             .with_log_safe_fact("required_feature", self.required_feature)
             .with_log_safe_fact("host_fallback", "disabled")
     }
+}
+
+/// Whether a column lookup by name failed because several relations have it.
+pub(crate) fn is_ambiguous_reference(error: &DataFusionError) -> bool {
+    matches!(
+        error,
+        DataFusionError::SchemaError(schema, _) if matches!(schema.as_ref(), SchemaError::AmbiguousReference { .. })
+    )
 }

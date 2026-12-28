@@ -1369,6 +1369,15 @@ async fn passthrough_columns_follow_the_function_columns_and_are_no_features() {
             "feature",
         ),
         (knn("", "", ", dataset_columns => ['title']"), ErrorCode::FieldNotFound, "column_not_found", "dataset"),
+        (
+            format!(
+                "SELECT * FROM {CUVS_KMEANS_FUNCTION}(input => (SELECT a.id, b.id, a.vector FROM products AS a
+                 JOIN products AS b ON true), n_clusters => 1, metric => 'sqeuclidean')"
+            ),
+            ErrorCode::DataFusionPlanning,
+            "ambiguous_column",
+            "more than one field",
+        ),
         (knn(", place", "", ", dataset_columns => ['place']"), ErrorCode::UnsupportedType, "", "lists of Booleans"),
         (
             knn(", title", "", ", dataset_columns => ['title', 'title']"),
