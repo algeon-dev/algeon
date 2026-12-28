@@ -324,3 +324,41 @@ async fn a_write_inside_explain_is_refused_like_the_bare_write() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     server.abort();
 }
+
+/// On the GPU, a zero base with a negative exponent reaches the client as the
+/// same invalid input as a zero divisor. DataFusion reports both as execution
+/// errors, which the server masks. The query statistics name the cause of all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn power_of_zero_is_classified_like_division_by_zero_on_both_engines() {
+    for (mode, code, kind, grpc_code) in [
+        ("native_required", "rapids_invalid_input", "invalid_input", Code::InvalidArgument),
+        ("functions_only", "internal", "internal", Code::Internal),
+    ] {
+        let (listener, addr) = free_local_addr();
+        let env = std::collections::BTreeMap::from([("ALGEON_SERVER_NATIVE_EXECUTION_MODE", mode.to_string())]);
+        let mut config = test_server_config_with_env(env);
+        declare_test_gpu_ownership(&mut config);
+        config.bind_addr = addr;
+        let dir = tempfile::tempdir().unwrap();
+        write_update_edges_parquet(&dir.path().join("edges.parquet"));
+        config.data_root = Some(dir.path().to_path_buf());
+        let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+        let mut client = connect_with_retry(addr).await;
+
+        for (sql, cause) in [
+            ("SELECT 10 / src AS v FROM edges", "by zero"),
+            ("SELECT POWER(src, -1) AS v FROM edges", "zero raised to a negative power"),
+        ] {
+            let info = client.execute(sql.to_string(), None).await.unwrap();
+            let status = match client.do_get(info.endpoint[0].ticket.clone().unwrap()).await {
+                Ok(stream) => unwrap_flight_status(stream.try_collect::<Vec<_>>().await.unwrap_err()),
+                Err(error) => unwrap_flight_status(error),
+            };
+            assert_eq!(status.code(), grpc_code, "{mode} {sql}: {status:?}");
+            assert_error_metadata(&status, code, kind, "permanent");
+            let stats = get_query_stats_raw(&mut client, &query_id_from_status(&status)).await;
+            assert!(stats.contains(cause), "{mode} {sql}: {stats}");
+        }
+        server.abort();
+    }
+}
