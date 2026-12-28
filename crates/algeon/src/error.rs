@@ -93,7 +93,7 @@ const MAX_LOG_SOURCE_PATH_BYTES: usize = 1_024;
 const MAX_ALGEON_ERROR_TRAVERSAL_DEPTH: usize = 64;
 const MAX_ALGEON_ERROR_TRAVERSAL_NODES: usize = 256;
 const MAX_LOG_SAFE_FACT_COUNT: usize = 16;
-const MAX_LOG_SAFE_FACT_VALUE_BYTES: usize = 256;
+pub(crate) const MAX_LOG_SAFE_FACT_VALUE_BYTES: usize = 256;
 const MAX_LOG_SAFE_FACTS_RENDERED_BYTES: usize = 2_048;
 pub(crate) const ERROR_FACTS_TRUNCATED_KEY: &str = "error_facts_truncated";
 
@@ -192,7 +192,8 @@ pub enum ClientDetail {
     /// A column name that DataFusion could not resolve. The `reason` fact
     /// tells whether no relation or more than one has it.
     ColumnReference {
-        /// The name as the statement wrote it, with its qualifier.
+        /// The name with its qualifier, quoted where SQL needs quotes to keep
+        /// it. DataFusion has already folded an unquoted name to lowercase.
         column: String,
         /// DataFusion's message, as in [`Self::DataFusionText`].
         text: String,

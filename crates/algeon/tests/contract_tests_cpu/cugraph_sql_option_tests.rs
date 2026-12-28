@@ -1238,6 +1238,27 @@ async fn cugraph_rejects_a_column_type_with_typed_facts() {
             None,
             mismatch,
         ),
+        // No call accepts this type for a vertex, also in a side relation.
+        (
+            "cugraph_bfs(edges => (SELECT src, dst FROM edges_i32),
+             sources => (SELECT CAST(vertex AS DOUBLE) AS vertex FROM vertices_i32))",
+            "sources",
+            "vertex",
+            DataType::Float64,
+            integers.to_vec(),
+            Some(true),
+            vertex,
+        ),
+        (
+            "cugraph_personalized_pagerank(edges => (SELECT src, dst FROM edges_i32),
+             personalization => (SELECT CAST(vertex AS DECIMAL(12, 2)) AS vertex, value FROM vertices_i32))",
+            "personalization",
+            "vertex",
+            DataType::Decimal128(12, 2),
+            integers.to_vec(),
+            Some(true),
+            vertex,
+        ),
         // The endpoint that is no integer is reported with the types the caller
         // wrote, so the other columns are not widened first.
         (
@@ -1399,6 +1420,18 @@ async fn cugraph_validation_applies_the_type_rules_of_sql_planning() {
     register_table(&ctx, "narrow_weight", &columns(DataType::Int16, DataType::Int32));
     register_table(&ctx, "wide_weight", &columns(DataType::Int64, DataType::Int32));
     register_table(&ctx, "text_weight", &columns(DataType::Utf8, DataType::Int32));
+    register_table(
+        &ctx,
+        "text_vertices",
+        &[("src", DataType::Utf8), ("dst", DataType::Utf8), ("edge_id", DataType::Int64)],
+    );
+    // No edge ID is accepted beside text vertices, so no type is listed.
+    let call = json!({"relations": {"edges": {"table": "text_vertices"}}, "options": {"source_vertex": "a"}});
+    let batch =
+        collect(&ctx, &format!("SELECT details_json FROM {GPU_VALIDATE_CALL_FUNCTION}('cugraph_bfs', '{call}')")).await;
+    let details: Value = serde_json::from_str(&text(&batch, "details_json", 0).unwrap()).unwrap();
+    assert_eq!((&details["field"], &details["actual_type"]), (&json!("edge_id"), &json!("Int64")), "{details}");
+    assert!(details.get("expected_types").is_none(), "{details}");
     ctx.sql("CREATE VIEW literal_weight AS SELECT src, dst, 1 AS weight FROM edges_i32")
         .await
         .unwrap()

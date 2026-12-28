@@ -201,7 +201,12 @@ fn relation_locator(role: &str) -> Map<String, Value> {
 /// detail along with the facts.
 fn error_locator(error: &Error) -> Map<String, Value> {
     let detail = |key| {
-        error.fact_value(key).map(Cow::from).or_else(|| error.client_detail().and_then(|detail| detail.value(key)))
+        // The relation and the argument are names of the function. The field
+        // and its type are the caller's, which a masked error keeps out.
+        let fact = error
+            .fact_value(key)
+            .filter(|_| !matches!(key, "field" | "actual_type") || error.visible_client_detail().is_some());
+        fact.map(Cow::from).or_else(|| error.visible_client_detail().and_then(|detail| detail.value(key)))
     };
     let path = match (detail("argument"), detail("relation_role"), detail("field")) {
         (Some(argument), _, _) => format!("options.{argument}"),
@@ -215,11 +220,14 @@ fn error_locator(error: &Error) -> Map<String, Value> {
             details.insert(key.to_string(), json!(value));
         }
     }
-    // A family that describes the accepted shapes in words has `expected_type`.
-    if let Some(ClientDetail::RelationField { expected_types, precision_loss_possible, .. }) = error.client_detail()
-        && !details.contains_key("expected_type")
+    if let Some(ClientDetail::RelationField { expected_types, precision_loss_possible, .. }) =
+        error.visible_client_detail()
     {
-        details.insert("expected_types".to_string(), type_names(expected_types));
+        // No type is accepted, or a family describes the accepted shapes in
+        // words, as `expected_type`.
+        if !expected_types.is_empty() {
+            details.insert("expected_types".to_string(), type_names(expected_types));
+        }
         details.extend(precision_loss_possible.map(|lossy| ("precision_loss_possible".to_string(), json!(lossy))));
     }
     if let Some(remedy) = error.remedy() {

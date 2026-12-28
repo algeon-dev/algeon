@@ -9,7 +9,7 @@
 //! never the logged one. Embedded callers receive no Flight-specific pointers.
 
 use cudf::ErrorCode as CudfErrorCode;
-use datafusion::common::{DataFusionError, SchemaError};
+use datafusion::common::{DataFusionError, SchemaError, TableReference};
 use query_planning::error::bytes_with_gib;
 
 use super::{
@@ -18,13 +18,14 @@ use super::{
 };
 use crate::{
     gpu_coverage::{ALIAS_EACH_CALL, QueryGpuRemedy},
-    gpu_functions::has_gpu_function_prefix,
     report::Blocking,
 };
 
 /// Operation of the temporary error that projects a foreign DataFusion error
 /// without an Algeon identity.
 const FOREIGN_FAILURE_OPERATION: &str = "algeon_datafusion.error.client_failure";
+/// Operation of the rejection of a relation that calls a GPU function twice.
+const REPEATED_CALL_OPERATION: &str = "algeon_datafusion.gpu_functions.repeated_call";
 
 /// Status message of the failure kinds whose raw text stays server-side. The
 /// query id travels in the `x-algeon-query-id` metadata of the same status.
@@ -117,7 +118,7 @@ fn render_message(error: &Error, internal_message: &str) -> ClientMessage {
     }
     let status =
         client_native_message(error, &logged).map_or_else(|| logged.clone(), |native| format!("{logged}: {native}"));
-    let detail = client_actionable_kind(error).then(|| error.client_detail()).flatten();
+    let detail = error.visible_client_detail();
     let mut text = detail.map_or_else(|| status.clone(), |detail| client_schema_detail_message(detail, &status));
     if error.code() == ErrorCode::SizeOverflow
         && let Some(column) = error.fact_value("column")
@@ -174,12 +175,11 @@ fn render_failure(error: &DataFusionError, statement: FailedStatement, internal_
             &foreign
         },
     };
-    let actionable = client_actionable_kind(adapter);
     ClientFailure {
         code: adapter.code(),
         text: render_message(adapter, internal_message).text,
-        blocking: adapter.blocking().filter(|_| actionable),
-        remedy: adapter.remedy().filter(|_| actionable),
+        blocking: adapter.blocking(),
+        remedy: adapter.remedy(),
     }
 }
 
@@ -220,17 +220,41 @@ pub(crate) fn datafusion_failure(
     match schema.as_ref() {
         SchemaError::FieldNotFound { field, .. } => adapter
             .with_log_safe_fact("reason", COLUMN_NOT_FOUND)
-            .with_client_detail(ClientDetail::ColumnReference { column: field.flat_name(), text }),
+            .with_client_detail(ClientDetail::ColumnReference { column: field.quoted_flat_name(), text }),
         SchemaError::AmbiguousReference { field } => adapter
             .with_log_safe_fact("reason", AMBIGUOUS_COLUMN)
-            .with_client_detail(ClientDetail::ColumnReference { column: field.flat_name(), text }),
-        schema => match repeated_gpu_function(schema) {
-            Some(function) => adapter
-                .with_log_safe_fact("reason", FUNCTION_ALIAS_REQUIRED)
-                .with_client_detail(ClientDetail::RepeatedFunctionCall { function_name: function.to_string(), text })
-                .with_remedy(ALIAS_EACH_CALL),
-            None => adapter.with_client_detail(ClientDetail::DataFusionText { text }),
+            .with_client_detail(ClientDetail::ColumnReference { column: field.quoted_flat_name(), text }),
+        _ => adapter.with_client_detail(ClientDetail::DataFusionText { text }),
+    }
+}
+
+/// The failure of a statement in which one relation calls `function_name` more
+/// than once without an alias. The caller established that from the parsed
+/// statement; `error` only names the qualifier that two relations share.
+pub(crate) fn repeated_call_failure(error: DataFusionError, function_name: &str) -> Error {
+    let code = classify(&error, FailedStatement::Other);
+    let text = format!(
+        "{}. The statement calls {function_name} more than once without an alias; give each call its own alias, such \
+         as {function_name}(...) AS a",
+        client_datafusion_error_message(&error)
+    );
+    Error::new(code, REPEATED_CALL_OPERATION, datafusion_failure_sentence(code))
+        .with_log_safe_fact("datafusion_error", datafusion_error_variant(&error))
+        .with_log_safe_fact("reason", FUNCTION_ALIAS_REQUIRED)
+        .with_client_detail(ClientDetail::RepeatedFunctionCall { function_name: function_name.to_string(), text })
+        .with_remedy(ALIAS_EACH_CALL)
+        .with_source(error)
+}
+
+/// The qualifier that two relations of one join share, when that is why
+/// `error` found a duplicate column.
+pub(crate) fn repeated_qualifier(error: &DataFusionError) -> Option<&TableReference> {
+    match effective_datafusion_error(error) {
+        DataFusionError::SchemaError(schema, _) => match schema.as_ref() {
+            SchemaError::DuplicateQualifiedField { qualifier, .. } => Some(qualifier),
+            _ => None,
         },
+        _ => None,
     }
 }
 
@@ -540,28 +564,12 @@ pub(crate) fn client_datafusion_error_message(error: &DataFusionError) -> String
     let human_message = datafusion_error_human_message(effective);
     let message = match effective {
         DataFusionError::SQL(_, _) => format!("invalid SQL statement: {human_message}"),
-        DataFusionError::SchemaError(schema, _) => match repeated_gpu_function(schema) {
-            Some(function) => format!(
-                "{human_message}. The statement calls {function} more than once without an alias; give each call its own \
-                 alias, such as {function}(...) AS a"
-            ),
-            None => human_message,
-        },
         _ => human_message,
     };
     // Foreign upstream text enters the client message here; cap what one
     // extreme `Display` can emit onto the wire. The in-process error keeps its
     // full text for trusted diagnosis.
     truncate_with_marker(message.as_str(), MAX_CLIENT_DATAFUSION_MESSAGE_BYTES).0
-}
-
-/// The GPU function whose name qualifies the columns of two calls in one
-/// relation, when that is why `error` found a duplicate column.
-fn repeated_gpu_function(error: &SchemaError) -> Option<&str> {
-    let SchemaError::DuplicateQualifiedField { qualifier, .. } = error else {
-        return None;
-    };
-    Some(qualifier.table()).filter(|name| has_gpu_function_prefix(name))
 }
 
 /// Resolves the effective DataFusion error following the same wrapper

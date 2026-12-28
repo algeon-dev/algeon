@@ -7,9 +7,9 @@
 use arrow::datatypes::DataType;
 use serde_json::{Value, json};
 
-use super::{ClientDetail, Error};
+use super::{ClientDetail, Error, client::client_actionable_kind};
 #[cfg(feature = "server")]
-use super::{MAX_LOG_SAFE_FACT_VALUE_BYTES, sanitize_log_text, truncate_with_marker};
+use super::{ERROR_FACTS_TRUNCATED_KEY, MAX_LOG_SAFE_FACT_VALUE_BYTES, sanitize_log_text, truncate_with_marker};
 use crate::{gpu_coverage::QueryGpuRemedy, report::Blocking};
 
 /// `reason` of a column that its relation does not have.
@@ -22,6 +22,10 @@ pub(super) const FUNCTION_ALIAS_REQUIRED: &str = "function_alias_required";
 const RELATION_FIELD: &str = "relation_field";
 const COLUMN_REFERENCE: &str = "column_reference";
 const REPEATED_FUNCTION_CALL: &str = "repeated_function_call";
+
+/// Log-safe facts that describe the subject or the remedy of a rejection.
+#[cfg(feature = "server")]
+const REJECTION_FACTS: [&str; 3] = ["blocking_kind", "remedy_code", "remedy_kind"];
 
 impl ClientDetail {
     /// The kind of [`Error::blocking`] for a detail that names a part of the
@@ -59,37 +63,66 @@ impl Error {
         self.with_log_safe_fact("remedy_code", remedy.code).with_log_safe_fact("remedy_kind", remedy.kind.as_str())
     }
 
+    /// The caller detail that a client surface may show: none for an error
+    /// whose kind keeps its text on the server ([`client_actionable_kind`]).
+    /// Every surface reads the detail, [`Self::blocking`] and [`Self::remedy`]
+    /// through this check.
+    pub(crate) fn visible_client_detail(&self) -> Option<&ClientDetail> {
+        self.client_detail().filter(|_| client_actionable_kind(self))
+    }
+
+    /// The remedy, or `None` for an error of a masked kind.
     pub(crate) fn remedy(&self) -> Option<QueryGpuRemedy> {
-        self.details.as_deref().and_then(|details| details.remedy)
+        self.details.as_deref().and_then(|details| details.remedy).filter(|_| client_actionable_kind(self))
+    }
+
+    /// The `reason` every surface states: the fact of that name or, for a
+    /// rejection that names a part of the query without one, the error code.
+    pub(crate) fn rejection_reason(&self) -> Option<&str> {
+        self.fact_value("reason").or_else(|| {
+            self.visible_client_detail().and_then(ClientDetail::blocking_kind).map(|_| self.code().as_str())
+        })
     }
 
     /// The facts that the query statistics keep for the query caller:
     /// [`Facts::retained_capture_entries`](super::Facts::retained_capture_entries),
-    /// the text of [`Self::blocking`] and the sentence of the remedy.
+    /// the reason, the text of [`Self::blocking`] and the sentence of the
+    /// remedy.
     #[cfg(feature = "server")]
     pub(crate) fn retained_capture_entries(&self) -> Vec<(String, String)> {
-        let mut entries = self.facts().retained_capture_entries(self.client_detail());
+        let mut entries = self.facts().retained_capture_entries(self.visible_client_detail());
+        if !client_actionable_kind(self) {
+            entries.retain(|(key, _)| !REJECTION_FACTS.contains(&key.as_str()));
+        }
+        let reason = self.rejection_reason().map(str::to_string);
         let subject = self.blocking().map(|blocking| blocking.text().to_string());
         let guidance = self.remedy().map(|remedy| remedy.guidance.to_string());
-        for (key, value) in [("blocking_subject", subject), ("remedy", guidance)] {
+        let mut any_cut = false;
+        for (key, value) in [("reason", reason), ("blocking_subject", subject), ("remedy", guidance)] {
             if let Some(value) = value.filter(|_| entries.iter().all(|(entry, _)| entry != key)) {
-                let (value, _) = truncate_with_marker(&sanitize_log_text(&value), MAX_LOG_SAFE_FACT_VALUE_BYTES);
+                let (value, cut) = truncate_with_marker(&sanitize_log_text(&value), MAX_LOG_SAFE_FACT_VALUE_BYTES);
+                any_cut |= cut;
                 entries.push((key.to_string(), value));
             }
+        }
+        if any_cut && entries.iter().all(|(key, _)| key != ERROR_FACTS_TRUNCATED_KEY) {
+            entries.push((ERROR_FACTS_TRUNCATED_KEY.to_string(), "true".to_string()));
         }
         entries
     }
 
     /// The part of the query that planning rejected, or `None` when the error
-    /// has no typed subject.
+    /// has no typed subject or is of a masked kind.
     pub(crate) fn blocking(&self) -> Option<Blocking> {
+        if !client_actionable_kind(self) {
+            return None;
+        }
         if let Some(blocking) = self.details.as_deref().and_then(|details| details.plan_blocking.clone()) {
             return Some(blocking);
         }
         let detail = self.client_detail()?;
         let kind = detail.blocking_kind()?;
-        let reason = self.fact_value("reason").unwrap_or_else(|| self.code().as_str());
-        let mut fields = vec![("reason", json!(reason))];
+        let mut fields = vec![("reason", json!(self.rejection_reason()))];
         let text = match detail {
             ClientDetail::RelationField {
                 function_name,

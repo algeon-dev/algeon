@@ -2,9 +2,9 @@
 //! rejected queries.
 //!
 //! Each code has one sentence, which must be right for every query that gets
-//! it. What differs between those queries goes into
-//! [`Blocking`](crate::report::Blocking), and a reason without such a sentence
-//! has no remedy.
+//! it, wherever a surface shows it and in every execution mode. What differs
+//! between those queries goes into [`Blocking`](crate::report::Blocking), and a
+//! reason without such a sentence has no remedy.
 
 use query_planning::plan::NativePlanCostReason;
 
@@ -62,7 +62,16 @@ pub(super) const fn cost_remedy(reason: NativePlanCostReason) -> QueryGpuRemedy 
 
 #[cfg(test)]
 mod tests {
-    use crate::capability::CapabilityReason;
+    use query_planning::plan::NativePlanCostReason;
+
+    use super::{
+        ALIAS_EACH_CALL, CAST_TO_DOUBLE, MATCH_VERTEX_TYPES, PROVIDE_RELATION_COLUMN, RENAME_OR_REMOVE_COLUMN,
+        cost_remedy,
+    };
+    use crate::{
+        capability::{CapabilityReason, FILTER_OUT_NULLS, OPERATOR_GAP_REMEDY, SINGLE_PARTITION_REMEDY},
+        error::MAX_LOG_SAFE_FACT_VALUE_BYTES,
+    };
 
     #[test]
     fn every_capability_reason_has_a_stable_nonempty_remedy() {
@@ -70,6 +79,38 @@ mod tests {
             let remedy = reason.facts().remedy;
             assert!(!remedy.code.is_empty(), "{reason:?}");
             assert!(!remedy.guidance.is_empty(), "{reason:?}");
+        }
+    }
+
+    /// The status metadata and the statistics have the same limit, and show
+    /// the remedy of a refused plan under `native_required`, without the
+    /// columns of a candidate row.
+    #[test]
+    fn every_remedy_is_whole_and_true_on_every_surface() {
+        let of_rejections = CapabilityReason::ALL.iter().map(|reason| reason.facts().remedy).chain([
+            FILTER_OUT_NULLS,
+            OPERATOR_GAP_REMEDY,
+            SINGLE_PARTITION_REMEDY,
+            CAST_TO_DOUBLE,
+            PROVIDE_RELATION_COLUMN,
+            RENAME_OR_REMOVE_COLUMN,
+            MATCH_VERTEX_TYPES,
+            ALIAS_EACH_CALL,
+        ]);
+        for remedy in of_rejections {
+            let (code, guidance) = (remedy.code, remedy.guidance);
+            assert!(guidance.len() <= MAX_LOG_SAFE_FACT_VALUE_BYTES, "{code} has {} bytes", guidance.len());
+            assert!(guidance.is_ascii(), "{code}");
+            let lower = guidance.to_lowercase();
+            for claim in
+                ["accept the", "datafusion path", "on cpu", "category", "candidate", "decision row", "coverage"]
+            {
+                assert!(!lower.contains(claim), "{code} mentions {claim}: {guidance}");
+            }
+        }
+        // A cost decision never rejects a query.
+        for reason in [NativePlanCostReason::NoColumnData, NativePlanCostReason::HostLiteralPassthrough] {
+            assert!(cost_remedy(reason).guidance.len() <= MAX_LOG_SAFE_FACT_VALUE_BYTES, "{reason:?}");
         }
     }
 }

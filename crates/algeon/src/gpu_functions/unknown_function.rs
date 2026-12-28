@@ -27,8 +27,14 @@ const METADATA_FUNCTIONS: [&str; 3] =
     [GPU_LIST_FUNCTIONS_FUNCTION, GPU_DESCRIBE_FUNCTION_FUNCTION, GPU_VALIDATE_CALL_FUNCTION];
 
 /// Whether `name` has the form of a GPU function name.
-pub(crate) fn has_gpu_function_prefix(name: &str) -> bool {
+fn has_gpu_function_prefix(name: &str) -> bool {
     GPU_FUNCTION_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
+/// Whether the session of `catalog` has a GPU function called `name`, a
+/// metadata function included.
+pub(super) fn is_installed_gpu_function(catalog: &GpuFunctionCatalog, name: &str) -> bool {
+    catalog.get(name).is_some() || METADATA_FUNCTIONS.contains(&name)
 }
 
 /// The last relation planner of a session with GPU families: it rejects a
@@ -55,11 +61,7 @@ impl RelationPlanner for UnknownGpuFunctionPlanner {
         context: &mut dyn RelationPlannerContext,
     ) -> DataFusionResult<RelationPlanning> {
         match table_function_name(&relation, context) {
-            Some(name)
-                if has_gpu_function_prefix(&name)
-                    && self.catalog.get(&name).is_none()
-                    && !METADATA_FUNCTIONS.contains(&name.as_str()) =>
-            {
+            Some(name) if has_gpu_function_prefix(&name) && !is_installed_gpu_function(&self.catalog, &name) => {
                 Err(unknown_gpu_function_error(&self.catalog, &name).into())
             },
             _ => Ok(RelationPlanning::Original(Box::new(relation))),

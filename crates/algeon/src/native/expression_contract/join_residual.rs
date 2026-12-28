@@ -125,6 +125,15 @@ pub(in crate::native) fn validate_join_residual<'a>(
     right_schema: &SchemaRef,
     keyed_join: Option<(&NativeJoinType, NativeJoinSide)>,
 ) -> Result<ValidatedJoinResidual<'a>, ExpressionRejection> {
+    validate_residual(filter, left_schema, right_schema, keyed_join).map_err(ExpressionRejection::of_join_condition)
+}
+
+fn validate_residual<'a>(
+    filter: &'a JoinFilter,
+    left_schema: &SchemaRef,
+    right_schema: &SchemaRef,
+    keyed_join: Option<(&NativeJoinType, NativeJoinSide)>,
+) -> Result<ValidatedJoinResidual<'a>, ExpressionRejection> {
     let filter = push_casts_into_case(filter);
     let expression = validate_physical_expr_contract(filter.expression(), filter.schema())?;
     let residual = filter.expression();
@@ -231,7 +240,9 @@ fn case_with_cast_branches(
 /// The rejection for `condition`, a residual or one of its `AND` operands,
 /// whose form without `CASE` is too large for the AST.
 pub(in crate::native) fn oversized_case_rejection(condition: &Arc<dyn PhysicalExpr>) -> ExpressionRejection {
-    ExpressionRejection::unsupported_expression(ExpressionCapability::JoinResidualCaseSize).at_expression(condition)
+    ExpressionRejection::unsupported_expression(ExpressionCapability::JoinResidualCaseSize)
+        .at_expression(condition)
+        .of_join_condition()
 }
 
 /// Walk of a residual that admits its shape and records its materialization

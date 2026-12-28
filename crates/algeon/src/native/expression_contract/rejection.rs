@@ -89,6 +89,9 @@ pub(crate) struct ExpressionRejection {
     subject: ExpressionRejectionSubject,
     /// The innermost rejected expression in SQL form, without column indexes.
     sql: Option<RenderedSql>,
+    /// Whether the expression is part of a condition that a join evaluates
+    /// while it matches rows.
+    in_join_condition: bool,
 }
 
 impl ExpressionRejection {
@@ -98,6 +101,7 @@ impl ExpressionRejection {
             capability,
             subject: ExpressionRejectionSubject::Unnamed,
             sql: None,
+            in_join_condition: false,
         }
     }
 
@@ -107,6 +111,7 @@ impl ExpressionRejection {
             capability,
             subject: ExpressionRejectionSubject::Unnamed,
             sql: None,
+            in_join_condition: false,
         }
     }
 
@@ -153,6 +158,15 @@ impl ExpressionRejection {
         } else {
             self
         }
+    }
+
+    pub(super) fn of_join_condition(mut self) -> Self {
+        self.in_join_condition = true;
+        self
+    }
+
+    pub(crate) const fn is_in_join_condition(&self) -> bool {
+        self.in_join_condition
     }
 
     pub(crate) const fn kind(&self) -> ExpressionRejectionKind {

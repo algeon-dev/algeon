@@ -134,6 +134,11 @@ impl CapabilityReason {
     /// The conditions a join evaluates while it matches rows have none: whether
     /// a rewrite exists depends on the join type and on the values.
     ///
+    /// The candidate row, the rejected summary, the Flight status and the query
+    /// statistics show the same sentence, also under `native_required`. It
+    /// therefore names no column of a report, and it does not suggest that
+    /// DataFusion runs the plan. It fits the size limit of a metadata value.
+    ///
     /// A reason whose table remedy is to plan for one partition keeps it only
     /// when that lowers the candidate. When the rejected shape remains at one
     /// partition, the candidate carries the engine gap of an unsupported
@@ -172,7 +177,7 @@ impl CapabilityReason {
                 remedy: QueryGpuRemedy::new(
                     "rewrite_expression",
                     QueryGpuRemedyKind::UserAction,
-                    "Rewrite the expression into a supported form; use the unsupported category and candidate shape to isolate the expression family.",
+                    "Remove the blocking expression, or replace it with expressions that native lowering supports.",
                 ),
                 tsv_category: "expression",
                 layout_property: None,
@@ -292,7 +297,7 @@ impl CapabilityReason {
                 remedy: QueryGpuRemedy::new(
                     "cache_remote_footers",
                     QueryGpuRemedyKind::ConfigAction,
-                    "Planning reads remote Parquet footers from the session's DataFusion file metadata cache, which the table scan fills while planning. Plan through a `QueryAttempt` or the Flight SQL server and keep `datafusion.execution.collect_statistics` enabled. A table whose footers exceed the cache limit (`datafusion.runtime.metadata_cache_limit`, 50 MB in DataFusion's default environment) evicts its own entries. An embedded session raises the limit with `RuntimeEnvBuilder::with_metadata_cache_limit`; the Flight SQL server sets `metadata_cache_limit_bytes`, 1 GiB by default.",
+                    "Enable `datafusion.execution.collect_statistics` and raise the footer cache limit: `metadata_cache_limit_bytes` on the Flight SQL server, `datafusion.runtime.metadata_cache_limit` in an embedded session, which must also plan through a `QueryAttempt`.",
                 ),
                 ..source_gap("native_source_remote_footer_unavailable")
             },
@@ -348,15 +353,15 @@ impl FlightSqlNativeNotSupportedClass {
 
 const DECLARED_OUTPUT_ORDERING: &str = "declared_output_ordering";
 
-const OPERATOR_GAP_REMEDY: QueryGpuRemedy = QueryGpuRemedy::new(
+pub(crate) const OPERATOR_GAP_REMEDY: QueryGpuRemedy = QueryGpuRemedy::new(
     "unsupported_operator_gap",
     QueryGpuRemedyKind::EngineGap,
-    "The physical operator is not yet supported by native lowering; rewrite the query or accept the DataFusion path.",
+    "Native lowering does not support the operator, function, or clause that blocks the plan. Rewrite the query without it.",
 );
 
 /// `array_agg(x) IGNORE NULLS`. The filtered call returns the same lists, and
 /// NULL for a group with only null arguments, as DataFusion does.
-const FILTER_OUT_NULLS: QueryGpuRemedy = QueryGpuRemedy::new(
+pub(crate) const FILTER_OUT_NULLS: QueryGpuRemedy = QueryGpuRemedy::new(
     "filter_out_nulls",
     QueryGpuRemedyKind::UserAction,
     "Remove IGNORE NULLS and require that the argument IS NOT NULL in the FILTER clause of the aggregate.",
@@ -366,10 +371,10 @@ const FILTER_OUT_NULLS: QueryGpuRemedy = QueryGpuRemedy::new(
 /// blocking subject of the candidate names the operator. A candidate whose
 /// rejected shape remains at one partition carries [`OPERATOR_GAP_REMEDY`]
 /// instead.
-const SINGLE_PARTITION_REMEDY: QueryGpuRemedy = QueryGpuRemedy::new(
+pub(crate) const SINGLE_PARTITION_REMEDY: QueryGpuRemedy = QueryGpuRemedy::new(
     "set_target_partitions_one",
     QueryGpuRemedyKind::ConfigAction,
-    "DataFusion planned the query for several partitions in a shape native lowering cannot reproduce: a merge of sorted partitions, a limit that works per partition, or partial and final aggregate stages. Run the session with `SET datafusion.execution.target_partitions = 1` so DataFusion plans one partition.",
+    "DataFusion planned the query for several partitions in a shape that native lowering cannot reproduce. Set `datafusion.execution.target_partitions` to 1 in the session so that DataFusion plans one partition.",
 );
 
 const fn plan_shape(code: &'static str, tsv_category: &'static str, remedy: QueryGpuRemedy) -> ReasonFacts {
@@ -392,7 +397,7 @@ const fn compiled_contract_gap(code: &'static str, tsv_category: &'static str) -
         remedy: QueryGpuRemedy::new(
             "compiled_contract_gap",
             QueryGpuRemedyKind::EngineGap,
-            "No compiled pipeline contract covers this plan yet; the blocking subject and the capability decision rows name the missing contract.",
+            "No compiled pipeline contract covers this plan; the blocking subject names the missing contract.",
         ),
         tsv_category,
         layout_property: None,
@@ -408,7 +413,7 @@ const fn source_gap(code: &'static str) -> ReasonFacts {
         remedy: QueryGpuRemedy::new(
             "engine_gap",
             QueryGpuRemedyKind::EngineGap,
-            "This source feature is not yet representable by native lowering; rewrite or materialize a supported local Parquet snapshot, or accept the DataFusion path.",
+            "Native lowering cannot represent this source feature. Rewrite the query without it, or materialize the data as a plain local Parquet table.",
         ),
         tsv_category: "source",
         layout_property: None,

@@ -2,7 +2,7 @@
 //! rendered across report projections.
 
 use datafusion::logical_expr::WindowFrame;
-use query_planning::datatypes::diagnostic_arrow_type;
+use query_planning::{capability::Reason, datatypes::diagnostic_arrow_type};
 use serde_json::{Map, Value};
 
 use super::{NotSupportedDetail, UnsupportedColumnDetail};
@@ -172,7 +172,23 @@ impl Blocking {
     }
 
     /// A subject with fields that are not all strings.
+    ///
+    /// `text` is one line of every report, so a control character of a quoted
+    /// identifier or literal is escaped in it. The fields keep the name as it is.
     pub(crate) fn with_values(kind: &'static str, text: String, fields: Vec<(&'static str, Value)>) -> Self {
+        let breaks_line = |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}');
+        let text = if text.contains(breaks_line) {
+            text.chars().fold(String::with_capacity(text.len()), |mut line, ch| {
+                if breaks_line(ch) {
+                    line.extend(ch.escape_default())
+                } else {
+                    line.push(ch)
+                }
+                line
+            })
+        } else {
+            text
+        };
         Self { kind, text, fields }
     }
 
@@ -267,19 +283,15 @@ impl NotSupportedDetail {
 }
 
 impl NotSupportedDetail {
-    /// Whether the blocker is an expression of a join condition that the join
-    /// evaluates while it matches rows.
+    /// Whether the blocker is an expression of a condition that a join
+    /// evaluates while it matches rows. The expression contract refuses such an
+    /// expression, or query planning refuses the lowered one.
     pub(crate) fn blocks_join_condition(&self) -> bool {
-        self.named_expression().is_some_and(|rejection| {
-            matches!(
-                rejection.capability(),
-                ExpressionCapability::JoinResidualShape
-                    | ExpressionCapability::JoinResidualSides
-                    | ExpressionCapability::JoinResidualSideSchema
-                    | ExpressionCapability::JoinResidualCastTarget
-                    | ExpressionCapability::JoinResidualScalarFunction
-            )
-        })
+        self.expression.as_ref().is_some_and(|rejection| rejection.is_in_join_condition())
+            || self
+                .admission
+                .as_ref()
+                .is_some_and(|admission| admission.reason == Reason::UnsupportedJoinResidualExpressionCapability)
     }
 
     /// Whether the blocker is the `IGNORE NULLS` clause of an aggregate.

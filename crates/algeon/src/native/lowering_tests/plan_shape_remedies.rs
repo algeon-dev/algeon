@@ -54,7 +54,7 @@ async fn target_partitions_one_avoids_the_plan_shapes_whose_remedy_names_it() {
         let remedy = rejected_candidate_remedy(&result);
         assert_eq!(remedy.code, "set_target_partitions_one", "{sql}");
         assert_eq!(remedy.kind, QueryGpuRemedyKind::ConfigAction, "{sql}");
-        assert!(remedy.guidance.contains("SET datafusion.execution.target_partitions = 1"), "{sql}");
+        assert!(remedy.guidance.contains("Set `datafusion.execution.target_partitions` to 1"), "{sql}");
 
         let single = sql_plan(&dir, SessionConfig::new().with_target_partitions(1), sql).await;
         let result = lower_physical_plan_to_native(single, &ParquetReadStrategyConfig::default()).unwrap();

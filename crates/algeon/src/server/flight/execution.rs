@@ -35,7 +35,7 @@ use super::{
     query_timeout_error, referenced_table_names, status_with_query_id_and_correlation_id, tracing_correlation_id,
     validate_query, verify_ddl_targets, verify_forest_model_identity,
 };
-use crate::server::attempt::QueryAttempt;
+use crate::{gpu_functions::plan_statement, server::attempt::QueryAttempt};
 
 /// Keeps a Flight-owned cancellation path ahead of the attempt stream's drop
 /// implementation. A client disconnect may discard this wrapper at any poll
@@ -553,7 +553,7 @@ impl DatafusionAlgeonFlightSqlService {
             let logical_plan = tokio::select! {
                 result = async {
                     let statement = parsed_statement?;
-                    let plan = query_state.statement_to_plan(statement).await?;
+                    let plan = plan_statement(&query_state, statement).await?;
                     bind_parameters(plan, parameters.as_deref(), ticket_kind.sql_operation())
                 }
                     .instrument(Self::query_stage_span(&query_span, "planning")) => match result {

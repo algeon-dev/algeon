@@ -74,6 +74,7 @@ use crate::{
     backend::GpuBackend,
     error::{DataFusionErrorExt, Error, ErrorCode, Result},
     final_plan_observation::NativePlanIndex,
+    gpu_functions::plan_sql,
     native_exec::{
         SealedAttemptMetricsTarget,
         admission::{AttemptTicketBinding, NativeAdmissionExec, task_context_with_query_admission_ticket},
@@ -580,7 +581,8 @@ impl QueryAttempt {
         Box::pin(async move {
             let invocation = self.invocation_context(ctx);
             self.plan_logical("algeon_datafusion.attempt.plan_sql", async {
-                invocation.sql(sql).await?.create_physical_plan().await
+                let logical = plan_sql(&invocation.state(), sql).await?;
+                invocation.execute_logical_plan(logical).await?.create_physical_plan().await
             })
             .await
         })

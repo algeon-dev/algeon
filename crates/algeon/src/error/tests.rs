@@ -1225,7 +1225,7 @@ fn an_error_without_bound_values_keeps_only_text_that_quotes_none() {
         Box::new(None),
     );
     let error = client::datafusion_failure(&unresolved, "adapter.test", FailedStatement::Other);
-    assert_eq!(error.blocking().unwrap().text(), "column `n + 8675309`");
+    assert_eq!(error.blocking().unwrap().text(), "column `\"n + 8675309\"`");
     assert!(error.without_bound_values().blocking().is_none());
     let repeated = DataFusionError::SchemaError(
         Box::new(SchemaError::DuplicateQualifiedField {
@@ -1234,7 +1234,10 @@ fn an_error_without_bound_values_keeps_only_text_that_quotes_none() {
         }),
         Box::new(None),
     );
-    let error = client::datafusion_failure(&repeated, "adapter.test", FailedStatement::Other).without_bound_values();
+    // The qualifier alone does not say that a function was called.
+    let unnamed = client::datafusion_failure(&repeated, "adapter.test", FailedStatement::Other);
+    assert!(unnamed.blocking().is_none() && unnamed.remedy().is_none(), "{unnamed:?}");
+    let error = client::repeated_call_failure(repeated, "cugraph_pagerank").without_bound_values();
     assert_eq!(error.client_detail(), None);
     assert_eq!(error.remedy().map(|remedy| remedy.code), Some("alias_each_call"));
 
