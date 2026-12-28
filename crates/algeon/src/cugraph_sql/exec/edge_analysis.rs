@@ -1,12 +1,13 @@
 use std::{any::Any, collections::BTreeSet, sync::Arc};
 
+use arrow::datatypes::DataType;
 use datafusion::{
     common::Constraint,
     datasource::{memory::MemorySourceConfig, physical_plan::FileScanConfig, source::DataSourceExec},
     logical_expr::Operator,
     physical_expr::{
         PhysicalExpr,
-        expressions::{BinaryExpr, Column, Literal, NegativeExpr},
+        expressions::{BinaryExpr, CastExpr, Column, Literal, NegativeExpr},
     },
     physical_plan::{
         ExecutionPlan,
@@ -215,7 +216,7 @@ fn ordinary_group_key_count(aggregate: &AggregateExec) -> Option<usize> {
 }
 
 /// Reverse-edge symmetry is a property of the endpoint values. Trace it
-/// through whole-rowset operations and plain endpoint swaps.
+/// through whole-rowset operations, plain endpoint swaps, and widening casts.
 fn has_reverse_edges(plan: &dyn ExecutionPlan) -> bool {
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
         return projection_edge_orientation(projection).is_some() && has_reverse_edges(projection.input().as_ref());
@@ -374,7 +375,14 @@ fn unique_schema_column_index(schema: &Schema, name: &str) -> Option<usize> {
     indices.next().is_none().then_some(index)
 }
 
+/// The input column whose values `expr` carries unchanged: a column, or an
+/// `Int32` column cast to `Int64`.
 fn physical_column_index(expr: &dyn PhysicalExpr, schema: &Schema) -> Option<usize> {
-    let column = expr.downcast_ref::<Column>()?;
+    let widened = expr
+        .downcast_ref::<CastExpr>()
+        .filter(|cast| cast.cast_type() == &DataType::Int64)
+        .map(|cast| cast.expr().as_ref())
+        .filter(|input| input.data_type(schema).is_ok_and(|data_type| data_type == DataType::Int32));
+    let column = widened.unwrap_or(expr).downcast_ref::<Column>()?;
     (column.index() < schema.fields().len()).then_some(column.index())
 }

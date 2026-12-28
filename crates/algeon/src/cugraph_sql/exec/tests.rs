@@ -2344,6 +2344,28 @@ async fn distinct_edge_subquery_marks_undirected_edge_normalization_with_distinc
             false,
             true,
         ),
+        // A cast from INT to BIGINT keeps the pairs distinct. A narrowing cast
+        // proves nothing, and neither does widening pairs that can repeat.
+        (
+            &path,
+            "SELECT CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst FROM \
+             (SELECT DISTINCT CAST(src AS INT) AS src, CAST(dst AS INT) AS dst FROM edges) AS narrow",
+            false,
+            true,
+        ),
+        (
+            &path,
+            "SELECT CAST(src AS INT) AS src, CAST(dst AS INT) AS dst FROM \
+             (SELECT DISTINCT src, dst FROM edges) AS wide",
+            false,
+            false,
+        ),
+        (
+            &path,
+            "SELECT CAST(CAST(src AS INT) AS BIGINT) AS src, CAST(CAST(dst AS INT) AS BIGINT) AS dst FROM edges",
+            false,
+            false,
+        ),
         (&simple_directed_path, "SELECT src, dst, weight FROM edges", true, true),
         (&path, "SELECT src, dst FROM edges", false, false),
         (&path, "SELECT src, dst, weight FROM edges", true, false),
@@ -2376,14 +2398,24 @@ async fn declared_edge_constraints_prove_distinct_pairs_on_their_projected_colum
     spec.has_weight = false;
     spec.graph_options.construction_policy = CugraphGraphConstructionPolicy::PythonCugraph;
 
-    for (key, sql, distinct) in [
-        (Constraint::PrimaryKey(vec![0]), "SELECT src + 7 AS src, dst FROM edges", true),
-        (Constraint::Unique(vec![1, 0]), "SELECT dst AS src, src AS dst FROM edges", true),
-        (Constraint::Unique(vec![0, 2]), "SELECT src, dst FROM edges", false),
+    let narrow_schema = Arc::new(Schema::new(vec![
+        Field::new("src", DataType::Int32, false),
+        Field::new("dst", DataType::Int32, false),
+        Field::new("weight", DataType::Float64, false),
+    ]));
+    let widened = "SELECT CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst FROM edges";
+    let narrowed = "SELECT CAST(src AS INT) AS src, CAST(dst AS INT) AS dst FROM edges";
+    for (schema, key, sql, distinct) in [
+        (edge_schema(), Constraint::PrimaryKey(vec![0]), "SELECT src + 7 AS src, dst FROM edges", true),
+        (edge_schema(), Constraint::Unique(vec![1, 0]), "SELECT dst AS src, src AS dst FROM edges", true),
+        (edge_schema(), Constraint::Unique(vec![0, 2]), "SELECT src, dst FROM edges", false),
+        (Arc::clone(&narrow_schema), Constraint::PrimaryKey(vec![0, 1]), widened, true),
+        (narrow_schema, Constraint::Unique(vec![0, 2]), widened, false),
+        (edge_schema(), Constraint::PrimaryKey(vec![0, 1]), narrowed, false),
     ] {
         let url = ListingTableUrl::parse(path.to_str().unwrap()).unwrap();
         let options = ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension(".parquet");
-        let config = ListingTableConfig::new(url).with_listing_options(options).with_schema(edge_schema());
+        let config = ListingTableConfig::new(url).with_listing_options(options).with_schema(schema);
         let table =
             ListingTable::try_new(config).unwrap().with_constraints(Constraints::new_unverified(vec![key.clone()]));
         ctx.register_table("edges", Arc::new(table)).unwrap();
