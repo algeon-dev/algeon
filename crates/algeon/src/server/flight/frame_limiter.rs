@@ -397,26 +397,31 @@ impl Stream for ExactFlightFrameGuard {
     }
 }
 
-/// Presents `batch` under the announced `schema` when they differ only in
-/// columns the batch promises are non-null and the schema does not.
+/// Presents `batch` under the announced `schema` when the two differ only in
+/// nullability and the batch holds no NULL in a column announced as non-null.
 ///
-/// The announced schema comes from the logical plan. Physical planning can
-/// narrow nullability, as when DataFusion answers `MIN` from Parquet
-/// statistics with a literal, and the Flight encoder accepts only an equal
-/// schema. Any other difference is returned unchanged for the encoder to
-/// reject.
-fn widen_nullability(batch: RecordBatch, schema: &Arc<Schema>) -> Result<RecordBatch, FlightError> {
+/// The announced schema comes from the logical plan, and planning can change
+/// nullability both ways. DataFusion answers `MIN` from Parquet statistics with
+/// a literal, which is non-null, and it answers a projected `EXISTS` or `IN`
+/// from the mark column of a join, which is nullable. The Flight encoder
+/// accepts only an equal schema. Any other difference is returned unchanged for
+/// the encoder to reject.
+fn announce_nullability(batch: RecordBatch, schema: &Arc<Schema>) -> Result<RecordBatch, FlightError> {
     let actual = batch.schema_ref();
     if actual == schema {
         return Ok(batch);
     }
-    let differs_only_by_wider_nullability = actual.metadata() == schema.metadata()
+    let differs_only_in_nullability = actual.metadata() == schema.metadata()
         && actual.fields().len() == schema.fields().len()
-        && actual.fields().iter().zip(schema.fields()).all(|(actual, announced)| {
-            actual == announced
-                || (announced.is_nullable() && actual.as_ref().clone().with_nullable(true) == **announced)
+        && actual.fields().iter().zip(schema.fields()).zip(batch.columns()).all(|((actual, announced), column)| {
+            (announced.is_nullable() || column.logical_null_count() == 0)
+                && actual.as_ref().clone().with_nullable(announced.is_nullable()) == **announced
         });
-    if differs_only_by_wider_nullability { Ok(batch.with_schema(Arc::clone(schema))?) } else { Ok(batch) }
+    if !differs_only_in_nullability {
+        return Ok(batch);
+    }
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(Arc::clone(schema), batch.columns().to_vec(), &options)?)
 }
 
 pub(super) fn encode_flight_data_stream<S>(
@@ -427,7 +432,7 @@ where
     S: Stream<Item = Result<RecordBatch, FlightError>> + Send + 'static,
 {
     let announced = Arc::clone(&schema);
-    let input = input.map(move |batch| widen_nullability(batch?, &announced));
+    let input = input.map(move |batch| announce_nullability(batch?, &announced));
     let limited = FlightFrameLimiter::new(input, MAX_FLIGHT_FRAME_BYTES);
     let encoded =
         FlightDataEncoderBuilder::new().with_schema(schema).with_max_flight_data_size(usize::MAX).build(limited);
@@ -738,7 +743,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn announced_schema_may_widen_nullability_and_nothing_else() {
+    async fn announced_schema_may_differ_in_nullability_and_nothing_else() {
         let value_field = |nullable| Field::new("value", DataType::Int32, nullable);
         let batch = RecordBatch::try_new(
             Arc::new(Schema::new(vec![value_field(false)])),
@@ -760,8 +765,21 @@ mod tests {
 
         encode(Field::new("renamed", DataType::Int32, true), batch.clone()).await.unwrap_err();
         encode(Field::new("value", DataType::Int64, true), batch.clone()).await.unwrap_err();
-        let nullable = batch.with_schema(Arc::new(Schema::new(vec![value_field(true)]))).unwrap();
-        encode(value_field(false), nullable).await.unwrap_err();
+
+        let nullable = |values: Vec<Option<i32>>| {
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![value_field(true)])),
+                vec![Arc::new(Int32Array::from(values))],
+            )
+            .unwrap()
+        };
+        let frames = encode(value_field(false), nullable(vec![Some(7)])).await.unwrap();
+        let decoded = FlightRecordBatchStream::new_from_flight_data(iter(frames.into_iter().map(Ok)))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(!decoded[0].schema().field(0).is_nullable());
+        encode(value_field(false), nullable(vec![Some(7), None])).await.unwrap_err();
     }
 
     #[tokio::test]

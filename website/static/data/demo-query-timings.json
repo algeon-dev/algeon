@@ -13,17 +13,17 @@
   "queries": {
     "citation": {
       "communities": {
-        "elapsed_s": 0.1724662920460105,
+        "elapsed_s": 0.14610473020002246,
         "sql_source": {
           "file": "citation-investigation-capture.json",
           "field": "communities.sql"
         },
-        "sql_sha256": "69f4bf7c26f8d7a34b29401b548a3c9af119e208ec1f58d33997e456f1954987",
+        "sql_sha256": "470781a50ccbf0341ea7409e65160ba3123a4a48bc05e0d4252d4b100b20621c",
         "observations": [
           {
-            "elapsed_s": 0.17293554707430303,
-            "query_id": "6132a0e4-169a-4d0c-a4bf-690876d402d5",
-            "recorded_at_utc": "2026-10-08T06:01:51.092370+00:00",
+            "elapsed_s": 0.14610473020002246,
+            "query_id": "6cda6f08-3790-4d8c-90e6-d4cf3065de69",
+            "recorded_at_utc": "2026-12-28T05:13:02.792637+00:00",
             "rows": 15,
             "execution": {
               "post_native_execution_path": "native",
@@ -32,9 +32,20 @@
             }
           },
           {
-            "elapsed_s": 0.17199703701771796,
-            "query_id": "f67e49b4-5c23-4aae-b797-6c18e8cc028f",
-            "recorded_at_utc": "2026-10-08T06:01:51.268020+00:00",
+            "elapsed_s": 0.1428519010078162,
+            "query_id": "51b0aa71-f4e2-421b-8436-5a68c17bc5ae",
+            "recorded_at_utc": "2026-12-28T05:13:02.954092+00:00",
+            "rows": 15,
+            "execution": {
+              "post_native_execution_path": "native",
+              "native_plan_fragment_count": "2",
+              "host_datafusion_boundary_count": "0"
+            }
+          },
+          {
+            "elapsed_s": 0.14615003392100334,
+            "query_id": "df305ef5-e9f6-4b27-8d8a-48c3e4c8c3a3",
+            "recorded_at_utc": "2026-12-28T05:13:03.118858+00:00",
             "rows": 15,
             "execution": {
               "post_native_execution_path": "native",
@@ -42,20 +53,26 @@
               "host_datafusion_boundary_count": "0"
             }
           }
-        ]
+        ],
+        "environment": {
+          "recorded_at_utc": "2026-12-28T05:13:03.118858+00:00",
+          "server_sha256": "f6d861dd3e1239c0a46d7cfff69e1fcc0e9574e9547b61fcfb32437f2b9b11b8",
+          "source_config": "fixture/demo/citation_network/scripts/scale/server.toml",
+          "execution_mode": "native_required"
+        }
       },
       "bibliography": {
-        "elapsed_s": 0.23826670448761433,
+        "elapsed_s": 0.28183773905038834,
         "sql_source": {
           "file": "citation-investigation-capture.json",
           "field": "bibliography.sql"
         },
-        "sql_sha256": "157b503abb8471d9b114a5c4335228f16c9493859acc3a30714294b0928410ba",
+        "sql_sha256": "f76d4e979a020ec861dabc45d46b6e8221b9912d927bc19cd11c5a4178659955",
         "observations": [
           {
-            "elapsed_s": 0.24378118407912552,
-            "query_id": "06a76b8d-9981-490e-8158-a7ba1629f79a",
-            "recorded_at_utc": "2026-10-08T06:01:52.047891+00:00",
+            "elapsed_s": 0.28183773905038834,
+            "query_id": "203b4173-b2d7-4e2d-b04c-6b2b09887c48",
+            "recorded_at_utc": "2026-12-28T05:13:03.832353+00:00",
             "rows": 5,
             "execution": {
               "post_native_execution_path": "native",
@@ -64,9 +81,20 @@
             }
           },
           {
-            "elapsed_s": 0.23275222489610314,
-            "query_id": "8ca8b5af-abb7-450f-86c8-b293e8f46a41",
-            "recorded_at_utc": "2026-10-08T06:01:52.284802+00:00",
+            "elapsed_s": 0.28573351888917387,
+            "query_id": "0e37790f-6bec-41e7-bc85-39fa72205391",
+            "recorded_at_utc": "2026-12-28T05:13:04.144300+00:00",
+            "rows": 5,
+            "execution": {
+              "post_native_execution_path": "native",
+              "native_plan_fragment_count": "3",
+              "host_datafusion_boundary_count": "0"
+            }
+          },
+          {
+            "elapsed_s": 0.27918467414565384,
+            "query_id": "053807a8-6eeb-48d1-bf99-a6b49e587e8b",
+            "recorded_at_utc": "2026-12-28T05:13:04.449905+00:00",
             "rows": 5,
             "execution": {
               "post_native_execution_path": "native",
@@ -74,7 +102,13 @@
               "host_datafusion_boundary_count": "0"
             }
           }
-        ]
+        ],
+        "environment": {
+          "recorded_at_utc": "2026-12-28T05:13:04.449905+00:00",
+          "server_sha256": "f6d861dd3e1239c0a46d7cfff69e1fcc0e9574e9547b61fcfb32437f2b9b11b8",
+          "source_config": "fixture/demo/citation_network/scripts/scale/server.toml",
+          "execution_mode": "native_required"
+        }
       },
       "shared_references": {
         "elapsed_s": 0.32675894850399345,
@@ -367,17 +401,39 @@
         ]
       },
       "charging": {
-        "elapsed_s": 0.11928509920835495,
+        "elapsed_s": 0.08231051708571613,
         "sql_source": {
           "file": "amazon-review-followup.json",
           "field": "charging.sql"
         },
-        "sql_sha256": "cb409d45cb37d96230f0a8431b2fbff51d619d786c0fec7bc4fa090e5dea9c85",
+        "sql_sha256": "3b608e463ddf0c7e3e043a0ac2cac6819458b2224f12e537c2a082258b0722e0",
         "observations": [
           {
-            "elapsed_s": 0.11928509920835495,
-            "query_id": "b8b47e00-1198-4517-b92f-1fa16fb0645e",
-            "recorded_at_utc": "2026-10-08T07:25:30.300318+00:00",
+            "elapsed_s": 0.08465251000598073,
+            "query_id": "737d5374-5275-4a5c-9872-65abb73d9862",
+            "recorded_at_utc": "2026-12-28T05:12:58.654414+00:00",
+            "rows": 2,
+            "execution": {
+              "post_native_execution_path": "native",
+              "native_plan_fragment_count": "1",
+              "host_datafusion_boundary_count": "0"
+            }
+          },
+          {
+            "elapsed_s": 0.08174565387889743,
+            "query_id": "c225808d-276d-4775-af7e-3becbbc580a9",
+            "recorded_at_utc": "2026-12-28T05:12:58.746369+00:00",
+            "rows": 2,
+            "execution": {
+              "post_native_execution_path": "native",
+              "native_plan_fragment_count": "1",
+              "host_datafusion_boundary_count": "0"
+            }
+          },
+          {
+            "elapsed_s": 0.08231051708571613,
+            "query_id": "5136258d-380e-4e1b-a2f8-2b4c86a987b0",
+            "recorded_at_utc": "2026-12-28T05:12:58.838453+00:00",
             "rows": 2,
             "execution": {
               "post_native_execution_path": "native",
@@ -385,7 +441,13 @@
               "host_datafusion_boundary_count": "0"
             }
           }
-        ]
+        ],
+        "environment": {
+          "recorded_at_utc": "2026-12-28T05:12:58.838453+00:00",
+          "server_sha256": "f6d861dd3e1239c0a46d7cfff69e1fcc0e9574e9547b61fcfb32437f2b9b11b8",
+          "source_config": "fixture/demo/amazon_reviews_2023/scripts/scale/server.toml",
+          "execution_mode": "native_required"
+        }
       }
     }
   }

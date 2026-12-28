@@ -895,6 +895,25 @@ async fn ordered_collecting_aggregates_match_datafusion() {
     sessions.close().await;
 }
 
+/// DataFusion plans a subquery predicate that is a value, and not a filter, as
+/// a mark join. The mark can be the only column the parent reads.
+#[tokio::test]
+async fn projected_subquery_predicates_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, EXISTS (SELECT 1 FROM {t} r WHERE r.o = l.id) AS m FROM {t} l ORDER BY id",
+            "SELECT id, id IN (SELECT id * 3 FROM {t}) AS m FROM {t} ORDER BY id",
+            "SELECT count(*) FILTER (WHERE m) AS n, count(*) AS c \
+             FROM (SELECT id IN (SELECT id * 3 FROM {t}) AS m FROM {t})",
+            "SELECT m, count(*) AS n FROM (SELECT EXISTS (SELECT 1 FROM {t} r WHERE r.o = l.id) AS m FROM {t} l) \
+             GROUP BY m ORDER BY m",
+        ])
+        .await;
+    sessions.close().await;
+}
+
 /// The decoded strings exceed one aggregate partition (128 MiB under this
 /// limit), so the rows cross source chunks and hash partitions on the way.
 #[tokio::test]
@@ -940,6 +959,9 @@ async fn whole_group_aggregates_keep_row_order_across_files_and_partitions() {
             "SELECT k, array_agg(id) FILTER (WHERE id % 3 = 0) AS ids, max(wide) AS wide FROM {t} GROUP BY k ORDER BY k",
             "SELECT k, array_agg(id ORDER BY f DESC, id) AS ids, max(wide) AS wide FROM {t} GROUP BY k ORDER BY k",
             "SELECT array_agg(id) AS ids, string_agg(s, '') AS texts, median(f) AS m FROM {t}",
+            // The elements of a group are equal, because a join does not fix the order of its rows.
+            "SELECT l.k, array_agg(r.k) AS ks, max(l.wide) AS wide FROM {t} l LEFT JOIN {t} r ON r.id = l.id
+             GROUP BY l.k ORDER BY l.k",
         ])
         .await;
     sessions.close().await;

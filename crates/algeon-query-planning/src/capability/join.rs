@@ -380,7 +380,8 @@ pub(crate) fn classify_join(
             ],
         )
     };
-    if spec.output_projection.is_empty() {
+    // The mark column is an output that the projection does not list.
+    if spec.output_projection.is_empty() && spec.join_type.mark_column().is_none() {
         return Err(rejection(Reason::UnsupportedJoinNodeCapability));
     }
     // Semi, anti, and mark joins output only left columns; node validation

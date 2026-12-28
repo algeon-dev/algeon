@@ -104,18 +104,17 @@ October 2023. `merrec_events` records views, likes, cart taps, offers and
 purchases. `merrec_items` stores the latest item names, categories and prices,
 which may differ from their values at the time of each event.
 
-The campaign query reads `mr_taste64`, a prepared table of 64 category-share
-features per shopper. The [approximate search example](../../cuvs/udtfs/cuvs_cagra.mdx?dataset=merrec#examples)
-includes the SQL that builds this table. The lookalike query computes the
-features directly from views in its own subqueries.
+The campaign and lookalike queries read `mr_taste64`, a prepared table of 64
+category-share features per shopper. The [approximate search example](../../cuvs/udtfs/cuvs_cagra.mdx?dataset=merrec#examples)
+includes the SQL that builds this table.
 
 A fan is a distinct user with an `item_like` event for a brand. A purchase is a
 `buy_comp` event. Repeated views count toward behavioral features.
 
 **Execution and timing.** We ran the queries over Arrow Flight SQL on one
 Algeon server with an NVIDIA RTX PRO 6000 (96 GB) and local NVMe Parquet files.
-The duplicate-brand query had the highest allocator peak: 75.1 GiB of the
-90 GiB per-query limit. We prepared `mr_taste64` and `propensity_xgb.json`
+The highest allocator peak was 69.9 GiB of the 90 GiB per-query limit, in the
+check of proposed brand merges. We prepared `mr_taste64` and `propensity_xgb.json`
 before timing the queries.
 
 Flight SQL timings include planning, execution and result receipt. For queries

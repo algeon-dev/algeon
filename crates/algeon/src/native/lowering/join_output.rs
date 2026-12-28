@@ -54,7 +54,8 @@ impl JoinOutputRequests {
         right: &LoweredNativeInput,
         canonical: CanonicalJoin,
     ) -> Result<JoinOutputColumns, LoweringFailure> {
-        if self.outputs.is_empty() {
+        // A mark column carries the row count by itself.
+        if self.outputs.is_empty() && self.mark_column_name.is_none() {
             return hidden_row_count_preserving_output(left, right, canonical);
         }
 
