@@ -289,6 +289,13 @@ impl AggregateInputOrdering {
     }
 }
 
+/// Whether the call `expr` orders its rows by the key at `index` of
+/// [`AggregateInputOrdering::sort`], that is, has an `ORDER BY` clause that long.
+pub(super) fn orders_by_sort_key(expr: &AggregateFunctionExpr, index: usize) -> bool {
+    let (function, ordering) = written_aggregate(expr);
+    function.is_some_and(NativeAggregateFunction::is_order_sensitive) && ordering.len() > index
+}
+
 /// Finds the orders in which the calls of `aggregate` read its input.
 ///
 /// One sort serves every call with an `ORDER BY` clause, so each clause must

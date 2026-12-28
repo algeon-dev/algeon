@@ -12,7 +12,8 @@ use datafusion::{
 use query_planning::{
     expr::{
         AggregateExpr as NativeAggregateExpr, AggregateFunction as NativeAggregateFunction,
-        AggregateSpec as NativeAggregateSpec, Expr as NativeExpr, GroupingSetsSpec as NativeGroupingSetsSpec,
+        AggregateSpec as NativeAggregateSpec, BinaryOp as NativeBinaryOp, Expr as NativeExpr,
+        GroupingSetsSpec as NativeGroupingSetsSpec,
     },
     plan::{
         NodeId as NativeNodeId, QueryPlanBuilder as NativeQueryPlanBuilder, WindowFunction as NativeWindowFunction,
@@ -40,8 +41,8 @@ use crate::{
         expression_contract::{native_aggregate_function_kind, validate_physical_expr_contract},
         normalize::NormalizedNativeAggregate,
         validate::{
-            aggregate_blocked, aggregate_input_ordering, aggregate_is_count_star_only, resolve_aggregate_call,
-            validate_aggregate_for_native_lowering, validate_schema,
+            aggregate_blocked, aggregate_input_ordering, aggregate_is_count_star_only, orders_by_sort_key,
+            resolve_aggregate_call, validate_aggregate_for_native_lowering, validate_schema,
         },
     },
     report::AggregateDefect,
@@ -144,7 +145,10 @@ pub(super) fn lower_aggregate_input(
         let input = match input_ordering.sort() {
             Some(ordering) => {
                 let schema = aggregate.aggregate.input().schema();
-                lower_sort_ordering_unprojected_with_input(builder, ordering, &schema, input)?.input
+                let key_rows = (0..ordering.len())
+                    .map(|key| sort_key_rows(aggregate.aggregate, key, &input))
+                    .collect::<Result<Vec<_>, _>>()?;
+                lower_sort_ordering_unprojected_with_input(builder, ordering, &schema, input, &key_rows)?.input
             },
             None => input,
         };
@@ -155,6 +159,38 @@ pub(super) fn lower_aggregate_input(
     let spec = rename_aggregate_spec_outputs(spec, &output_bindings)?;
     let node = builder.add_aggregate(input_node, spec, Arc::clone(&output_schema))?;
     project_required_output_columns(builder, node, output_schema, output_bindings, required_output_fields)
+}
+
+/// A predicate that is TRUE on the rows some call orders by the sort key at
+/// index `key`, or `None` when that is every row.
+///
+/// A call drops the rows where its filter is not TRUE, so their keys decide
+/// nothing, and DataFusion does not evaluate the clause of a first or last value
+/// on them. One sort serves every clause, so its key is evaluated on the rows
+/// any of them keeps.
+fn sort_key_rows(
+    aggregate: &AggregateExec,
+    key: usize,
+    input: &LoweredNativeInput,
+) -> Result<Option<NativeExpr>, LoweringFailure> {
+    let mut filters = Vec::new();
+    for (expr, filter) in aggregate.aggr_expr().iter().zip(aggregate.filter_expr()) {
+        if !orders_by_sort_key(expr, key) {
+            continue;
+        }
+        let Some(filter) = filter else {
+            return Ok(None);
+        };
+        if !filters.contains(&filter) {
+            filters.push(filter);
+        }
+    }
+    let schema = aggregate.input().schema();
+    let filters = filters
+        .into_iter()
+        .map(|filter| lower_physical_expr_with_bindings(filter, &schema, Some(&input.bindings)))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(filters.into_iter().reduce(|left, right| NativeExpr::binary(left, NativeBinaryOp::Or, right)))
 }
 
 /// Adds a column that numbers the rows of `input` in their order, and returns

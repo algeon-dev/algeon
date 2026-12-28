@@ -1328,6 +1328,75 @@ async fn first_and_last_values_match_datafusion() {
     sessions.close().await;
 }
 
+/// One row has `id = 0`, for which both keys fail. A key is evaluated on the
+/// rows that some call ordered by it keeps, and the key of any other row does
+/// not change what a call selects or the order it collects in.
+#[tokio::test]
+async fn aggregate_order_keys_are_not_evaluated_on_filtered_rows() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    // `{key}` is NULL for `id = 0` in the query DataFusion runs, which selects the same rows there.
+    let filtered = [
+        // One call.
+        ("first_value(id ORDER BY {key}, id) FILTER (WHERE id > 0) AS a", true),
+        ("last_value(s ORDER BY {key} DESC NULLS LAST, id) FILTER (WHERE id > 0) AS a", true),
+        ("array_agg(id ORDER BY {key}, id DESC) FILTER (WHERE id > 0) AS a", false),
+        ("string_agg(s, ',' ORDER BY {key}, id) FILTER (WHERE id <> 0 AND b) AS a", false),
+        // Calls that keep different rows. The filter `b` is NULL on some rows the other call keeps.
+        (
+            "first_value(id ORDER BY {key}, id) FILTER (WHERE b AND id <> 0) AS a, \
+             last_value(id ORDER BY {key}, id) FILTER (WHERE id > 100) AS b, \
+             first_value(v ORDER BY {key} DESC, id DESC) FILTER (WHERE id < 200 AND id > 0) IGNORE NULLS AS c",
+            true,
+        ),
+        (
+            "array_agg(id ORDER BY {key}, id) FILTER (WHERE b AND id <> 0) AS a, \
+             first_value(id ORDER BY {key}, id) FILTER (WHERE id > 0) AS b",
+            false,
+        ),
+        // The other calls keep the failing row but do not order by the key.
+        (
+            "first_value(id ORDER BY o, id, {key}) FILTER (WHERE id > 0) AS a, first_value(id ORDER BY o, id) AS b, \
+             sum(v) AS c",
+            true,
+        ),
+        ("first_value(id ORDER BY {key}, id) FILTER (WHERE id > 0) AS a, last_value(id) AS b", true),
+    ];
+    let query = |calls: &str, grouped: bool| {
+        if grouped {
+            format!("SELECT k, {calls} FROM {{t}} GROUP BY k ORDER BY k")
+        } else {
+            format!("SELECT {calls} FROM {{t}}")
+        }
+    };
+    for (key, guarded) in [("10 / id", "10 / NULLIF(id, 0)"), ("POWER(id, -1)", "POWER(NULLIF(id, 0), -1)")] {
+        for (calls, datafusion_filters_first) in filtered {
+            for grouped in [false, true] {
+                let sql = query(&calls.replace("{key}", key), grouped);
+                let expected = query(&calls.replace("{key}", guarded), grouped);
+                sessions.assert_equivalent(&[(sql.as_str(), expected.as_str())]).await;
+                // DataFusion sorts every row for a collected list, and fails on the row it drops.
+                let on_cpu = sessions.on_cpu(&sql.replace("{t}", "t")).await;
+                assert_eq!(on_cpu.is_ok(), datafusion_filters_first, "{sql}: {on_cpu:?}");
+            }
+        }
+        // A call that keeps the failing row fails the query.
+        for calls in [
+            "first_value(id ORDER BY {key}, id) FILTER (WHERE id >= 0) AS a",
+            "array_agg(id ORDER BY {key}, id) AS a",
+            "first_value(id ORDER BY {key}, id) FILTER (WHERE id > 0) AS a, last_value(id ORDER BY {key}, id) AS b",
+        ] {
+            for grouped in [false, true] {
+                let sql = query(&calls.replace("{key}", key), grouped).replace("{t}", "t");
+                sessions.on_cpu(&sql).await.expect_err(&sql);
+                let error = sessions.on_gpu(&sql).await.expect_err(&sql);
+                assert!(error.contains("DivisionByZero") || error.contains("zero"), "{sql}: {error}");
+            }
+        }
+    }
+    sessions.close().await;
+}
+
 /// DataFusion does not sort for the clause of a first or last value, so a call
 /// without a clause reads the input order beside one.
 #[tokio::test]

@@ -83,8 +83,13 @@ fn lower_unprojected_sort_input(
     child_required.extend(required_output_fields.requested_indices(sort.sort.output_schema().fields().len())?);
     let input =
         lower_native_input(&sort.input, builder, &Demand::fields(RequiredFields::only(child_required)), source_reads)?;
-    let sorted =
-        lower_sort_ordering_unprojected_with_input(builder, sort.sort.ordering(), sort.sort.input_schema(), input)?;
+    let sorted = lower_sort_ordering_unprojected_with_input(
+        builder,
+        sort.sort.ordering(),
+        sort.sort.input_schema(),
+        input,
+        &[],
+    )?;
     Ok(SortedNativeInput {
         input: apply_sort_fetch_limit(builder, sorted.input, sort.fetch)?,
         key_columns: sorted.key_columns,
