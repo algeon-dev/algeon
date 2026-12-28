@@ -22,10 +22,14 @@ use std::{
     time::Instant,
 };
 
-use cudf::ops::ast::AstExpression;
+use cudf::{
+    TypeId,
+    ops::{ast::AstExpression, col, lit},
+};
 use query_planning::{
     capability::{JoinForm, JoinStrategy, KeyedHashJoinStrategyOptions, KeylessConditionalJoinKind},
     expr::{ColumnQualifier, ColumnRef},
+    naming::unique_alias_with_suffix,
 };
 use query_runtime::metrics::{JoinOperatorMetrics, OperatorMetrics};
 
@@ -52,7 +56,7 @@ use super::{
     null_aware_anti_probe_input, observe_device_memory_bytes, parallel_hash_probe_frame_stream, probe_side,
     projected_input_columns, projected_output_columns, release_bounded_root_hash_join_build_state,
     release_bounded_root_hash_join_probe_state, reorder_projected_cross_join_output, residual_input_columns,
-    reusable_hash_join_single_pass_inner_probe_supported, serial_probe_reason, side_metric,
+    reusable_hash_join_single_pass_inner_probe_supported, right_divisor_columns, serial_probe_reason, side_metric,
     stream_bounded_join_leaf_local_parquet_source, stream_bounded_join_leaf_local_parquet_source_serial,
     validate_executable_join_subset,
 };
@@ -1458,6 +1462,9 @@ struct CompiledMixedJoinCall {
     predicate: AstExpression,
     options: cudf::DataFrameMixedJoinOptions,
     inputs_exchanged: bool,
+    /// Columns of the right input whose zeros a semi or anti join must tell
+    /// apart by sign ([`Self::with_zero_signs`]).
+    signed_zero_columns: Vec<String>,
 }
 
 impl CompiledMixedJoinCall {
@@ -1471,7 +1478,45 @@ impl CompiledMixedJoinCall {
         let right_keys = node.spec.keys.iter().map(|key| key.right.name().to_string()).collect::<Vec<_>>();
         let predicate = lower_join_residual_predicate(context, node, &residual_columns)?;
         let options = dataframe_mixed_join_options(&left_keys, &right_keys, &residual_columns, node.spec.null_equality);
-        Ok(Self { predicate, options, inputs_exchanged })
+        let signed_zero_columns = match (&node.spec.join_type, &node.spec.residual_predicate) {
+            (JoinType::LeftSemi | JoinType::LeftAnti { .. }, Some(residual)) => {
+                right_divisor_columns(residual).into_iter().collect()
+            },
+            _ => Vec::new(),
+        };
+        Ok(Self { predicate, options, inputs_exchanged, signed_zero_columns })
+    }
+
+    /// The right input and the options of a semi or anti join, with a Boolean
+    /// predicate column for each floating-point column in
+    /// [`Self::signed_zero_columns`] that tells `-0.0` from `0.0`.
+    ///
+    /// cuDF keeps one right row of each set whose key and predicate columns are
+    /// equal, and evaluates the predicate on that row alone. Row equality
+    /// treats the two zeros as equal, but a division by them has different
+    /// results. The predicate does not read the added columns.
+    fn with_zero_signs(
+        &self,
+        right: &DataFrame,
+        overrides: Exec<'_>,
+    ) -> cudf::Result<(DataFrame, cudf::DataFrameMixedJoinOptions)> {
+        let mut signs = Vec::new();
+        for column in &self.signed_zero_columns {
+            if matches!(right.series(column)?.dtype()?.id(), TypeId::Float32 | TypeId::Float64) {
+                let name = unique_alias_with_suffix(&format!("__algeon_native_join_zero_sign_{column}"), |name| {
+                    right.column_names().contains(&name)
+                });
+                let reciprocal = lit(1.0f64) / col(column.as_str());
+                signs.push((name, reciprocal.lt(lit(0.0f64))));
+            }
+        }
+        if signs.is_empty() {
+            return Ok((right.clone(), self.options.clone()));
+        }
+        let names = self.options.right_predicate_column_names().iter().chain(signs.iter().map(|(name, _)| name));
+        let options = self.options.clone().right_predicate_columns(names.map(String::as_str));
+        let signs = signs.into_iter().map(|(name, sign)| sign.alias(name));
+        Ok((right.on(overrides).with_columns(signs)?, options))
     }
 
     fn size_data<'a>(
@@ -1494,13 +1539,17 @@ impl CompiledMixedJoinCall {
             JoinType::Full => {
                 cudf_left.on(overrides).mixed_full_join_size_data(cudf_right, predicate, options).map(pair)
             },
-            JoinType::LeftSemi => cudf_left
-                .on(overrides)
-                .mixed_left_semi_join_size_data(cudf_right, predicate, options)
+            JoinType::LeftSemi => self
+                .with_zero_signs(cudf_right, overrides)
+                .and_then(|(right, options)| {
+                    cudf_left.on(overrides).mixed_left_semi_join_size_data(&right, predicate, options)
+                })
                 .map(CompiledMixedSizeData::LeftOnly),
-            JoinType::LeftAnti { .. } => cudf_left
-                .on(overrides)
-                .mixed_left_anti_join_size_data(cudf_right, predicate, options)
+            JoinType::LeftAnti { .. } => self
+                .with_zero_signs(cudf_right, overrides)
+                .and_then(|(right, options)| {
+                    cudf_left.on(overrides).mixed_left_anti_join_size_data(&right, predicate, options)
+                })
                 .map(CompiledMixedSizeData::LeftOnly),
             JoinType::Cross | JoinType::LeftMark { .. } => unreachable!("validated by the mixed join strategy"),
         }

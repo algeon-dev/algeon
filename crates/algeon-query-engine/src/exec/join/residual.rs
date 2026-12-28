@@ -141,6 +141,29 @@ pub(in crate::exec) fn residual_input_columns(node: &JoinNode) -> Result<JoinRes
 fn collect_join_expr_columns(expr: &Expr, left: &mut BTreeSet<String>, right: &mut BTreeSet<String>) -> Result<()> {
     let mut collect = |input, name: &str| match input {
         0 => {
+/// The right-input columns that `predicate` reads in a divisor, sorted by name.
+///
+/// Division is the one operation the join AST evaluates whose result depends
+/// on the sign of a zero: `1 / 0.0` is infinity and `1 / -0.0` is negative
+/// infinity. Row equality ignores that sign.
+pub(in crate::exec) fn right_divisor_columns(predicate: &Expr) -> BTreeSet<String> {
+    let mut columns = BTreeSet::new();
+    predicate.any(|expr| {
+        if let Expr::Binary { op: BinaryOp::Divide, right: divisor, .. } = expr {
+            divisor.any(|expr| {
+                if let Expr::Column(column) = expr
+                    && matches!(column.qualifier(), Some(ColumnQualifier::Input { index: 1 }))
+                {
+                    columns.insert(column.name().to_string());
+                }
+                false
+            });
+        }
+        false
+    });
+    columns
+}
+
             left.insert(name.to_string());
         },
         1 => {

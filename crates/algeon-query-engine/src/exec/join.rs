@@ -22,7 +22,9 @@ pub(super) use output::{
     materialize_mark_join_output_projection, projected_input_columns, projected_output_columns,
     reorder_projected_cross_join_output, select_join_input,
 };
-pub(super) use residual::{JoinResidualColumns, lower_join_residual_predicate, residual_input_columns};
+pub(super) use residual::{
+    JoinResidualColumns, lower_join_residual_predicate, residual_input_columns, right_divisor_columns,
+};
 
 /// Rejects join specs no native executor can run.
 ///

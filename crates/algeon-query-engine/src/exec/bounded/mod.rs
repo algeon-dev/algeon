@@ -31,9 +31,10 @@ use super::{
     prepare_aggregate_input_frame, prepare_datafusion_exact_host_aggregate_input_frame, probe_side,
     projected_input_columns, projected_output_columns, projection_regexp_replace_prepare, read_gpu_resident_source,
     read_literal_batch_source, record_batch_memory_size, reorder_projected_cross_join_output, residual_input_columns,
-    select_join_input, should_execute_datafusion_exact_floating_statistical_aggregate, side_metric,
-    source::record_bounded_parquet_source_metrics, topk_candidate_rows, upload_datafusion_exact_host_aggregate_output,
-    validate_aggregate_output_names, validate_executable_join_subset, validate_local_parquet_source,
+    right_divisor_columns, select_join_input, should_execute_datafusion_exact_floating_statistical_aggregate,
+    side_metric, source::record_bounded_parquet_source_metrics, topk_candidate_rows,
+    upload_datafusion_exact_host_aggregate_output, validate_aggregate_output_names, validate_executable_join_subset,
+    validate_local_parquet_source,
 };
 #[cfg(feature = "cugraph")]
 use super::{edge_null_filter, execute_graph_algorithm_sanitized};

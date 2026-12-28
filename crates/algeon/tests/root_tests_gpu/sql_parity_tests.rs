@@ -769,6 +769,45 @@ async fn join_conditions_the_ast_refuses_filter_matched_pairs_or_fall_back() {
     sessions.close().await;
 }
 
+/// cuDF evaluates the condition of a keyed semi or anti join on one row of each
+/// set of right rows that compare equal, and `-0.0` compares equal to `0.0`. A
+/// division tells them apart.
+#[tokio::test]
+async fn joins_that_divide_by_signed_zeros_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    // Every key has both zeros, in either order. NaN is left out, because it
+    // does not compare as in DataFusion.
+    let batch = fixture();
+    let divisors = [-0.0, 0.0, 2.5, f64::INFINITY, -2.25, 0.0, -0.0];
+    let divisors = (0..ROWS).map(|row| nullable(row, 4, divisors[row % divisors.len()]));
+    let mut columns = batch.columns().to_vec();
+    columns[batch.schema().index_of("f").unwrap()] = Arc::new(divisors.collect::<Float64Array>());
+    let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+    let tables = [("t", vec![batch.clone()]), ("e", vec![batch.slice(0, 0)])];
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;
+
+    let mut joins = Vec::new();
+    for condition in [
+        "l.v / r.f > 0.5",
+        "l.v / (r.f * 2) < 0",
+        "l.v / (l.v / r.f) > -1 OR l.o > r.o + 6",
+        "l.v / (l.id - r.f - l.id) > 0",
+        "0.5 < CASE WHEN l.f > r.f + 100 THEN l.f ELSE l.v / r.f END",
+        "NOT (l.v / r.f > 0.5 AND l.o < r.o)",
+        "CAST(l.v AS REAL) / CAST(r.f AS REAL) > 0",
+    ] {
+        let condition = format!("l.v <> 0 AND ({condition})");
+        joins.extend(joins_on(&condition).into_iter().map(|(sql, _)| sql));
+        joins.push(format!(
+            "SELECT r.id FROM {{t}} r WHERE NOT EXISTS (SELECT 1 FROM {{t}} l WHERE l.id < 30 AND l.k = r.k \
+             AND {condition}) ORDER BY 1"
+        ));
+    }
+    sessions.assert_parity(&joins.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    sessions.close().await;
+}
+
 /// NaN is the largest float: `max` returns it and `min` skips it.
 #[tokio::test]
 async fn window_min_and_max_order_nan_last() {
