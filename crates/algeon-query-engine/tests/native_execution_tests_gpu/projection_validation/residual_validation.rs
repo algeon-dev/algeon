@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use query_planning::expr::{CaseWhen, DatePart};
+use query_planning::expr::DatePart;
 
 use super::*;
 
@@ -220,17 +220,45 @@ fn native_query_rejects_join_residual_operations_the_ast_cannot_check() {
     }
 }
 
+/// The join AST has none of these, and only an inner or semi join filters its
+/// matched pairs instead.
 #[test]
-fn native_query_rejects_unsupported_residual_expression_families_before_source_read() {
-    let cases = vec![
-        ("LIKE", Expr::like(Expr::input_column(0, "id", "left_id"), "1%")),
-        ("SUBSTRING", Expr::substring(Expr::input_column(0, "id", "left_id"), 1, Some(1))),
+fn native_query_rejects_expression_families_the_outer_join_ast_lacks_before_source_read() {
+    let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("name", DataType::Utf8, false),
+        Field::new("event_ts", timestamp.clone(), false),
+    ]));
+    let names = || Expr::concat(vec![Expr::input_column(0, "name", "l_name"), Expr::input_column(1, "name", "r_name")]);
+    let event = |input| Expr::input_column(input, "event_ts", "event_ts");
+    let day = |input| Expr::date_trunc(DatePart::Day, event(input), timestamp.clone());
+    let hour = |input| Expr::extract(DatePart::Hour, event(input));
+    let cases = [
+        ("LIKE", Expr::like(names(), "1%")),
+        (
+            "SUBSTRING",
+            Expr::binary(
+                Expr::substring(names(), 1, Some(1)),
+                BinaryOp::Eq,
+                Expr::literal(LiteralValue::Utf8("1".to_string())),
+            ),
+        ),
+        ("DATE_TRUNC", Expr::binary(day(0), BinaryOp::Eq, day(1))),
+        ("EXTRACT", Expr::binary(hour(0), BinaryOp::Gt, hour(1))),
     ];
 
     for (family, residual) in cases {
-        let error = residual_validation_error(JoinType::Inner, vec![id_join_key()], residual);
-        assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression, "{family}");
+        let error = residual_validation_error_with_schema(
+            JoinType::Left,
+            vec![id_join_key()],
+            residual,
+            Arc::clone(&schema),
+            vec!["id", "name", "event_ts"],
+        );
+        assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression, "{family}: {error}");
         assert_eq!(error.operation(), "query_engine.join.validate_residual", "{family}");
+        assert_eq!(error.fact_value("reason"), Some("join_residual_expression_family_not_supported"), "{family}");
         assert!(
             error.fact_value("expression").is_some_and(|expression| expression.contains(family)),
             "{family} should be visible in expression fact: {:?}",
@@ -238,90 +266,4 @@ fn native_query_rejects_unsupported_residual_expression_families_before_source_r
         );
         assert!(error.fact_value("path").is_none(), "{family}");
     }
-}
-
-#[test]
-fn native_query_rejects_post_join_date_trunc_residual_before_source_read() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new("event_ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
-    ]));
-    let left_ts = Expr::date_trunc(
-        DatePart::Day,
-        Expr::input_column(0, "event_ts", "left_event_ts"),
-        DataType::Timestamp(TimeUnit::Nanosecond, None),
-    );
-    let right_ts = Expr::date_trunc(
-        DatePart::Day,
-        Expr::input_column(1, "event_ts", "right_event_ts"),
-        DataType::Timestamp(TimeUnit::Nanosecond, None),
-    );
-    let residual = Expr::binary(
-        Expr::case(
-            vec![CaseWhen::new(
-                Expr::binary(
-                    Expr::input_column(0, "id", "left_id"),
-                    BinaryOp::Eq,
-                    Expr::input_column(1, "id", "right_id"),
-                ),
-                left_ts,
-            )],
-            right_ts.clone(),
-        ),
-        BinaryOp::Eq,
-        right_ts,
-    );
-
-    let error = residual_validation_error_with_schema(
-        JoinType::Inner,
-        vec![id_join_key()],
-        residual,
-        schema,
-        vec!["id", "event_ts"],
-    );
-
-    assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
-    assert_eq!(error.operation(), "query_engine.join.validate_residual");
-    assert!(
-        error.fact_value("expression").is_some_and(|expression| expression.contains("DATE_TRUNC")),
-        "DATE_TRUNC should be visible in expression fact: {:?}",
-        error.fact_value("expression")
-    );
-    assert!(error.fact_value("path").is_none());
-}
-
-#[test]
-fn native_query_rejects_post_join_extract_new_fields_before_source_read() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new("event_ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
-    ]));
-    let residual = Expr::binary(
-        Expr::case(
-            vec![CaseWhen::new(
-                Expr::binary(
-                    Expr::input_column(0, "id", "left_id"),
-                    BinaryOp::Eq,
-                    Expr::input_column(1, "id", "right_id"),
-                ),
-                Expr::extract(DatePart::Hour, Expr::input_column(0, "event_ts", "left_event_ts")),
-            )],
-            Expr::extract(DatePart::Hour, Expr::input_column(1, "event_ts", "right_event_ts")),
-        ),
-        BinaryOp::Gt,
-        Expr::literal(LiteralValue::Int32(0)),
-    );
-
-    let error = residual_validation_error_with_schema(
-        JoinType::Inner,
-        vec![id_join_key()],
-        residual,
-        schema,
-        vec!["id", "event_ts"],
-    );
-
-    assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
-    assert_eq!(error.operation(), "query_engine.join.validate_residual");
-    assert_eq!(error.fact_value("field"), Some("HOUR"));
-    assert!(error.fact_value("path").is_none());
 }

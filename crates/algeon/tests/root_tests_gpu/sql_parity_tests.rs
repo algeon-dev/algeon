@@ -567,6 +567,17 @@ async fn case_in_join_conditions_matches_datafusion() {
         // A NULL label equals nothing.
         "CASE l.v WHEN NULL THEN r.b ELSE r.v > 0 END",
         "CASE l.k WHEN 1 THEN l.b WHEN NULL THEN r.b WHEN 2 THEN l.v > r.v ELSE r.v > 0 END",
+        // An operation the AST does not evaluate runs on each result, which
+        // reads one input.
+        "CASE WHEN l.k > r.k THEN l.d ELSE r.d END + INTERVAL '1 month' > r.d",
+        "CASE WHEN l.k > r.k THEN l.ts ELSE r.ts END + INTERVAL '1 hour' > r.ts",
+        "(CASE WHEN l.k > r.k THEN l.d WHEN l.v > r.v THEN r.d END + INTERVAL '1 month') IS NULL",
+        "CASE WHEN l.k > r.k THEN l.ts ELSE r.ts END - INTERVAL '1 hour' IS DISTINCT FROM r.ts",
+        "upper(CASE WHEN l.k > r.k THEN l.s WHEN l.v > r.v THEN r.s ELSE 'Apple' END) LIKE 'A%'",
+        "greatest(CASE WHEN l.k > r.k THEN l.v WHEN l.o > 0 THEN r.v END, 5) > 5",
+        "(CASE WHEN l.k > r.k THEN l.v ELSE r.v END + 1) % 7 = 3",
+        "CASE WHEN l.k > r.k THEN l.m ELSE CASE WHEN l.v > r.v THEN r.m END END * 2 > r.m",
+        "(CASE WHEN l.k > r.k THEN l.v ELSE r.v END IN (1, 5, 8, NULL)) IS NOT NULL",
         // The product repeats the `CASE` in the base.
         "POWER(CASE WHEN l.k > r.k THEN l.o ELSE r.o END + r.k, 4) > 10",
         "POWER(CASE WHEN l.k > r.k THEN l.o ELSE r.o END - CASE WHEN l.v > r.v THEN l.k ELSE r.o END, 3) > l.v",
@@ -606,6 +617,8 @@ async fn case_in_join_conditions_matches_datafusion() {
         (&format!("POWER(l.o{summands}, 4) > 10"), too_large),
         ("l.f IS DISTINCT FROM CASE WHEN l.k > r.k THEN r.f ELSE l.f END", distinct_floats),
         ("l.v % CASE WHEN l.k > r.k THEN 3 ELSE 5 END = 1", "`%` over Int64 and Int64"),
+        // No single value stands for a call that has another one on each row.
+        ("round(CASE WHEN l.k > r.k THEN random() ELSE 0.5e0 END) = 1", "random"),
     ] {
         for (sql, _) in joins_on(condition).into_iter().filter(|(sql, _)| sql.contains(" LEFT JOIN ")) {
             let error = sessions.on_gpu(&sql.replace("{t}", "t")).await.expect_err(condition);
@@ -754,6 +767,20 @@ async fn join_conditions_the_ast_refuses_filter_matched_pairs_or_fall_back() {
             "`IS DISTINCT FROM` over Float64 and Float64",
         ),
         ("l.v IS DISTINCT FROM r.v AND CAST(l.v AS DOUBLE) % (r.o + 10.5e0) < 1", "`%` over Float64 and Float64"),
+        ("(l.v + r.v IN (1, 2, 3, 4, 5, NULL)) IS NULL", "expression in `v + v IN (1, 2, 3, 4, 5, NULL)`"),
+        ("l.v + r.v NOT IN (1, 5, NULL) OR l.o > r.o", "`v + v NOT IN (1, 5, NULL)`"),
+        ("l.s || r.s LIKE '%a%'", "expression in `s || s LIKE %a%`"),
+        ("upper(l.s || r.s) > 'B'", "scalar function upper"),
+        ("trim(l.s || r.s) <> l.s", "scalar function"),
+        ("substr(l.s || r.s, 2, 3) > 'b'", "scalar function substr"),
+        ("character_length(l.s || r.s) > 9", "scalar function character_length"),
+        ("-(l.v + r.v) > 3", "expression in `(- v + v)`"),
+        ("(l.v + r.v) >> 2 > 5", "`>>` over Int64 and Int64"),
+        ("nullif(l.v, r.v) > 3", "scalar function nullif"),
+        ("greatest(l.v, r.v) > 3", "scalar function greatest"),
+        ("date_trunc('month', least(l.ts, r.ts)) < l.ts", "scalar function"),
+        ("extract(hour FROM greatest(l.ts, r.ts)) > 3", "scalar function"),
+        ("TRY_CAST(CAST(l.v + r.v AS VARCHAR) AS BIGINT) > 3", "expression in `TRY_CAST("),
     ] {
         let joins = joins_on(condition).into_iter().map(|(sql, _)| sql).collect::<Vec<_>>();
         let filters = [&joins[6], &joins[10]];
@@ -772,12 +799,18 @@ async fn join_conditions_the_ast_refuses_filter_matched_pairs_or_fall_back() {
 
     // libcudf offsets a date by whole days only.
     let condition = "l.d + INTERVAL '36 hours' IS NOT DISTINCT FROM r.d";
-    for sql in [
-        format!("SELECT l.id, r.id AS rid FROM {{t}} l JOIN {{t}} r ON l.k = r.k AND {condition} ORDER BY 1, 2"),
-        "SELECT id, d - INTERVAL '36 hours' AS x FROM {t} ORDER BY id".to_string(),
+    let on_pairs = |condition: &str| {
+        format!("SELECT l.id, r.id AS rid FROM {{t}} l JOIN {{t}} r ON l.k = r.k AND {condition} ORDER BY 1, 2")
+    };
+    for (sql, blocked) in [
+        (on_pairs(condition), "`+` over Date32 and Interval(MonthDayNano)"),
+        ("SELECT id, d - INTERVAL '36 hours' AS x FROM {t} ORDER BY id".to_string(), "`-` over Date32"),
+        // No filter evaluates these either.
+        (on_pairs("l.d - r.d > r.d - l.d"), "`-` over Date32 and Date32 in `d - d`"),
+        ("SELECT id, d - DATE '2001-02-03' AS x FROM {t} ORDER BY id".to_string(), "`-` over Date32 and Date32"),
     ] {
         let error = sessions.on_gpu(&sql.replace("{t}", "t")).await.expect_err(&sql);
-        assert!(error.contains("GPU execution does not support"), "{sql}: {error}");
+        assert!(error.contains("GPU execution does not support") && error.contains(blocked), "{sql}: {error}");
         on_either.push(sql);
     }
     sessions.close().await;
@@ -1088,6 +1121,23 @@ async fn date_functions_match_datafusion() {
         let error = sessions.on_gpu(&sql).await.unwrap_err();
         assert!(error.contains("not a date or timestamp"), "{expression}: {error}");
     }
+    sessions.close().await;
+}
+
+/// A NULL in the list makes a value that matches no other entry NULL.
+#[tokio::test]
+async fn in_lists_with_null_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT id, v IN (1, 5, 8, NULL) AS a, v NOT IN (1, 5, 8, NULL) AS b, s IN ('banana', NULL) AS c, \
+             v + o NOT IN (3, NULL) AS d, d IN (DATE '2001-02-03', NULL) AS e FROM {t} ORDER BY id",
+            "SELECT id FROM {t} WHERE (v IN (1, 2, 3, 4, 5, NULL)) IS NULL ORDER BY id",
+            "SELECT id FROM {t} WHERE v NOT IN (1, 2, 3, 4, 5, NULL) OR o > 2 ORDER BY id",
+            "SELECT k, count(*) FILTER (WHERE (o NOT IN (1, 2, 3, 4, NULL)) IS NOT NULL) AS n FROM {t} GROUP BY k ORDER BY k",
+        ])
+        .await;
     sessions.close().await;
 }
 

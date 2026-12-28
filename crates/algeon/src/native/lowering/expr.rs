@@ -29,8 +29,8 @@ use crate::{
         expression_contract::{
             MAX_ACTIVATION_NODES, ResolvedColumn, ScalarFunctionKind, SupportedBinaryOperator, ValidatedPhysicalExpr,
             contains_fallible_operation, declared_decimal_divide_output_type, fallible_operand, ilike_regex_pattern,
-            is_list_carry_type, oversized_activation_rejection, physical_expr_data_type, power_operands,
-            regex_match_pattern, resolve_column, validate_physical_expr_contract,
+            is_list_carry_type, is_null_literal, oversized_activation_rejection, physical_expr_data_type,
+            power_operands, regex_match_pattern, resolve_column, validate_physical_expr_contract,
         },
         literal::{NativeLiteralContext, literal_i32, literal_string, native_literal_value, parse_yyyy_mm_dd_date32},
         lowering::FieldBinding,
@@ -391,6 +391,9 @@ fn lower_regex_match(expr: NativeExpr, pattern: String, negated: bool) -> Native
     if negated { !matches } else { matches }
 }
 
+/// Lowers an `IN` list. The native form takes no NULL entry: `x IN (a, NULL)`
+/// is true or NULL, as `x IN (a) OR NULL` is, and `x NOT IN (a, NULL)` is false
+/// or NULL, as `x NOT IN (a) AND NULL` is.
 fn lower_in_list_expr(
     in_list: &InListExpr,
     validated: &ValidatedPhysicalExpr,
@@ -401,13 +404,20 @@ fn lower_in_list_expr(
     let list = in_list
         .list()
         .iter()
-        .map(|expr| {
-            let literal = expr.downcast_ref::<Literal>().expect("validated IN-list entries must be literals");
-            debug_assert!(!literal.value().is_null(), "null IN-list entries cannot carry a validation proof");
-            lower_validated_child_expr(expr, validated, scope)
-        })
+        .filter(|entry| !is_null_literal(entry))
+        .map(|entry| lower_validated_child_expr(entry, validated, scope))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(if in_list.negated() { NativeExpr::not_in_list(expr, list) } else { NativeExpr::in_list(expr, list) })
+    let has_null = list.len() < in_list.list().len();
+    let (in_list, operator) = if in_list.negated() {
+        (NativeExpr::not_in_list(expr, list), NativeBinaryOp::And)
+    } else {
+        (NativeExpr::in_list(expr, list), NativeBinaryOp::Or)
+    };
+    if !has_null {
+        return Ok(in_list);
+    }
+    let null = NativeExpr::literal(NativeLiteralValue::Null(ArrowDataType::Boolean));
+    Ok(NativeExpr::binary(in_list, operator, null))
 }
 
 /// Lowers a `CASE` so that native evaluation, which visits every row of every

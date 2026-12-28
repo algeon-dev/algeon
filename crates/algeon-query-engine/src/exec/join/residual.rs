@@ -141,9 +141,6 @@ pub(in crate::exec) fn residual_input_columns(node: &JoinNode) -> Result<JoinRes
     Ok(JoinResidualColumns::new(left.into_iter().collect(), right.into_iter().collect()))
 }
 
-fn collect_join_expr_columns(expr: &Expr, left: &mut BTreeSet<String>, right: &mut BTreeSet<String>) -> Result<()> {
-    let mut collect = |input, name: &str| match input {
-        0 => {
 /// The right-input columns that `predicate` reads in a divisor, sorted by name.
 ///
 /// Division is the one operation the join AST evaluates whose result depends
@@ -167,6 +164,9 @@ pub(in crate::exec) fn right_divisor_columns(predicate: &Expr) -> BTreeSet<Strin
     columns
 }
 
+fn collect_join_expr_columns(expr: &Expr, left: &mut BTreeSet<String>, right: &mut BTreeSet<String>) -> Result<()> {
+    let mut collect = |input, name: &str| match input {
+        0 => {
             left.insert(name.to_string());
         },
         1 => {
@@ -192,79 +192,17 @@ pub(in crate::exec) fn walk_join_residual_columns(
     bad_qualifier_message: &'static str,
     on_input: &mut impl FnMut(usize, &str),
 ) -> Result<()> {
-    match expr {
-        Expr::Column(column) => match column.qualifier() {
-            Some(ColumnQualifier::Input { index }) if matches!(*index, 0 | 1) => {
-                on_input(*index, column.name());
-                Ok(())
+    for column in expr.columns() {
+        match column.qualifier() {
+            Some(ColumnQualifier::Input { index }) if matches!(*index, 0 | 1) => on_input(*index, column.name()),
+            qualifier => {
+                return Err(QueryError::new(QueryErrorCode::UnsupportedExpression, operation, bad_qualifier_message)
+                    .with_fact("column", column.name())
+                    .with_fact("qualifier", qualifier.map(ToString::to_string).unwrap_or_else(|| "none".to_string())));
             },
-            qualifier => Err(QueryError::new(QueryErrorCode::UnsupportedExpression, operation, bad_qualifier_message)
-                .with_fact("column", column.name())
-                .with_fact("qualifier", qualifier.map(ToString::to_string).unwrap_or_else(|| "none".to_string()))),
-        },
-        Expr::Literal(_) => Ok(()),
-        Expr::Not(inner)
-        | Expr::IsNull(inner)
-        | Expr::IsNotNull(inner)
-        | Expr::Cast { expr: inner, .. }
-        | Expr::TryCast { expr: inner, .. }
-        | Expr::StringContains { expr: inner, .. }
-        | Expr::StartsWith { expr: inner, .. }
-        | Expr::EndsWith { expr: inner, .. }
-        | Expr::DateTrunc { expr: inner, .. }
-        | Expr::Abs(inner)
-        | Expr::UnaryMath { expr: inner, .. }
-        | Expr::Round { expr: inner, .. }
-        | Expr::Alias { expr: inner, .. } => {
-            walk_join_residual_columns(inner, operation, bad_qualifier_message, on_input)
-        },
-        Expr::Binary { left: lhs, right: rhs, .. } => {
-            walk_join_residual_columns(lhs, operation, bad_qualifier_message, on_input)?;
-            walk_join_residual_columns(rhs, operation, bad_qualifier_message, on_input)
-        },
-        Expr::IsDistinctFrom { left: lhs, right: rhs } | Expr::IsNotDistinctFrom { left: lhs, right: rhs } => {
-            walk_join_residual_columns(lhs, operation, bad_qualifier_message, on_input)?;
-            walk_join_residual_columns(rhs, operation, bad_qualifier_message, on_input)
-        },
-        Expr::InList { expr, list, .. } => {
-            walk_join_residual_columns(expr, operation, bad_qualifier_message, on_input)?;
-            for item in list {
-                walk_join_residual_columns(item, operation, bad_qualifier_message, on_input)?;
-            }
-            Ok(())
-        },
-        Expr::Concat(exprs) => {
-            for expr in exprs {
-                walk_join_residual_columns(expr, operation, bad_qualifier_message, on_input)?;
-            }
-            Ok(())
-        },
-        Expr::Case { branches, else_expr } => {
-            for branch in branches {
-                walk_join_residual_columns(&branch.when, operation, bad_qualifier_message, on_input)?;
-                walk_join_residual_columns(&branch.then, operation, bad_qualifier_message, on_input)?;
-            }
-            walk_join_residual_columns(else_expr, operation, bad_qualifier_message, on_input)
-        },
-        Expr::Like { .. }
-        | Expr::Substring { .. }
-        | Expr::Lower(_)
-        | Expr::Upper(_)
-        | Expr::Trim { .. }
-        | Expr::LTrim { .. }
-        | Expr::RTrim { .. }
-        | Expr::StringLength { .. }
-        | Expr::StringFunction { .. }
-        | Expr::ListFunction { .. }
-        | Expr::Extremum { .. }
-        | Expr::RegexpReplace { .. }
-        | Expr::Extract { .. } => Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            operation,
-            "native join residual predicates do not yet support this expression family",
-        )
-        .with_fact("expression", expr)),
+        }
     }
+    Ok(())
 }
 
 /// Lowers the node's residual predicate to a cuDF AST expression against `residual_columns`.

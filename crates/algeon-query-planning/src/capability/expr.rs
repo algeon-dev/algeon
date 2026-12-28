@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     error::{QueryErrorCode, Result},
-    expr::{ColumnQualifier, DatePart, StringFunction, UnaryMathOp},
+    expr::{ColumnQualifier, ColumnRef, DatePart, StringFunction, UnaryMathOp},
     regex_pattern::{libcudf_regex_pattern, libcudf_regex_replacement},
 };
 
@@ -298,106 +298,21 @@ pub(crate) fn validate_general_expr_capability(expr: &Expr) -> std::result::Resu
 }
 
 /// Whether the native backend evaluates the residual `expr` in some join form.
-/// This is what the filter over matched pairs evaluates: that filter runs as
-/// ordinary column expressions, which cover everything the join AST evaluates
-/// ([`ast_residual_type`](super::ast_residual_type)). Columns stay
-/// input-qualified so the filter can address both sides of a pair.
+/// The filter over matched pairs is an ordinary filter
+/// ([`validate_general_expr_capability`]) and covers everything the join AST
+/// evaluates ([`ast_residual_type`](super::ast_residual::ast_residual_type)).
+/// Columns stay input-qualified so the filter can address both sides of a pair.
 pub(super) fn validate_join_residual_expr_capability(
     expr: &Expr,
 ) -> std::result::Result<(), ExpressionCapabilityRejection> {
-    match expr {
-        Expr::Column(column) if matches!(column.qualifier(), Some(ColumnQualifier::Input { index: 0 | 1 })) => Ok(()),
-        Expr::Column(_) => Err(ExpressionCapabilityRejection {
+    let is_qualified = |column: &ColumnRef| matches!(column.qualifier(), Some(ColumnQualifier::Input { index: 0 | 1 }));
+    if !expr.columns().all(is_qualified) {
+        return Err(ExpressionCapabilityRejection {
             reason: "join_residual_column_must_be_input_qualified",
             expression_family: "column",
-        }),
-        Expr::Literal(value) => validate_literal_capability(value, "literal"),
-        Expr::Not(expr) | Expr::IsNull(expr) | Expr::IsNotNull(expr) | Expr::Alias { expr, .. } => {
-            validate_join_residual_expr_capability(expr)
-        },
-        Expr::Cast { expr, .. }
-        | Expr::TryCast { expr, .. }
-        | Expr::Lower(expr)
-        | Expr::Upper(expr)
-        | Expr::StringContains { expr, .. }
-        | Expr::StartsWith { expr, .. }
-        | Expr::EndsWith { expr, .. }
-        | Expr::StringLength { expr, .. }
-        | Expr::Abs(expr)
-        | Expr::UnaryMath { expr, .. } => validate_join_residual_expr_capability(expr),
-        Expr::StringFunction { function, expr, .. } => {
-            validate_join_residual_expr_capability(expr)?;
-            validate_string_function_capability(function)
-        },
-        Expr::ListFunction { expr, .. } => validate_join_residual_expr_capability(expr),
-        Expr::Extremum { exprs, .. } => {
-            if exprs.is_empty() {
-                return Err(ExpressionCapabilityRejection {
-                    reason: "extremum_requires_argument",
-                    expression_family: "extremum",
-                });
-            }
-            exprs.iter().try_for_each(validate_join_residual_expr_capability)
-        },
-        Expr::RegexpReplace { expr, pattern, replacement, replace_all, .. } => {
-            validate_join_residual_expr_capability(expr)?;
-            validate_regexp_replace_capability(pattern, replacement, *replace_all)
-        },
-        Expr::Extract { field, expr } => {
-            validate_join_residual_expr_capability(expr)?;
-            validate_post_join_extract_field_capability(*field)
-        },
-        Expr::Round { expr, .. } => validate_join_residual_expr_capability(expr),
-        Expr::Concat(exprs) => {
-            if exprs.is_empty() {
-                return Err(ExpressionCapabilityRejection {
-                    reason: "concat_requires_argument",
-                    expression_family: "concat",
-                });
-            }
-            for expr in exprs {
-                validate_join_residual_expr_capability(expr)?;
-            }
-            Ok(())
-        },
-        Expr::Binary { left, op, right, .. } if expr_is_interval_literal(left) || expr_is_interval_literal(right) => {
-            validate_join_interval_binary_expr_capability(left, *op, right)
-        },
-        Expr::Binary { left, right, .. } => {
-            validate_join_residual_expr_capability(left)?;
-            validate_join_residual_expr_capability(right)
-        },
-        Expr::InList { expr, list, .. } => {
-            validate_join_residual_expr_capability(expr)?;
-            validate_in_list_capability(list, "in_list")
-        },
-        Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right } => {
-            validate_join_residual_expr_capability(left)?;
-            validate_join_residual_expr_capability(right)
-        },
-        Expr::Case { branches, else_expr } => {
-            if branches.is_empty() {
-                return Err(ExpressionCapabilityRejection {
-                    reason: "case_requires_when_branch",
-                    expression_family: "case",
-                });
-            }
-            for branch in branches {
-                validate_join_residual_expr_capability(&branch.when)?;
-                validate_join_residual_expr_capability(&branch.then)?;
-            }
-            validate_join_residual_expr_capability(else_expr)
-        },
-        Expr::Like { .. }
-        | Expr::Substring { .. }
-        | Expr::Trim { .. }
-        | Expr::LTrim { .. }
-        | Expr::RTrim { .. }
-        | Expr::DateTrunc { .. } => Err(ExpressionCapabilityRejection {
-            reason: "join_residual_expression_family_not_supported",
-            expression_family: expr_family(expr),
-        }),
+        });
     }
+    validate_general_expr_capability(expr)
 }
 
 /// Whether the literal arguments of a string function have a libcudf form with
@@ -443,19 +358,6 @@ fn validate_extract_field_capability(field: DatePart) -> std::result::Result<(),
         Ok(())
     } else {
         Err(ExpressionCapabilityRejection { reason: "extract_field_not_supported", expression_family: "extract" })
-    }
-}
-
-fn validate_post_join_extract_field_capability(
-    field: DatePart,
-) -> std::result::Result<(), ExpressionCapabilityRejection> {
-    if DatePart::POST_JOIN_EXTRACT_FIELDS.contains(&field) {
-        Ok(())
-    } else {
-        Err(ExpressionCapabilityRejection {
-            reason: "post_join_extract_field_not_supported",
-            expression_family: "extract",
-        })
     }
 }
 
@@ -528,34 +430,6 @@ fn validate_interval_binary_expr_capability(
         });
     }
     validate_general_expr_capability(if left_interval { right } else { left })
-}
-
-fn validate_join_interval_binary_expr_capability(
-    left: &Expr,
-    op: BinaryOp,
-    right: &Expr,
-) -> std::result::Result<(), ExpressionCapabilityRejection> {
-    let left_interval = expr_is_interval_literal(left);
-    let right_interval = expr_is_interval_literal(right);
-    if left_interval == right_interval {
-        return Err(ExpressionCapabilityRejection {
-            reason: "interval_arithmetic_requires_exactly_one_interval_literal",
-            expression_family: "binary",
-        });
-    }
-    if left_interval && op != BinaryOp::Add {
-        return Err(ExpressionCapabilityRejection {
-            reason: "interval_left_operand_requires_add",
-            expression_family: "binary",
-        });
-    }
-    if right_interval && !matches!(op, BinaryOp::Add | BinaryOp::Subtract) {
-        return Err(ExpressionCapabilityRejection {
-            reason: "interval_right_operand_requires_add_or_subtract",
-            expression_family: "binary",
-        });
-    }
-    validate_join_residual_expr_capability(if left_interval { right } else { left })
 }
 
 fn expr_is_interval_literal(expr: &Expr) -> bool {

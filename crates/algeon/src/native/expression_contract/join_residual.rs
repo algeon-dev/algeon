@@ -1,9 +1,12 @@
 use std::{borrow::Cow, sync::Arc};
 
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::{
+    array::{RecordBatch, RecordBatchOptions},
+    datatypes::{DataType, Schema, SchemaRef},
+};
 use datafusion::{
     common::{
-        JoinSide as DataFusionJoinSide,
+        JoinSide as DataFusionJoinSide, ScalarValue,
         tree_node::{Transformed, TreeNode},
     },
     logical_expr::Operator,
@@ -12,7 +15,9 @@ use datafusion::{
         expressions::{
             BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
         },
+        utils::collect_columns,
     },
+    physical_expr_common::physical_expr::is_volatile,
     physical_plan::joins::utils::JoinFilter,
 };
 use query_engine::rapids_backend::rapids_backend;
@@ -25,7 +30,7 @@ use query_planning::{
 
 use super::{
     ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, ValidatedPhysicalExpr,
-    binary_operator_subject, contains_fallible_operation, fallible_operand, physical_expr_data_type, power_operands,
+    binary_operator_subject, contains_fallible_operation, fallible_operand, is_null_literal, physical_expr_data_type,
     product_power_exponent, validate_physical_expr_contract,
 };
 use crate::native::literal::{NativeLiteralContext, is_interval_literal_expr, native_literal_value};
@@ -48,12 +53,12 @@ pub(in crate::native) struct ValidatedJoinResidual<'a> {
     left_schema: SchemaRef,
     right_schema: SchemaRef,
     materializations: Vec<JoinResidualMaterializationSite>,
+    has_keys: bool,
     filters_matched_pairs: bool,
     after_matching: bool,
 }
 
 /// A residual subexpression that lowering evaluates on one join input before
-    has_keys: bool,
 /// the join. Sites are distinct `Arc`s in residual pre-order, and lowering
 /// substitutes each by pointer identity.
 #[derive(Debug)]
@@ -81,23 +86,23 @@ impl ValidatedJoinResidual<'_> {
         &self.right_schema
     }
 
-    /// Whether the join can filter its key-matched pairs
-    /// ([`keyed_join_filters_matched_pairs`]). The residual of any other join
-    /// runs only in the cuDF join AST, for which lowering rewrites `CASE`.
-    pub(in crate::native) fn filters_matched_pairs(&self) -> bool {
-        self.filters_matched_pairs
     /// Whether the join has equality keys.
     pub(in crate::native) fn has_keys(&self) -> bool {
         self.has_keys
     }
 
+    /// Whether the join can filter its key-matched pairs
+    /// ([`keyed_join_filters_matched_pairs`]). The residual of any other join
+    /// runs only in the cuDF join AST, for which lowering rewrites `CASE`.
+    pub(in crate::native) fn filters_matched_pairs(&self) -> bool {
+        self.filters_matched_pairs
     }
 
     /// Whether lowering emits the residual for the filter over key-matched
     /// pairs instead of the cuDF join AST. It does exactly when the join filters
     /// its matched pairs ([`keyed_join_filters_matched_pairs`]) and the
-    /// residual keeps a checked operation ([`fallible_operand`]), or arithmetic,
-    /// a cast or a `power` that the AST does not evaluate. Query planning
+    /// residual keeps a checked operation ([`fallible_operand`]) or another
+    /// operation over both inputs that the AST does not evaluate. Query planning
     /// classifies such a residual `KeyedEquiPostFilter`, because the AST refuses
     /// it.
     pub(in crate::native) fn evaluates_after_matching(&self) -> bool {
@@ -117,16 +122,15 @@ impl ValidatedJoinResidual<'_> {
 /// join and a semi join that builds its right side
 /// ([`keyed_join_filters_matched_pairs`]). For any other join the residual is
 /// rejected with the reason of the first such operation, which names it.
-/// Arithmetic or a cast over both inputs that cannot fail but that the AST
-/// does not evaluate, such as a decimal `+`, is admitted only in that
-/// filter. A floating-point null-aware comparison over both inputs is admitted
+/// Any other expression over both inputs that the AST does not evaluate, such
+/// as a decimal `+` or a `LIKE`, is admitted only in that filter. A
+/// floating-point null-aware comparison over both inputs is admitted
 /// only for a join that has the filter, because the AST compares `NaN` as
-/// distinct from itself. So is a `power` over both inputs that is no product
-/// ([`product_power_exponent`]), because the AST `pow` is not exact.
+/// distinct from itself. A `power` over both inputs is admitted for any join
+/// when it is a product ([`product_power_exponent`]).
 ///
-/// A cast that coerces a `CASE` over both inputs to the type it is compared
-/// with first moves into the branches ([`push_casts_into_case`]), where most
-/// casts read one input.
+/// An operation above a `CASE` over both inputs that the AST does not evaluate
+/// first moves into the branches ([`push_operations_into_case`]).
 pub(in crate::native) fn validate_join_residual<'a>(
     filter: &'a JoinFilter,
     left_schema: &SchemaRef,
@@ -142,7 +146,7 @@ fn validate_residual<'a>(
     right_schema: &SchemaRef,
     keyed_join: Option<(&NativeJoinType, NativeJoinSide)>,
 ) -> Result<ValidatedJoinResidual<'a>, ExpressionRejection> {
-    let filter = push_casts_into_case(filter);
+    let filter = push_operations_into_case(filter);
     let expression = validate_physical_expr_contract(filter.expression(), filter.schema())?;
     let residual = filter.expression();
     let mut shape = ResidualShape {
@@ -187,25 +191,26 @@ fn validate_residual<'a>(
         left_schema: Arc::clone(left_schema),
         right_schema: Arc::clone(right_schema),
         materializations,
+        has_keys: keyed_join.is_some(),
         filters_matched_pairs,
         after_matching,
     })
 }
-        has_keys: keyed_join.is_some(),
 
-/// `filter` with each cast over a `CASE` of both inputs moved into the
-/// branches, unless the cast can fail or the AST evaluates it. DataFusion
-/// coerces a whole `CASE` to the type of the other operand, and a cast of one
-/// input's branch value can run before the join where a cast of the `CASE`
-/// cannot.
-fn push_casts_into_case(filter: &JoinFilter) -> Cow<'_, JoinFilter> {
+/// `filter` with each operation above a `CASE` of both inputs moved into the
+/// branches, unless the operation can fail or the AST evaluates it. A cast that
+/// coerces the `CASE` to another type is one, and so are an interval offset and
+/// a string function. On the result of a branch, such an operation often reads
+/// one input and can run before the join, where it cannot on the whole `CASE`.
+fn push_operations_into_case(filter: &JoinFilter) -> Cow<'_, JoinFilter> {
     let schema = filter.schema();
-    let pushed = Arc::clone(filter.expression()).transform_down(|expr| {
-        let pushed = expr
-            .downcast_ref::<CastExpr>()
-            .filter(|_| !is_inline_operator(&expr, schema) && fallible_operand(&expr, schema).is_none())
-            .and_then(|cast| case_with_cast_branches(&expr, cast, cast.expr(), filter));
-        Ok(pushed.map_or_else(|| Transformed::no(Arc::clone(&expr)), Transformed::yes))
+    let pushed = Arc::clone(filter.expression()).transform_up(|expr| {
+        let stays = is_inline_operator(&expr, schema) && !is_interval_arithmetic(&expr);
+        let pushed = if stays { None } else { case_of_results(&expr, filter) };
+        Ok(match pushed {
+            Some(case) if !Arc::ptr_eq(&case, &expr) => Transformed::yes(case),
+            _ => Transformed::no(expr),
+        })
     });
     match pushed {
         Ok(Transformed { data, transformed: true, .. }) => {
@@ -215,36 +220,73 @@ fn push_casts_into_case(filter: &JoinFilter) -> Cow<'_, JoinFilter> {
     }
 }
 
-/// `operand`, a `CASE` over both inputs, with `cast_expr` applied to the
-/// results of its branches. `None` when `operand` is another expression.
-fn case_with_cast_branches(
-    cast_expr: &Arc<dyn PhysicalExpr>,
-    cast: &CastExpr,
-    operand: &Arc<dyn PhysicalExpr>,
-    filter: &JoinFilter,
-) -> Option<Arc<dyn PhysicalExpr>> {
-    let case = operand.downcast_ref::<CaseExpr>()?;
-    if join_filter_expr_single_side(operand, filter).is_some() {
+/// `expr` as a `CASE` over both inputs: `expr` itself, or the `CASE` its only
+/// operand that reads a column is, with `expr` applied to each result. `None`
+/// for any other expression and for an operation that can fail.
+fn case_of_results(expr: &Arc<dyn PhysicalExpr>, filter: &JoinFilter) -> Option<Arc<dyn PhysicalExpr>> {
+    if !matches!(join_filter_expr_sides(expr, filter), Ok((true, true))) {
         return None;
     }
-    let cast_result = |result: &Arc<dyn PhysicalExpr>| -> Option<Arc<dyn PhysicalExpr>> {
-        if let Some(literal) = result.downcast_ref::<Literal>() {
-            return Some(Arc::new(Literal::new(literal.value().cast_to(cast.cast_type()).ok()?)));
-        }
-        case_with_cast_branches(cast_expr, cast, result, filter)
-            .or_else(|| Arc::clone(cast_expr).with_new_children(vec![Arc::clone(result)]).ok())
+    if expr.downcast_ref::<CaseExpr>().is_some() {
+        return Some(Arc::clone(expr));
+    }
+    if fallible_operand(expr, filter.schema()).is_some() {
+        return None;
+    }
+    let operands = expr.children().into_iter().cloned().collect::<Vec<_>>();
+    let mut reads_columns = (0..operands.len()).filter(|index| !collect_columns(&operands[*index]).is_empty());
+    let (index, None) = (reads_columns.next()?, reads_columns.next()) else {
+        return None;
+    };
+    let on_result = |result: &Arc<dyn PhysicalExpr>| {
+        let mut operands = operands.clone();
+        operands[index] = Arc::clone(result);
+        Arc::clone(expr).with_new_children(operands).ok()
+    };
+    apply_to_case_results(&case_of_results(&operands[index], filter)?, &on_result, filter)
+}
+
+/// `case`, a `CASE` over both inputs, with `operation` applied to each result.
+fn apply_to_case_results(
+    case: &Arc<dyn PhysicalExpr>,
+    operation: &impl Fn(&Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>>,
+    filter: &JoinFilter,
+) -> Option<Arc<dyn PhysicalExpr>> {
+    let case_type = physical_expr_data_type(case, filter.schema()).ok()?;
+    let case = case.downcast_ref::<CaseExpr>()?;
+    let apply = |result: &Arc<dyn PhysicalExpr>| match join_filter_expr_sides(result, filter).ok()? {
+        (false, false) => constant_value(&operation(result)?),
+        (true, true) if result.downcast_ref::<CaseExpr>().is_some() => apply_to_case_results(result, operation, filter),
+        _ => operation(result),
     };
     let branches = case
         .when_then_expr()
         .iter()
-        .map(|(when, then)| Some((Arc::clone(when), cast_result(then)?)))
+        .map(|(when, then)| Some((Arc::clone(when), apply(then)?)))
         .collect::<Option<Vec<_>>>()?;
-    let else_expr = match case.else_expr() {
-        Some(else_expr) => Some(cast_result(else_expr)?),
-        None => None,
-    };
-    Some(Arc::new(CaseExpr::try_new(case.expr().cloned(), branches, else_expr).ok()?))
+    // The operation can have a value for a NULL operand, as `greatest` does.
+    let no_match: Arc<dyn PhysicalExpr> = Arc::new(Literal::new(ScalarValue::try_from(&case_type).ok()?));
+    let else_expr = apply(case.else_expr().unwrap_or(&no_match))?;
+    Some(Arc::new(CaseExpr::try_new(case.expr().cloned(), branches, Some(else_expr)).ok()?))
 }
+
+/// The literal `expr`, which reads no column, evaluates to. `None` for a call
+/// such as `random()`, which has another value on each row.
+fn constant_value(expr: &Arc<dyn PhysicalExpr>) -> Option<Arc<dyn PhysicalExpr>> {
+    if is_volatile(expr) {
+        return None;
+    }
+    let one_row = RecordBatchOptions::new().with_row_count(Some(1));
+    let row = RecordBatch::try_new_with_options(Arc::new(Schema::empty()), Vec::new(), &one_row).ok()?;
+    let value = expr.evaluate(&row).ok()?.into_array(1).ok()?;
+    Some(Arc::new(Literal::new(ScalarValue::try_from_array(&value, 0).ok()?)))
+}
+
+/// Most expression nodes the form of one join condition without `CASE` may
+/// have. Each `CASE` operand of an operator multiplies the branches of the
+/// others, so the size is exponential in the number of such operands, and the
+/// AST evaluates all of it for every candidate pair.
+pub(crate) const MAX_CASE_REWRITE_NODES: usize = 4096;
 
 /// The rejection for `condition`, a residual or one of its `AND` operands,
 /// whose form without `CASE` is too large for the AST.
@@ -259,11 +301,9 @@ pub(in crate::native) fn oversized_case_rejection(condition: &Arc<dyn PhysicalEx
 struct ResidualShape<'f> {
     filter: &'f JoinFilter,
     materializations: Vec<JoinResidualMaterializationSite>,
-    /// The rejection of the first arithmetic ([`is_refused_ast_arithmetic`]),
-    /// cast, or `power` that is no product ([`product_power_exponent`]) over both
-    /// inputs that cannot fail but that the AST does not evaluate. The filter
-    /// over matched pairs evaluates it, so it is admitted when the join has that
-    /// filter.
+    /// The rejection of the first operation over both inputs that cannot fail
+    /// but that the AST does not evaluate. The filter over matched pairs
+    /// evaluates it, so it is admitted when the join has that filter.
     first_post_join_operation: Option<ExpressionRejection>,
     /// The rejection of the first null-aware comparison over both inputs that
     /// the AST does not evaluate as DataFusion does
@@ -281,12 +321,6 @@ impl ResidualShape<'_> {
     fn visit_children(&mut self, expr: &Arc<dyn PhysicalExpr>) -> Result<(), ExpressionRejection> {
         expr.children().into_iter().try_for_each(|child| self.visit(child))
     }
-
-/// Most expression nodes the form of one join condition without `CASE` may
-/// have. Each `CASE` operand of an operator multiplies the branches of the
-/// others, so the size is exponential in the number of such operands, and the
-/// AST evaluates all of it for every candidate pair.
-pub(crate) const MAX_CASE_REWRITE_NODES: usize = 4096;
 
     fn visit_shape(&mut self, expr: &Arc<dyn PhysicalExpr>) -> Result<(), ExpressionRejection> {
         if expr.downcast_ref::<Column>().is_some() || expr.downcast_ref::<Literal>().is_some() {
@@ -349,22 +383,15 @@ pub(crate) const MAX_CASE_REWRITE_NODES: usize = 4096;
         Ok(())
     }
 
-    /// Admits an expression over both inputs that the AST does not evaluate:
-    /// a checked operation, arithmetic or a cast the filter over matched pairs
-    /// evaluates, a `power`, which the AST evaluates only as a product, and
-    /// `CASE`, which query planning evaluates in that filter. For a join
-    /// without that filter, lowering rewrites the `CASE` for the AST. Also
-    /// admits a null-aware comparison, which the AST evaluates unless its
-    /// operands are floating-point.
+    /// Admits an expression over both inputs that is no AST operator. The filter
+    /// over matched pairs evaluates it as any other filter does. A join
+    /// without that filter runs three of them: lowering rewrites a `CASE` and a
+    /// `power` that is a product, and the AST evaluates a null-aware comparison
+    /// unless its operands are floating-point. The others are recorded as
+    /// [`Self::first_post_join_operation`].
     fn visit_cross_input(&mut self, expr: &Arc<dyn PhysicalExpr>) -> Result<(), ExpressionRejection> {
         let schema = self.filter.schema();
         if fallible_operand(expr, schema).is_some() {
-            return self.visit_children(expr);
-        }
-        if is_refused_ast_arithmetic(expr, schema) || expr.downcast_ref::<CastExpr>().is_some() {
-            if self.first_post_join_operation.is_none() {
-                self.first_post_join_operation = Some(cross_input_rejection(expr, schema).at_expression(expr));
-            }
             return self.visit_children(expr);
         }
         if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
@@ -372,18 +399,14 @@ pub(crate) const MAX_CASE_REWRITE_NODES: usize = 4096;
         {
             return self.visit_null_aware_comparison(expr, binary);
         }
-        if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>()
-            && power_operands(function).is_some()
-        {
-            if self.first_post_join_operation.is_none() && product_power_exponent(function).is_none() {
-                self.first_post_join_operation = Some(scalar_function_rejection(function).at_expression(expr));
-            }
-            return self.visit_children(expr);
+        let is_rewritten = expr.downcast_ref::<CaseExpr>().is_some()
+            || expr
+                .downcast_ref::<ScalarFunctionExpr>()
+                .is_some_and(|function| product_power_exponent(function).is_some());
+        if !is_rewritten && self.first_post_join_operation.is_none() {
+            self.first_post_join_operation = Some(cross_input_rejection(expr, schema).at_expression(expr));
         }
-        if expr.downcast_ref::<CaseExpr>().is_some() {
-            return self.visit_children(expr);
-        }
-        Err(cross_input_rejection(expr, schema))
+        self.visit_children(expr)
     }
 
     fn visit_null_aware_comparison(
@@ -464,7 +487,7 @@ fn is_inline_operator(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool 
     expr.downcast_ref::<NotExpr>().is_some()
         || expr.downcast_ref::<IsNullExpr>().is_some()
         || expr.downcast_ref::<IsNotNullExpr>().is_some()
-        || expr.downcast_ref::<InListExpr>().is_some()
+        || expr.downcast_ref::<InListExpr>().is_some_and(|in_list| !in_list.list().iter().any(is_null_literal))
 }
 
 /// Whether `expr` is arithmetic the cuDF AST does not evaluate with

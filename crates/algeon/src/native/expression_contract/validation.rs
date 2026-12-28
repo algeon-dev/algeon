@@ -298,6 +298,11 @@ fn validate_regex_pattern(pattern: &str) -> Result<(), ExpressionRejection> {
         .map_err(|_| ExpressionRejection::unsupported_expression(ExpressionCapability::RegexPattern))
 }
 
+/// Whether `expr` is a literal NULL.
+pub(in crate::native) fn is_null_literal(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<Literal>().is_some_and(|literal| literal.value().is_null())
+}
+
 fn validate_in_list_expr(in_list: &InListExpr, input_schema: &SchemaRef) -> Result<(), ExpressionRejection> {
     let unsupported_list = || ExpressionRejection::unsupported_expression(ExpressionCapability::InList);
     if in_list.is_empty() {
@@ -305,12 +310,16 @@ fn validate_in_list_expr(in_list: &InListExpr, input_schema: &SchemaRef) -> Resu
     }
     validate_physical_expr(in_list.expr(), input_schema)?;
     let expr_type = physical_expr_data_type(in_list.expr(), input_schema)?;
+    // Lowering turns a NULL entry into an `OR` or `AND` with the test of the others.
+    if in_list.list().iter().all(is_null_literal) {
+        return Err(unsupported_list());
+    }
     for expr in in_list.list() {
-        let Some(literal) = expr.downcast_ref::<Literal>() else {
+        if expr.downcast_ref::<Literal>().is_none() {
             return Err(unsupported_list());
-        };
-        if literal.value().is_null() {
-            return Err(unsupported_list());
+        }
+        if is_null_literal(expr) {
+            continue;
         }
         validate_physical_expr(expr, input_schema)?;
         let literal_type = physical_expr_data_type(expr, input_schema)?;
@@ -995,6 +1004,9 @@ fn validate_binary_operator_contract(binary: &BinaryExpr, input_schema: &SchemaR
             || is_narrow_decimal_carry(&left_type)
             || is_narrow_decimal_carry(&right_type))
     {
+        return Err(unsupported_type());
+    }
+    if matches!((binary.op(), &left_type, &right_type), (Operator::Minus, DataType::Date32, DataType::Date32)) {
         return Err(unsupported_type());
     }
     if let SupportedBinaryOperator::RegexMatch(regex) = operator {

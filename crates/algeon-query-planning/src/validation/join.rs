@@ -17,13 +17,14 @@ use arrow::datatypes::{DataType as ArrowDataType, SchemaRef};
 use super::{
     Expr, QueryError, QueryErrorCode, Result,
     expressions::{
-        validate_column, validate_extremum_types, validate_list_function_types, validate_literal,
-        validate_string_function_types, validate_unary_math_types,
+        validate_column, validate_date_trunc_types, validate_extract_types, validate_extremum_types,
+        validate_like_escape_contract, validate_list_function_types, validate_literal, validate_string_function_types,
+        validate_substring_bounds, validate_try_cast_types, validate_unary_math_types,
     },
     types::{
         require_arithmetic_type, require_boolean, require_comparable_types, require_compatible_types,
-        require_date_or_timestamp, require_integral_type, require_interval_resolution, require_power_type,
-        require_remainder_type, require_scalar_operator_key, require_scalar_operator_value, require_string,
+        require_integral_type, require_interval_resolution, require_power_type, require_remainder_type,
+        require_scalar_operator_key, require_scalar_operator_value, require_string,
         temporal_duration_binary_output_type,
     },
 };
@@ -31,7 +32,7 @@ use crate::{
     backend::AnalysisContext,
     capability::{JoinForm, classify_join, expr_family, join_residual_refusal},
     datatypes::is_supported_arrow_cast,
-    expr::{BinaryOp, ColumnQualifier, ColumnRef, DatePart, LiteralValue, UnaryMathOp},
+    expr::{BinaryOp, ColumnQualifier, ColumnRef, LiteralValue, UnaryMathOp},
     plan::{JoinNode, JoinOutputColumn, JoinSide, JoinType, NodeId},
 };
 
@@ -516,7 +517,11 @@ fn validate_join_residual_expr(
             }
             Ok(target_type.clone())
         },
-        Expr::Lower(expr) | Expr::Upper(expr) => validate_join_string_unary_expr(
+        Expr::Lower(expr)
+        | Expr::Upper(expr)
+        | Expr::Trim { expr, .. }
+        | Expr::LTrim { expr, .. }
+        | Expr::RTrim { expr, .. } => validate_join_string_unary_expr(
             expr,
             left_schema,
             left_available,
@@ -568,15 +573,7 @@ fn validate_join_residual_expr(
         Expr::Extract { field, expr } => {
             let data_type =
                 validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
-            if !DatePart::POST_JOIN_EXTRACT_FIELDS.contains(field) {
-                return Err(QueryError::new(
-                    QueryErrorCode::UnsupportedExpression,
-                    "query_engine.join.validate_residual",
-                    "join residual EXTRACT does not support this field",
-                )
-                .with_fact("field", field.to_string()));
-            }
-            require_date_or_timestamp(&data_type, "join residual EXTRACT input")?;
+            validate_extract_types(*field, &data_type)?;
             Ok(ArrowDataType::Int32)
         },
         Expr::Abs(expr) => {
@@ -762,19 +759,34 @@ fn validate_join_residual_expr(
         Expr::Alias { expr, .. } => {
             validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)
         },
-        Expr::TryCast { .. }
-        | Expr::Like { .. }
-        | Expr::Substring { .. }
-        | Expr::Trim { .. }
-        | Expr::LTrim { .. }
-        | Expr::RTrim { .. }
-        | Expr::DateTrunc { .. } => Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.validate_residual",
-            "join residual predicates do not yet support this expression family",
-        )
-        .with_fact("expression_family", expr_family(expr))
-        .with_fact("expression", expr)),
+        Expr::TryCast { expr, target_type } => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            validate_try_cast_types(&data_type, target_type)?;
+            Ok(target_type.clone())
+        },
+        Expr::Like { expr, escape, .. } => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            require_string(&data_type, "join residual LIKE input")?;
+            if let Some(escape) = escape {
+                validate_like_escape_contract(escape)?;
+            }
+            Ok(ArrowDataType::Boolean)
+        },
+        Expr::Substring { expr, start, length } => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            require_string(&data_type, "join residual SUBSTRING input")?;
+            validate_substring_bounds(*start, *length)?;
+            Ok(ArrowDataType::Utf8)
+        },
+        Expr::DateTrunc { field, expr, output_type } => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            validate_date_trunc_types(*field, &data_type, output_type)?;
+            Ok(output_type.clone())
+        },
     }
 }
 

@@ -1061,8 +1061,6 @@ impl DatePart {
         Self::Millisecond,
         Self::Microsecond,
     ];
-    /// Fields `EXTRACT` returns inside a post-join residual filter.
-    pub(crate) const POST_JOIN_EXTRACT_FIELDS: [Self; 3] = [Self::Year, Self::Month, Self::Day];
     /// Fields native `DATE_TRUNC` floors a timestamp to.
     pub const DATE_TRUNC_FIELDS: [Self; 11] = [
         Self::Year,

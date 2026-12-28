@@ -377,12 +377,15 @@ fn join_residual_moves_a_cast_into_the_branches_of_a_case_unless_it_can_fail() {
 }
 
 #[test]
-fn join_residual_rejects_cross_input_expressions_neither_evaluator_runs() {
+fn join_residual_keeps_what_the_ast_lacks_only_where_a_filter_runs_on_matched_pairs() {
     let (left_schema, right_schema, schema) = join_residual_schemas();
     let column = |name: &str| col(name, &schema).unwrap();
-    let validate = |expr: Arc<dyn PhysicalExpr>| {
-        validate_join_residual(&join_residual_filter(expr, &schema), &left_schema, &right_schema, KEYED_INNER_JOIN)
-            .map(|_| ())
+    let rejection_without_the_filter = |expr: Arc<dyn PhysicalExpr>| {
+        let filter = join_residual_filter(expr, &schema);
+        let validated = validate_join_residual(&filter, &left_schema, &right_schema, KEYED_INNER_JOIN).unwrap();
+        assert!(validated.evaluates_after_matching());
+        let left_join = Some((&NativeJoinType::Left, NativeJoinSide::Right));
+        validate_join_residual(&filter, &left_schema, &right_schema, left_join).unwrap_err()
     };
 
     let concatenation = binary(
@@ -392,7 +395,7 @@ fn join_residual_rejects_cross_input_expressions_neither_evaluator_runs() {
         &schema,
     )
     .unwrap();
-    let rejection = validate(concatenation).unwrap_err();
+    let rejection = rejection_without_the_filter(concatenation);
     assert_eq!(rejection.capability(), ExpressionCapability::JoinResidualShape);
     assert!(matches!(
         rejection.subject(),
@@ -407,7 +410,7 @@ fn join_residual_rejects_cross_input_expressions_neither_evaluator_runs() {
         &schema,
     )
     .unwrap();
-    let rejection = validate(distance).unwrap_err();
+    let rejection = rejection_without_the_filter(distance);
     assert_eq!(rejection.capability(), ExpressionCapability::JoinResidualScalarFunction);
     assert_eq!(rejection.subject(), &ExpressionRejectionSubject::ScalarFunction("abs".to_string()));
 }

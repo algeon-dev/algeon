@@ -163,36 +163,48 @@ pub(crate) fn validate_expr(
         },
         Expr::Extract { field, expr } => {
             let data_type = validate_expr(expr, input_schema, available_columns, ctx)?;
-            if !DatePart::EXTRACT_FIELDS.contains(field) {
-                return Err(QueryError::new(
-                    QueryErrorCode::UnsupportedExpression,
-                    "query_engine.plan.validate_expr",
-                    "native EXTRACT does not support this field",
-                )
-                .with_fact("field", field.to_string()));
-            }
-            if DatePart::EXTRACT_TIME_FIELDS.contains(field) {
-                require_timestamp(&data_type, "EXTRACT time field input")?;
-            } else {
-                require_date_or_timestamp(&data_type, "EXTRACT input")?;
-            }
+            validate_extract_types(*field, &data_type)?;
             Ok(ArrowDataType::Int32)
         },
         Expr::DateTrunc { field, expr, output_type } => {
             let data_type = validate_expr(expr, input_schema, available_columns, ctx)?;
-            if !DatePart::DATE_TRUNC_FIELDS.contains(field) {
-                return Err(QueryError::new(
-                    QueryErrorCode::UnsupportedExpression,
-                    "query_engine.plan.validate_expr",
-                    "native DATE_TRUNC does not support this field",
-                )
-                .with_fact("field", field.to_string()));
-            }
-            require_timestamp_preserving_output(&data_type, output_type, "DATE_TRUNC input/output")?;
+            validate_date_trunc_types(*field, &data_type, output_type)?;
             Ok(output_type.clone())
         },
         Expr::Alias { expr, .. } => validate_expr(expr, input_schema, available_columns, ctx),
     }
+}
+
+pub(super) fn validate_extract_types(field: DatePart, input_type: &ArrowDataType) -> Result<()> {
+    if !DatePart::EXTRACT_FIELDS.contains(&field) {
+        return Err(QueryError::new(
+            QueryErrorCode::UnsupportedExpression,
+            "query_engine.plan.validate_expr",
+            "native EXTRACT does not support this field",
+        )
+        .with_fact("field", field.to_string()));
+    }
+    if DatePart::EXTRACT_TIME_FIELDS.contains(&field) {
+        require_timestamp(input_type, "EXTRACT time field input")
+    } else {
+        require_date_or_timestamp(input_type, "EXTRACT input")
+    }
+}
+
+pub(super) fn validate_date_trunc_types(
+    field: DatePart,
+    input_type: &ArrowDataType,
+    output_type: &ArrowDataType,
+) -> Result<()> {
+    if !DatePart::DATE_TRUNC_FIELDS.contains(&field) {
+        return Err(QueryError::new(
+            QueryErrorCode::UnsupportedExpression,
+            "query_engine.plan.validate_expr",
+            "native DATE_TRUNC does not support this field",
+        )
+        .with_fact("field", field.to_string()));
+    }
+    require_timestamp_preserving_output(input_type, output_type, "DATE_TRUNC input/output")
 }
 
 /// A string function reads a string and declares the type its SQL form has.
@@ -265,7 +277,12 @@ fn validate_try_cast_expr(
     ctx: AnalysisContext<'_>,
 ) -> Result<ArrowDataType> {
     let source_type = validate_expr(input, input_schema, available_columns, ctx)?;
-    if !is_string_arrow_type(&source_type) || !is_integral_type(target_type) {
+    validate_try_cast_types(&source_type, target_type)?;
+    Ok(target_type.clone())
+}
+
+pub(super) fn validate_try_cast_types(source_type: &ArrowDataType, target_type: &ArrowDataType) -> Result<()> {
+    if !is_string_arrow_type(source_type) || !is_integral_type(target_type) {
         return Err(QueryError::new(
             QueryErrorCode::UnsupportedType,
             "query_engine.plan.validate_expr",
@@ -274,7 +291,7 @@ fn validate_try_cast_expr(
         .with_fact("source_type", format!("{source_type:?}"))
         .with_fact("target_type", format!("{target_type:?}")));
     }
-    Ok(target_type.clone())
+    Ok(())
 }
 
 fn is_string_arrow_type(data_type: &ArrowDataType) -> bool {
@@ -762,7 +779,7 @@ fn interval_literal(expr: &Expr) -> Option<(i32, i32, i64)> {
 
 /// cuDF `slice_strings` takes zero-based `i32` start and stop positions, so
 /// `start` must be at least one and `(start - 1) + length` must fit in `i32`.
-fn validate_substring_bounds(start: i32, length: Option<i32>) -> Result<()> {
+pub(super) fn validate_substring_bounds(start: i32, length: Option<i32>) -> Result<()> {
     if start < 1 {
         return Err(QueryError::new(
             QueryErrorCode::UnsupportedExpression,
@@ -793,7 +810,7 @@ pub fn substring_stop_position(start: i32, length: i32) -> Option<i32> {
 /// cuDF `like` takes one escape character, and an empty string means none.
 /// Only ASCII is accepted so the one-character bound holds in bytes as well as
 /// code points.
-fn validate_like_escape_contract(escape: &str) -> Result<()> {
+pub(super) fn validate_like_escape_contract(escape: &str) -> Result<()> {
     if escape.len() <= 1 && escape.is_ascii() {
         Ok(())
     } else {
