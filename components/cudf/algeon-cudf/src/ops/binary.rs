@@ -1292,7 +1292,7 @@ impl<'a> CheckedDivision<'a> {
 }
 
 /// Whether any valid row of a boolean mask is true.
-pub(crate) fn any_valid_row_true(
+fn any_valid_row_true(
     mask: &ColumnView<'_>,
     domain: &Arc<ExecutionDomain>,
     exec_options: &cudf_sys::cudf_exec_options_t,

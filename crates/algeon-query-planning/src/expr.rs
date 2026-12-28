@@ -1162,10 +1162,9 @@ pub enum BinaryOp {
     /// Arithmetic remainder.
     Modulo,
     /// SQL `POWER` of a `Float64` base and a `Float64` exponent, producing
-    /// `Float64`. A result that `Float64` represents is exact for an exponent that
-    /// is a multiple of 0.5. Fails where both operands are valid, the base is
-    /// zero of either sign and the exponent is negative ([`power_can_fail`]).
-    /// The cuDF join AST does not evaluate it.
+    /// `Float64`. A result that `Float64` represents is exact. Fails where both
+    /// operands are valid, the base is zero of either sign and the exponent is
+    /// negative ([`power_can_fail`]). The cuDF join AST does not evaluate it.
     Power,
     /// Integer bitwise AND.
     BitwiseAnd,

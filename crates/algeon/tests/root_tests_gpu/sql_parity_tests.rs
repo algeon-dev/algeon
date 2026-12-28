@@ -318,13 +318,15 @@ fn render(batches: &[RecordBatch]) -> Vec<String> {
     if rows.is_empty() { rows } else { types.into_iter().chain(rows).collect() }
 }
 
-/// Each of these turns the neighbour of an exact result into another answer.
-/// The device `pow` gives 2047.9999999999998 for `POWER(2, 11)` and
-/// 361.00000000000006 for `POWER(19, 2)`.
+/// Each of these turns the neighbour of the right result into another answer.
+/// The device `pow` gives 2047.9999999999998 for `POWER(2, 11)`,
+/// 2.9999999999999996 for `POWER(81, 0.25)` and 361.00000000000006 for
+/// `POWER(19, 2)`. The product of two rounded reciprocals gives
+/// 0.010000000000000002 for `POWER(10, -2)`.
 #[tokio::test]
 async fn exact_powers_match_datafusion_where_the_query_compares_them() {
     let _serial = super::root_gpu_fixture::lock();
-    let batch = RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from_iter_values(0..=400)) as ArrayRef)]);
+    let batch = RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from_iter_values(0..=1000)) as ArrayRef)]);
     let batch = batch.unwrap();
     let tables = [("t", vec![batch.clone()]), ("e", vec![batch.slice(0, 0)])];
     let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
@@ -349,8 +351,31 @@ async fn exact_powers_match_datafusion_where_the_query_compares_them() {
              ORDER BY 1, 2",
             "SELECT a.n FROM {t} a WHERE EXISTS (SELECT 1 FROM {t} b \
              WHERE a.n % 5 = b.n % 5 AND POWER(2, b.n - a.n) = 2097152 * 512) ORDER BY 1",
+            // Negative exponents, whose results are no `Float64`.
+            "SELECT n FROM {t} WHERE n BETWEEN 1 AND 22 AND POWER(10, -n) = 0.01",
+            "SELECT n FROM {t} WHERE n > 0 AND POWER(n, -2) = 0.01",
+            "SELECT n FROM {t} WHERE n > 0 AND POWER(n, -3) = 0.001",
+            "SELECT CEIL(100 * POWER(n, -2)) AS c FROM {t} WHERE n = 10",
+            "SELECT n, CEIL(1000 * POWER(10, -n)) AS c FROM {t} WHERE n BETWEEN 1 AND 4 ORDER BY n",
+            "SELECT count(*) AS c FROM {t} WHERE n > 0 AND POWER(n, -2) <> 1.0 / (n * n)",
+            // Quarters.
+            "SELECT n, FLOOR(POWER(n * n * n * n, 0.25)) AS r FROM {t} ORDER BY n",
+            "SELECT n FROM {t} WHERE POWER(n * n * n * n, 0.25) = 3",
+            "SELECT count(*) AS c FROM {t} WHERE POWER(n * n * n * n, 0.25) = n",
+            "SELECT CAST(POWER(n * n, 0.75) AS BIGINT) AS p FROM {t} WHERE n = 361",
         ])
         .await;
+    // One operation on exact operands. DataFusion's own `pow` misses the correctly rounded value for some bases.
+    for differs in [
+        "POWER(n, -3) <> 1.0 / (n * n * n)",
+        "POWER(n / 100.0, 2) <> (n / 100.0) * (n / 100.0)",
+        "POWER(n / 100.0, 0.5) <> SQRT(n / 100.0)",
+        "POWER(n / 100.0, -1) <> 1.0 / (n / 100.0)",
+        "POWER(n, 1.5) <> SQRT(n * n * n)",
+    ] {
+        let sql = format!("SELECT count(*) AS c FROM {{t}} WHERE n > 0 AND {differs}");
+        sessions.assert_equivalent(&[(sql.as_str(), "SELECT 0 AS c")]).await;
+    }
     for condition in ["POWER(b.n - a.n, 5) = 32", "a.n = b.n AND POWER(2, a.n + b.n) = 64"] {
         let sql = format!("SELECT a.n FROM t a LEFT JOIN t b ON {condition}");
         let error = sessions.on_gpu(&sql).await.expect_err(&sql);

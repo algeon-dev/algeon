@@ -759,8 +759,9 @@ fn pow_checked_fails_only_for_a_valid_zero_base_with_a_negative_exponent() {
 }
 
 /// The device `pow` returns a neighbour of several of these results, such as
-/// 2047.9999999999998 for `2^11`. The last rows keep its zeros, infinities and
-/// `NaN`, which a product or a root alone does not give.
+/// 2047.9999999999998 for `2^11`. The rows from the reciprocals on are not
+/// exact but correctly rounded, and the last ones keep the zeros, infinities
+/// and `NaN` of `pow`, which a product or a root alone does not give.
 fn pow_checked_is_exact_where_float64_represents_the_result() {
     let smallest = f64::from_bits(1);
     let inverse_root = f64::from_bits((1023 + 537) << 52);
@@ -781,6 +782,26 @@ fn pow_checked_is_exact_where_float64_represents_the_result() {
         (0.25, 537.0, smallest),
         (smallest, -0.5, inverse_root),
         (smallest, 0.5, 1.0 / inverse_root),
+        (81.0, 0.25, 3.0),
+        (130_321.0, 0.75, 6859.0),
+        (6561.0, 0.375, 27.0),
+        (1_853_020_188_851_841.0, 0.03125, 3.0),
+        (f64::from_bits(1 << 50), 1.0 / 1024.0, 0.5),
+        (f64::from_bits(1 << 50), -1.0 / 1024.0, 2.0),
+        // The odd part and the exponent of a subnormal base and result.
+        (f64::from_bits(9), 0.5, 3.0 / inverse_root),
+        (f64::from_bits(3), 1.0, f64::from_bits(3)),
+        (1.5, -1.0, 1.0 / 1.5),
+        (10.0, -2.0, 0.01),
+        (10.0, -3.0, 0.001),
+        (10.0, -22.0, 1e-22),
+        (81.0, -0.25, 1.0 / 3.0),
+        (-3.0, -3.0, -1.0 / 27.0),
+        (1.1, 2.0, 1.1 * 1.1),
+        (300_007.0, 3.0, 27_001_890_044_100_343_u64 as f64),
+        (2.0, 0.5, 2.0_f64.sqrt()),
+        (0.5, -0.5, 2.0_f64.sqrt()),
+        (2.0, 1.5, 8.0_f64.sqrt()),
         (-1.0, 4097.0, -1.0),
         (-0.0, 3.0, -0.0),
         (-0.0, 0.5, 0.0),
@@ -806,6 +827,42 @@ fn pow_checked_is_exact_where_float64_represents_the_result() {
         assert!(same(by_row, expected), "{base:e}^{exponent} by row: {by_row:e}");
         let by_literal = eval_f64(col("x").pow_checked(lit(exponent)), &f64_df("x", &[base]))[0];
         assert!(same(by_literal, expected), "{base:e}^{exponent} by a literal exponent: {by_literal:e}");
+    }
+}
+
+/// One operation rounds correctly where `pow` can miss. A product of rounded
+/// factors is further from the result than `pow` on many of these rows, so they
+/// keep the bits of `pow`.
+fn pow_checked_rounds_one_operation_and_is_pow_otherwise() {
+    let bases = (0..20_000).map(|row| f64::from(row * 25 + 110 + row % 24) / 100.0).collect::<Vec<_>>();
+    let one_operation = |exponent: f64, base: f64| match exponent {
+        2.0 => Some(base * base),
+        0.5 => Some(base.sqrt()),
+        -1.0 => Some(1.0 / base),
+        _ => None,
+    };
+    let exponents = [2.0, 0.5, -1.0, 3.0, 4.0, 7.0, 12.5, 0.75, 0.3, -2.0, -3.0, -12.5];
+    let by_row = (0..bases.len()).map(|row| exponents[row % exponents.len()]).collect::<Vec<_>>();
+    let df = DataFrame::from_series([
+        ("x", series::<f64>("x", &bases).unwrap()),
+        ("e", series::<f64>("e", &by_row).unwrap()),
+    ])
+    .unwrap();
+    // The square of more than 36 significant bits is rounded, and none of these bases is a square.
+    let rounded = |base: f64| base.to_bits().trailing_zeros() < 17;
+    assert!(bases.iter().filter(|base| rounded(**base)).count() > 15_000);
+    let check = |exponent: Expr, exponent_of: &dyn Fn(usize) -> f64| {
+        let checked = eval_f64(col("x").pow_checked(exponent.clone()), &df);
+        let pow = eval_f64(col("x").pow(exponent), &df);
+        for (row, base) in bases.iter().copied().enumerate().filter(|(_, base)| rounded(*base)) {
+            let expected = one_operation(exponent_of(row), base).unwrap_or(pow[row]);
+            let exponent = exponent_of(row);
+            assert_eq!(checked[row].to_bits(), expected.to_bits(), "{base}^{exponent}: {:e}", checked[row]);
+        }
+    };
+    check(col("e"), &|row| by_row[row]);
+    for exponent in exponents {
+        check(lit(exponent), &|_| exponent);
     }
 }
 
@@ -1806,6 +1863,10 @@ pub(super) const CASES: &[(&str, fn())] = &[
     (
         "expr_tests::pow_checked_is_exact_where_float64_represents_the_result",
         pow_checked_is_exact_where_float64_represents_the_result,
+    ),
+    (
+        "expr_tests::pow_checked_rounds_one_operation_and_is_pow_otherwise",
+        pow_checked_rounds_one_operation_and_is_pow_otherwise,
     ),
     ("expr_tests::floor_div_builder", floor_div_builder),
     ("expr_tests::abs_builder", abs_builder),

@@ -1409,6 +1409,22 @@ unsafe extern "C" {
         out: *mut cudf_column_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
+    #[doc = " Raises a FLOAT64 column to a FLOAT64 column. Zeros, infinities and NaN follow\n IEEE 754, and a row is null where either operand is null. A result that a\n FLOAT64 represents is exact. A result is correctly rounded where one\n multiplication, division or square root gives it from exact powers of the\n base, which includes the exponents 2, 0.5, 1 and -1. The CUDA `pow` gives\n every other result.\n Sets `out_zero_to_negative` to 1 and returns no column when a row with two\n valid operands raises a zero to a negative exponent.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    pub fn cudf_float64_power_vv_ex(
+        base: cudf_column_view_handle,
+        exponent: cudf_column_view_handle,
+        out_zero_to_negative: *mut i32,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
+    #[doc = " `cudf_float64_power_vv_ex` with one exponent for every row."]
+    pub fn cudf_float64_power_vs_ex(
+        base: cudf_column_view_handle,
+        exponent: cudf_scalar_handle,
+        out_zero_to_negative: *mut i32,
+        out: *mut cudf_column_handle,
+        options: *const cudf_exec_options_t,
+    ) -> cudf_status_t;
     #[doc = " Create a table from an array of column handles.\n\n On success, all input column handles are consumed and moved into the\n returned table. The caller must NOT destroy any of the consumed column\n handles after a successful call.\n\n On failure, no input columns are consumed. The caller retains ownership of\n every input column handle and remains responsible for destroying them."]
     pub fn cudf_table_create(
         columns: *mut cudf_column_handle,

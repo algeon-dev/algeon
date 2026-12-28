@@ -248,13 +248,21 @@ impl Expr {
     /// `POWER`.
     ///
     /// Zeros, infinities and `NaN` follow IEEE 754 like [`Expr::pow`], and a
-    /// null operand gives null. For an exponent that is a multiple of 0.5, a
-    /// result that `Float64` represents is exact, such as 2048 for `2^11`.
-    /// Other finite results are within 6 units in the last place, given the
-    /// documented error of the CUDA `pow`. A zero base, `-0.0` included, with a
-    /// negative exponent fails with [`crate::ErrorCode::DivisionByZero`]
-    /// instead of giving an infinity. Operands of any other type fail with
-    /// [`crate::ErrorCode::TypeMismatch`].
+    /// null operand gives null. The accuracy of a finite result depends on the
+    /// operands:
+    ///
+    /// - A result that `Float64` represents is exact, such as 2048 for `2^11`
+    ///   and 3 for `81^0.25`.
+    /// - A result that one multiplication, division or square root gives from
+    ///   exact powers of the base is correctly rounded. This holds for the
+    ///   exponents 2, 0.5, 1 and -1 with any base, and `10^-2` is the `Float64`
+    ///   nearest to 0.01.
+    /// - Every other result is the one of the CUDA `pow`, for which NVIDIA
+    ///   documents a maximum error of 2 units in the last place.
+    ///
+    /// A zero base, `-0.0` included, with a negative exponent fails with
+    /// [`crate::ErrorCode::DivisionByZero`] instead of giving an infinity.
+    /// Operands of any other type fail with [`crate::ErrorCode::TypeMismatch`].
     pub fn pow_checked(self, exponent: impl IntoExpr) -> Expr {
         Expr::PowChecked { base: Box::new(self), exponent: Box::new(exponent.into_expr()) }
     }
