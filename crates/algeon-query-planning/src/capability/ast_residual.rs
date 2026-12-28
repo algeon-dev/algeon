@@ -75,7 +75,6 @@ pub(crate) fn join_residual_refusal<'j>(join: &'j JoinNode, inputs: &[&Schema]) 
 /// one more per level as written and at most two in this order. The engine
 /// lowers residuals in this order, so [`join_residual_refusal`] counts what
 /// the kernel allocates.
-#[doc(hidden)]
 pub fn order_join_ast_operands(expr: Expr) -> (Expr, usize) {
     let unary = |inner: Box<Expr>| {
         let (inner, intermediates) = order_join_ast_operands(*inner);
