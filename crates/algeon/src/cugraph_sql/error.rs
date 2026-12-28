@@ -1,6 +1,6 @@
 use arrow::datatypes::DataType;
 
-use super::{CUGRAPH_EDGE_WEIGHT_COLUMN, CugraphAlgorithm, CugraphRelationRole, input_types::cast_can_change_values};
+use super::{CugraphAlgorithm, input_types::cast_can_change_values};
 #[cfg(not(feature = "cugraph"))]
 use crate::gpu_functions::REQUIRED_FEATURE_DISABLED;
 use crate::{
@@ -156,22 +156,6 @@ pub(super) fn unsupported_column_type(
     } else {
         error
     }
-}
-
-/// Rejection of edge weights that are all negative or NaN literals. The
-/// execution engine rejects a weight column with such a value under the same
-/// code and `reason`.
-pub(super) fn weight_out_of_range(algorithm: CugraphAlgorithm) -> Error {
-    let function_name = algorithm.function_name();
-    let message = format!(
-        "{function_name}: the edges relation has a negative or NaN weight, and the function accepts only weights of \
-         zero or greater"
-    );
-    Error::new(ErrorCode::GraphInputInvalid, "algeon_datafusion.cugraph_sql.edge_weights", message)
-        .with_log_safe_fact("cugraph_operation", function_name)
-        .with_log_safe_fact("reason", "weight_out_of_range")
-        .with_log_safe_fact("relation_role", CugraphRelationRole::Edges.as_str())
-        .with_client_detail(ClientDetail::Field { name: CUGRAPH_EDGE_WEIGHT_COLUMN.to_string() })
 }
 
 fn type_alternatives(types: &[DataType]) -> String {

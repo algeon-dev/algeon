@@ -17,12 +17,10 @@ use datafusion::{
     common::{Column, Result as DataFusionResult, ScalarValue, TableReference},
     logical_expr::{Distinct, Expr, LogicalPlan, LogicalPlanBuilder, cast},
 };
-use query_planning::plan::GraphWeightDomain;
 
 use super::{
-    CUGRAPH_EDGE_WEIGHT_COLUMN, CugraphAlgorithm, CugraphRelationRole, CugraphVertexIdDomain,
+    CugraphAlgorithm, CugraphRelationRole, CugraphVertexIdDomain,
     definitions::CugraphRelationColumnType,
-    error::weight_out_of_range,
     logical::relation_columns,
     types::{NUMERIC_VERTEX_DTYPES, is_numeric_vertex_dtype},
 };
@@ -41,10 +39,6 @@ pub(super) const EXACT_INTEGER_VALUE_DTYPES: [DataType; 6] =
 /// [`EXACT_INTEGER_VALUE_DTYPES`], or when it is an `Int64` or `UInt64` literal
 /// that `Float64` represents exactly.
 ///
-/// The edge weights are rejected here when all of them are literals outside the
-/// weights the algorithm accepts. The execution engine checks every other
-/// weight column.
-///
 /// DataFusion plans a view as its definition under an alias. `is_view` tells
 /// such an alias from a subquery or CTE: a view is judged by its schema, so a
 /// literal in its definition does not count.
@@ -55,7 +49,6 @@ pub(super) fn convert_inputs(
     is_view: &dyn Fn(&TableReference, &LogicalPlan) -> bool,
 ) -> DataFusionResult<Vec<LogicalPlan>> {
     let widens_ids = widens_integer_ids(algorithm, &inputs, roles);
-    let restricts_weights = algorithm.native_algorithm().definition().weight_domain() != GraphWeightDomain::Any;
     roles
         .iter()
         .zip(inputs)
@@ -75,14 +68,6 @@ pub(super) fn convert_inputs(
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            if restricts_weights
-                && *role == CugraphRelationRole::Edges
-                && let Some(index) = input.schema().index_of_column_by_name(None, CUGRAPH_EDGE_WEIGHT_COLUMN)
-                && (targets[index].is_some() || FLOAT_VALUE_DTYPES.contains(input.schema().field(index).data_type()))
-                && every_row_is_literal(&input, index, is_view, &is_negative_or_nan)
-            {
-                return Err(weight_out_of_range(algorithm).into());
-            }
             if targets.iter().all(Option::is_none) {
                 return Ok(input);
             }
@@ -162,20 +147,6 @@ fn holds_exact_literals(
             Expr::Literal(ScalarValue::UInt64(Some(value)), _) => float64_represents(*value),
             _ => false,
         })
-}
-
-/// Whether `expr` is a constant below zero or NaN.
-fn is_negative_or_nan(expr: &Expr) -> bool {
-    fn constant(expr: &Expr) -> Option<ScalarValue> {
-        match expr {
-            Expr::Literal(value, _) => Some(value.clone()),
-            Expr::Negative(inner) => constant(inner)?.arithmetic_negate().ok(),
-            Expr::Cast(cast) => constant(&cast.expr)?.cast_to(cast.field.data_type()).ok(),
-            _ => None,
-        }
-    }
-    let value = constant(expr).and_then(|value| value.cast_to(&DataType::Float64).ok());
-    matches!(value, Some(ScalarValue::Float64(Some(value))) if value < 0.0 || value.is_nan())
 }
 
 /// Whether every row of column `index` comes from an expression that satisfies
