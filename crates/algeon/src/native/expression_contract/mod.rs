@@ -17,7 +17,7 @@ pub(in crate::native) use capability::{
 };
 pub(in crate::native) use join_residual::{ValidatedJoinResidual, validate_join_residual};
 pub(crate) use rejection::{
-    ExpressionCapability, ExpressionRejection, ExpressionRejectionKind, ExpressionRejectionSubject,
+    ExpressionCapability, ExpressionRejection, ExpressionRejectionKind, ExpressionRejectionSubject, truncate_sql,
 };
 pub(crate) use rendered_sql::{LiteralText, RenderedSql};
 pub(crate) use validation::contains_fallible_operation;

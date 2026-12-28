@@ -890,7 +890,9 @@ mod tests {
             final_plan_requirement_error(plan.as_ref(), FinalPlanDisposition::DataFusion, Some(&attempt.report));
 
         let blocking = detail.blocking().expect("the refusal names a subject");
+        assert_eq!(blocking.kind(), "expression");
         assert!(blocking.text().contains("`regexp_replace_pattern_must_not_be_empty`"), "{}", blocking.text());
+        assert!(blocking.text().starts_with("`regexp_replace` expression"), "{}", blocking.text());
         assert_eq!(error.fact_value("reason"), Some(capability_reason.code()));
         assert_eq!(error.fact_value("rule"), Some("regexp_replace_pattern_must_not_be_empty"));
         assert_eq!(error.fact_value("fact_collision_keys"), None);

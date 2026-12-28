@@ -84,7 +84,7 @@ contains `kind`, `text` and the fields below.
 | `binary_operator` | A binary operator over operand types it does not support natively, such as `%` on decimals. | `operator`, `left_type`, `right_type`, `expression` |
 | `unary_operator` | A unary operator over an operand type it does not support. | `operator`, `operand_type`, `expression` |
 | `literal` | A literal of a type with no native form. | `data_type`, `expression` |
-| `expression` | A rejected expression, or one the contract could not narrow further. | `expression`, `data_type` |
+| `expression` | A rejected expression, or one the contract could not narrow further. | `expression`, `data_type`; `expression_family`, `reason`, `boundary` and `rule` when plan validation or the compiled pipeline contract rejected it |
 | `column_type` | A column whose Arrow type is not native. | `column`, `data_type`, `role` |
 | `ordering` | The declared output ordering, or the input ordering a window needs, that the native plan cannot reproduce. | `required_by`, `ordering` |
 | `source` | A Parquet scan the native source contract cannot read. The candidate's `native_source_*` reason names the feature. | `object_store_url`, `object_count` |
@@ -102,7 +102,9 @@ contains `kind`, `text` and the fields below.
 - An `expression` subject includes the type it produced where that type is the
   cause.
 - `expression` holds the rejected expression in SQL form without column
-  indexes, cut at 160 characters.
+  indexes, cut at 160 characters. With an `expression_family`, such as `case`,
+  it is the native plan's form, where `input0` and `input1` are the left and
+  right join input.
 
 The text and the type names can quote the query's own SQL and identifiers.
 `EXPLAIN GPU` returns them to the session that ran the statement, and the

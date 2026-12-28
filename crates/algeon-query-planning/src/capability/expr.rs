@@ -668,7 +668,7 @@ fn expr_is_interval_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal(LiteralValue::IntervalMonthDayNano { .. }))
 }
 
-pub(super) fn expr_family(expr: &Expr) -> &'static str {
+pub(crate) fn expr_family(expr: &Expr) -> &'static str {
     match expr {
         Expr::Column(_) => "column",
         Expr::Literal(_) => "literal",

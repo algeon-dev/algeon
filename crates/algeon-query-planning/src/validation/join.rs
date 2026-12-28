@@ -32,7 +32,7 @@ use super::{
 };
 use crate::{
     backend::AnalysisContext,
-    capability::{JoinForm, classify_join},
+    capability::{JoinForm, classify_join, expr_family},
     datatypes::{is_supported_arrow_cast, is_supported_ast_cast},
     expr::{BinaryOp, ColumnQualifier, ColumnRef, DatePart, LiteralValue, UnaryMathOp},
     plan::{JoinNode, JoinOutputColumn, JoinSide, JoinType, NodeId},
@@ -389,6 +389,7 @@ fn validate_join_residual_column_sides(expr: &Expr) -> Result<()> {
             "query_engine.join.validate_residual",
             "native join residual predicates must reference at least one column from each input",
         )
+        .with_fact("expression_family", expr_family(expr))
         .with_fact("expression", expr)
         .with_fact("references_left", left)
         .with_fact("references_right", right));
@@ -504,6 +505,14 @@ fn validate_join_residual_expr(
             .with_fact("column", column.name())
             .with_fact("qualifier", qualifier.map(ToString::to_string).unwrap_or_else(|| "none".to_string()))),
         },
+        Expr::Literal(LiteralValue::Null(data_type)) => Err(QueryError::new(
+            QueryErrorCode::UnsupportedExpression,
+            "query_engine.join.validate_residual",
+            "native join residual AST has no NULL literal",
+        )
+        .with_fact("expression_family", expr_family(expr))
+        .with_fact("expression", expr)
+        .with_fact("data_type", format!("{data_type:?}"))),
         Expr::Literal(value) => validate_literal(value, ctx),
         Expr::Not(expr) => {
             let data_type =
@@ -650,6 +659,7 @@ fn validate_join_residual_expr(
             "query_engine.join.validate_residual",
             "native join residual predicates do not yet support this expression family",
         )
+        .with_fact("expression_family", expr_family(expr))
         .with_fact("expression", expr)),
     }
 }
@@ -1076,6 +1086,7 @@ fn validate_post_join_residual_expr(
             "query_engine.join.validate_residual",
             "post-join residual predicates do not yet support this expression family",
         )
+        .with_fact("expression_family", expr_family(expr))
         .with_fact("expression", expr)),
     }
 }

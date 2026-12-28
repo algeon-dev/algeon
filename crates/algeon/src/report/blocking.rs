@@ -6,7 +6,9 @@ use query_planning::datatypes::diagnostic_arrow_type;
 use serde_json::{Map, Value};
 
 use super::{NotSupportedDetail, UnsupportedColumnDetail};
-use crate::native::{ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, LiteralText, RenderedSql};
+use crate::native::{
+    ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, LiteralText, RenderedSql, truncate_sql,
+};
 
 /// Plan element, outside the expression contract, that blocked a candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -226,6 +228,23 @@ impl NotSupportedDetail {
             // caller what to change.
             let rule = admission.facts.get("rule").map_or(reason, String::as_str);
             fields.extend(admission.facts.get("rule").map(|rule| ("rule", rule.clone())));
+            if let Some(family) = admission.facts.get("expression_family") {
+                // The plan's text for the expression quotes its literals, so
+                // masked text names the family alone.
+                let expression = admission
+                    .facts
+                    .get("expression")
+                    .filter(|_| literals == LiteralText::Shown)
+                    .map(|expression| truncate_sql(expression.clone()));
+                let location = expression.as_ref().map(|text| format!(" `{text}`")).unwrap_or_default();
+                fields.push(("expression_family", family.clone()));
+                fields.extend(expression.map(|text| ("expression", text)));
+                return Blocking::new(
+                    "expression",
+                    format!("`{family}` expression{location}, by rule `{rule}` at the {boundary} boundary"),
+                    fields,
+                );
+            }
             Blocking::new(
                 "compiled_contract",
                 format!("compiled contract rule `{rule}` at the {boundary} boundary"),

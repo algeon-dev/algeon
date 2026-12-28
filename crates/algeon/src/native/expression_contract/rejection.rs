@@ -171,7 +171,8 @@ impl ExpressionRejection {
     }
 }
 
-fn truncate_sql(sql: String) -> String {
+/// Cuts expression text to the length reports show.
+pub(crate) fn truncate_sql(sql: String) -> String {
     match sql.char_indices().nth(MAX_RENDERED_SQL_CHARS) {
         Some((end, _)) => format!("{}...", &sql[..end]),
         None => sql,
