@@ -464,52 +464,128 @@ async fn window_aggregate_filters_match_datafusion() {
     sessions.close().await;
 }
 
-/// Joins whose residual runs in the cuDF join AST, which has no `CASE`: the
-/// conditions, results and base are NULL on some rows, and conditions overlap.
+/// The cuDF join AST has no `CASE`, so lowering rewrites one that reads both
+/// inputs. NULL conditions, NULL results and a missing `ELSE` all occur in the
+/// data, and conditions of one `CASE` overlap.
 #[tokio::test]
-async fn boolean_case_in_join_conditions_matches_datafusion() {
+async fn case_in_join_conditions_matches_datafusion() {
     let _serial = super::root_gpu_fixture::lock();
     let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    let many_branches = |count: usize| {
+        let branch = |index| format!(" WHEN l.o + r.o > {} THEN l.v < r.v + {}", count - index, index % 3);
+        format!("CASE{} ELSE l.b END", (0..count).map(branch).collect::<String>())
+    };
+    let many_constants =
+        (0..30).map(|label| format!(" WHEN {label} THEN l.v < r.v + {}", label % 3)).collect::<String>();
     let conditions = [
+        // Boolean results.
         "CASE l.k WHEN 0 THEN l.o < r.o WHEN 1 THEN l.o > r.o WHEN 2 THEN l.v < r.v WHEN 3 THEN r.b ELSE l.b END",
         "CASE l.k WHEN 0 THEN l.o < r.o WHEN 1 THEN l.o > r.o WHEN 2 THEN l.v < r.v WHEN 0 THEN r.b WHEN 1 THEN l.b END",
-        "CASE l.o WHEN 0 THEN r.b WHEN 1 THEN l.v < r.v WHEN 2 THEN l.v > r.v WHEN 3 THEN r.k = 1 WHEN 4 THEN r.k = 2 \
-         WHEN 5 THEN l.id < r.id WHEN 6 THEN l.id > r.id WHEN 7 THEN l.k = r.k END",
         "CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b WHEN l.k = r.k THEN l.id > r.id END",
         "CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN NULL WHEN l.k = r.k THEN false ELSE r.b END",
         "CASE l.f + 0.0 WHEN 0.0 THEN l.o < r.o WHEN -0.0 THEN l.o > r.o WHEN 1.5 THEN r.b ELSE l.v < r.v END",
-        "NOT CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b WHEN l.k = r.k THEN l.id > r.id ELSE l.o < 3 END",
-        "NOT CASE l.k WHEN 0 THEN l.o < r.o WHEN 1 THEN l.o > r.o WHEN 2 THEN l.v < r.v ELSE r.b END",
-        "(CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b WHEN l.k = r.k THEN l.id > r.id ELSE l.o < 3 END) IS NULL",
         "(l.b OR CASE WHEN l.o > r.o THEN CASE l.k WHEN 0 THEN r.b WHEN 1 THEN l.v < r.v WHEN 2 THEN l.v > r.v END \
          WHEN l.v < r.v THEN r.b WHEN l.k = r.k THEN l.id > r.id END) AND l.id > r.id",
+        // A `NOT` or a null test tells NULL from false.
+        "NOT CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b WHEN l.k = r.k THEN l.id > r.id ELSE l.o < 3 END",
+        "NOT CASE l.k WHEN 0 THEN l.o < r.o WHEN 1 THEN l.o > r.o WHEN 2 THEN l.v < r.v ELSE r.b END",
+        "NOT CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b END",
+        "NOT (l.b AND NOT CASE WHEN l.o > r.o THEN NOT CASE WHEN l.v < r.v THEN r.b END WHEN l.v < r.v THEN r.b END)",
+        "CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b END IS NULL",
+        "CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b END IS NOT NULL",
+        "(l.b AND CASE WHEN l.o > r.o THEN NULL WHEN l.v < r.v THEN r.b END) IS NULL",
+        "l.b = (r.b OR CASE WHEN l.o > r.o THEN NULL WHEN l.v < r.v THEN r.b END)",
+        "CASE WHEN l.v < r.v THEN l.b ELSE r.b END IS DISTINCT FROM CASE WHEN l.o > r.o THEN l.b END",
+        "CASE WHEN CASE WHEN l.k > r.k THEN l.b ELSE r.b END THEN l.v < r.v ELSE l.o > r.o END",
+        // Results of other types under an operator, in either order.
+        "l.v < CASE WHEN l.k > r.k THEN r.v ELSE l.id END",
+        "CASE WHEN l.k > r.k THEN r.v ELSE l.id END < l.v",
+        "l.v > CASE WHEN l.o > r.o THEN r.v WHEN l.v < r.v THEN r.id END",
+        "NOT (l.v > CASE WHEN l.o > r.o THEN r.v WHEN l.v < r.v THEN r.id END)",
+        "(l.v > CASE WHEN l.o > r.o THEN r.v WHEN l.v < r.v THEN r.id END) IS NULL",
+        "CASE WHEN l.o > r.o THEN l.v WHEN l.v < r.v THEN r.v END IS NULL",
+        "l.v IS DISTINCT FROM CASE WHEN l.o > r.o THEN r.v END AND l.id > r.id",
+        "l.v - CASE WHEN l.k > r.k THEN r.v ELSE 0 END > 5",
+        "CASE WHEN l.k > r.k THEN l.v END NOT IN (1, 5, -7)",
+        "CASE WHEN l.k > r.k THEN l.v WHEN l.o > r.o THEN r.v END \
+         < CASE WHEN l.v > r.v THEN r.o WHEN l.id < r.id THEN l.o END",
+        "CASE CASE WHEN l.k > r.k THEN 1 WHEN l.v > r.v THEN 2 END WHEN 1 THEN l.v < r.v WHEN 2 THEN r.b ELSE l.b END",
+        "l.s = CASE WHEN l.k > r.k THEN r.s ELSE 'banana' END",
+        "CAST(l.m AS DECIMAL(30, 2)) < CASE WHEN l.k > r.k THEN r.m ELSE 0 END",
+        "l.f < CASE WHEN l.k > r.k THEN r.o ELSE l.o END",
+        "l.d < CASE WHEN l.k > r.k THEN r.d + INTERVAL '1 day' ELSE l.d - INTERVAL '1 month' END",
+        "l.d + INTERVAL '1 day' < CASE WHEN l.k > r.k THEN r.d ELSE l.d + INTERVAL '2 day' END",
+        "l.tz IS NOT DISTINCT FROM CASE WHEN l.k > r.k THEN r.tz ELSE l.tz END AND l.id >= r.id",
+        // Enough branches to exhaust the AST's intermediates when evaluated in
+        // the written order.
+        &many_branches(30),
+        &format!("CASE l.v{many_constants} ELSE l.b END"),
     ];
-    let mut cases = Vec::new();
+    let (boolean, compared) = (conditions[0], conditions[16]);
+    let mut joins = Vec::new();
     for condition in conditions {
-        cases.push(format!(
-            "SELECT l.id, r.id AS rid FROM {{t}} l JOIN (SELECT * FROM {{t}} WHERE id < 40) r ON {condition} \
-             ORDER BY 1, 2"
-        ));
-        cases.push(format!(
-            "SELECT l.id, r.id AS rid FROM {{t}} l LEFT JOIN (SELECT * FROM {{t}} WHERE id < 40) r \
-             ON l.k = r.k AND {condition} ORDER BY 1, 2"
-        ));
-        cases.push(format!(
-            "SELECT l.id FROM {{t}} l WHERE NOT EXISTS (SELECT 1 FROM {{t}} r WHERE l.k = r.k AND r.id < 40 \
-             AND {condition}) ORDER BY 1"
-        ));
+        for (index, (sql, _)) in joins_on(condition).into_iter().enumerate() {
+            // Every join shape for two conditions. For the others, a keyless
+            // inner, FULL and anti join and a keyed inner, LEFT and anti join.
+            if condition == boolean || condition == compared || [0, 3, 5, 6, 7, 11].contains(&index) {
+                joins.push(sql);
+            }
+        }
     }
-    sessions.assert_parity(&cases.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    sessions.assert_parity(&joins.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    for (sql, while_matching) in joins_on(boolean).into_iter().chain(joins_on(compared)) {
+        let filters_pairs = sql.contains("ON l.k = r.k") && sql.contains("} l JOIN")
+            || sql.contains("WHERE EXISTS") && sql.contains("WHERE l.k = r.k");
+        let strategy = if filters_pairs { "bounded_one_shot_equi_join" } else { while_matching };
+        let executed = sessions.join_strategies(&sql.replace("{t}", "t")).await;
+        assert!(executed.len() == 1 && executed[0].starts_with(strategy), "{sql}: {executed:?}");
+    }
 
     // The error names the expression the join cannot evaluate.
-    for (condition, expression) in [
-        ("l.v < CASE WHEN l.k > r.k THEN r.v ELSE l.id END", "`case` expression `CASE WHEN"),
-        ("NOT CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b END", "`case` expression `CASE WHEN"),
+    let distinct_floats = "`IS DISTINCT FROM` over Float64 and Float64";
+    for (condition, blocked) in [
+        (many_branches(300).as_str(), "does not support expression in `CASE WHEN o + o > 300 THEN"),
+        ("l.f IS DISTINCT FROM CASE WHEN l.k > r.k THEN r.f ELSE l.f END", distinct_floats),
+        ("l.v % CASE WHEN l.k > r.k THEN 3 ELSE 5 END = 1", "`%` over Int64 and Int64"),
     ] {
-        let error =
-            sessions.on_gpu(&format!("SELECT l.id FROM t l JOIN t r ON {condition}")).await.expect_err(condition);
-        assert!(error.contains(expression), "{condition}: {error}");
+        for (sql, _) in joins_on(condition).into_iter().filter(|(sql, _)| sql.contains(" LEFT JOIN ")) {
+            let error = sessions.on_gpu(&sql.replace("{t}", "t")).await.expect_err(condition);
+            assert!(error.contains(blocked), "{sql}: {}", &error[..error.len().min(2000)]);
+        }
     }
+    sessions.close().await;
+}
+
+/// A `CASE` that selects the rows an operation can fail on keeps the operation
+/// from running there. The AST evaluates every operand on every candidate
+/// pair, so such a condition runs only in a join that filters matched pairs.
+#[tokio::test]
+async fn guarded_operations_in_join_conditions_stay_guarded() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    for (condition, blocked) in [
+        ("CASE WHEN r.o <> 0 THEN l.v / r.o > 3 ELSE l.b END", "`/` over Int64 and Int64"),
+        ("l.v > CASE WHEN r.o <> 0 THEN l.v / r.o ELSE r.v END", "`/` over Int64 and Int64"),
+        ("CASE WHEN l.o <> 0 THEN POWER(l.o, r.k - 3) > 0.3 ELSE l.b END", "power"),
+        ("NOT CASE WHEN l.o <> 0 THEN POWER(l.o, r.k - 3) > 0.3 END", "power"),
+    ] {
+        let joins = joins_on(condition).into_iter().map(|(sql, _)| sql).collect::<Vec<_>>();
+        let filters = [&joins[6], &joins[10]];
+        sessions.assert_parity(&filters.map(String::as_str)).await;
+        for sql in &joins {
+            let on_t = sql.replace("{t}", "t");
+            if filters.contains(&sql) {
+                assert_eq!(sessions.join_strategies(&on_t).await, ["bounded_one_shot_equi_join"], "{sql}");
+                continue;
+            }
+            let error = sessions.on_gpu(&on_t).await.expect_err(sql);
+            assert!(error.contains("GPU execution does not support") && error.contains(blocked), "{sql}: {error}");
+        }
+    }
+    // Without the guard the operation fails, so the guard is what the join
+    // evaluates first.
+    let unguarded = "SELECT l.id FROM t l JOIN t r ON l.k = r.k AND POWER(l.o, r.k - 3) > 0.3";
+    sessions.on_gpu(unguarded).await.expect_err(unguarded);
     sessions.close().await;
 }
 

@@ -39,6 +39,7 @@ pub(crate) enum ExpressionCapability {
     JoinResidualSideSchema,
     JoinResidualCastTarget,
     JoinResidualScalarFunction,
+    JoinResidualCaseSize,
     CaseActivationSize,
 }
 

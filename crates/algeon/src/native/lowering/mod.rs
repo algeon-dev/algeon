@@ -15,6 +15,7 @@ mod expr;
 mod join;
 mod join_output;
 mod join_residual;
+mod join_residual_case;
 mod naming;
 mod sort;
 mod source;

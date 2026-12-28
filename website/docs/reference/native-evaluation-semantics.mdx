@@ -108,6 +108,34 @@ Each top-level `AND` condition sees only the pairs that passed earlier condition
 For other join shapes, check the [coverage report](./gpu-coverage-report.mdx#what-blocked-a-candidate)
 for the operation that kept the join on DataFusion.
 
+### `CASE` in join conditions
+
+An inner equi join, and a semi equi join that builds the right input, run a
+`CASE` over columns of both inputs on the pairs with matching keys. There it
+[guards](#guarded-evaluation) operations that can fail, as in a filter.
+
+Every other join evaluates its condition for each candidate pair with an
+evaluator that has no `CASE`. Planning rewrites the condition for it as `AND`,
+`OR` and tests for true, false and `NULL` over the branches:
+
+```sql
+a.v < CASE WHEN a.k > b.k THEN b.v ELSE a.w END
+-- becomes
+(a.k > b.k AND a.v < b.v)
+OR ((a.k > b.k) IS DISTINCT FROM TRUE AND a.v < a.w)
+```
+
+The rewrite keeps the first branch whose condition is true and the `NULL` of a
+missing `ELSE`. It does not keep a guard, because each pair evaluates every
+part. A branch with an operation that can fail therefore keeps such a join on
+DataFusion.
+
+A rewritten condition can hold about 4,000 operators, columns and constants. An
+operator over two `CASE` expressions counts each combination of their
+branches. The join stays on DataFusion above that limit, and the
+[coverage report](./gpu-coverage-report.mdx#what-blocked-a-candidate) names the
+`CASE`.
+
 <details>
 <summary>Expressions that can move before a join</summary>
 

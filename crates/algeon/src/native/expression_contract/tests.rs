@@ -351,6 +351,32 @@ fn join_residual_cast_to_an_ast_target_that_can_fail_evaluates_after_matching() 
 }
 
 #[test]
+fn join_residual_moves_a_cast_into_the_branches_of_a_case_unless_it_can_fail() {
+    let (left_schema, right_schema, schema) = join_residual_schemas();
+    let column = |name: &str| col(name, &schema).unwrap();
+    // `n < CAST(CASE WHEN n > r THEN r END AS target)`
+    let compared = |target: &DataType| {
+        let when = binary(column("n"), Operator::Gt, column("r"), &schema).unwrap();
+        let case = Arc::new(CaseExpr::try_new(None, vec![(when, column("r"))], None).unwrap());
+        let cast = |expr| Arc::new(CastExpr::new(expr, target.clone(), None)) as Arc<dyn PhysicalExpr>;
+        join_residual_filter(binary(cast(column("n")), Operator::Lt, cast(case), &schema).unwrap(), &schema)
+    };
+    let left_join = Some((&NativeJoinType::Left, NativeJoinSide::Right));
+
+    let filter = compared(&DataType::Decimal128(12, 0));
+    let validated = validate_join_residual(&filter, &left_schema, &right_schema, left_join).unwrap();
+    let sides = validated.materializations().iter().map(|site| site.side).collect::<Vec<_>>();
+    assert_eq!(sides, [DataFusionJoinSide::Left, DataFusionJoinSide::Right], "each input computes its own cast");
+
+    let filter = compared(&DataType::Int8);
+    let rejection = validate_join_residual(&filter, &left_schema, &right_schema, left_join).unwrap_err();
+    assert_eq!(
+        rejection.subject(),
+        &ExpressionRejectionSubject::Cast { source: DataType::Int32, target: DataType::Int8 }
+    );
+}
+
+#[test]
 fn join_residual_rejects_cross_input_expressions_neither_evaluator_runs() {
     let (left_schema, right_schema, schema) = join_residual_schemas();
     let column = |name: &str| col(name, &schema).unwrap();
