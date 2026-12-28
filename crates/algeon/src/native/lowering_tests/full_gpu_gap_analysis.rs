@@ -523,6 +523,22 @@ const JOIN_RESIDUAL_CASES: &[GpuGapCase] = &[
               AND ((s.payload IS DISTINCT FROM 5) OR b.name IS NOT DISTINCT FROM s.name)",
         expected: ExpectedGpuCoverageOutcome::Selected,
     },
+    // The AST reads NaN as distinct from itself, which DataFusion does not.
+    GpuGapCase {
+        id: "join_residual_null_aware_float_comparison_left",
+
+        sql: "SELECT b.id, s.id AS sid FROM bench b LEFT JOIN bench s ON b.key = s.key \
+              AND CAST(b.payload AS DOUBLE) IS DISTINCT FROM CAST(s.payload AS DOUBLE)",
+        expected: ExpectedGpuCoverageOutcome::NotSupported {
+            reason: CapabilityReason::UnsupportedType,
+            unsupported_category: "type",
+            blocking: (
+                "binary_operator",
+                "binary operator `IS DISTINCT FROM` over Float64 and Float64 in \
+                 `CAST(payload AS Float64) IS DISTINCT FROM CAST(payload AS Float64)`",
+            ),
+        },
+    },
     GpuGapCase {
         id: "join_residual_concatenation",
 

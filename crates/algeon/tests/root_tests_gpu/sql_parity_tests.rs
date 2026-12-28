@@ -32,7 +32,7 @@ use datafusion::{
     common::{NullHandling, UnnestOptions},
     error::DataFusionError,
     execution::SessionStateBuilder,
-    physical_plan::displayable,
+    physical_plan::{ExecutionPlan, collect, displayable},
     prelude::{ParquetReadOptions, SessionConfig, SessionContext, col},
 };
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
@@ -258,6 +258,27 @@ impl Sessions {
         assert!(failures.is_empty(), "{} of {} runs differ:\n{}", failures.len(), cases.len() * 2, failures.join("\n"));
     }
 
+    /// Runs `sql` on the GPU and returns the execution strategy of each join.
+    async fn join_strategies(&self, sql: &str) -> Vec<String> {
+        fn collect_strategies(plan: &dyn ExecutionPlan, strategies: &mut Vec<String>) {
+            // The metric's total carries no label.
+            for metric in plan.metrics().iter().flat_map(|metrics| metrics.iter()) {
+                if metric.value().name() == "native_join_strategy_rows" {
+                    let labels = metric.labels().iter().filter(|label| label.name() == "execution_strategy");
+                    strategies.extend(labels.map(|label| label.value().to_string()));
+                }
+            }
+            for child in plan.children() {
+                collect_strategies(child.as_ref(), strategies);
+            }
+        }
+        let plan = self.gpu.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        collect(Arc::clone(&plan), self.gpu.task_ctx()).await.unwrap();
+        let mut strategies = Vec::new();
+        collect_strategies(plan.as_ref(), &mut strategies);
+        strategies
+    }
+
     async fn close(self) {
         self.backend.close_and_wait_async(Duration::from_secs(10)).await.unwrap();
     }
@@ -476,11 +497,84 @@ async fn boolean_case_in_join_conditions_matches_datafusion() {
     for (condition, expression) in [
         ("l.v < CASE WHEN l.k > r.k THEN r.v ELSE l.id END", "`case` expression `CASE WHEN"),
         ("NOT CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b END", "`case` expression `CASE WHEN"),
-        ("l.v IS DISTINCT FROM r.v", "`is_distinct_from` expression `("),
     ] {
         let error =
             sessions.on_gpu(&format!("SELECT l.id FROM t l JOIN t r ON {condition}")).await.expect_err(condition);
         assert!(error.contains(expression), "{condition}: {error}");
+    }
+    sessions.close().await;
+}
+
+/// Join shapes for a condition over `l` and `r`, with the prefix of the
+/// execution strategies that evaluate it while matching. The first group has
+/// no equality key.
+fn joins_on(condition: &str) -> Vec<(String, &'static str)> {
+    let right = "(SELECT * FROM {t} WHERE id < 40) r";
+    let mut joins = Vec::new();
+    for (key, strategy) in [("", "bounded_keyless_conditional_"), ("l.k = r.k AND ", "bounded_mixed_")] {
+        for kind in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+            joins.push((
+                format!("SELECT l.id, r.id AS rid FROM {{t}} l {kind} {right} ON {key}({condition}) ORDER BY 1, 2"),
+                strategy,
+            ));
+        }
+        for exists in ["EXISTS", "NOT EXISTS"] {
+            joins.push((
+                format!(
+                    "SELECT l.id FROM {{t}} l WHERE {exists} (SELECT 1 FROM {right} WHERE {key}({condition})) ORDER BY 1"
+                ),
+                strategy,
+            ));
+        }
+    }
+    joins
+}
+
+/// `IS [NOT] DISTINCT FROM` over both inputs runs in the cuDF join AST. The
+/// operands are NULL on one side, both sides or neither.
+#[tokio::test]
+async fn null_aware_comparisons_in_join_conditions_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    // DataFusion turns a top-level `IS NOT DISTINCT FROM` of a keyless join
+    // into a key, so each condition has a part that keeps it in the residual.
+    let conditions = [
+        "l.v IS DISTINCT FROM r.v",
+        "l.o IS NOT DISTINCT FROM r.v OR l.id = r.id",
+        "(l.s IS NOT DISTINCT FROM r.s OR l.v < r.v) AND l.b IS DISTINCT FROM r.b",
+        "l.ts IS NOT DISTINCT FROM r.ts OR (l.tz IS DISTINCT FROM r.tz AND l.id < r.id)",
+        "NOT (l.m IS DISTINCT FROM r.m) OR l.o = r.o",
+        "l.d IS NOT DISTINCT FROM r.d + INTERVAL '1 day' OR l.d - INTERVAL '1 month' IS NOT DISTINCT FROM r.d",
+        "(l.v IS DISTINCT FROM r.v) = l.b",
+        "(l.o < r.o) IS NOT DISTINCT FROM (l.v < r.v)",
+        "CASE WHEN l.b IS NOT DISTINCT FROM r.b THEN l.o < r.o ELSE l.s IS NOT DISTINCT FROM r.s END",
+    ];
+    let joins = conditions.into_iter().flat_map(joins_on).collect::<Vec<_>>();
+    sessions.assert_parity(&joins.iter().map(|(sql, _)| sql.as_str()).collect::<Vec<_>>()).await;
+    for (sql, strategy) in joins_on(conditions[0]).into_iter().chain(joins_on(conditions[1])) {
+        let executed = sessions.join_strategies(&sql.replace("{t}", "t")).await;
+        assert!(executed.len() == 1 && executed[0].starts_with(strategy), "{sql}: {executed:?}");
+    }
+
+    // The two predicates split every pair between them, so neither is NULL.
+    let mut kept = 0;
+    for condition in ["l.v IS DISTINCT FROM r.v", "(l.v IS NOT DISTINCT FROM r.v OR l.id < 0)"] {
+        let rows =
+            sessions.on_gpu(&format!("SELECT l.id, r.id AS rid FROM t l JOIN t r ON {condition}")).await.unwrap();
+        kept += rows.len() - 1;
+    }
+    assert_eq!(kept, ROWS * ROWS);
+
+    // The AST reads NaN as distinct from itself, which DataFusion does not.
+    let condition = "(l.f IS DISTINCT FROM r.f OR l.id = r.id)";
+    for join in [
+        format!("SELECT l.id FROM t l JOIN t r ON {condition}"),
+        format!("SELECT l.id FROM t l LEFT JOIN t r ON l.k = r.k AND {condition}"),
+        format!("SELECT l.id FROM t l FULL JOIN t r ON l.k = r.k AND {condition}"),
+        format!("SELECT l.id FROM t l WHERE NOT EXISTS (SELECT 1 FROM t r WHERE l.k = r.k AND {condition})"),
+    ] {
+        let error = sessions.on_gpu(&join).await.expect_err(&join);
+        assert!(error.contains("`IS DISTINCT FROM` over Float64 and Float64"), "{join}: {error}");
     }
     sessions.close().await;
 }
