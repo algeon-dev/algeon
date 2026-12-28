@@ -26,7 +26,7 @@ use super::{
         CugraphRelationColumnDefinition, CugraphRelationColumnType, CugraphValueDefinition, CugraphValueRange,
         arguments_for_algorithm,
     },
-    input_types::{accepted_value_dtypes, convert_inputs},
+    input_types::{accepted_edge_id_dtypes, accepted_value_dtypes, convert_inputs},
     options,
     relation_planner::relation_role,
     types::{NUMERIC_VERTEX_DTYPES, STRING_VERTEX_DTYPES, supported_vertex_dtypes},
@@ -42,7 +42,7 @@ use crate::{
 const IGNORED_EDGE_WEIGHT_DESCRIPTION: &str = "edge weight, accepted and ignored by this algorithm";
 
 /// The one column a call accepts by its values. `data_types` cannot list it.
-const EXACT_LITERAL_DESCRIPTION: &str = "an Int64 or UInt64 column is accepted only when it is an integer literal in the query that Float64 represents exactly";
+const EXACT_LITERAL_DESCRIPTION: &str = "an Int64 or UInt64 column is accepted only when every value is an integer literal that Float64 represents exactly, written in a select list, in VALUES or in each branch of a UNION; the literals may pass through a subquery, a CTE, WHERE, DISTINCT, ORDER BY or LIMIT, but not through a view, a join, UNNEST or GROUP BY";
 
 /// cuGraph's family adapter for the common GPU metadata catalog.
 #[derive(Debug, Clone, PartialEq)]
@@ -268,7 +268,7 @@ fn descriptor(
                     "name": column.name,
                     "required": column.required,
                     "type": relation_column_type(column.column_type),
-                    "data_types": relation_column_data_types(column.column_type),
+                    "data_types": relation_column_data_types(algorithm, column.column_type),
                     "description": relation_column_description(column, edges && ignores_weight),
                 })).collect::<Vec<_>>(),
             });
@@ -634,10 +634,10 @@ fn mapped_numeric_endpoint_types(algorithm: CugraphAlgorithm) -> Vec<String> {
 /// vertex columns of one call are all integers or all strings, and edge IDs
 /// exist only beside integer vertices; `gpu_validate_call` enforces both per
 /// call.
-fn relation_column_data_types(column_type: CugraphRelationColumnType) -> Vec<String> {
+fn relation_column_data_types(algorithm: CugraphAlgorithm, column_type: CugraphRelationColumnType) -> Vec<String> {
     type_names(&match column_type {
         CugraphRelationColumnType::VertexId => supported_vertex_dtypes(),
-        CugraphRelationColumnType::EdgeId => NUMERIC_VERTEX_DTYPES.to_vec(),
+        CugraphRelationColumnType::EdgeId => accepted_edge_id_dtypes(algorithm).to_vec(),
         CugraphRelationColumnType::Numeric => accepted_value_dtypes(),
         CugraphRelationColumnType::Float32 => vec![DataType::Float32],
     })

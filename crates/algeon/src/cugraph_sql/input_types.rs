@@ -1,9 +1,14 @@
 //! Type rules for the relation columns of a cuGraph call.
 //!
 //! SQL planning and `gpu_validate_call` convert the inputs of a call here
-//! before the schema checks run. A conversion happens only when it keeps every
-//! value. The checks reject the columns left over, which still have the type
-//! the caller gave them.
+//! before the schema checks run. A conversion to `Int64` or `Float64` happens
+//! only when the new type represents every value of the column. The checks
+//! reject the columns left over, which still have the type the caller gave
+//! them.
+//!
+//! The converted column is what the plan feeds to the graph. Personalized
+//! PageRank then reads personalization values in the type of the edge weights,
+//! which is `Float32` for `Float32` weights and for a graph without weights.
 
 use std::f64::consts::LOG2_10;
 
@@ -14,8 +19,10 @@ use datafusion::{
 };
 
 use super::{
-    CugraphAlgorithm, CugraphRelationRole, CugraphVertexIdDomain, definitions::CugraphRelationColumnType,
-    logical::relation_columns, types::is_numeric_vertex_dtype,
+    CugraphAlgorithm, CugraphRelationRole, CugraphVertexIdDomain,
+    definitions::CugraphRelationColumnType,
+    logical::relation_columns,
+    types::{NUMERIC_VERTEX_DTYPES, is_numeric_vertex_dtype},
 };
 
 /// Types cuGraph reads as edge weights and vertex values.
@@ -127,21 +134,33 @@ fn widens_integer_ids(algorithm: CugraphAlgorithm, inputs: &[LogicalPlan], roles
         && has_id(DataType::Int64, !CugraphVertexIdDomain::Int64.requires_mapping(algorithm))
 }
 
-/// Whether every row of column `index` comes from an `Int64` or `UInt64`
-/// literal that `Float64` represents exactly.
-///
-/// The search follows projections and aliases, through operators that only
-/// select or reorder rows, to literals in a select list or in `VALUES`.
+/// Whether `index` is an `Int64` or `UInt64` column whose every row comes from
+/// an integer literal that `Float64` represents exactly.
 fn holds_exact_literals(
     plan: &LogicalPlan,
     index: usize,
     is_view: &dyn Fn(&TableReference, &LogicalPlan) -> bool,
 ) -> bool {
-    let exact = |expr: &Expr| match expr {
-        Expr::Literal(ScalarValue::Int64(Some(value)), _) => float64_represents(value.unsigned_abs()),
-        Expr::Literal(ScalarValue::UInt64(Some(value)), _) => float64_represents(*value),
-        _ => false,
-    };
+    matches!(plan.schema().field(index).data_type(), DataType::Int64 | DataType::UInt64)
+        && every_row_is_literal(plan, index, is_view, &|expr| match expr {
+            Expr::Literal(ScalarValue::Int64(Some(value)), _) => float64_represents(value.unsigned_abs()),
+            Expr::Literal(ScalarValue::UInt64(Some(value)), _) => float64_represents(*value),
+            _ => false,
+        })
+}
+
+/// Whether every row of column `index` comes from an expression that satisfies
+/// `accepts`.
+///
+/// The search follows columns and aliases, through operators that only select,
+/// reorder or append rows, to a select list or `VALUES`. It stops at a view.
+fn every_row_is_literal(
+    plan: &LogicalPlan,
+    index: usize,
+    is_view: &dyn Fn(&TableReference, &LogicalPlan) -> bool,
+    accepts: &dyn Fn(&Expr) -> bool,
+) -> bool {
+    let holds = |input: &LogicalPlan, index| every_row_is_literal(input, index, is_view, accepts);
     match plan {
         LogicalPlan::Projection(projection) => projection.expr.get(index).is_some_and(|expr| {
             let mut expr = expr;
@@ -153,18 +172,17 @@ fn holds_exact_literals(
                     .input
                     .schema()
                     .maybe_index_of_column(column)
-                    .is_some_and(|index| holds_exact_literals(&projection.input, index, is_view)),
-                expr => exact(expr),
+                    .is_some_and(|index| holds(&projection.input, index)),
+                expr => accepts(expr),
             }
         }),
-        LogicalPlan::Values(values) => values.values.iter().all(|row| row.get(index).is_some_and(exact)),
-        LogicalPlan::SubqueryAlias(alias) => {
-            !is_view(&alias.alias, &alias.input) && holds_exact_literals(&alias.input, index, is_view)
-        },
-        LogicalPlan::Filter(filter) => holds_exact_literals(&filter.input, index, is_view),
-        LogicalPlan::Sort(sort) => holds_exact_literals(&sort.input, index, is_view),
-        LogicalPlan::Limit(limit) => holds_exact_literals(&limit.input, index, is_view),
-        LogicalPlan::Distinct(Distinct::All(input)) => holds_exact_literals(input, index, is_view),
+        LogicalPlan::Values(values) => values.values.iter().all(|row| row.get(index).is_some_and(accepts)),
+        LogicalPlan::SubqueryAlias(alias) => !is_view(&alias.alias, &alias.input) && holds(&alias.input, index),
+        LogicalPlan::Filter(filter) => holds(&filter.input, index),
+        LogicalPlan::Sort(sort) => holds(&sort.input, index),
+        LogicalPlan::Limit(limit) => holds(&limit.input, index),
+        LogicalPlan::Distinct(Distinct::All(input)) => holds(input, index),
+        LogicalPlan::Union(union) => union.inputs.iter().all(|input| holds(input, index)),
         _ => false,
     }
 }
@@ -181,11 +199,21 @@ pub(super) fn accepted_value_dtypes() -> Vec<DataType> {
     EXACT_INTEGER_VALUE_DTYPES.into_iter().chain(FLOAT_VALUE_DTYPES).collect()
 }
 
-/// Whether some value of the numeric type `actual` has no equal in any of the
-/// `accepted` types. `None` when `actual` is not numeric or no type is accepted.
-pub(super) fn cast_can_change_values(actual: &DataType, accepted: &[DataType]) -> Option<bool> {
-    (actual.is_numeric() && !accepted.is_empty())
-        .then(|| !accepted.iter().any(|target| holds_every_value(actual, target)))
+/// Types an edge ID is accepted by beside integer vertices.
+///
+/// An `Int64` edge ID widens `Int32` vertices to `Int64`. An algorithm that maps
+/// `Int64` vertices through a codebook would then have no edge IDs, so it
+/// accepts only `Int32`.
+pub(super) fn accepted_edge_id_dtypes(algorithm: CugraphAlgorithm) -> &'static [DataType] {
+    if CugraphVertexIdDomain::Int64.requires_mapping(algorithm) { &[DataType::Int32] } else { &NUMERIC_VERTEX_DTYPES }
+}
+
+/// Whether a cast of the numeric type `actual` to at least one of the
+/// `expected` types can change a value. `None` when `actual` is not numeric or
+/// no type is expected.
+pub(super) fn cast_can_change_values(actual: &DataType, expected: &[DataType]) -> Option<bool> {
+    (actual.is_numeric() && !expected.is_empty())
+        .then(|| !expected.iter().all(|target| holds_every_value(actual, target)))
 }
 
 fn holds_every_value(source: &DataType, target: &DataType) -> bool {
@@ -230,7 +258,7 @@ fn integer_range(data_type: &DataType) -> Option<(u32, bool)> {
 mod tests {
     use arrow::datatypes::DataType;
 
-    use super::{accepted_value_dtypes, cast_can_change_values, float64_represents};
+    use super::{FLOAT_VALUE_DTYPES, cast_can_change_values, float64_represents};
 
     #[test]
     fn float64_represents_an_integer_with_at_most_53_significant_bits() {
@@ -253,13 +281,18 @@ mod tests {
     }
 
     #[test]
-    fn a_cast_can_change_values_when_no_accepted_type_holds_them_all() {
-        let values = accepted_value_dtypes();
-        for (actual, accepted, expected) in [
+    fn a_cast_can_change_values_when_one_expected_type_does_not_hold_them_all() {
+        let values = FLOAT_VALUE_DTYPES.to_vec();
+        for (actual, targets, expected) in [
             (DataType::Int64, values.clone(), Some(true)),
             (DataType::UInt64, values.clone(), Some(true)),
-            (DataType::Decimal128(15, 0), values.clone(), Some(false)),
-            (DataType::Decimal128(16, 0), values.clone(), Some(true)),
+            // `Float64` holds every value of these two types and `Float32` does not.
+            (DataType::Decimal128(15, 0), values.clone(), Some(true)),
+            (DataType::Decimal128(15, 0), vec![DataType::Float64], Some(false)),
+            (DataType::Decimal128(16, 0), vec![DataType::Float64], Some(true)),
+            (DataType::Decimal128(7, 0), values.clone(), Some(false)),
+            // 16777217 fits this type and not `Float32`.
+            (DataType::Decimal128(10, 0), values.clone(), Some(true)),
             (DataType::Decimal128(10, 2), values.clone(), Some(true)),
             (DataType::Utf8, values, None),
             (DataType::Int32, vec![DataType::Float32], Some(true)),
@@ -267,11 +300,13 @@ mod tests {
             (DataType::Float64, vec![DataType::Float32], Some(true)),
             (DataType::Int64, vec![DataType::Int32], Some(true)),
             (DataType::UInt32, vec![DataType::Int32], Some(true)),
-            (DataType::UInt32, vec![DataType::Int32, DataType::Int64], Some(false)),
-            (DataType::Int64, vec![DataType::Utf8], Some(false)),
+            (DataType::UInt32, vec![DataType::Int32, DataType::Int64], Some(true)),
+            (DataType::UInt16, vec![DataType::Int32, DataType::Int64], Some(false)),
+            (DataType::Float64, vec![DataType::Int32, DataType::Int64, DataType::Utf8], Some(true)),
+            (DataType::Int64, vec![DataType::Utf8, DataType::LargeUtf8], Some(false)),
             (DataType::Int64, vec![], None),
         ] {
-            assert_eq!(cast_can_change_values(&actual, &accepted), expected, "{actual} to {accepted:?}");
+            assert_eq!(cast_can_change_values(&actual, &targets), expected, "{actual} to {targets:?}");
         }
     }
 }

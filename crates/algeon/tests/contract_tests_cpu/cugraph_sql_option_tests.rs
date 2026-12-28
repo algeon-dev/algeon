@@ -794,7 +794,8 @@ async fn cugraph_vertex_dtype_rejection_lists_the_supported_vertex_types() {
     assert_eq!(typed.code(), ErrorCode::UnsupportedType);
     assert_eq!(
         typed.message(),
-        "cugraph_pagerank edges column 'src' must have type Int32, Int64, Utf8, LargeUtf8 or Utf8View"
+        "cugraph_pagerank edges column 'src' must have type Int32, Int64, Utf8, LargeUtf8 or Utf8View; \
+         a cast to an accepted type can change its values"
     );
 }
 
@@ -1002,7 +1003,9 @@ async fn cugraph_reads_narrow_integer_weights_and_values_as_double() {
 async fn cugraph_reads_a_wide_integer_literal_only_when_double_represents_it() {
     let ctx = integer_vertex_context();
     register_table(&ctx, "wide", &[("n", DataType::Int64)]);
-    ctx.sql("CREATE VIEW one AS SELECT 1 AS n").await.unwrap().collect().await.unwrap();
+    for view in ["one AS SELECT 1 AS n", "ones AS SELECT 1 AS n UNION ALL SELECT 2"] {
+        ctx.sql(&format!("CREATE VIEW {view}")).await.unwrap().collect().await.unwrap();
+    }
     for (expression, from, accepted) in [
         ("1", "", true),
         ("0", "", true),
@@ -1019,8 +1022,21 @@ async fn cugraph_reads_a_wide_integer_literal_only_when_double_represents_it() {
         ("n", " FROM (SELECT m AS n FROM (SELECT 7 AS m) AS a) AS b WHERE n > 0", true),
         ("n", " FROM (VALUES (1), (2)) AS v (n)", true),
         ("n", " FROM (VALUES (1), (9007199254740993)) AS v (n)", false),
+        // Every branch of a union must hold such literals.
+        ("n", " FROM (SELECT 1 AS n UNION ALL SELECT 2) AS u", true),
+        ("n", " FROM (SELECT 1 AS n UNION SELECT 2 UNION SELECT 3) AS u", true),
+        ("n", " FROM (SELECT DISTINCT n FROM (VALUES (1), (2)) AS v (n) ORDER BY n LIMIT 1) AS u", true),
+        ("n", " FROM (SELECT 1 AS n UNION ALL SELECT 9007199254740993) AS u", false),
+        ("n", " FROM (SELECT 1 AS n UNION ALL SELECT n FROM wide) AS u", false),
+        ("n", " FROM (SELECT 1 AS n UNION SELECT n FROM one) AS u", false),
+        ("n", " FROM (SELECT 1 AS n UNION ALL SELECT COUNT(*) FROM wide) AS u", false),
+        ("n", " FROM (SELECT 1 AS n) AS a CROSS JOIN (SELECT 2 AS m) AS b", false),
+        ("n", " FROM (SELECT unnest([1, 2]) AS n) AS u", false),
+        ("n", " FROM (SELECT 1 AS n GROUP BY 1) AS u", false),
+        ("MAX(n)", " FROM (VALUES (1), (2)) AS v (n)", false),
         // These columns are judged by their type.
         ("n", " FROM wide", false),
+        ("n", " FROM ones", false),
         ("n", " FROM one", false),
         ("n", " FROM one AS renamed", false),
         ("COUNT(*)", " FROM wide", false),
@@ -1046,6 +1062,56 @@ async fn cugraph_reads_a_wide_integer_literal_only_when_double_represents_it() {
     let bound = plan.clone().with_param_values(vec![ScalarValue::from(0.5)]).unwrap();
     assert_eq!(plan.schema(), bound.schema());
     ctx.state().create_physical_plan(&bound).await.unwrap();
+}
+
+/// The catalog lists an edge ID type exactly when SQL planning and
+/// `gpu_validate_call` accept it beside integer vertices, for every function.
+#[tokio::test]
+async fn cugraph_edge_id_types_agree_with_the_catalog() {
+    let ctx = cugraph_context();
+    let candidates = [
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::UInt32,
+        DataType::UInt64,
+        DataType::Float64,
+        DataType::Utf8,
+    ];
+    for data_type in &candidates {
+        register_table(
+            &ctx,
+            &format!("edges_{data_type}").to_lowercase(),
+            &[
+                ("src", DataType::Int32),
+                ("dst", DataType::Int32),
+                ("weight", DataType::Float64),
+                ("edge_id", data_type.clone()),
+            ],
+        );
+    }
+    for function in cugraph_functions(&ctx).await {
+        let mut described = describe(&ctx, &function).await;
+        let sql = format!("SELECT relation_roles_json FROM {GPU_DESCRIBE_FUNCTION_FUNCTION}('{function}')");
+        let roles: Value =
+            serde_json::from_str(&text(&collect(&ctx, &sql).await, "relation_roles_json", 0).unwrap()).unwrap();
+        let named = |items: &Value, name: &str| {
+            items.as_array().unwrap().iter().find(|item| item["name"] == name).cloned().expect(name)
+        };
+        let advertised = named(&named(&roles, "edges")["fields"], "edge_id")["data_types"].clone();
+        let mut planned = Vec::new();
+        let mut validated = Vec::new();
+        for data_type in &candidates {
+            described.relations.insert("edges".into(), format!("edges_{data_type}").to_lowercase());
+            if plan_rejection(&ctx, &described, &Map::new()).await.is_none() {
+                planned.push(data_type.to_string());
+            }
+            if validate(&ctx, &described, &Map::new()).await.0 {
+                validated.push(data_type.to_string());
+            }
+        }
+        assert_eq!((json!(planned), json!(validated)), (advertised.clone(), advertised), "{function}");
+    }
 }
 
 /// A rejected column travels as typed facts: a caller reads the relation, the
@@ -1131,6 +1197,16 @@ async fn cugraph_rejects_a_column_type_with_typed_facts() {
             Some(true),
             edge_id,
         ),
+        // Int64 holds every UInt32, and Int32 does not.
+        (
+            "cugraph_pagerank(edges => (SELECT src, CAST(dst AS INT UNSIGNED) AS dst FROM edges_i32))",
+            "edges",
+            "dst",
+            DataType::UInt32,
+            [integers.as_slice(), &strings].concat(),
+            Some(true),
+            vertex,
+        ),
         // Int64 vertices of this function go through a codebook without edge
         // IDs, so a wide edge ID cannot widen the vertices.
         (
@@ -1176,9 +1252,41 @@ async fn cugraph_rejects_a_column_type_with_typed_facts() {
             "personalization",
             "value",
             DataType::Decimal128(10, 2),
-            values,
+            values.clone(),
             Some(true),
             value,
+        ),
+        // DOUBLE holds every integer of ten digits. FLOAT rounds 16777217.
+        (
+            "cugraph_sssp(edges => (SELECT src, dst, CAST(16777217 AS DECIMAL(10, 0)) AS weight FROM edges_i32),
+             source_vertex => 1)",
+            "edges",
+            "weight",
+            DataType::Decimal128(10, 0),
+            values.clone(),
+            Some(true),
+            weight,
+        ),
+        // Both types hold every integer of seven digits.
+        (
+            "cugraph_personalized_pagerank(edges => (SELECT src, dst FROM edges_i32),
+             personalization => (SELECT vertex, CAST(value AS DECIMAL(7, 0)) AS value FROM vertices_i32))",
+            "personalization",
+            "value",
+            DataType::Decimal128(7, 0),
+            values.clone(),
+            Some(false),
+            value,
+        ),
+        // A cast of text can fail, which is no answer to the question.
+        (
+            "cugraph_sssp(edges => (SELECT src, dst, 'x' AS weight FROM edges_i32), source_vertex => 1)",
+            "edges",
+            "weight",
+            DataType::Utf8,
+            values,
+            None,
+            weight,
         ),
         (
             "cugraph_force_atlas2(edges => (SELECT src, dst FROM edges_i32),

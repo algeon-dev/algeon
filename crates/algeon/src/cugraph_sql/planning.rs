@@ -29,7 +29,7 @@ use super::{
     CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_ID_COLUMN, CUGRAPH_EDGE_SOURCE_COLUMN, CUGRAPH_EDGE_WEIGHT_COLUMN,
     CugraphAlgorithmSpec, CugraphRelationRole, CugraphVertexIdDomain, PredicateSourceColumnRole,
     error::{VERTEX_DTYPE_MISMATCH, missing_column, unsupported_column_type},
-    input_types::FLOAT_VALUE_DTYPES,
+    input_types::{FLOAT_VALUE_DTYPES, accepted_edge_id_dtypes},
     types::NUMERIC_VERTEX_DTYPES,
     vertex_id_domain_for_call,
 };
@@ -359,19 +359,12 @@ fn validate_edge_id_type(
     if vertex_domain.accepts(actual) {
         return Ok(());
     }
-    // An Int64 edge ID widens Int32 vertices, unless the algorithm would then
-    // map them.
-    let accepted: &[DataType] = if CugraphVertexIdDomain::Int64.requires_mapping(spec.algorithm) {
-        &[DataType::Int32]
-    } else {
-        &NUMERIC_VERTEX_DTYPES
-    };
     Err(unsupported_column_type(
         spec.algorithm,
         relation_role,
         CUGRAPH_EDGE_ID_COLUMN,
         actual,
-        accepted,
+        accepted_edge_id_dtypes(spec.algorithm),
         "unsupported_edge_id_dtype",
         "",
     ))

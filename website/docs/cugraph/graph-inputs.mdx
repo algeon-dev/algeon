@@ -69,9 +69,16 @@ FROM cugraph_pagerank(
 );
 ```
 
-An integer literal such as `1 AS value` is a `BIGINT` too. It needs no cast when
-`DOUBLE` represents it exactly. This applies to literals in the query, not to
-those in a view's definition. Cast `DECIMAL` columns yourself.
+An integer literal such as `1 AS value` is a `BIGINT` too. A column needs no cast
+if every value is an integer literal that `DOUBLE` represents exactly. The
+literals can be in a select list, in `VALUES` or in each branch of a `UNION` or
+`UNION ALL`, and can pass through a subquery, a CTE, `WHERE`, `DISTINCT`,
+`ORDER BY` or `LIMIT`. Cast the column if they come from a table or a view, or
+pass through a join, `UNNEST` or `GROUP BY`. Always cast `DECIMAL` columns.
+
+`cugraph_personalized_pagerank` reads the `value` column in the type of the edge
+weights: `FLOAT` for `FLOAT` weights or no weight, otherwise `DOUBLE`. As `FLOAT`,
+integers above 2<sup>24</sup> can be rounded.
 
 The other numeric side-input columns, such as `mass` in
 [ForceAtlas2](./udtfs/layout/cugraph_force_atlas2.mdx), must be `FLOAT`.
