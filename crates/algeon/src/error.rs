@@ -419,6 +419,9 @@ pub(crate) fn classify(error: &DataFusionError, statement: FailedStatement) -> E
         DataFusionError::ResourcesExhausted(_) => ErrorCode::HostMemoryExhausted,
         DataFusionError::ExecutionJoin(join) if join.is_cancelled() => ErrorCode::Cancelled,
         DataFusionError::Execution(_) if statement == FailedStatement::DropTableOrView => ErrorCode::ObjectNotFound,
+        DataFusionError::ArrowError(arrow, _) if matches!(arrow.as_ref(), ArrowError::DivideByZero) => {
+            ErrorCode::InvalidRequest
+        },
         // Other execution errors may include reader internals, so they stay
         // behind the generic `Internal` client surface.
         _ => ErrorCode::Internal,

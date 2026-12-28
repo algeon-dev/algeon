@@ -8,6 +8,7 @@
 //! schema identifiers and native diagnostic text join only the caller text,
 //! never the logged one. Embedded callers receive no Flight-specific pointers.
 
+use cudf::ErrorCode as CudfErrorCode;
 use datafusion::common::{DataFusionError, SchemaError};
 use query_planning::error::bytes_with_gib;
 
@@ -42,6 +43,14 @@ const MAX_SERVER_DATAFUSION_TRAVERSAL_DEPTH: usize = 32;
 /// Closing clause of the status message that names a blocking plan element. It
 /// sends a caller who only has the status to the report, so the report omits it.
 const BLOCKING_SUBJECT_POINTER: &str = "EXPLAIN GPU lists every blocking candidate";
+
+/// Client text of a checked operation that cuDF rejected with its
+/// `DivisionByZero` code, which covers these two causes.
+const NATIVE_DIVISION_BY_ZERO: &str =
+    "the query divides by zero or raises zero to a negative power in a row whose operands are not null";
+/// Client text of Arrow's `DivideByZero`, which DataFusion returns for an
+/// integer or decimal division or remainder.
+const DATAFUSION_DIVISION_BY_ZERO: &str = "the query divides by zero in a row whose operands are not null";
 
 /// What a query caller sees when a statement fails.
 pub(crate) struct ClientFailure {
@@ -99,6 +108,13 @@ pub(super) fn embedded_message(error: &DataFusionError) -> String {
 
 fn render_message(error: &Error, internal_message: &str) -> ClientMessage {
     let mut logged = client_status_message(error, internal_message);
+    // The code of the rejecting library is typed and the sentence is fixed, so
+    // both the caller and the log can have it.
+    if error.fact_value("cudf_code") == Some(CudfErrorCode::DivisionByZero.to_string().as_str())
+        && client_actionable_kind(error)
+    {
+        logged.push_str(&format!(": {NATIVE_DIVISION_BY_ZERO}"));
+    }
     let status =
         client_native_message(error, &logged).map_or_else(|| logged.clone(), |native| format!("{logged}: {native}"));
     let detail = client_actionable_kind(error).then(|| error.client_detail()).flatten();
@@ -239,6 +255,8 @@ pub(super) fn datafusion_failure_sentence(code: ErrorCode) -> &'static str {
         ErrorCode::DataFusionPlanning => "DataFusion rejected the statement during planning",
         ErrorCode::UnsupportedOperator => "DataFusion does not implement a feature the statement uses",
         ErrorCode::Cancelled => "the statement was cancelled",
+        // The only DataFusion failure that `classify` gives this code.
+        ErrorCode::InvalidRequest => DATAFUSION_DIVISION_BY_ZERO,
         ErrorCode::HostMemoryExhausted => "DataFusion's host memory pool rejected a reservation",
         ErrorCode::SourceAccessDenied => "object storage denied access",
         ErrorCode::SourceUnauthenticated => "object storage rejected the credentials",

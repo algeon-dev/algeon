@@ -325,40 +325,81 @@ async fn a_write_inside_explain_is_refused_like_the_bare_write() {
     server.abort();
 }
 
-/// On the GPU, a zero base with a negative exponent reaches the client as the
-/// same invalid input as a zero divisor. DataFusion reports both as execution
-/// errors, which the server masks. The query statistics name the cause of all.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn power_of_zero_is_classified_like_division_by_zero_on_both_engines() {
-    for (mode, code, kind, grpc_code) in [
-        ("native_required", "rapids_invalid_input", "invalid_input", Code::InvalidArgument),
-        ("functions_only", "internal", "internal", Code::Internal),
-    ] {
-        let (listener, addr) = free_local_addr();
-        let env = std::collections::BTreeMap::from([("ALGEON_SERVER_NATIVE_EXECUTION_MODE", mode.to_string())]);
-        let mut config = test_server_config_with_env(env);
-        declare_test_gpu_ownership(&mut config);
-        config.bind_addr = addr;
-        let dir = tempfile::tempdir().unwrap();
-        write_update_edges_parquet(&dir.path().join("edges.parquet"));
-        config.data_root = Some(dir.path().to_path_buf());
-        let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
-        let mut client = connect_with_retry(addr).await;
+/// The code, the kind, the gRPC code and a part of the message that a client
+/// gets for a failed operation.
+type ClientFailure = (&'static str, &'static str, Code, &'static str);
 
-        for (sql, cause) in [
-            ("SELECT 10 / src AS v FROM edges", "by zero"),
-            ("SELECT POWER(src, -1) AS v FROM edges", "zero raised to a negative power"),
-        ] {
-            let info = client.execute(sql.to_string(), None).await.unwrap();
-            let status = match client.do_get(info.endpoint[0].ticket.clone().unwrap()).await {
-                Ok(stream) => unwrap_flight_status(stream.try_collect::<Vec<_>>().await.unwrap_err()),
-                Err(error) => unwrap_flight_status(error),
-            };
-            assert_eq!(status.code(), grpc_code, "{mode} {sql}: {status:?}");
-            assert_error_metadata(&status, code, kind, "permanent");
+/// cuDF gives a zero divisor and a zero base with a negative exponent one
+/// code, so they share a sentence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_checked_operations_name_their_cause_on_the_gpu() {
+    const FAILURE: ClientFailure = (
+        "rapids_invalid_input",
+        "invalid_input",
+        Code::InvalidArgument,
+        "the query divides by zero or raises zero to a negative power in a row whose operands are not null",
+    );
+    assert_failed_checked_operations("native_required", FAILURE, FAILURE).await;
+}
+
+/// DataFusion has a typed error for the zero divisor alone, so its message for
+/// the zero base stays masked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_division_names_its_cause_on_datafusion() {
+    assert_failed_checked_operations(
+        "functions_only",
+        (
+            "invalid_request",
+            "invalid_input",
+            Code::InvalidArgument,
+            "the query divides by zero in a row whose operands are not null",
+        ),
+        ("internal", "internal", Code::Internal, "internal server error"),
+    )
+    .await;
+}
+
+async fn assert_failed_checked_operations(mode: &str, division: ClientFailure, power: ClientFailure) {
+    let (listener, addr) = free_local_addr();
+    let env = std::collections::BTreeMap::from([("ALGEON_SERVER_NATIVE_EXECUTION_MODE", mode.to_string())]);
+    let mut config = test_server_config_with_env(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let dir = tempfile::tempdir().unwrap();
+    write_update_edges_parquet(&dir.path().join("edges.parquet"));
+    config.data_root = Some(dir.path().to_path_buf());
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+
+    // A bound value stays out of the error, and the cause does not.
+    for (sql, parameter, (code, kind, grpc_code, message), cause) in [
+        ("SELECT 10 / src AS v FROM edges", None, division, "by zero"),
+        ("SELECT $1 / src AS v FROM edges", Some(8675309), division, "by zero"),
+        ("SELECT src FROM edges WHERE 10 % src = 1", None, division, "by zero"),
+        ("SELECT CAST(10 AS DECIMAL(5, 2)) / CAST(src AS DECIMAL(5, 2)) AS v FROM edges", None, division, "by zero"),
+        ("SELECT POWER(src, -1) AS v FROM edges", None, power, "zero raised to a negative power"),
+    ] {
+        let info = match parameter {
+            None => client.execute(sql.to_string(), None).await.unwrap(),
+            Some(value) => {
+                let mut prepared = client.prepare(sql.to_string(), None).await.unwrap();
+                let value = Arc::new(Int64Array::from(vec![value])) as ArrayRef;
+                prepared.set_parameters(RecordBatch::try_from_iter([("p0", value)]).unwrap()).unwrap();
+                prepared.execute().await.unwrap()
+            },
+        };
+        let status = match client.do_get(info.endpoint[0].ticket.clone().unwrap()).await {
+            Ok(stream) => unwrap_flight_status(stream.try_collect::<Vec<_>>().await.unwrap_err()),
+            Err(error) => unwrap_flight_status(error),
+        };
+        assert_eq!(status.code(), grpc_code, "{sql}: {status:?}");
+        assert_error_metadata(&status, code, kind, "permanent");
+        assert!(status.message().contains(message), "{sql}: {}", status.message());
+        assert!(!format!("{status:?}").contains("8675309"), "{sql}: {status:?}");
+        if parameter.is_none() {
             let stats = get_query_stats_raw(&mut client, &query_id_from_status(&status)).await;
-            assert!(stats.contains(cause), "{mode} {sql}: {stats}");
+            assert!(stats.contains(cause), "{sql}: {stats}");
         }
-        server.abort();
     }
+    server.abort();
 }
