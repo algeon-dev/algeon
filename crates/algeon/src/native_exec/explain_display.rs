@@ -1086,7 +1086,8 @@ fn format_aggregate_exprs_spaced(expressions: &[AggregateExpr]) -> String {
                     .as_ref()
                     .map(|parameter| format!(", {}", Expr::literal(parameter.clone())))
                     .unwrap_or_default();
-                format!("{:?}({distinct}{}{parameter}){filter} AS {}", expr.function, expr.expr, expr.alias)
+                let nulls = if expr.ignore_nulls { " IGNORE NULLS" } else { "" };
+                format!("{:?}({distinct}{}{parameter}){nulls}{filter} AS {}", expr.function, expr.expr, expr.alias)
             })
             .collect::<Vec<_>>()
             .join(", ")

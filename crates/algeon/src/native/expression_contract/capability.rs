@@ -31,6 +31,7 @@ use datafusion::{
         average::Avg,
         bool_and_or::{BoolAnd, BoolOr},
         count::Count,
+        first_last::{FirstValue, LastValue},
         median::Median,
         min_max::{Max, Min},
         percentile_cont::PercentileCont,
@@ -304,6 +305,10 @@ pub(in crate::native) fn native_aggregate_function_kind(fun: &AggregateUDF) -> O
         Some(NativeAggregateFunction::ArrayAgg)
     } else if implementation.is::<StringAgg>() {
         Some(NativeAggregateFunction::StringAgg)
+    } else if implementation.is::<FirstValue>() {
+        Some(NativeAggregateFunction::FirstValue)
+    } else if implementation.is::<LastValue>() {
+        Some(NativeAggregateFunction::LastValue)
     } else if implementation.is::<Stddev>() {
         Some(NativeAggregateFunction::StddevSamp)
     } else if implementation.is::<StddevPop>() {

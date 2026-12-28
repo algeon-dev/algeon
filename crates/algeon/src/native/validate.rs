@@ -88,7 +88,12 @@ pub(super) fn validate_aggregate(aggregate: &AggregateExec, allow_partial: bool)
     }
     for (index, aggregate_expr) in aggregate.aggr_expr().iter().enumerate() {
         let call = resolve_aggregate_call(aggregate_expr)?;
-        if matches!(aggregate.mode(), AggregateMode::Partial) && call.function.reads_whole_group() {
+        // Normalization proves a distributed pair equal to one aggregate over
+        // the whole groups only for a first or last value.
+        if matches!(aggregate.mode(), AggregateMode::Partial)
+            && call.function.reads_whole_group()
+            && !call.function.selects_row()
+        {
             return Err(aggregate_blocked(
                 CapabilityReason::UnsupportedOperator,
                 aggregate_expr.fun().name(),
@@ -108,7 +113,10 @@ pub(super) fn validate_aggregate(aggregate: &AggregateExec, allow_partial: bool)
             validate_validity_count_argument_expr(arg, &aggregate.input().schema())?;
         } else {
             validate_physical_expr_contract(arg, &aggregate.input().schema())?;
-            validate_operator_value_expr(arg, &aggregate.input().schema())?;
+            // The value of a selected row is copied, so carry types pass.
+            if !call.function.selects_row() {
+                validate_operator_value_expr(arg, &aggregate.input().schema())?;
+            }
         }
         validate_whole_group_input_type(call.function, arg, &aggregate.input().schema())?;
     }
@@ -127,13 +135,45 @@ pub(super) struct NativeAggregateCall {
     pub(super) argument: Arc<dyn PhysicalExpr>,
     /// Constant second argument, as `AggregateExpr::parameter` defines it.
     pub(super) parameter: Option<LiteralValue>,
+    /// Whether a first or last value has an `IGNORE NULLS` clause.
+    pub(super) ignore_nulls: bool,
+}
+
+/// The function and the `ORDER BY` clause that the query wrote for `expr`.
+///
+/// DataFusion can reverse a call to read an input that is sorted the other
+/// way. It then reverses the clause and, for a first or last value, also
+/// swaps the function, so both are read back together.
+pub(super) fn written_aggregate(
+    expr: &AggregateFunctionExpr,
+) -> (Option<NativeAggregateFunction>, Vec<PhysicalSortExpr>) {
+    let function = native_aggregate_function_kind(expr.fun());
+    if expr.is_reversed() {
+        (function.map(opposite_end), reversed(expr.order_bys()))
+    } else {
+        (function, expr.order_bys().to_vec())
+    }
+}
+
+fn reversed(ordering: &[PhysicalSortExpr]) -> Vec<PhysicalSortExpr> {
+    ordering.iter().map(PhysicalSortExpr::reverse).collect()
+}
+
+/// The function that returns the same value over rows in the reverse order.
+/// Only a first or last value has another one.
+const fn opposite_end(function: NativeAggregateFunction) -> NativeAggregateFunction {
+    match function {
+        NativeAggregateFunction::FirstValue => NativeAggregateFunction::LastValue,
+        NativeAggregateFunction::LastValue => NativeAggregateFunction::FirstValue,
+        function => function,
+    }
 }
 
 /// Splits an aggregate call into its native parts, or names what has no
 /// native form. The argument's expression and type are checked separately.
 pub(super) fn resolve_aggregate_call(expr: &AggregateFunctionExpr) -> Result<NativeAggregateCall, LoweringRejection> {
     let blocked = |reason, defect| aggregate_blocked(reason, expr.fun().name(), defect);
-    let kind = native_aggregate_function_kind(expr.fun());
+    let (kind, _) = written_aggregate(expr);
     if expr.is_distinct() && kind != Some(NativeAggregateFunction::Count) {
         return Err(blocked(CapabilityReason::UnsupportedOperator, AggregateDefect::Distinct));
     }
@@ -170,46 +210,76 @@ pub(super) fn resolve_aggregate_call(expr: &AggregateFunctionExpr) -> Result<Nat
             ));
         },
         (_, [argument]) => {
-            return Ok(NativeAggregateCall { function, argument: Arc::clone(argument), parameter: None });
+            return Ok(NativeAggregateCall {
+                function,
+                argument: Arc::clone(argument),
+                parameter: None,
+                ignore_nulls: function.selects_row() && expr.ignore_nulls(),
+            });
         },
     };
     if parameter.is_none() {
         return Err(blocked(CapabilityReason::UnsupportedExpression, AggregateDefect::Arguments));
     }
-    Ok(NativeAggregateCall { function, argument: Arc::clone(&expressions[0]), parameter })
+    Ok(NativeAggregateCall { function, argument: Arc::clone(&expressions[0]), parameter, ignore_nulls: false })
 }
 
 /// The order in which the `ORDER BY` clauses of `aggregate` read its input, or
 /// `None` without such a clause.
 ///
 /// One sort serves every call, so the clause of each must be a prefix of the
-/// longest one. A call without a clause accepts any order.
+/// longest one. A first or last value also reads its row from the other end
+/// of the reverse order, see [`input_aggregate_function`]. A call without a
+/// clause accepts any order.
 pub(super) fn aggregate_input_ordering(aggregate: &AggregateExec) -> Result<Option<LexOrdering>, LoweringRejection> {
-    let orderings = aggregate
+    let calls = aggregate
         .aggr_expr()
         .iter()
-        .filter(|expr| {
-            native_aggregate_function_kind(expr.fun()).is_some_and(NativeAggregateFunction::is_order_sensitive)
-        })
-        .map(|expr| {
-            // DataFusion reverses a call to read an input sorted the other way.
-            let written = |sort: &PhysicalSortExpr| if expr.is_reversed() { sort.reverse() } else { sort.clone() };
-            (expr, expr.order_bys().iter().map(written).collect::<Vec<_>>())
+        .filter_map(|expr| match written_aggregate(expr) {
+            (Some(function), ordering) if function.is_order_sensitive() => Some((expr, function, ordering)),
+            _ => None,
         })
         .collect::<Vec<_>>();
-    let longest = orderings.iter().map(|(_, ordering)| ordering).max_by_key(|ordering| ordering.len());
-    let Some(ordering) = longest.cloned().and_then(LexOrdering::new) else {
+    let longest = calls.iter().map(|(_, _, ordering)| ordering).max_by_key(|ordering| ordering.len());
+    let Some(longest) = longest.cloned().and_then(LexOrdering::new) else {
         return Ok(None);
     };
-    if let Some((expr, _)) = orderings.iter().find(|(_, prefix)| !ordering.starts_with(prefix)) {
-        return Err(aggregate_blocked(
-            CapabilityReason::UnsupportedExpression,
-            expr.fun().name(),
-            AggregateDefect::OrderBy,
-        ));
-    }
+    let unserved = |input: &LexOrdering| {
+        calls
+            .iter()
+            .find(|(_, function, ordering)| {
+                !input.starts_with(ordering) && !(function.selects_row() && input.starts_with(&reversed(ordering)))
+            })
+            .map(|(expr, _, _)| expr)
+    };
+    let ordering = match unserved(&longest) {
+        None => longest,
+        // A collected list has one direction, which the longest clause of a
+        // first or last value can follow.
+        Some(expr) => {
+            LexOrdering::new(reversed(&longest)).filter(|reverse| unserved(reverse).is_none()).ok_or_else(|| {
+                aggregate_blocked(CapabilityReason::UnsupportedExpression, expr.fun().name(), AggregateDefect::OrderBy)
+            })?
+        },
+    };
     validate_sort_ordering(&ordering, &aggregate.input().schema())?;
     Ok(Some(ordering))
+}
+
+/// The function that computes the call `expr` over rows in the order
+/// [`aggregate_input_ordering`] returned, where `written` is the function of
+/// the query. It is the opposite end when the rows are in the reverse of the
+/// order the call names.
+pub(super) fn input_aggregate_function(
+    expr: &AggregateFunctionExpr,
+    written: NativeAggregateFunction,
+    input_ordering: Option<&LexOrdering>,
+) -> NativeAggregateFunction {
+    let (_, ordering) = written_aggregate(expr);
+    match input_ordering {
+        Some(input) if !input.starts_with(&ordering) => opposite_end(written),
+        _ => written,
+    }
 }
 
 /// The fraction counted from the smallest value for a literal percentile in

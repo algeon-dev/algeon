@@ -37,8 +37,8 @@ use crate::{
         expression_contract::{native_aggregate_function_kind, validate_physical_expr_contract},
         normalize::NormalizedNativeAggregate,
         validate::{
-            aggregate_blocked, aggregate_input_ordering, aggregate_is_count_star_only, resolve_aggregate_call,
-            validate_aggregate_for_native_lowering, validate_schema,
+            aggregate_blocked, aggregate_input_ordering, aggregate_is_count_star_only, input_aggregate_function,
+            resolve_aggregate_call, validate_aggregate_for_native_lowering, validate_schema,
         },
     },
     report::AggregateDefect,
@@ -88,8 +88,8 @@ pub(super) fn required_aggregate_input_fields(
 /// What an aggregate reads from its input: the fields its group keys,
 /// arguments and filters use, or only the row count for a `COUNT(*)` without
 /// a projection below it. The aggregate selects those fields itself. A
-/// collected list or string takes the input's order, unless the aggregate
-/// sorts the rows for an `ORDER BY` clause.
+/// collected list or string and a first or last value take the input's order,
+/// unless the aggregate sorts the rows for an `ORDER BY` clause.
 pub(in crate::native) fn aggregate_input_demand(
     aggregate: &NormalizedNativeAggregate<'_>,
 ) -> Result<Demand, LoweringFailure> {
@@ -224,6 +224,7 @@ pub(super) fn lower_aggregate_spec(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    let input_ordering = aggregate_input_ordering(aggregate)?;
     let aggr_exprs = aggregate
         .aggr_expr()
         .iter()
@@ -253,10 +254,15 @@ pub(super) fn lower_aggregate_spec(
                         )
                         .map(Some)
                 })?;
-            let function = if expr.is_distinct() { NativeAggregateFunction::NUnique } else { call.function };
+            let function = if expr.is_distinct() {
+                NativeAggregateFunction::NUnique
+            } else {
+                input_aggregate_function(expr, call.function, input_ordering.as_ref())
+            };
             Ok::<NativeAggregateExpr, LoweringFailure>(
                 NativeAggregateExpr::new(function, lowered_arg, expr.name())
                     .with_parameter(call.parameter)
+                    .with_ignore_nulls(call.ignore_nulls)
                     .with_filter(lowered_filter),
             )
         })

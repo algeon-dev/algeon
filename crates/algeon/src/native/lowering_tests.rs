@@ -22,7 +22,7 @@ use datafusion::{
     },
     execution::object_store::ObjectStoreUrl,
     functions::{datetime, string, unicode},
-    functions_aggregate::{count::count_udaf, first_last::first_value_udaf, min_max::max_udaf, sum::sum_udaf},
+    functions_aggregate::{count::count_udaf, min_max::max_udaf, sum::sum_udaf},
     functions_window::row_number::row_number_udwf,
     logical_expr::{AggregateUDF, Operator, ScalarUDF, WindowFrame},
     parquet::{

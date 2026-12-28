@@ -21,11 +21,12 @@ use algeon::{
 };
 use arrow::{
     array::{
-        Array, ArrayRef, BooleanArray, BooleanBuilder, Date32Array, Decimal128Array, Float64Array, Float64Builder,
-        Int32Array, Int32Builder, Int64Array, Int64Builder, LargeListBuilder, ListArray, ListBuilder, RecordBatch,
-        StringArray, StringBuilder, StructArray, TimestampMicrosecondArray,
+        Array, ArrayRef, BooleanArray, BooleanBuilder, Date32Array, Decimal64Array, Decimal128Array,
+        FixedSizeListArray, Float64Array, Float64Builder, Int32Array, Int32Builder, Int64Array, Int64Builder,
+        LargeListBuilder, ListArray, ListBuilder, RecordBatch, StringArray, StringBuilder, StructArray,
+        TimestampMicrosecondArray,
     },
-    datatypes::{DataType, Field, Fields, Int32Type, Schema, TimeUnit},
+    datatypes::{DataType, Field, Fields, Float32Type, Int32Type, Schema, TimeUnit},
     util::display::{ArrayFormatter, FormatOptions},
 };
 use datafusion::{
@@ -926,7 +927,7 @@ async fn boolean_and_distinct_aggregates_match_datafusion() {
 /// one native aggregate, so no DataFusion aggregate is left in the plan. The
 /// files also give the global aggregate several states to merge.
 #[tokio::test]
-async fn distributed_boolean_and_distinct_aggregates_run_as_one_native_aggregate() {
+async fn distributed_aggregates_run_as_one_native_aggregate() {
     let _serial = super::root_gpu_fixture::lock();
     let batch = fixture();
     let files = (0..3).map(|file| batch.slice(file * ROWS / 3, ROWS / 3)).collect::<Vec<_>>();
@@ -942,6 +943,16 @@ async fn distributed_boolean_and_distinct_aggregates_run_as_one_native_aggregate
         (
             "SELECT bool_and(b) AS a, bool_or(b) AS o, approx_distinct(v) AS n FROM {t}",
             "SELECT bool_and(b) AS a, bool_or(b) AS o, arrow_cast(count(DISTINCT v), 'UInt64') AS n FROM {t}",
+        ),
+        (
+            "SELECT DISTINCT ON (k) k, id, v, s FROM {t} ORDER BY k, ts DESC NULLS LAST, id",
+            "SELECT DISTINCT ON (k) k, id, v, s FROM {t} ORDER BY k, ts DESC NULLS LAST, id",
+        ),
+        (
+            "SELECT first_value(v ORDER BY o, id) AS a, last_value(s ORDER BY o, id) FILTER (WHERE b) AS b, \
+             sum(v) AS c FROM {t}",
+            "SELECT first_value(v ORDER BY o, id) AS a, last_value(s ORDER BY o, id) FILTER (WHERE b) AS b, \
+             sum(v) AS c FROM {t}",
         ),
     ];
     for (gpu_sql, _) in cases {
@@ -1065,6 +1076,120 @@ async fn ordered_collecting_aggregates_match_datafusion() {
 
 /// DataFusion plans a subquery predicate that is a value, and not a filter, as
 /// a mark join. The mark can be the only column the parent reads.
+/// `id` is unique, so it decides which of the rows that tie on `o` is first.
+/// Every selected column holds NULLs, also at the selected row.
+#[tokio::test]
+async fn first_and_last_values_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT k, first_value(v ORDER BY o, id) AS a, last_value(v ORDER BY o, id) AS b, \
+             first_value(s ORDER BY o, id) AS c FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, first_value(v ORDER BY o DESC NULLS LAST, id) AS a, \
+             last_value(s ORDER BY o DESC NULLS LAST, id) AS b FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, first_value(v ORDER BY o NULLS FIRST, id DESC) AS a, \
+             first_value(v ORDER BY o DESC NULLS LAST, id) AS b, last_value(f ORDER BY o NULLS FIRST, id DESC) IS NULL AS c \
+             FROM {t} WHERE o IS NOT NULL OR id < 7 GROUP BY k ORDER BY k",
+            "SELECT first_value(id ORDER BY id) AS a, last_value(id ORDER BY id) AS b, \
+             first_value(k ORDER BY id) AS c, first_value(o ORDER BY id) AS d, first_value(v ORDER BY id) AS e, \
+             first_value(f ORDER BY id) AS f, first_value(s ORDER BY id) AS g, last_value(ts ORDER BY id) AS h, \
+             last_value(tz ORDER BY id) AS i, last_value(d ORDER BY id) AS j, last_value(b ORDER BY id) AS k, \
+             last_value(m ORDER BY id) AS l FROM {t}",
+            "SELECT k, first_value(ts ORDER BY id) AS a, first_value(tz ORDER BY id) AS b, \
+             first_value(d ORDER BY id) AS c, first_value(b ORDER BY id) AS d, first_value(m ORDER BY id) AS e, \
+             first_value(f ORDER BY id) AS f FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, first_value(v ORDER BY id) IGNORE NULLS AS a, first_value(s ORDER BY id) IGNORE NULLS AS b, \
+             first_value(v ORDER BY id) AS c, last_value(m ORDER BY id) IGNORE NULLS AS d, \
+             last_value(m ORDER BY id) AS e FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, first_value(v ORDER BY id) FILTER (WHERE b) AS a, \
+             first_value(s ORDER BY id) FILTER (WHERE b) AS b, first_value(s ORDER BY id) AS c, \
+             last_value(v ORDER BY id) FILTER (WHERE v > 1000) AS d, \
+             first_value(v ORDER BY id) FILTER (WHERE o > 0) IGNORE NULLS AS e, \
+             first_value(id ORDER BY id) FILTER (WHERE k = 1) AS f FROM {t} GROUP BY k ORDER BY k",
+            "SELECT first_value(v ORDER BY o, id) FILTER (WHERE b) AS a, first_value(v ORDER BY o, id) AS b, \
+             last_value(s ORDER BY o) FILTER (WHERE v > 1000) AS c, first_value(v ORDER BY o, id) IGNORE NULLS AS d, \
+             sum(v) AS e, count(*) AS f, avg(m) AS g FROM {t}",
+            "SELECT k, first_value(v ORDER BY id) AS a, sum(v) AS b, avg(m) AS c, count(DISTINCT o) AS d, \
+             median(v) AS e, array_agg(id ORDER BY id) AS f, max(s) AS g FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, array_agg(id ORDER BY o, id) AS a, first_value(s ORDER BY o DESC, id DESC) AS b \
+             FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, first_value(v * 2 + 1 ORDER BY abs(v), id) AS a, last_value(upper(s) ORDER BY abs(v), id) AS b \
+             FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k % 2 AS p, first_value(v ORDER BY id) AS a, first_value(v ORDER BY id) AS b FROM {t} \
+             GROUP BY k % 2 HAVING sum(v) IS NOT NULL ORDER BY a DESC, p LIMIT 2",
+            "SELECT DISTINCT ON (k) k, id, v, s, ts FROM {t} ORDER BY k, ts DESC NULLS LAST, id",
+            "SELECT DISTINCT ON (k) id, s FROM {t} ORDER BY k DESC NULLS LAST, o NULLS FIRST, id DESC",
+            "SELECT DISTINCT ON (k) k, id, v FROM {t} WHERE v > 0 ORDER BY k, v DESC, id LIMIT 2 OFFSET 1",
+            "SELECT DISTINCT ON (k, o) k, o, id, f, b, m FROM {t} ORDER BY k, o, id",
+            "SELECT DISTINCT ON (v % 3) v % 3 AS p, id, s FROM {t} ORDER BY v % 3, id",
+            "SELECT id, s FROM (SELECT DISTINCT ON (k) k, id, s, v FROM {t} ORDER BY k, v, id) \
+             ORDER BY v DESC, id LIMIT 3 OFFSET 1",
+        ])
+        .await;
+    // Without a tie-breaker any row of the group is correct, but every column has to come from it.
+    let selected_rows = |select: &str| {
+        format!(
+            "SELECT count(*) AS n, count(DISTINCT t.id) AS i FROM ({select}) s JOIN {{t}} t ON s.id = t.id \
+             WHERE s.k IS NOT DISTINCT FROM t.k AND s.v IS NOT DISTINCT FROM t.v AND s.s IS NOT DISTINCT FROM t.s"
+        )
+    };
+    let groups = "SELECT count(*) AS n, count(*) AS i FROM (SELECT DISTINCT k FROM {t})";
+    let ties = selected_rows("SELECT DISTINCT ON (k) k, id, v, s FROM {t} ORDER BY k, o");
+    let unordered = selected_rows("SELECT DISTINCT ON (k) k, id, v, s FROM {t}");
+    sessions.assert_equivalent(&[(ties.as_str(), groups), (unordered.as_str(), groups)]).await;
+    sessions.close().await;
+}
+
+/// List columns and narrow decimals have no native kernel of their own, but the
+/// selected row is copied with them.
+#[tokio::test]
+async fn first_and_last_values_copy_carried_columns() {
+    let _serial = super::root_gpu_fixture::lock();
+    let rows = 0..90_usize;
+    let embeddings = rows.clone().map(|row| {
+        nullable(
+            row,
+            2,
+            (0..3).map(|element| nullable(row + element, 3, (row * 3 + element) as f32)).collect::<Vec<_>>(),
+        )
+    });
+    let prices = rows.clone().map(|row| nullable(row, 4, row as i64 * 7919 - 50_000)).collect::<Decimal64Array>();
+    let columns: Vec<(&str, ArrayRef)> = vec![
+        ("id", Arc::new(rows.clone().map(|row| Some((row * 77 % 90) as i64)).collect::<Int64Array>())),
+        ("k", Arc::new(rows.map(|row| nullable(row, 1, (row % 5) as i32)).collect::<Int32Array>())),
+        ("e", Arc::new(FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(embeddings, 3))),
+        ("p", Arc::new(prices.with_precision_and_scale(12, 2).unwrap())),
+    ];
+    let batch =
+        RecordBatch::try_from_iter_with_nullable(columns.into_iter().map(|(name, column)| (name, column, true)));
+    let batch = batch.unwrap();
+    let builder = || GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+
+    let sessions = Sessions::over(builder(), GpuDeviceProfile::new(0), &list_tables()).await;
+    sessions
+        .assert_parity(&[
+            "SELECT DISTINCT ON (k) k, id, s, li, lf, ls, lb, ll FROM {t} ORDER BY k, id DESC",
+            "SELECT k, first_value(li ORDER BY id) AS a, last_value(ls ORDER BY id) FILTER (WHERE id % 3 = 0) AS b, \
+             first_value(ls ORDER BY id) IGNORE NULLS AS c FROM {t} GROUP BY k ORDER BY k",
+            "SELECT first_value(li ORDER BY id) AS a, last_value(ll ORDER BY id) AS b, \
+             first_value(lb ORDER BY id) FILTER (WHERE id < 0) AS c FROM {t}",
+        ])
+        .await;
+    sessions.close().await;
+
+    let tables = [("t", vec![batch.clone()]), ("e", vec![batch.slice(0, 0)])];
+    let sessions = Sessions::over(builder(), GpuDeviceProfile::new(0), &tables).await;
+    sessions
+        .assert_parity(&[
+            "SELECT DISTINCT ON (k) k, id, e, p FROM {t} ORDER BY k, id",
+            "SELECT first_value(e ORDER BY id) AS a, last_value(p ORDER BY id) AS b, \
+             first_value(e ORDER BY id) IGNORE NULLS AS c, first_value(p ORDER BY id) IGNORE NULLS AS d FROM {t}",
+        ])
+        .await;
+    sessions.close().await;
+}
+
 #[tokio::test]
 async fn projected_subquery_predicates_match_datafusion() {
     let _serial = super::root_gpu_fixture::lock();
@@ -1130,6 +1255,10 @@ async fn whole_group_aggregates_keep_row_order_across_files_and_partitions() {
             // The elements of a group are equal, because a join does not fix the order of its rows.
             "SELECT l.k, array_agg(r.k) AS ks, max(l.wide) AS wide FROM {t} l LEFT JOIN {t} r ON r.id = l.id
              GROUP BY l.k ORDER BY l.k",
+            "SELECT DISTINCT ON (k) k, id, f, s, wide FROM {t} ORDER BY k, f DESC NULLS LAST, id",
+            "SELECT k, first_value(id ORDER BY f, id) AS a, last_value(s ORDER BY f, id) FILTER (WHERE id % 3 = 0) AS b,
+                    first_value(s ORDER BY f DESC, id DESC) IGNORE NULLS AS c, first_value(id ORDER BY f, id) AS d,
+                    sum(id) AS e, max(wide) AS wide FROM {t} GROUP BY k ORDER BY k",
         ])
         .await;
     sessions.close().await;
@@ -1155,6 +1284,8 @@ async fn aggregates_without_a_native_form_are_rejected_at_planning() {
         ("array_agg(ts)", "Timestamp(Microsecond)"),
         ("array_agg(d)", "Date32"),
         ("array_agg(m)", "Decimal128(12, 2)"),
+        ("first_value(DISTINCT v ORDER BY v)", "with DISTINCT"),
+        ("first_value(v ORDER BY id), last_value(v ORDER BY o, id)", "with ORDER BY"),
         ("bit_xor(v)", "aggregate function bit_xor"),
     ] {
         match sessions.on_gpu(&format!("SELECT {aggregate} AS r FROM t")).await {
@@ -1166,12 +1297,14 @@ async fn aggregates_without_a_native_form_are_rejected_at_planning() {
     for sql in [
         "SELECT k, array_agg(v) AS a, stddev(v) AS s FROM t GROUP BY k",
         "SELECT k, o, array_agg(v) AS a FROM t GROUP BY ROLLUP (k, o)",
+        "SELECT k, first_value(v ORDER BY id) AS a, stddev(v) AS s FROM t GROUP BY k",
+        "SELECT k, o, first_value(v ORDER BY id) AS a FROM t GROUP BY ROLLUP (k, o)",
         "SELECT k, string_agg(s, ',') OVER (PARTITION BY k) AS a FROM t",
         "SELECT k, array_agg(s) OVER (PARTITION BY k) AS a FROM t",
         "SELECT array_agg(v) AS a FROM (SELECT v FROM t UNION ALL SELECT v FROM t)",
     ] {
         match sessions.on_gpu(sql).await {
-            Err(error) if error.contains("array_agg") || error.contains("string_agg") => {},
+            Err(error) if ["array_agg", "string_agg", "first_value"].iter().any(|name| error.contains(name)) => {},
             Err(error) => accepted.push(format!("{sql}: {error}")),
             Ok(_) => accepted.push(format!("{sql}: ran")),
         }
