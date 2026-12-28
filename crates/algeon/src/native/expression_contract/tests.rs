@@ -22,8 +22,8 @@ use datafusion::{
 };
 use query_planning::{
     expr::{
-        AggregateFunction as NativeAggregateFunction, DatePart as NativeDatePart, Expr as NativeExpr,
-        LiteralValue as NativeLiteralValue, StringLengthUnit, UnaryMathOp,
+        AggregateFunction as NativeAggregateFunction, BinaryOp as NativeBinaryOp, DatePart as NativeDatePart,
+        Expr as NativeExpr, LiteralValue as NativeLiteralValue, StringLengthUnit, UnaryMathOp,
     },
     plan::{JoinSide as NativeJoinSide, JoinType as NativeJoinType},
 };
@@ -640,6 +640,47 @@ fn timestamp_and_duration_counts_cast_to_int64_but_zoned_timestamps_are_rejected
 }
 
 #[test]
+fn power_restricts_its_base_inside_case_branches_only_where_it_can_fail() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Float64, true),
+        Field::new("y", DataType::Float64, true),
+        Field::new("n", DataType::Int64, true),
+        Field::new("flag", DataType::Boolean, true),
+    ]));
+    let column = |name: &str| col(name, &schema).unwrap();
+    let float = |value: f64| lit(ScalarValue::Float64(Some(value)));
+    let power = |base, exponent| scalar_function("power", math::power(), vec![base, exponent], DataType::Float64);
+    let lowered_base = |expr: &NativeExpr| match expr {
+        NativeExpr::Binary { left, op: NativeBinaryOp::Power, .. } => (**left).clone(),
+        other => panic!("not a power: {other:?}"),
+    };
+
+    for (expr, can_fail) in [
+        (power(column("x"), column("y")), true),
+        (power(column("x"), float(-1.0)), true),
+        (power(float(-0.0), column("y")), true),
+        (power(column("x"), float(2.0)), false),
+        (power(column("x"), float(f64::NAN)), false),
+        (power(float(2.0), column("y")), false),
+    ] {
+        assert_validation_lowering_parity("power", &expr, &schema);
+        assert_eq!(fallible_operand(&expr, &schema).is_some(), can_fail, "{expr}");
+        let plain = lower_physical_expr_for_test(&expr, &schema).unwrap();
+        assert!(!matches!(lowered_base(&plain), NativeExpr::Case { .. }), "{expr} outside a CASE runs on every row");
+
+        let guarded: Arc<dyn PhysicalExpr> =
+            Arc::new(CaseExpr::try_new(None, vec![(column("flag"), Arc::clone(&expr))], None).unwrap());
+        let NativeExpr::Case { branches, .. } = lower_physical_expr_for_test(&guarded, &schema).unwrap() else {
+            panic!("{guarded} is not a CASE");
+        };
+        assert_eq!(matches!(lowered_base(&branches[0].then), NativeExpr::Case { .. }), can_fail, "{expr}");
+    }
+
+    let uncoerced = power(column("n"), float(2.0));
+    assert!(validate_physical_expr_contract(&uncoerced, &schema).is_err(), "DataFusion casts both arguments");
+}
+
+#[test]
 fn timestamp_arithmetic_is_restricted_inside_case_branches() {
     let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
     let schema = Arc::new(Schema::new(vec![
@@ -1159,6 +1200,39 @@ fn join_residual_checked_arithmetic_filters_matched_pairs_and_is_rejected_where_
         );
     }
 
+    // `POWER` fails for a zero base with a negative exponent, which the AST
+    // does not check either.
+    let power = |base, exponent| scalar_function("power", math::power(), vec![base, exponent], DataType::Float64);
+    let half = || lit(ScalarValue::Float64(Some(0.5)));
+    for (label, residual) in [
+        (
+            "power of one input",
+            op(
+                op(power(column("f"), column("f")), Operator::Gt, half()),
+                Operator::And,
+                op(column("l"), Operator::Lt, column("r")),
+            ),
+        ),
+        ("power across both inputs", op(power(column("f"), column("g")), Operator::Gt, half())),
+    ] {
+        let filter = filter(residual);
+        let validated = validate_join_residual(&filter, &left_schema, &right_schema, KEYED_INNER_JOIN).unwrap();
+        assert!(validated.evaluates_after_matching(), "{label}");
+        assert!(validated.materializations().is_empty(), "{label}");
+        let rejection = validate_join_residual(&filter, &left_schema, &right_schema, left_join).unwrap_err();
+        assert_eq!(rejection.capability(), ExpressionCapability::JoinResidualScalarFunction, "{label}");
+        assert_eq!(rejection.subject(), &ExpressionRejectionSubject::ScalarFunction("power".to_string()), "{label}");
+    }
+    // A literal exponent that is not negative rules the failure out, so the AST
+    // evaluates the call in every join.
+    let square = power(op(column("f"), Operator::Minus, column("g")), lit(ScalarValue::Float64(Some(2.0))));
+    let filter_by_square = filter(op(square, Operator::Gt, half()));
+    for join in [KEYED_INNER_JOIN, left_join, None] {
+        let validated = validate_join_residual(&filter_by_square, &left_schema, &right_schema, join).unwrap();
+        assert!(!validated.evaluates_after_matching(), "{join:?}");
+        assert!(validated.materializations().is_empty(), "{join:?}");
+    }
+
     // A floating-point `%` cannot fail, but the AST has no verified
     // remainder, and the AST casts a sum to no decimal type. The filter over
     // matched pairs evaluates both when a checked operation already runs the
@@ -1328,6 +1402,10 @@ fn every_supported_scalar_function_kind_validates_then_lowers() {
         (
             ScalarFunctionKind::UnaryMath(UnaryMathOp::Ceil),
             scalar_function("ceil", math::ceil(), vec![number()], DataType::Float64),
+        ),
+        (
+            ScalarFunctionKind::Power,
+            scalar_function("power", math::power(), vec![number(), number()], DataType::Float64),
         ),
         (
             ScalarFunctionKind::Round,

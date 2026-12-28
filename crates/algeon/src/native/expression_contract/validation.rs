@@ -16,7 +16,7 @@ use datafusion::{
 };
 use query_planning::{
     datatypes::{cast_can_fail_at_runtime, is_timestamp_with_timezone, temporal_arithmetic_can_fail_at_runtime},
-    expr::{BinaryOp as NativeBinaryOp, DatePart as NativeDatePart, UnaryMathOp},
+    expr::{BinaryOp as NativeBinaryOp, DatePart as NativeDatePart, UnaryMathOp, power_can_fail},
     regex_pattern::libcudf_regex_pattern,
     validation::{is_integral_type, is_string_type, substring_stop_position},
 };
@@ -358,8 +358,9 @@ fn validate_case_expr(case: &CaseExpr, input_schema: &SchemaRef) -> Result<(), E
 ///
 /// That is the divisor of an integer `/` or `%` whose divisor is not a literal
 /// other than 0 and -1, the divisor of a decimal `/`, the right operand of a
-/// timestamp `+` or `-`, the text `to_date` or `to_timestamp` reads, and the
-/// input of a cast for which `cast_can_fail_at_runtime` holds. A decimal `/` can fail on any
+/// timestamp `+` or `-`, the text `to_date` or `to_timestamp` reads, the base
+/// of a `power` for which [`power_can_fail`] holds, and the input of a cast for
+/// which `cast_can_fail_at_runtime` holds. A decimal `/` can fail on any
 /// divisor, because the quotient at the result scale can overflow. The
 /// checks skip rows where the operand is NULL, so a lowering that must keep a
 /// row from failing nulls the operand on that row.
@@ -377,7 +378,7 @@ pub(in crate::native) fn fallible_operand<'a>(
         .then(|| binary.right());
     }
     if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>() {
-        return string_to_temporal_input(function, input_schema);
+        return string_to_temporal_input(function, input_schema).or_else(|| checked_power_base(function));
     }
     let cast = expr.downcast_ref::<CastExpr>()?;
     physical_expr_data_type(cast.expr(), input_schema)
@@ -398,6 +399,25 @@ pub(in crate::native) fn string_to_temporal_input<'a>(
     (matches!(kind, ScalarFunctionKind::ToDate | ScalarFunctionKind::ToTimestamp)
         && physical_expr_data_type(input, input_schema).is_ok_and(|data_type| is_string_type(&data_type)))
     .then_some(input)
+}
+
+/// The base and exponent of a call of `power` or `pow`.
+pub(in crate::native) fn power_operands(function: &ScalarFunctionExpr) -> Option<[&Arc<dyn PhysicalExpr>; 2]> {
+    match (ScalarFunctionKind::from_scalar_function(function).ok()?, function.args()) {
+        (ScalarFunctionKind::Power, [base, exponent]) => Some([base, exponent]),
+        _ => None,
+    }
+}
+
+/// The base of a `power` whose operands do not rule out zero raised to a
+/// negative exponent.
+fn checked_power_base(function: &ScalarFunctionExpr) -> Option<&Arc<dyn PhysicalExpr>> {
+    let [base, exponent] = power_operands(function)?;
+    let literal = |operand: &Arc<dyn PhysicalExpr>| match operand.downcast_ref::<Literal>()?.value() {
+        ScalarValue::Float64(value) => *value,
+        _ => None,
+    };
+    power_can_fail(literal(base), literal(exponent)).then_some(base)
 }
 
 /// Whether `binary` is a timestamp `+` or `-` whose result native evaluation
@@ -455,6 +475,8 @@ pub(in crate::native) fn oversized_activation_rejection(
         physical_expr_data_type(cast.expr(), input_schema).map_or(rejection.clone(), |source| {
             rejection.with_subject(ExpressionRejectionSubject::Cast { source, target: cast.cast_type().clone() })
         })
+    } else if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>() {
+        rejection.with_subject(ExpressionRejectionSubject::ScalarFunction(function.name().to_string()))
     } else {
         rejection
     };
@@ -538,6 +560,7 @@ fn validate_scalar_function_kind(
             validate_floor_ceil_function(function, input_schema)
         },
         ScalarFunctionKind::UnaryMath(_) => validate_unary_math_function(function, input_schema),
+        ScalarFunctionKind::Power => validate_power_function(function, input_schema),
         ScalarFunctionKind::Round => validate_round_function(function, input_schema),
         ScalarFunctionKind::NullIf => validate_nullif_function(function, input_schema),
     }
@@ -832,6 +855,17 @@ fn validate_floor_ceil_function(
     } else {
         Err(unsupported_type())
     }
+}
+
+/// DataFusion casts both arguments of `power` to `Float64`.
+fn validate_power_function(function: &ScalarFunctionExpr, input_schema: &SchemaRef) -> Result<(), ExpressionRejection> {
+    for operand in power_operands(function).ok_or_else(scalar_function_arguments)? {
+        validate_physical_expr(operand, input_schema)?;
+        if physical_expr_data_type(operand, input_schema)? != DataType::Float64 {
+            return Err(unsupported_type());
+        }
+    }
+    Ok(())
 }
 
 fn validate_round_function(function: &ScalarFunctionExpr, input_schema: &SchemaRef) -> Result<(), ExpressionRejection> {

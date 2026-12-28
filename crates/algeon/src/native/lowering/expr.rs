@@ -29,8 +29,8 @@ use crate::{
         expression_contract::{
             MAX_ACTIVATION_NODES, ResolvedColumn, ScalarFunctionKind, SupportedBinaryOperator, ValidatedPhysicalExpr,
             contains_fallible_operation, declared_decimal_divide_output_type, fallible_operand, ilike_regex_pattern,
-            is_list_carry_type, oversized_activation_rejection, physical_expr_data_type, regex_match_pattern,
-            resolve_column, validate_physical_expr_contract,
+            is_list_carry_type, oversized_activation_rejection, physical_expr_data_type, power_operands,
+            regex_match_pattern, resolve_column, validate_physical_expr_contract,
         },
         literal::{NativeLiteralContext, literal_i32, literal_string, native_literal_value, parse_yyyy_mm_dd_date32},
         lowering::FieldBinding,
@@ -546,6 +546,7 @@ fn lower_scalar_function_expr(
         ScalarFunctionKind::Extremum(kind) => lower_extremum_function(kind, function, validated, scope),
         ScalarFunctionKind::Abs => lower_abs_function(function, validated, scope),
         ScalarFunctionKind::UnaryMath(op) => lower_unary_math_function(op, function, validated, scope),
+        ScalarFunctionKind::Power => lower_power_function(function, validated, scope),
         ScalarFunctionKind::Round => lower_round_function(function, validated, scope),
         ScalarFunctionKind::NullIf => lower_nullif_function(function, validated, scope),
     }
@@ -778,6 +779,22 @@ fn lower_unary_math_function(
     let [expr] = function.args() else { unreachable!("validated {op} must have one argument") };
     let output_type = validated_scalar_output_type(function, validated);
     Ok(NativeExpr::unary_math(op, lower_validated_child_expr(expr, validated, scope)?, output_type))
+}
+
+fn lower_power_function(
+    function: &ScalarFunctionExpr,
+    validated: &ValidatedPhysicalExpr,
+    scope: LoweringScope<'_>,
+) -> Result<NativeExpr, LoweringRejection> {
+    let (expr, input_schema) = (validated.expr(), validated.input_schema());
+    let [base, exponent] = power_operands(function).expect("validated POWER must have two arguments");
+    let mut base = lower_validated_child_expr(base, validated, scope)?;
+    if fallible_operand(expr, input_schema).is_some() {
+        base = scope
+            .restrict(base, ArrowDataType::Float64)
+            .ok_or_else(|| oversized_activation_rejection(expr, input_schema))?;
+    }
+    Ok(NativeExpr::binary(base, NativeBinaryOp::Power, lower_validated_child_expr(exponent, validated, scope)?))
 }
 
 fn lower_round_function(

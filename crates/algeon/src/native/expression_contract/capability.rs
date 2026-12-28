@@ -11,7 +11,7 @@ use datafusion::{
             to_date::ToDateFunc,
             to_timestamp::{ToTimestampFunc, ToTimestampSecondsFunc},
         },
-        math::{self, abs::AbsFunc, ceil::CeilFunc, floor::FloorFunc, round::RoundFunc},
+        math::{self, abs::AbsFunc, ceil::CeilFunc, floor::FloorFunc, power::PowerFunc, round::RoundFunc},
         regex::regexpreplace::RegexpReplaceFunc,
         string::{
             btrim::BTrimFunc, concat::ConcatFunc, contains::ContainsFunc, ends_with::EndsWithFunc, lower::LowerFunc,
@@ -180,6 +180,8 @@ pub(in crate::native) enum ScalarFunctionKind {
     Extremum(ExtremumKind),
     Abs,
     UnaryMath(UnaryMathOp),
+    /// `power` and its alias `pow`.
+    Power,
     Round,
     NullIf,
 }
@@ -257,6 +259,8 @@ impl ScalarFunctionKind {
             Ok(Self::UnaryMath(UnaryMathOp::Floor))
         } else if implementation.is::<CeilFunc>() {
             Ok(Self::UnaryMath(UnaryMathOp::Ceil))
+        } else if implementation.is::<PowerFunc>() {
+            Ok(Self::Power)
         } else if implementation.is::<RoundFunc>() {
             Ok(Self::Round)
         } else if implementation.is::<NullIfFunc>() {

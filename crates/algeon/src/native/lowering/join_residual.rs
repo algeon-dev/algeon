@@ -8,7 +8,7 @@ use datafusion::{
     common::{JoinSide as DataFusionJoinSide, ScalarValue},
     logical_expr::Operator,
     physical_expr::{
-        PhysicalExpr,
+        PhysicalExpr, ScalarFunctionExpr,
         expressions::{
             BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
         },
@@ -34,7 +34,7 @@ use crate::{
     capability::CapabilityReason,
     native::{
         LoweringFailure,
-        expression_contract::{ValidatedJoinResidual, case_expr_data_type},
+        expression_contract::{ValidatedJoinResidual, case_expr_data_type, power_operands},
     },
 };
 
@@ -250,6 +250,9 @@ fn lower_join_filter_expr(
     }
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
         return Ok(NativeExpr::cast(lower(cast.expr())?, cast.cast_type().clone()));
+    }
+    if let Some([base, exponent]) = expr.downcast_ref::<ScalarFunctionExpr>().and_then(power_operands) {
+        return Ok(NativeExpr::binary(lower(base)?, NativeBinaryOp::Power, lower(exponent)?));
     }
     if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
         debug_assert!(!in_list.is_empty(), "empty IN list cannot carry a join-residual validation proof");

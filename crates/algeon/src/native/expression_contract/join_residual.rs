@@ -23,7 +23,7 @@ use query_planning::{
 use super::{
     ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, ValidatedPhysicalExpr,
     binary_operator_subject, contains_fallible_operation, fallible_operand, is_checked_temporal_arithmetic,
-    physical_expr_data_type, validate_physical_expr_contract,
+    physical_expr_data_type, power_operands, validate_physical_expr_contract,
 };
 use crate::native::literal::is_interval_literal_expr;
 
@@ -219,11 +219,12 @@ impl ResidualShape<'_> {
 
     /// Admits an expression over both inputs that the AST does not evaluate:
     /// a checked operation, arithmetic or a cast the filter over matched pairs
-    /// evaluates, and `CASE`, which query planning evaluates in that filter for
-    /// an inner join. For a join without that filter, lowering rewrites a
-    /// Boolean `CASE` for the AST, and query planning rejects what remains.
-    /// Also admits a null-aware comparison, which the AST evaluates unless its
-    /// operands are floating-point.
+    /// evaluates, a `power` that cannot fail, which the AST does evaluate, and
+    /// `CASE`, which query planning evaluates in that filter for an inner
+    /// join. For a join without that filter, lowering rewrites a Boolean `CASE`
+    /// for the AST, and query planning rejects what remains. Also admits a
+    /// null-aware comparison, which the AST evaluates unless its operands are
+    /// floating-point.
     fn visit_cross_input(&mut self, expr: &Arc<dyn PhysicalExpr>) -> Result<(), ExpressionRejection> {
         let schema = self.filter.schema();
         if fallible_operand(expr, schema).is_some() {
@@ -240,7 +241,8 @@ impl ResidualShape<'_> {
         {
             return self.visit_null_aware_comparison(expr, binary);
         }
-        if expr.downcast_ref::<CaseExpr>().is_some() {
+        let is_power = expr.downcast_ref::<ScalarFunctionExpr>().is_some_and(|call| power_operands(call).is_some());
+        if is_power || expr.downcast_ref::<CaseExpr>().is_some() {
             return self.visit_children(expr);
         }
         Err(cross_input_rejection(expr, schema))
@@ -341,8 +343,7 @@ fn cross_input_rejection(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> Ex
         return cast_rejection(cast, schema);
     }
     if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>() {
-        return ExpressionRejection::unsupported_expression(ExpressionCapability::JoinResidualScalarFunction)
-            .with_subject(ExpressionRejectionSubject::ScalarFunction(function.name().to_string()));
+        return scalar_function_rejection(function);
     }
     ExpressionRejection::unsupported_expression(ExpressionCapability::JoinResidualShape)
 }
@@ -355,10 +356,17 @@ fn checked_operation_rejection(operation: &Arc<dyn PhysicalExpr>, schema: &Schem
             .named_by_operator(binary_operator_subject(binary, schema))
     } else if let Some(cast) = operation.downcast_ref::<CastExpr>() {
         cast_rejection(cast, schema)
+    } else if let Some(function) = operation.downcast_ref::<ScalarFunctionExpr>() {
+        scalar_function_rejection(function)
     } else {
         ExpressionRejection::unsupported_expression(ExpressionCapability::JoinResidualShape)
     };
     rejection.at_expression(operation)
+}
+
+fn scalar_function_rejection(function: &ScalarFunctionExpr) -> ExpressionRejection {
+    ExpressionRejection::unsupported_expression(ExpressionCapability::JoinResidualScalarFunction)
+        .with_subject(ExpressionRejectionSubject::ScalarFunction(function.name().to_string()))
 }
 
 fn first_fallible_operation<'e>(
