@@ -33,7 +33,6 @@ use datafusion::{
         PhysicalExpr,
         expressions::{binary, col, lit},
     },
-    physical_optimizer::optimizer::PhysicalOptimizer,
     physical_plan::{StatisticsArgs, StatisticsContext, collect, displayable, empty::EmptyExec, filter::FilterExec},
     prelude::{ParquetReadOptions, SessionConfig, SessionContext},
 };
@@ -2390,40 +2389,72 @@ async fn distinct_edge_subquery_marks_undirected_edge_normalization_with_distinc
     }
 }
 
-/// Widening both endpoints keeps the reverse of every edge, so symmetric edges
-/// still need no normalization in an undirected call.
+/// A union of a scan and its endpoint swap holds the reverse of every edge, so
+/// an undirected call needs no normalization. The optimizer moves the swap and
+/// a widening cast into the scan. Branches that can read different rows, or
+/// name the same file column differently, prove nothing.
 #[tokio::test]
 async fn widening_cast_of_symmetric_edges_needs_no_normalization() {
-    // The analysis reads the endpoint swap from a projection above the scan, so
-    // the rule that moves the projection into the scan is left out.
-    let mut rules = PhysicalOptimizer::new().rules;
-    rules.retain(|rule| rule.name() != "ProjectionPushdown");
-    let state = SessionStateBuilder::new_with_default_features().with_physical_optimizer_rules(rules).build();
-    let ctx = SessionContext::new_with_state(state);
+    let ctx = SessionContext::new();
     let dir = tempfile::tempdir().unwrap();
-    for (table, data_type) in [("narrow", DataType::Int32), ("wide", DataType::Int64)] {
+    for (table, data_type) in [("narrow", DataType::Int32), ("other", DataType::Int32), ("wide", DataType::Int64)] {
         let endpoint = |values| cast(&(Arc::new(Int64Array::from(values)) as ArrayRef), &data_type).unwrap();
-        let batch =
-            RecordBatch::try_from_iter([("src", endpoint(vec![0, 1, 2])), ("dst", endpoint(vec![1, 2, 0]))]).unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("src", endpoint(vec![0, 1, 2])),
+            ("dst", endpoint(vec![1, 2, 0])),
+            ("edge_id", endpoint(vec![7, 8, 9])),
+        ])
+        .unwrap();
         let path = dir.path().join(format!("{table}.parquet"));
         let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), None).unwrap();
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         ctx.register_parquet(table, path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+        let memory = MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap();
+        ctx.register_table(format!("memory_{table}"), Arc::new(memory)).unwrap();
     }
+    // The same file with its columns declared in the other order.
+    let reordered = Schema::new(vec![
+        Field::new("dst", DataType::Int32, true),
+        Field::new("src", DataType::Int32, true),
+        Field::new("edge_id", DataType::Int32, true),
+    ]);
+    let path = dir.path().join("narrow.parquet");
+    ctx.register_parquet("reordered", path.to_str().unwrap(), ParquetReadOptions::default().schema(&reordered))
+        .await
+        .unwrap();
     let mut spec = pagerank_spec();
     spec.has_weight = false;
     spec.graph_options.directed = false;
     spec.graph_options.construction_policy = CugraphGraphConstructionPolicy::PythonCugraph;
 
-    for (table, endpoints, normalizes) in [
-        ("narrow", "src, dst", false),
-        ("narrow", "CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst", false),
-        ("wide", "CAST(src AS INT) AS src, CAST(dst AS INT) AS dst", true),
-    ] {
+    let endpoints = "src, dst";
+    let widened = "CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst";
+    let narrowed = "CAST(src AS INT) AS src, CAST(dst AS INT) AS dst";
+    let mut cases = Vec::new();
+    for prefix in ["", "memory_"] {
+        let symmetric =
+            |table: &str| (format!("FROM {prefix}{table}"), format!("dst AS src, src AS dst FROM {prefix}{table}"));
+        cases.extend([
+            (endpoints, symmetric("narrow"), false),
+            (widened, symmetric("narrow"), false),
+            (narrowed, symmetric("wide"), true),
+            (endpoints, (symmetric("narrow").0, symmetric("other").1), true),
+            (endpoints, (symmetric("narrow").0, format!("src, dst FROM {prefix}narrow")), true),
+            (endpoints, (symmetric("narrow").0, format!("src, src AS dst FROM {prefix}narrow")), true),
+            (endpoints, (symmetric("narrow").0, format!("{} WHERE src > 0", symmetric("narrow").1)), true),
+            (
+                endpoints,
+                (format!("{} LIMIT 2", symmetric("narrow").0), format!("{} LIMIT 2", symmetric("narrow").1)),
+                true,
+            ),
+        ]);
+    }
+    cases.push((endpoints, ("FROM narrow".to_owned(), "src, dst FROM reordered".to_owned()), true));
+    for (endpoints, (forward, reverse), normalizes) in cases {
         let sql = format!(
-            "SELECT {endpoints} FROM (SELECT src, dst FROM (SELECT src, dst FROM {table} UNION ALL \
-             SELECT dst AS src, src AS dst FROM {table}) AS e GROUP BY src, dst) AS symmetric"
+            "SELECT {endpoints} FROM (SELECT src, dst FROM ((SELECT src, dst {forward}) UNION ALL \
+             (SELECT {reverse})) AS e GROUP BY src, dst) AS symmetric"
         );
         let edge_source = ctx.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
         let exec =
@@ -2431,6 +2462,15 @@ async fn widening_cast_of_symmetric_edges_needs_no_normalization() {
                 .expect("undirected edge source should plan");
         assert_eq!(exec.edge_normalize_inserted(), normalizes, "{sql}");
     }
+
+    // The two directions of an edge can carry different IDs.
+    spec.has_edge_id = true;
+    let sql = "SELECT src, dst, MIN(edge_id) AS edge_id FROM (SELECT src, dst, edge_id FROM narrow UNION ALL \
+               SELECT dst AS src, src AS dst, edge_id + CAST(100 AS INT) AS edge_id FROM narrow) AS e GROUP BY src, dst";
+    let edge_source = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+    let exec = CugraphAlgoExec::try_new(spec, edge_source, vec![], None, None, NativeExecutionConfig::default())
+        .expect("undirected edge source with edge IDs should plan");
+    assert!(exec.edge_normalize_inserted());
 }
 
 #[tokio::test]

@@ -1455,6 +1455,13 @@ fn gpu_cases_1() {
                 .expect("case runtime")
                 .block_on(cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores())
         }),
+        ("cugraph_sql_gpu_reverse_edge_proof_keeps_the_scores", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_reverse_edge_proof_keeps_the_scores())
+        }),
         ("cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
@@ -2299,7 +2306,7 @@ async fn cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores() {
     for (edges, directed, normalizes, distinct_pairs) in [
         (distinct, true, false, true),
         (distinct, false, true, true),
-        (symmetric, false, true, true),
+        (symmetric, false, false, true),
         ("SELECT src, dst FROM narrow", true, true, false),
     ] {
         let widened = format!("SELECT CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst FROM ({edges}) AS w");
@@ -2315,9 +2322,9 @@ async fn cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores() {
                  ORDER BY vertex"
             );
             let physical = ctx.sql(&sql).await.expect(&sql).create_physical_plan().await.expect(&sql);
-            let display = displayable(physical.as_ref()).indent(false).to_string();
+            let node = cugraph_node_display(physical.as_ref());
             let facts = format!("edge_normalize_inserted={normalizes}, distinct_edge_pairs={distinct_pairs},");
-            assert!(display.contains(&facts), "{sql}: {display}");
+            assert!(node.contains(&facts), "{sql}: {node}");
             let batches = collect(physical, ctx.task_ctx()).await.expect(&sql);
             let batch = single_batch(&batches);
             assert_eq!(batch.column(0).data_type(), &output, "{sql}");
@@ -2329,6 +2336,98 @@ async fn cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores() {
                 assert!((left.unwrap() - right.unwrap()).abs() < 1e-9, "{edges}: {scores:?}");
             }
         }
+    }
+}
+
+/// A union of the edges and their swap that a `GROUP BY` or `UNION` makes
+/// distinct skips normalization and gives the scores that normalization gives
+/// for the same edges. A union with a branch that reads other rows does not
+/// skip it. Such a union can lack the reverse of an edge, and its scores match
+/// those of its rows in a table of their own.
+async fn cugraph_sql_gpu_reverse_edge_proof_keeps_the_scores() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let dir = tempdir().unwrap();
+    // Asymmetric edges, partly symmetric edges, and duplicates with a self-loop
+    // and null endpoints.
+    for (table, src, dst) in [
+        ("asymmetric", vec![Some(0), Some(1), Some(2), Some(0)], vec![Some(1), Some(2), Some(3), Some(4)]),
+        (
+            "partial",
+            vec![Some(0), Some(1), Some(1), Some(3), Some(4)],
+            vec![Some(1), Some(0), Some(2), Some(1), Some(3)],
+        ),
+        (
+            "duplicates",
+            vec![Some(0), Some(0), Some(1), Some(2), Some(2), None, Some(3), None],
+            vec![Some(1), Some(1), Some(0), Some(2), Some(3), Some(1), None, None],
+        ),
+    ] {
+        let batch = RecordBatch::try_from_iter([
+            ("src", Arc::new(Int32Array::from(src)) as ArrayRef),
+            ("dst", Arc::new(Int32Array::from(dst)) as ArrayRef),
+        ])
+        .unwrap();
+        let path = dir.path().join(format!("{table}.parquet"));
+        let mut writer = ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        ctx.register_parquet(table, path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+        let memory = MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap();
+        ctx.register_table(format!("memory_{table}"), Arc::new(memory)).unwrap();
+    }
+
+    let scores = async |edges: &str, normalizes: bool| {
+        let sql = format!(
+            "SELECT CAST(vertex AS BIGINT) AS vertex, value \
+             FROM cugraph_pagerank(edges => ({edges}), directed => false) ORDER BY vertex"
+        );
+        let physical = ctx.sql(&sql).await.expect(&sql).create_physical_plan().await.expect(&sql);
+        let node = cugraph_node_display(physical.as_ref());
+        assert!(node.contains(&format!("edge_normalize_inserted={normalizes},")), "{sql}: {node}");
+        pagerank_rows(&collect(physical, ctx.task_ctx()).await.expect(&sql))
+    };
+    for table in ["asymmetric", "partial", "duplicates"] {
+        for table in [table.to_owned(), format!("memory_{table}")] {
+            for filter in ["", " WHERE src > 0"] {
+                let forward = format!("SELECT src, dst FROM {table}{filter}");
+                let reverse = format!("SELECT dst AS src, src AS dst FROM {table}{filter}");
+                let expected = scores(&forward, true).await;
+                assert!(expected.len() > 1, "{forward}");
+                for edges in [
+                    format!("SELECT src, dst FROM ({forward} UNION ALL {reverse}) AS e GROUP BY src, dst"),
+                    format!("{reverse} UNION {forward}"),
+                    format!(
+                        "SELECT DISTINCT CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst \
+                         FROM ({forward} UNION ALL {reverse}) AS e"
+                    ),
+                ] {
+                    assert_same_scores(&scores(&edges, false).await, &expected, &edges);
+                }
+            }
+
+            for edges in [
+                format!("SELECT src, dst FROM {table} UNION SELECT dst, src FROM {table} WHERE src > 1"),
+                format!("SELECT src, dst FROM {table} WHERE dst > 1 UNION SELECT dst, src FROM {table} WHERE src > 1"),
+                format!("SELECT src, dst FROM {table} UNION SELECT src, dst FROM {table}"),
+            ] {
+                ctx.sql(&format!("CREATE OR REPLACE TABLE rows_of_union AS {edges}"))
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap();
+                let expected = scores("SELECT src, dst FROM rows_of_union", true).await;
+                assert_same_scores(&scores(&edges, true).await, &expected, &edges);
+            }
+        }
+    }
+}
+
+fn assert_same_scores(actual: &[PageRankRow], expected: &[PageRankRow], edges: &str) {
+    assert_eq!(actual.len(), expected.len(), "{edges}");
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!(actual.vertex, expected.vertex, "{edges}");
+        assert!((actual.value - expected.value).abs() < 1e-9, "{edges}: {} {}", actual.value, expected.value);
     }
 }
 

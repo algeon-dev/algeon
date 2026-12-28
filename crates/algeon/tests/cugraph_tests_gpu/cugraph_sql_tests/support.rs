@@ -5,7 +5,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(super) use algeon::cugraph_sql::bench_support::{pagerank_rows, write_tiny_directed_edges};
+pub(super) use algeon::cugraph_sql::bench_support::{PageRankRow, pagerank_rows, write_tiny_directed_edges};
 use algeon::{cugraph_sql::bench_support, planner::GpuExecutionMode};
 use datafusion::physical_plan::metrics::MetricsSet;
 use tokio::task::spawn_blocking;
@@ -191,6 +191,13 @@ pub(super) fn write_tiny_communities(path: &Path) {
     let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
+}
+
+/// The plan line of the cuGraph node. The native nodes above and below it print
+/// the same field names for their own plans.
+pub(super) fn cugraph_node_display(plan: &dyn ExecutionPlan) -> String {
+    let node = find_cugraph_algo_exec(plan).expect("the plan has a cuGraph node");
+    displayable(node).one_line().to_string()
 }
 
 pub(super) fn register_edge_memtable(

@@ -15,6 +15,7 @@ mod community;
 mod definition;
 mod layout;
 mod residency;
+mod reverse_edges;
 mod similarity;
 mod structure;
 mod traversal;
@@ -43,6 +44,7 @@ pub use residency::{
     GraphSourceFingerprintBypassReason, ResidentGraphKey, edge_plan_has_simple_directed_edge_topology,
     graph_residency_descriptor_for_edge_plan, graph_residency_descriptor_for_local_parquet_source,
 };
+pub use reverse_edges::edge_plan_has_reverse_edges;
 pub use similarity::{GraphSimilarityParams, GraphVertexPairInput};
 pub use structure::{
     EdgeNormalizeSpec, GraphCoreNumberParams, GraphDegreesAllParams, GraphDuplicateEdges, GraphInDegreesAllParams,

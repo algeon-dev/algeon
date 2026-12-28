@@ -1,9 +1,17 @@
 use std::{any::Any, collections::BTreeSet, sync::Arc};
 
-use arrow::datatypes::DataType;
+use arrow::{
+    datatypes::{DataType, SchemaRef},
+    record_batch::RecordBatch,
+};
 use datafusion::{
     common::Constraint,
-    datasource::{memory::MemorySourceConfig, physical_plan::FileScanConfig, source::DataSourceExec},
+    datasource::{
+        listing::PartitionedFile,
+        memory::MemorySourceConfig,
+        physical_plan::{FileGroup, FileScanConfig, ParquetSource},
+        source::{DataSource, DataSourceExec},
+    },
     logical_expr::Operator,
     physical_expr::{
         PhysicalExpr,
@@ -18,7 +26,7 @@ use datafusion::{
         union::UnionExec,
     },
 };
-use query_planning::plan::edge_plan_has_simple_directed_edge_topology;
+use query_planning::plan::{edge_plan_has_reverse_edges, edge_plan_has_simple_directed_edge_topology};
 
 use super::{
     CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_SOURCE_COLUMN, CugraphAlgorithmSpec, CugraphDuplicateEdges,
@@ -28,6 +36,9 @@ use crate::native::{ParquetReadStrategyConfig, datafusion_local_parquet_scan_has
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct CugraphEdgeCanonicalFacts {
+    /// Every `(src, dst)` pair has its reverse in the edge relation. The proof
+    /// reads only the endpoints, so it is absent for weights and edge IDs, which
+    /// can differ between the two directions.
     add_reverse_present: bool,
     /// The edge relation holds each `(src, dst)` pair at most once. This
     /// proof depends only on the endpoints, including for weighted graphs.
@@ -66,8 +77,9 @@ pub(super) fn cugraph_edge_canonical_facts(
     let add_reverse_present = distinct_edge_pairs
         && !spec.has_weight
         && !spec.graph_options.directed
+        && !spec.has_edge_id
         && spec.duplicate_edges() == Some(CugraphDuplicateEdges::Last)
-        && has_reverse_edges(plan);
+        && has_reverse_edges(plan, [source, destination]);
 
     CugraphEdgeCanonicalFacts { add_reverse_present, distinct_edge_pairs }
 }
@@ -215,122 +227,142 @@ fn ordinary_group_key_count(aggregate: &AggregateExec) -> Option<usize> {
     (count != 0).then_some(count)
 }
 
-/// Reverse-edge symmetry is a property of the endpoint values. Trace it
-/// through whole-rowset operations, plain endpoint swaps, and widening casts.
-fn has_reverse_edges(plan: &dyn ExecutionPlan) -> bool {
+/// Whether every `(source, destination)` pair of `plan` has its reverse in
+/// `plan`. The two branches of a union must read the same rows of one scan and
+/// swap its endpoint columns. Above the union, only operators that keep the set
+/// of endpoint pairs are allowed. `endpoints` are output positions of `plan`.
+fn has_reverse_edges(plan: &dyn ExecutionPlan, endpoints: [usize; 2]) -> bool {
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-        return projection_edge_orientation(projection).is_some() && has_reverse_edges(projection.input().as_ref());
+        return projection_input_endpoints(projection, endpoints)
+            .is_some_and(|endpoints| has_reverse_edges(projection.input().as_ref(), endpoints));
     }
 
     if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
-        if ordinary_group_key_count(aggregate) != Some(2) || aggregate.limit_options().is_some() {
+        if ordinary_group_key_count(aggregate).is_none() || aggregate.limit_options().is_some() {
             return false;
         }
-        let Some([source, destination]) = edge_column_indices(aggregate.schema().as_ref()) else {
-            return false;
-        };
         let input_schema = aggregate.input().schema();
         let group_exprs = aggregate.group_expr().expr();
-        let group_column = |index: usize| {
-            let (expr, _) = group_exprs.get(index)?;
-            physical_column_index(expr.as_ref(), input_schema.as_ref())
-        };
-        // Every group retains one or more rows with the same endpoints, even
+        // Every group holds one or more rows with the same endpoints, even
         // during partial aggregation. A final stage establishes uniqueness.
-        return edge_orientation(input_schema.as_ref(), [group_column(source), group_column(destination)]).is_some()
-            && has_reverse_edges(aggregate.input().as_ref());
+        return carried_columns(endpoints, |index| group_exprs.get(index).map(|(expr, _)| expr), &input_schema)
+            .is_some_and(|endpoints| has_reverse_edges(aggregate.input().as_ref(), endpoints));
     }
 
     if let Some(union) = plan.downcast_ref::<UnionExec>() {
         let [left, right] = union.inputs().as_slice() else {
             return false;
         };
-        let Some((left_orientation, left_identity)) = edge_projection_provenance(left.as_ref()) else {
+        let (Some((left_rows, left_columns)), Some((right_rows, [source, destination]))) =
+            (edge_rowset(left.as_ref(), endpoints), edge_rowset(right.as_ref(), endpoints))
+        else {
             return false;
         };
-        let Some((right_orientation, right_identity)) = edge_projection_provenance(right.as_ref()) else {
-            return false;
-        };
-        return left_identity == right_identity && left_orientation != right_orientation;
-    }
-
-    canonical_passthrough_child(plan).is_some_and(has_reverse_edges)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EdgeProjectionOrientation {
-    Forward,
-    Reverse,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum EdgeProjectionInputIdentity {
-    FileScan {
-        object_store_url: String,
-        file_groups: Vec<Vec<String>>,
-        projection: String,
-        filter: String,
-        fetch: Option<usize>,
-    },
-    MemorySourcePointer(String),
-}
-
-fn edge_projection_provenance(
-    plan: &dyn ExecutionPlan,
-) -> Option<(EdgeProjectionOrientation, EdgeProjectionInputIdentity)> {
-    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
-        let orientation = projection_edge_orientation(projection)?;
-        let (input_orientation, identity) = edge_projection_provenance(projection.input().as_ref())?;
-        let composed = if orientation == input_orientation {
-            EdgeProjectionOrientation::Forward
-        } else {
-            EdgeProjectionOrientation::Reverse
-        };
-        return Some((composed, identity));
+        return left_rows == right_rows && left_columns == [destination, source];
     }
 
     if let Some(child) = canonical_passthrough_child(plan) {
-        return edge_projection_provenance(child);
+        return has_reverse_edges(child, endpoints);
     }
 
-    edge_column_indices(plan.schema().as_ref())?;
-    let source = plan.downcast_ref::<DataSourceExec>()?;
-    let identity = edge_projection_input_identity(source)?;
-    Some((EdgeProjectionOrientation::Forward, identity))
+    let schema = plan.schema();
+    let [Some(source), Some(destination)] = endpoints.map(|index| schema.fields().get(index).map(|field| field.name()))
+    else {
+        return false;
+    };
+    lowered_native_edge_plan(plan)
+        .is_some_and(|native_plan| edge_plan_has_reverse_edges(native_plan, source, destination))
 }
 
-fn edge_projection_input_identity(source: &DataSourceExec) -> Option<EdgeProjectionInputIdentity> {
-    let data_source = source.data_source();
-    let data_source_any = data_source.as_ref() as &dyn Any;
-    if let Some(file_scan) = data_source_any.downcast_ref::<FileScanConfig>() {
-        let file_groups = file_scan
-            .file_groups
-            .iter()
-            .map(|group| {
-                group
-                    .files()
-                    .iter()
-                    .map(|file| {
-                        format!(
-                            "{}:{}:{:?}:{:?}",
-                            file.object_meta.location, file.object_meta.size, file.range, file.partition_values
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        return Some(EdgeProjectionInputIdentity::FileScan {
-            object_store_url: format!("{:?}", file_scan.object_store_url),
-            file_groups,
-            projection: format!("{:?}", file_scan.file_source.projection()),
-            filter: format!("{:?}", file_scan.file_source.filter()),
-            fetch: file_scan.limit,
-        });
+/// The rows a scan reads, without the columns it returns.
+#[derive(Debug, PartialEq)]
+enum EdgeRowset {
+    Parquet {
+        object_store_url: String,
+        file_groups: Vec<Vec<String>>,
+        /// Gives the columns of `filter` and the endpoint positions a meaning.
+        table_schema: SchemaRef,
+        filter: String,
+    },
+    /// Addresses of the column buffers in each batch of each partition. Scans
+    /// of one in-memory table share them, and the compared plans keep them
+    /// allocated.
+    Memory(Vec<Vec<Vec<*const ()>>>),
+}
+
+/// The rows one union branch reads and the table columns its endpoints return.
+fn edge_rowset(plan: &dyn ExecutionPlan, endpoints: [usize; 2]) -> Option<(EdgeRowset, [usize; 2])> {
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        let endpoints = projection_input_endpoints(projection, endpoints)?;
+        return edge_rowset(projection.input().as_ref(), endpoints);
     }
-    if data_source_any.downcast_ref::<MemorySourceConfig>().is_some() {
-        return Some(EdgeProjectionInputIdentity::MemorySourcePointer(format!("{:p}", Arc::as_ptr(data_source))));
+
+    if let Some(child) = canonical_passthrough_child(plan) {
+        return edge_rowset(child, endpoints);
     }
-    None
+
+    // The optimizer moves a projection into the scan, so the scan itself can
+    // hold the endpoint swap and the widening casts.
+    let data_source = plan.downcast_ref::<DataSourceExec>()?.data_source().as_ref() as &dyn Any;
+    if let Some(memory) = data_source.downcast_ref::<MemorySourceConfig>() {
+        // Two scans with the same limit can keep different rows.
+        if memory.fetch().is_some() {
+            return None;
+        }
+        let [source, destination] = match memory.projection() {
+            Some(projection) => endpoints.map(|index| projection.get(index).copied()),
+            None => endpoints.map(Some),
+        };
+        let batch_columns = |batch: &RecordBatch| {
+            batch.columns().iter().map(|column| Arc::as_ptr(column).cast::<()>()).collect::<Vec<_>>()
+        };
+        let partitions = memory.partitions().iter();
+        let rows = partitions.map(|partition| partition.iter().map(batch_columns).collect()).collect();
+        return Some((EdgeRowset::Memory(rows), [source?, destination?]));
+    }
+
+    let scan = data_source.downcast_ref::<FileScanConfig>()?;
+    // An extension can exclude rows of its file, and an expression adapter can
+    // change the values that a column returns.
+    if scan.limit.is_some()
+        || scan.expr_adapter_factory.is_some()
+        || scan.file_source.downcast_ref::<ParquetSource>().is_none()
+        || scan.file_groups.iter().flat_map(FileGroup::files).any(|file| !file.extensions.is_empty())
+    {
+        return None;
+    }
+    let table_schema = scan.file_source.table_schema().table_schema();
+    let endpoints = match scan.file_source.projection() {
+        Some(projection) => {
+            carried_columns(endpoints, |index| projection.as_ref().get(index).map(|output| &output.expr), table_schema)?
+        },
+        None => endpoints,
+    };
+    let file_identity =
+        |file: &PartitionedFile| format!("{:?}:{:?}:{:?}", file.object_meta, file.range, file.partition_values);
+    let rows = EdgeRowset::Parquet {
+        object_store_url: format!("{:?}", scan.object_store_url),
+        file_groups: scan.file_groups.iter().map(|group| group.files().iter().map(file_identity).collect()).collect(),
+        table_schema: Arc::clone(table_schema),
+        filter: format!("{:?}", scan.file_source.filter()),
+    };
+    Some((rows, endpoints))
+}
+
+fn projection_input_endpoints(projection: &ProjectionExec, endpoints: [usize; 2]) -> Option<[usize; 2]> {
+    let schema = projection.input().schema();
+    carried_columns(endpoints, |index| projection.expr().get(index).map(|output| &output.expr), &schema)
+}
+
+/// Input positions of the columns whose values the expressions at `positions`
+/// return.
+fn carried_columns<'a>(
+    positions: [usize; 2],
+    expression: impl Fn(usize) -> Option<&'a Arc<dyn PhysicalExpr>>,
+    input_schema: &Schema,
+) -> Option<[usize; 2]> {
+    let [source, destination] = positions.map(|index| physical_column_index(expression(index)?.as_ref(), input_schema));
+    Some([source?, destination?])
 }
 
 fn canonical_passthrough_child(plan: &dyn ExecutionPlan) -> Option<&dyn ExecutionPlan> {
@@ -344,22 +376,6 @@ fn canonical_passthrough_child(plan: &dyn ExecutionPlan) -> Option<&dyn Executio
         }
     }
     None
-}
-
-fn projection_edge_orientation(projection: &ProjectionExec) -> Option<EdgeProjectionOrientation> {
-    let indices = edge_column_indices(projection.schema().as_ref())?;
-    let schema = projection.input().schema();
-    let columns = indices.map(|index| physical_column_index(projection.expr().get(index)?.expr.as_ref(), &schema));
-    edge_orientation(schema.as_ref(), columns)
-}
-
-fn edge_orientation(schema: &Schema, columns: [Option<usize>; 2]) -> Option<EdgeProjectionOrientation> {
-    let [source, destination] = edge_column_indices(schema)?;
-    match columns {
-        [Some(left), Some(right)] if left == source && right == destination => Some(EdgeProjectionOrientation::Forward),
-        [Some(left), Some(right)] if left == destination && right == source => Some(EdgeProjectionOrientation::Reverse),
-        _ => None,
-    }
 }
 
 fn edge_column_indices(schema: &Schema) -> Option<[usize; 2]> {

@@ -1,4 +1,11 @@
-use query_planning::source::ExcludedRows;
+use arrow::{
+    array::{ArrayRef, Int64Array},
+    record_batch::RecordBatch,
+};
+use query_planning::{
+    expr::{AggregateSpec, LimitSpec, SortExpr, SortSpec},
+    source::{ExcludedRows, LiteralBatchSource},
+};
 
 use super::*;
 
@@ -143,6 +150,102 @@ fn simple_directed_topology_proof_survives_only_column_preserving_native_project
         !edge_plan_has_simple_directed_edge_topology(&filtered_plan, "src", "dst"),
         "a file footer cannot prove a rowset after a row-changing native node"
     );
+}
+
+/// A union proves reverse edges when its branches read the same rows of one
+/// source and swap the endpoint columns. Every other pair of branches fails.
+#[test]
+fn reverse_edge_proof_needs_two_branches_that_swap_the_endpoints_of_the_same_rows() {
+    let columns = ["src", "dst", "edge_id"];
+    let parquet = || graph_local_parquet_source(&columns);
+    let edges = || SourceNode::LocalParquet(parquet());
+    let other_file = SourceNode::LocalParquet(graph_local_parquet_source_with_file(
+        &columns,
+        LocalParquetFile::new("/tmp/other.parquet").with_stable_id("local:/tmp/other.parquet:1024:mtime=1:inode=2"),
+    ));
+    let deleted = ExcludedRows::from_bitmap([1_u64].into_iter().collect()).unwrap();
+    let other_rows = SourceNode::LocalParquet(graph_local_parquet_source_with_file(
+        &columns,
+        graph_local_parquet_file().with_excluded_rows(deleted),
+    ));
+    let mut limited = parquet();
+    limited.scan_limit = Some(2);
+    // `edge_id` names another column of the same file.
+    let renamed_column =
+        SourceNode::LocalParquet(parquet().with_column_file_indices(vec![0, 1, 3], vec![0, 1, 3], vec![]));
+    let literal = |src: i64| {
+        let columns = [src, 1].map(|value| Arc::new(Int64Array::from(vec![value])) as ArrayRef);
+        let batch = RecordBatch::try_new(edge_schema_no_weight(), columns.into()).unwrap();
+        SourceNode::LiteralBatch(LiteralBatchSource::new(edge_schema_no_weight(), vec![batch]))
+    };
+    let positive =
+        |column: &str| Some(Expr::binary(Expr::column(column), BinaryOp::Gt, Expr::literal(LiteralValue::Int64(0))));
+    let (forward, reverse) = (["src", "dst"], ["dst", "src"]);
+    for (label, sources, predicates, outputs, expected) in [
+        ("two scans of one file", (edges(), edges()), [None, None], [forward, reverse], true),
+        ("reverse branch first", (edges(), edges()), [None, None], [reverse, forward], true),
+        ("one filter", (edges(), edges()), [positive("src"), positive("src")], [forward, reverse], true),
+        ("one in-memory table", (literal(0), literal(0)), [None, None], [forward, reverse], true),
+        ("no swap", (edges(), edges()), [None, None], [forward, forward], false),
+        ("one column twice", (edges(), edges()), [None, None], [forward, ["src", "src"]], false),
+        ("another file", (edges(), other_file), [None, None], [forward, reverse], false),
+        ("other deleted rows", (edges(), other_rows), [None, None], [forward, reverse], false),
+        ("a filter on one branch", (edges(), edges()), [positive("src"), None], [forward, reverse], false),
+        ("different filters", (edges(), edges()), [positive("src"), positive("dst")], [forward, reverse], false),
+        (
+            "one filter over different columns",
+            (edges(), renamed_column),
+            [positive("edge_id"), positive("edge_id")],
+            [forward, reverse],
+            false,
+        ),
+        (
+            "scan limits",
+            (SourceNode::LocalParquet(limited.clone()), SourceNode::LocalParquet(limited)),
+            [None, None],
+            [forward, reverse],
+            false,
+        ),
+        ("two in-memory tables", (literal(0), literal(2)), [None, None], [forward, reverse], false),
+    ] {
+        let mut builder = QueryPlanBuilder::new();
+        let sources = [sources.0, sources.1].map(|source| builder.add_source(source));
+        let mut branches = Vec::new();
+        for ((source, predicate), [source_column, destination_column]) in
+            sources.into_iter().zip(predicates).zip(outputs)
+        {
+            let rows = match predicate {
+                Some(predicate) => builder.add_filter(source, predicate).unwrap(),
+                None => source,
+            };
+            let outputs = [(source_column, "src"), (destination_column, "dst")].map(|(column, name)| {
+                ProjectionOutput::new(Expr::column(column).alias(name), Field::new(name, DataType::Int64, false))
+            });
+            branches.push(builder.add_projection(rows, outputs.into()).unwrap());
+        }
+        let union = builder.add_union(branches, edge_schema_no_weight()).unwrap();
+        let keys = vec![Expr::column("src"), Expr::column("dst")];
+        let grouped =
+            builder.add_aggregate(union, AggregateSpec::new(keys, Vec::new()), edge_schema_no_weight()).unwrap();
+        let sorted =
+            builder.add_sort(grouped, SortSpec::new(vec![SortExpr::new(Expr::column("dst"), false, false)])).unwrap();
+        let mut limited = builder.clone();
+        let mut shifted = builder.clone();
+        let plan = builder.finish_gpu_resident(sorted).unwrap();
+        assert_eq!(edge_plan_has_reverse_edges(&plan, "src", "dst"), expected, "{label}");
+
+        // A limit can keep an edge without its reverse, and an offset changes
+        // one endpoint of each edge.
+        let root = limited.add_limit(sorted, LimitSpec::new(0, Some(1))).unwrap();
+        let plan = limited.finish_gpu_resident(root).unwrap();
+        assert!(!edge_plan_has_reverse_edges(&plan, "src", "dst"), "{label}");
+        let offset = Expr::binary(Expr::column("src"), BinaryOp::Add, Expr::literal(LiteralValue::Int64(1)));
+        let outputs = [(offset, "src"), (Expr::column("dst"), "dst")]
+            .map(|(expr, name)| ProjectionOutput::new(expr, Field::new(name, DataType::Int64, false)));
+        let root = shifted.add_projection(sorted, outputs.into()).unwrap();
+        let plan = shifted.finish_gpu_resident(root).unwrap();
+        assert!(!edge_plan_has_reverse_edges(&plan, "src", "dst"), "{label}");
+    }
 }
 
 #[test]

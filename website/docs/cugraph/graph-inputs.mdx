@@ -188,6 +188,9 @@ FROM cugraph_louvain(
 );
 ```
 
+Read the fields on the `CugraphAlgoExec` line. The nodes around it print
+`edge_normalize_inserted` for their own plans.
+
 Check `construction_policy` and `duplicate_edges` first. With `raw_libcugraph`,
 `duplicate_edges=unchecked`. With `python_cugraph`,
 `edge_normalize_inserted=false` means the input already meets the rules.
@@ -196,8 +199,20 @@ planner can prove this when the endpoints contain all keys of a completed
 `GROUP BY` or cover a declared non-null unique key. A fixed integer offset,
 signed integer negation or a cast from `INT` to `BIGINT` preserves such a key. An aggregated weight such as
 `MIN(weight) AS weight` leaves endpoint uniqueness intact. Weighted inputs still
-use normalization to drop rows with missing weights, and undirected inputs
-need separate evidence that reverse edges are already present.
+use normalization to drop rows with missing weights.
+
+An undirected input also needs both directions of every edge. The planner can
+prove this for a union of the edges and their swap:
+
+```sql
+SELECT src, dst FROM likes
+UNION
+SELECT dst, src FROM likes
+```
+
+Both branches must read the same Parquet or in-memory table with the same
+`WHERE` and no `LIMIT`. An `edge_id` column prevents the proof, because the two
+directions can have different IDs.
 
 ## Reuse algorithm results
 

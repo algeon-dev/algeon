@@ -864,7 +864,7 @@ async fn cugraph_sql_planning_direct_table_louvain_physical_plan_preserves_edge_
         plan.schema().fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>(),
         vec!["vertex", "community"]
     );
-    let plan_display = displayable(plan.as_ref()).indent(false).to_string();
+    let plan_display = cugraph_node_display(plan.as_ref());
     assert!(
         plan_display.contains("construction_policy=python_cugraph"),
         "cuGraph SQL EXPLAIN must expose the selected construction policy:\n{plan_display}"
@@ -885,7 +885,7 @@ async fn cugraph_sql_planning_direct_table_louvain_physical_plan_preserves_edge_
         .await
         .unwrap();
     let raw_plan = raw_df.create_physical_plan().await.unwrap();
-    let raw_plan_display = displayable(raw_plan.as_ref()).indent(false).to_string();
+    let raw_plan_display = cugraph_node_display(raw_plan.as_ref());
     assert!(
         raw_plan_display.contains("construction_policy=raw_libcugraph"),
         "raw cuGraph SQL EXPLAIN must expose the selected construction policy:\n{raw_plan_display}"
@@ -1030,7 +1030,12 @@ async fn cugraph_sql_planning_skips_edge_normalize_for_precanonicalized_edge_vie
     .await
     .unwrap();
     register_edge_memtable(&ctx, "memory_forward_edges", DataType::Int64, DataType::Int64, DataType::Float64);
-    register_edge_memtable(&ctx, "memory_reverse_edges", DataType::Int64, DataType::Int64, DataType::Float64);
+    ctx.sql("CREATE TABLE memory_reverse_edges AS SELECT src + 1 AS src, dst FROM memory_forward_edges")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
     ctx.sql(
         "CREATE VIEW mixed_memory_reverse_edges AS \
          SELECT src, dst \
@@ -1047,166 +1052,43 @@ async fn cugraph_sql_planning_skips_edge_normalize_for_precanonicalized_edge_vie
     .await
     .unwrap();
 
-    let directed_df = ctx
-        .sql(
-            "SELECT vertex, value \
-             FROM cugraph_pagerank(edges => (SELECT src, dst FROM canonical_directed_edges)) \
-             ORDER BY vertex",
-        )
-        .await
-        .unwrap();
-    let directed_plan = directed_df.create_physical_plan().await.unwrap();
-    let directed_display = displayable(directed_plan.as_ref()).indent(false).to_string();
-    assert!(
-        directed_display.contains("construction_policy=python_cugraph"),
-        "default policy label should stay visible for pre-canonical directed view:\n{directed_display}"
-    );
-    assert!(
-        directed_display.contains("edge_normalize_inserted=false"),
-        "directed unweighted GROUP BY src,dst should prove edge dedup provenance:\n{directed_display}"
-    );
-
-    let undirected_df = ctx
-        .sql(
-            "SELECT vertex, community \
-             FROM cugraph_louvain(edges => (SELECT src, dst FROM canonical_undirected_edges), directed => false) \
-             ORDER BY vertex",
-        )
-        .await
-        .unwrap();
-    let undirected_plan = undirected_df.create_physical_plan().await.unwrap();
-    let undirected_display = displayable(undirected_plan.as_ref()).indent(false).to_string();
-    assert!(
-        undirected_display.contains("construction_policy=python_cugraph"),
-        "default policy label should stay visible for pre-canonical undirected view:\n{undirected_display}"
-    );
-    assert!(
-        undirected_display.contains("edge_normalize_inserted=false"),
-        "undirected unweighted UNION ALL reverse expansion + GROUP BY src,dst should prove full provenance:\n{undirected_display}"
-    );
-
-    let weighted_df = ctx
-        .sql(
-            "SELECT vertex, value \
-             FROM cugraph_pagerank(edges => (SELECT src, dst, weight FROM weighted_min_edges)) \
-             ORDER BY vertex",
-        )
-        .await
-        .unwrap();
-    let weighted_plan = weighted_df.create_physical_plan().await.unwrap();
-    let weighted_display = displayable(weighted_plan.as_ref()).indent(false).to_string();
-    assert!(
-        weighted_display.contains("edge_normalize_inserted=true")
-            && weighted_display.contains("duplicate_edges=error")
-            && weighted_display.contains("distinct_edge_pairs=true"),
-        "GROUP BY src,dst proves distinct pairs, and a weighted graph still drops rows with a null weight:\n{weighted_display}"
-    );
-
-    let grouped_by_extra_df = ctx
-        .sql(
-            "SELECT vertex, value \
-             FROM cugraph_pagerank(edges => (SELECT src, dst FROM grouped_by_extra_edge_attr)) \
-             ORDER BY vertex",
-        )
-        .await
-        .unwrap();
-    let grouped_by_extra_plan = grouped_by_extra_df.create_physical_plan().await.unwrap();
-    let grouped_by_extra_display = displayable(grouped_by_extra_plan.as_ref()).indent(false).to_string();
-    assert!(
-        grouped_by_extra_display.contains("edge_normalize_inserted=true"),
-        "GROUP BY src,dst plus an extra key must not prove edge dedup provenance:\n{grouped_by_extra_display}"
-    );
-
-    let projected_duplicate_df = ctx
-        .sql(
-            "SELECT vertex, value \
-             FROM cugraph_pagerank(edges => (SELECT src, dst FROM projected_duplicate_edges)) \
-             ORDER BY vertex",
-        )
-        .await
-        .unwrap();
-    let projected_duplicate_plan = projected_duplicate_df.create_physical_plan().await.unwrap();
-    let projected_duplicate_display = displayable(projected_duplicate_plan.as_ref()).indent(false).to_string();
-    assert!(
-        projected_duplicate_display.contains("edge_normalize_inserted=true"),
-        "non-bijective projection above GROUP BY src,dst must not preserve dedup provenance:\n{projected_duplicate_display}"
-    );
-
-    let aggregate_alias_df = ctx
-        .sql(
-            "SELECT vertex, value \
-             FROM cugraph_pagerank(edges => (SELECT src, dst FROM aggregate_alias_overwrites_dst_edges)) \
-             ORDER BY vertex",
-        )
-        .await
-        .unwrap();
-    let aggregate_alias_plan = aggregate_alias_df.create_physical_plan().await.unwrap();
-    let aggregate_alias_display = displayable(aggregate_alias_plan.as_ref()).indent(false).to_string();
-    assert!(
-        aggregate_alias_display.contains("edge_normalize_inserted=true"),
-        "aggregate alias for dst must not inherit GROUP BY src,dst dedup proof:\n{aggregate_alias_display}"
-    );
-
-    let aggregate_over_canonical_df = ctx
-        .sql(
-            "SELECT vertex, value \
-             FROM cugraph_pagerank(edges => (SELECT src, dst FROM aggregate_over_canonical_edges)) \
-             ORDER BY vertex",
-        )
-        .await
-        .unwrap();
-    let aggregate_over_canonical_plan = aggregate_over_canonical_df.create_physical_plan().await.unwrap();
-    let aggregate_over_canonical_display =
-        displayable(aggregate_over_canonical_plan.as_ref()).indent(false).to_string();
-    assert!(
-        aggregate_over_canonical_display.contains("edge_normalize_inserted=false"),
-        "GROUP BY src makes each src, and so each (src, dst) pair, appear once:\n{aggregate_over_canonical_display}"
-    );
-
-    let unkeyed_aggregate_df = ctx
-        .sql(
-            "SELECT vertex, value \
-             FROM cugraph_pagerank(edges => (SELECT src, dst FROM unkeyed_aggregate_over_canonical_edges)) \
-             ORDER BY vertex",
-        )
-        .await
-        .unwrap();
-    let unkeyed_aggregate_plan = unkeyed_aggregate_df.create_physical_plan().await.unwrap();
-    let unkeyed_aggregate_display = displayable(unkeyed_aggregate_plan.as_ref()).indent(false).to_string();
-    assert!(
-        unkeyed_aggregate_display.contains("edge_normalize_inserted=true"),
-        "an aggregate whose group key is not projected must not inherit stale canonical facts:\n{unkeyed_aggregate_display}"
-    );
-
-    let filtered_reverse_df = ctx
-        .sql(
-            "SELECT vertex, community \
-             FROM cugraph_louvain(edges => (SELECT src, dst FROM filtered_reverse_expansion_edges), directed => false) \
-             ORDER BY vertex",
-        )
-        .await
-        .unwrap();
-    let filtered_reverse_plan = filtered_reverse_df.create_physical_plan().await.unwrap();
-    let filtered_reverse_display = displayable(filtered_reverse_plan.as_ref()).indent(false).to_string();
-    assert!(
-        filtered_reverse_display.contains("edge_normalize_inserted=true"),
-        "filtered forward branch must not prove full reverse-edge expansion:\n{filtered_reverse_display}"
-    );
-
-    let mixed_memory_df = ctx
-        .sql(
-            "SELECT vertex, community \
-             FROM cugraph_louvain(edges => (SELECT src, dst FROM mixed_memory_reverse_edges), directed => false) \
-             ORDER BY vertex",
-        )
-        .await
-        .unwrap();
-    let mixed_memory_plan = mixed_memory_df.create_physical_plan().await.unwrap();
-    let mixed_memory_display = displayable(mixed_memory_plan.as_ref()).indent(false).to_string();
-    assert!(
-        mixed_memory_display.contains("edge_normalize_inserted=true"),
-        "reverse projection from a different memory source must not prove reverse-edge expansion:\n{mixed_memory_display}"
-    );
+    for (call, facts) in [
+        ("pagerank(edges => (SELECT src, dst FROM canonical_directed_edges))", ["last", "false", "true"]),
+        (
+            "louvain(edges => (SELECT src, dst FROM canonical_undirected_edges), directed => false)",
+            ["last", "false", "true"],
+        ),
+        // A weighted graph still drops rows with a null weight.
+        ("pagerank(edges => (SELECT src, dst, weight FROM weighted_min_edges))", ["error", "true", "true"]),
+        ("pagerank(edges => (SELECT src, dst FROM grouped_by_extra_edge_attr))", ["last", "true", "false"]),
+        ("pagerank(edges => (SELECT src, dst FROM projected_duplicate_edges))", ["last", "true", "false"]),
+        // The alias `dst` names an aggregate, not the group key.
+        ("pagerank(edges => (SELECT src, dst FROM aggregate_alias_overwrites_dst_edges))", ["last", "true", "false"]),
+        // GROUP BY src makes each src, and so each pair, appear once.
+        ("pagerank(edges => (SELECT src, dst FROM aggregate_over_canonical_edges))", ["last", "false", "true"]),
+        ("pagerank(edges => (SELECT src, dst FROM unkeyed_aggregate_over_canonical_edges))", ["last", "true", "false"]),
+        (
+            "louvain(edges => (SELECT src, dst FROM filtered_reverse_expansion_edges), directed => false)",
+            ["last", "true", "true"],
+        ),
+        (
+            "louvain(edges => (SELECT src, dst FROM mixed_memory_reverse_edges), directed => false)",
+            ["last", "true", "true"],
+        ),
+    ] {
+        let sql = format!("SELECT * FROM cugraph_{call}");
+        let plan = ctx.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
+        let node = cugraph_node_display(plan.as_ref());
+        let [duplicate_edges, edge_normalize_inserted, distinct_edge_pairs] = facts;
+        for fact in [
+            "construction_policy=python_cugraph".to_owned(),
+            format!("duplicate_edges={duplicate_edges},"),
+            format!("edge_normalize_inserted={edge_normalize_inserted},"),
+            format!("distinct_edge_pairs={distinct_edge_pairs},"),
+        ] {
+            assert!(node.contains(&fact), "{fact} is missing for {sql}:\n{node}");
+        }
+    }
 
     fs::remove_dir_all(dir).ok();
 }
