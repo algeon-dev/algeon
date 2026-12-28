@@ -20,12 +20,13 @@ use datafusion::{
 };
 #[cfg(feature = "cugraph")]
 use query_planning::source::GpuResidentSource;
-#[cfg(feature = "cugraph")]
-use query_planning::{expr::Expr, plan::ProjectionOutput};
 use query_planning::{
+    capability::{Reason, Rejection, RejectionOwner},
     plan::{NativePlanCostReason, QueryPlanBuilder},
     source::{LocalParquetSource, SourceNode},
 };
+#[cfg(feature = "cugraph")]
+use query_planning::{expr::Expr, plan::ProjectionOutput};
 use serde_json::{Value, json};
 
 use super::{physical::candidate_outcomes_from_report, sql::coverage_batch, *};
@@ -310,6 +311,29 @@ fn candidate_outcomes_retain_shape_families_for_unsupported_candidates() {
     assert_eq!(outcomes[0].selection, CandidateOutcomeKind::NotSupported);
     assert_eq!(outcomes[0].candidate_family, "unsupported_native_physical_plan");
     assert_eq!(outcomes[0].reason_kind, Some(QueryGpuCandidateReasonKind::Expression));
+}
+
+/// Query planning refuses the condition of a join after native lowering
+/// accepted its expressions. That candidate has no remedy either.
+#[test]
+fn a_join_condition_that_query_planning_refuses_has_no_remedy() {
+    let refused = |reason| CandidateOutcome::NotSupported {
+        candidate: GpuCandidate::new("HashJoinExec", 1),
+        capability_reason: CapabilityReason::NativeCompiledPipelineUnsupported,
+        detail: NotSupportedDetail {
+            admission: Some(Rejection::new(RejectionOwner::Plan, reason, [])),
+            ..NotSupportedDetail::default()
+        },
+    };
+    let report = PlanningReport::from_outcomes([
+        refused(Reason::UnsupportedJoinResidualExpressionCapability),
+        refused(Reason::UnsupportedJoinNodeCapability),
+    ]);
+
+    let outcomes = candidate_outcomes_from_report(&report);
+
+    let codes = outcomes.iter().map(|outcome| outcome.remedy.as_ref().map(|remedy| remedy.code));
+    assert_eq!(codes.collect::<Vec<_>>(), [None, Some("compiled_contract_gap")]);
 }
 
 #[test]
