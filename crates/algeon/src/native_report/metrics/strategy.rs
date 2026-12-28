@@ -387,14 +387,17 @@ pub struct NativeJoinStrategyMetricRow {
     pub one_shot_join_count: usize,
     /// Device bytes retained by one-shot join index maps.
     pub one_shot_join_index_bytes: usize,
-    /// Reservation bytes requested for one-shot output materialization.
+    /// Upper bound of one-shot join output bytes, summed over the outputs whose column types give
+    /// one. An output with a string or list column adds none, and no bytes are reserved.
     pub one_shot_join_materialization_bytes: usize,
     /// Observed device bytes of one-shot join output frames.
     pub one_shot_join_output_bytes: usize,
     /// Device bytes retained by join gather maps.
     pub join_gather_map_bytes: usize,
-    /// Bytes reserved for join output materialization.
-    pub join_output_reservation_bytes: usize,
+    /// Upper bound of the join output bytes, or `None` when a join at this site had no bound. The
+    /// joins that do not cut their output into slices have none for string and list columns. No
+    /// bytes are reserved.
+    pub join_output_reservation_bytes: Option<usize>,
     /// Join output row count.
     pub join_output_rows: usize,
     /// Join output bytes.
@@ -443,7 +446,7 @@ impl NativeJoinStrategyMetricRow {
             self.one_shot_join_materialization_bytes,
             self.one_shot_join_output_bytes,
             self.join_gather_map_bytes,
-            self.join_output_reservation_bytes,
+            optional_usize(self.join_output_reservation_bytes),
             self.join_output_rows,
             self.join_output_bytes,
         )
@@ -499,8 +502,10 @@ impl NativeJoinStrategyMetricRow {
         self.one_shot_join_output_bytes =
             self.one_shot_join_output_bytes.saturating_add(other.one_shot_join_output_bytes);
         self.join_gather_map_bytes = self.join_gather_map_bytes.saturating_add(other.join_gather_map_bytes);
-        self.join_output_reservation_bytes =
-            self.join_output_reservation_bytes.saturating_add(other.join_output_reservation_bytes);
+        self.join_output_reservation_bytes = self
+            .join_output_reservation_bytes
+            .zip(other.join_output_reservation_bytes)
+            .map(|(bytes, other)| bytes.saturating_add(other));
         self.join_output_rows = self.join_output_rows.saturating_add(other.join_output_rows);
         self.join_output_bytes = self.join_output_bytes.saturating_add(other.join_output_bytes);
     }
@@ -578,7 +583,7 @@ fn labels_to_join_strategy_row(labels: BTreeMap<&str, &str>) -> NativeJoinStrate
         one_shot_join_materialization_bytes: usize_label(&labels, "one_shot_join_materialization_bytes"),
         one_shot_join_output_bytes: usize_label(&labels, "one_shot_join_output_bytes"),
         join_gather_map_bytes: usize_label(&labels, "join_gather_map_bytes"),
-        join_output_reservation_bytes: usize_label(&labels, "join_output_reservation_bytes"),
+        join_output_reservation_bytes: optional_usize_label(&labels, "join_output_reservation_bytes"),
         join_output_rows: usize_label(&labels, "join_output_rows"),
         join_output_bytes: usize_label(&labels, "join_output_bytes"),
     }

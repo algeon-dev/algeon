@@ -113,7 +113,6 @@ pub(super) fn execute_compiled_one_shot_equi_join_materialize(
     if node.spec.residual_predicate.is_some() {
         let (output, chunk_metrics) = materialize_compiled_one_shot_residual_output(
             execution,
-            node_id,
             node,
             left,
             right,
@@ -164,7 +163,6 @@ pub(super) fn execute_compiled_one_shot_equi_join_materialize(
 /// succeeded. On error the build frame is released before the error returns.
 pub(super) fn execute_compiled_one_shot_equi_join_probe_from_stream(
     execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
     node: &JoinNode,
     build: BoundedCompiledPreparedJoinBuildState,
     stream: BoundedJoinLeafLocalParquetSourceStream,
@@ -179,7 +177,6 @@ pub(super) fn execute_compiled_one_shot_equi_join_probe_from_stream(
         let probe = prepare_bounded_join_side_input_from_resident_frame(execution, input, &probe_columns, probe_side)?;
         let output = materialize_compiled_one_shot_equi_join_probe_chunk(
             execution,
-            node_id,
             node,
             build.side,
             &build.input,
@@ -312,7 +309,6 @@ impl ResidentFrameStreamSource for OneShotEquiJoinProbeStreamSource {
         };
         Some(materialize_compiled_one_shot_equi_join_probe_chunk(
             execution,
-            self.node_id,
             &self.node,
             build.side,
             &build.input,
@@ -339,7 +335,6 @@ impl ResidentFrameStreamSource for OneShotEquiJoinProbeStreamSource {
 /// `summary` only when the chunk succeeds.
 pub(super) fn materialize_compiled_one_shot_equi_join_probe_chunk(
     execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
     node: &JoinNode,
     build_side: JoinSide,
     build: &BoundedJoinSideFrame,
@@ -381,7 +376,6 @@ pub(super) fn materialize_compiled_one_shot_equi_join_probe_chunk(
         let (left, right) = orient_prepared_inputs(build_side, build_alias, probe_side, probe)?;
         let (output, chunk_metrics) = materialize_compiled_one_shot_residual_output(
             execution,
-            node_id,
             node,
             left,
             right,
@@ -397,19 +391,8 @@ pub(super) fn materialize_compiled_one_shot_equi_join_probe_chunk(
         JoinSide::Left => (build, &probe),
         JoinSide::Right => (&probe, build),
     };
-    let output_reservation_bytes = match indices.output_upper_bound_size_bytes(
-        execution,
-        node_id,
-        &left.frame,
-        &right.frame,
-        output_rows,
-        &node.spec.output_projection,
-    ) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Err(error);
-        },
-    };
+    let output_reservation_bytes =
+        indices.reported_output_bound_bytes(&left.frame, &right.frame, output_rows, &node.spec.output_projection);
     let output = match indices.materialize_output(
         &left.frame,
         &right.frame,

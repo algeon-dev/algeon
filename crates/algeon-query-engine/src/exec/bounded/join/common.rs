@@ -4,7 +4,8 @@
 //! sizing functions bound the bytes a gathered join output can retain from the input column
 //! dtypes and an output row count. The hash join uses those bounds to cut its output into
 //! slices before any output column is allocated. A bound is an estimate for slicing and
-//! metrics. The grant itself is enforced by the query allocator.
+//! metrics. The grant itself is enforced by the query allocator. The joins that gather their
+//! output whole only report a bound, and compute it without touching the device.
 
 use std::collections::BTreeMap;
 
@@ -84,19 +85,35 @@ pub(super) fn sum_bounds(left: Option<u64>, right: Option<u64>) -> Option<u64> {
     left.zip(right).map(|(left, right)| left.saturating_add(right))
 }
 
-/// Upper bound on the bytes `columns` of `frame` retain after a gather of
-/// `expected_output_rows` rows, or `None` when a column has no closed-form bound.
+/// The bound a join reports for its output when it gathers the output whole and sizes nothing from
+/// the bound: the bytes the `side` columns of `projection` retain after a gather of `output_rows`
+/// rows, or `None` when the dtypes and the row count do not give them.
 ///
-/// One-off form of [`JoinSideOutputBound`], with its cost and its errors.
-pub(super) fn join_side_output_upper_bound_bytes(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
+/// Reads no column data and allocates nothing, so a query cannot fail for a number that is only
+/// reported. The bound of a string or list column needs device reductions
+/// ([`JoinSideOutputBound::new`]), so an output with such a column has none here. A column that
+/// cannot be read also gives `None`; the gather that follows reports the error.
+pub(super) fn reported_join_side_output_bound_bytes(
     frame: &DataFrame,
-    expected_output_rows: u64,
-    columns: &[String],
+    output_rows: u64,
+    projection: &[JoinOutputColumn],
     side: JoinSide,
-) -> Result<Option<u64>> {
-    JoinSideOutputBound::new(execution, node_id, frame, columns, side)?.bytes(expected_output_rows)
+) -> Option<u64> {
+    let mut columns = projected_output_columns_for_retained_sizing(projection, side);
+    join_side_projection_with_order(frame, &mut columns);
+    let inputs = columns
+        .iter()
+        .map(|column| {
+            let dtype = frame.series(column).ok()?.dtype().ok()?;
+            let data_type = arrow_type_from_cudf_dtype(dtype).ok()?;
+            dtype.id().is_fixed_width().then_some(JoinOutputColumnUpperBoundInput {
+                data_type,
+                input_max_string_length_bytes: None,
+                input_total_string_bytes: None,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    join_output_upper_bound_bytes(output_rows, &inputs).ok().flatten()
 }
 
 /// What bounds the bytes a gather of one join side retains, read from the side's frame once and
@@ -436,14 +453,25 @@ mod tests {
     use std::{ops::Range, sync::Arc};
 
     use arrow::{
-        array::{Array, ArrayRef, GenericListBuilder, ListArray, OffsetSizeTrait, StringBuilder},
+        array::{
+            Array, ArrayRef, GenericListBuilder, Int64Array, ListArray, OffsetSizeTrait, StringArray, StringBuilder,
+        },
         datatypes::Float32Type,
         record_batch::RecordBatch,
     };
-    use query_planning::plan::NodeId;
+    use query_planning::{
+        capability::{JoinForm, JoinStrategy},
+        expr::ColumnRef,
+        plan::{JoinKey, JoinNode, JoinSpec, JoinType},
+        policy::PlanningPolicy,
+    };
 
     use super::*;
-    use crate::exec::bounded::join::cap_fixture::{CapFixture, upload};
+    use crate::exec::bounded::{
+        JoinOutputConsumer, execute_bounded_compiled_join_build_from_resident_frame,
+        execute_bounded_compiled_join_materialize, execute_bounded_compiled_join_probe_from_resident_frame,
+        join::cap_fixture::{CapFixture, upload},
+    };
 
     /// The bound sizes the slices of a join output, so a bound that grows with the rows of the
     /// input column cuts the output of a large input into slices of a few rows.
@@ -544,6 +572,76 @@ mod tests {
                 if name.starts_with("alike") && *gather == "each row once" {
                     assert!(bytes < 2 * allocated, "{name}, {gather}: {allocated} bytes allocated, bound {bytes}");
                 }
+            }
+        }
+    }
+
+    /// A join that gathers its output whole sizes nothing from the output bound, so it reports one
+    /// only when the column types give it. An output with a string or list column reports no bound
+    /// rather than one that takes device memory to find.
+    #[test]
+    fn a_join_that_gathers_its_output_whole_reports_a_bound_only_for_fixed_width_columns() {
+        const ROWS: usize = 1000;
+        let ids = Arc::new(Int64Array::from_iter_values(0..ROWS as i64)) as ArrayRef;
+        let name = |row: usize| format!("name-{row}");
+        let names = StringArray::from_iter_values((0..ROWS).map(name));
+        let lists = string_lists::<i32>(0..ROWS, |row| Some(vec![Some(name(row))]));
+        let batch = RecordBatch::try_from_iter([
+            ("k", Arc::clone(&ids)),
+            ("id", ids),
+            ("name", Arc::new(names) as ArrayRef),
+            ("names", lists),
+        ])
+        .unwrap();
+        let strategies = [
+            (JoinType::Inner, JoinSide::Right, JoinForm::KeyedEqui, JoinStrategy::OneShotEqui),
+            (JoinType::Inner, JoinSide::Right, JoinForm::KeyedEqui, JoinStrategy::PartitionedHashEqui),
+            (JoinType::LeftSemi, JoinSide::Right, JoinForm::KeyedFilteredSemiAnti, JoinStrategy::FilteredSemiAnti),
+            (JoinType::LeftSemi, JoinSide::Left, JoinForm::KeyedLeftMatch, JoinStrategy::HashLeftMatch),
+        ];
+        for (join_type, build_side, form, strategy) in strategies {
+            for (column, bounded) in [("id", true), ("name", false), ("names", false)] {
+                let spec = JoinSpec::new(
+                    join_type.clone(),
+                    vec![JoinKey::new(ColumnRef::input(0, "k", "k"), ColumnRef::input(1, "k", "k"))],
+                )
+                .with_build_side(build_side)
+                .with_output_projection(vec![JoinOutputColumn::left(ColumnRef::input(0, column, column), column)]);
+                let node = JoinNode { inputs: [NodeId::from_index_for_test(0), NodeId::from_index_for_test(1)], spec };
+                let fixture = CapFixture::new(1 << 30, "reported_join_output_bound");
+                let mut execution = fixture.attempt();
+                let node_id = NodeId::from_index_for_test(2);
+                let build = upload(&execution, &batch);
+                let build = execute_bounded_compiled_join_build_from_resident_frame(
+                    &mut execution,
+                    node_id,
+                    &node,
+                    form,
+                    strategy,
+                    PlanningPolicy::default().keyed_hash_join,
+                    build,
+                )
+                .unwrap();
+                let probe = upload(&execution, &batch);
+                let probe = execute_bounded_compiled_join_probe_from_resident_frame(
+                    &mut execution,
+                    node_id,
+                    &node,
+                    build,
+                    probe,
+                    JoinOutputConsumer::Frame,
+                )
+                .unwrap();
+                let output =
+                    execute_bounded_compiled_join_materialize(&mut execution, node_id, &node, probe, None).unwrap();
+
+                assert_eq!(output.frame.frame().num_rows(), ROWS);
+                let snapshot = fixture.metrics().snapshot();
+                let joins = snapshot.operators.iter().filter_map(|operator| operator.join.as_ref()).collect::<Vec<_>>();
+                let [join] = joins.as_slice() else { panic!("{strategy:?}, {column}: {joins:?}") };
+                let bound = join.output_reservation_bytes;
+                assert_eq!(bound.is_some(), bounded, "{strategy:?}, {column}: {bound:?}");
+                assert!(bound.is_none_or(|bytes| bytes >= join.output_bytes), "{strategy:?}, {column}: {join:?}");
             }
         }
     }

@@ -42,8 +42,8 @@ use super::{
     RootHashJoinProbeChunkOutputHints, attach_budget_token_failure_facts, bounded_invariant_violation,
     bounded_join_leaf_local_parquet_source_frame_stream,
     common::{
-        BoundedJoinSideFrame, join_side_output_upper_bound_bytes, prepare_bounded_join_side_input_from_resident_frame,
-        projected_output_columns_for_retained_sizing, release_bounded_join_side_frame, sum_bounds,
+        BoundedJoinSideFrame, prepare_bounded_join_side_input_from_resident_frame, release_bounded_join_side_frame,
+        reported_join_side_output_bound_bytes, sum_bounds,
     },
     cudf_query_error, dataframe_cross_join_options, dataframe_mixed_join_options, dataframe_predicate_join_options,
     datafusion_order_columns, execute_bounded_root_hash_join_build_from_resident_frame,
@@ -857,7 +857,7 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_stream(
         BoundedCompiledJoinBuildState::Prepared(build)
             if build.strategy == JoinStrategy::OneShotEqui && stateless_streaming_probe_supported(node) =>
         {
-            execute_compiled_one_shot_equi_join_probe_from_stream(execution, node_id, node, build, stream)
+            execute_compiled_one_shot_equi_join_probe_from_stream(execution, node, build, stream)
         },
         BoundedCompiledJoinBuildState::Prepared(build)
             if build.strategy == JoinStrategy::PartitionedHashEqui
@@ -1791,51 +1791,22 @@ impl CompiledJoinIndices {
         }
     }
 
-    /// Closed-form bound on the gathered output, or `None` when some projected
-    /// column's dtype has no bound. The bound is reported as the output
-    /// reservation in the join metrics; it reserves nothing.
-    fn output_upper_bound_size_bytes(
+    /// The output bound reported in the join metrics
+    /// ([`reported_join_side_output_bound_bytes`]). Nothing is sized from it.
+    fn reported_output_bound_bytes(
         &self,
-        execution: &mut BoundedExecutionAttempt<'_>,
-        node_id: NodeId,
         left: &DataFrame,
         right: &DataFrame,
-        expected_output_rows: u64,
+        output_rows: u64,
         projection: &[JoinOutputColumn],
-    ) -> Result<Option<u64>> {
+    ) -> Option<u64> {
+        let left_bytes = reported_join_side_output_bound_bytes(left, output_rows, projection, JoinSide::Left);
         match self {
-            Self::Pair { .. } => {
-                let left_projection = projected_output_columns_for_retained_sizing(projection, JoinSide::Left);
-                let right_projection = projected_output_columns_for_retained_sizing(projection, JoinSide::Right);
-                let left_bytes = join_side_output_upper_bound_bytes(
-                    execution,
-                    node_id,
-                    left,
-                    expected_output_rows,
-                    &left_projection,
-                    JoinSide::Left,
-                )?;
-                let right_bytes = join_side_output_upper_bound_bytes(
-                    execution,
-                    node_id,
-                    right,
-                    expected_output_rows,
-                    &right_projection,
-                    JoinSide::Right,
-                )?;
-                Ok(sum_bounds(left_bytes, right_bytes))
-            },
-            Self::LeftOnly(_) => {
-                let left_projection = projected_output_columns_for_retained_sizing(projection, JoinSide::Left);
-                join_side_output_upper_bound_bytes(
-                    execution,
-                    node_id,
-                    left,
-                    expected_output_rows,
-                    &left_projection,
-                    JoinSide::Left,
-                )
-            },
+            Self::Pair { .. } => sum_bounds(
+                left_bytes,
+                reported_join_side_output_bound_bytes(right, output_rows, projection, JoinSide::Right),
+            ),
+            Self::LeftOnly(_) => left_bytes,
         }
     }
 
@@ -1931,20 +1902,12 @@ fn materialize_compiled_indices_output(
         },
     };
     let (left, right) = txn.sides();
-    let output_reservation_bytes = match txn.indices().output_upper_bound_size_bytes(
-        execution,
-        node_id,
+    let output_reservation_bytes = txn.indices().reported_output_bound_bytes(
         &left.frame,
         &right.frame,
         expected_output_rows,
         &node.spec.output_projection,
-    ) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            txn.rollback();
-            return Err(error);
-        },
-    };
+    );
     if let Some(index_bytes) = one_shot_index_bytes {
         execution.metrics().record_one_shot_join();
         execution.metrics().record_one_shot_join_index_bytes(index_bytes);

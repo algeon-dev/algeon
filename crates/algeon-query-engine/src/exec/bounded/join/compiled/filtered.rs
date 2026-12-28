@@ -34,10 +34,10 @@ use super::{
     BoundedJoinSideFrame, DropDuplicatesOptions, DuplicateKeepOption, Exec, ExecutionMetrics, GpuDataFrame,
     GpuFilteredJoinBuildHandle, JoinNode, JoinSide, JoinType, NodeId, ResidentGpuFrame, Result,
     attach_budget_token_failure_facts, cudf_query_error, execution_budget_token_for_boundary, join_index_error,
-    join_side_output_upper_bound_bytes, lower_null_equality, materialize_left_only_join_output_projection,
-    materialize_mark_join_output_projection, null_aware_anti_probe, null_aware_anti_probe_input,
-    observe_device_memory_bytes, prepare_bounded_join_side_input_from_resident_frame, projected_input_columns,
-    projected_output_columns_for_retained_sizing, release_bounded_join_side_frame, validate_executable_join_subset,
+    lower_null_equality, materialize_left_only_join_output_projection, materialize_mark_join_output_projection,
+    null_aware_anti_probe, null_aware_anti_probe_input, observe_device_memory_bytes,
+    prepare_bounded_join_side_input_from_resident_frame, projected_input_columns, release_bounded_join_side_frame,
+    reported_join_side_output_bound_bytes, validate_executable_join_subset,
 };
 use crate::exec::{
     bounded::compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource, lanes::AggregateLaneDispatch},
@@ -333,16 +333,12 @@ pub(in crate::exec::bounded) fn execute_compiled_filtered_join_probe_chunk_from_
         );
         ResidentGpuFrame::with_device_bytes(GpuDataFrame::new(output), output_bytes)
     } else {
-        let left_projection =
-            projected_output_columns_for_retained_sizing(&node.spec.output_projection, JoinSide::Left);
-        let output_reservation_bytes = join_side_output_upper_bound_bytes(
-            execution,
-            node_id,
+        let output_reservation_bytes = reported_join_side_output_bound_bytes(
             &probe.frame,
             indices.len() as u64,
-            &left_projection,
+            &node.spec.output_projection,
             JoinSide::Left,
-        )?;
+        );
         let output = materialize_left_only_join_output_projection(
             &probe.frame,
             &indices,
@@ -416,16 +412,12 @@ pub(super) fn execute_compiled_filtered_join_materialize(
         );
         ResidentGpuFrame::with_device_bytes(GpuDataFrame::new(output), output_bytes)
     } else {
-        let left_projection =
-            projected_output_columns_for_retained_sizing(&node.spec.output_projection, JoinSide::Left);
-        let output_reservation_bytes = join_side_output_upper_bound_bytes(
-            execution,
-            node_id,
+        let output_reservation_bytes = reported_join_side_output_bound_bytes(
             &probe.frame,
             indices.len() as u64,
-            &left_projection,
+            &node.spec.output_projection,
             JoinSide::Left,
-        )?;
+        );
         let output = materialize_left_only_join_output_projection(
             &probe.frame,
             &indices,

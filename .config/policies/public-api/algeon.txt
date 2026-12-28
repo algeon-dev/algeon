@@ -1628,7 +1628,7 @@ pub algeon::native_report::NativeJoinStrategyMetricRow::hash_join_build_count: u
 pub algeon::native_report::NativeJoinStrategyMetricRow::hash_join_hash_table_bytes: usize
 pub algeon::native_report::NativeJoinStrategyMetricRow::join_gather_map_bytes: usize
 pub algeon::native_report::NativeJoinStrategyMetricRow::join_output_bytes: usize
-pub algeon::native_report::NativeJoinStrategyMetricRow::join_output_reservation_bytes: usize
+pub algeon::native_report::NativeJoinStrategyMetricRow::join_output_reservation_bytes: core::option::Option<usize>
 pub algeon::native_report::NativeJoinStrategyMetricRow::join_output_rows: usize
 pub algeon::native_report::NativeJoinStrategyMetricRow::join_strategy: alloc::string::String
 pub algeon::native_report::NativeJoinStrategyMetricRow::join_type: alloc::string::String

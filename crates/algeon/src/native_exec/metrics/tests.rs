@@ -261,6 +261,7 @@ fn join_strategy_rows_preserve_planned_strategy_while_counting_runtime_execution
     assert_eq!(row.execution_strategy, "bounded_one_shot_equi_join");
     assert_eq!(row.partitioned_hash_join_count, 0);
     assert_eq!(row.one_shot_join_count, 1);
+    assert_eq!(row.join_output_reservation_bytes, Some(4096));
 }
 
 #[test]
@@ -286,6 +287,8 @@ fn join_strategy_rows_without_a_planning_decision_name_the_strategy_that_ran() {
         let [row] = metrics.join_strategy_rows.as_slice() else { panic!("{:?}", metrics.join_strategy_rows) };
         assert_eq!(row.join_strategy, join_strategy, "{execution_strategy}");
         assert_eq!(row.mixed_join_size_data_bytes as u64, mixed_join_size_data_bytes, "{execution_strategy}");
+        assert_eq!(row.join_output_reservation_bytes, None, "a join without an output bound reports none, not 0");
+        assert!(row.to_stable_kv_row().contains("join_output_reservation_bytes=none"), "{execution_strategy}");
     }
 }
 

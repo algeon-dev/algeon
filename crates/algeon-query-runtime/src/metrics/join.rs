@@ -69,7 +69,16 @@ pub struct JoinOperatorMetrics {
     /// columns; no row-count estimate is involved.
     pub gather_map_bytes: u64,
     /// Upper bound of the join output's materialized bytes, `None` when the
-    /// byte model cannot bound one of its columns.
+    /// join has none.
+    ///
+    /// A reusable hash join cuts its output into slices by this bound, so it
+    /// is known for string and list columns too and exceeds `output_bytes` by
+    /// far when one value is much longer than the others. The other joins
+    /// gather their output whole: the bound is only reported, and an output
+    /// with a string or list column has none, because finding it would take
+    /// device memory. A mark join and a projected cross join report the size
+    /// they expect. No bytes are reserved in any case; the query allocator
+    /// enforces the grant.
     pub output_reservation_bytes: Option<u64>,
     /// Join output row count.
     pub output_rows: u64,
@@ -127,7 +136,7 @@ impl QueryMetrics {
         self.one_shot_join_index_bytes = self.one_shot_join_index_bytes.saturating_add(bytes);
     }
 
-    /// Adds one-shot join output materialization reservation bytes.
+    /// Adds the output bound of a one-shot join.
     pub fn record_one_shot_join_materialization_bytes(&mut self, bytes: u64) {
         self.one_shot_join_materialization_bytes = self.one_shot_join_materialization_bytes.saturating_add(bytes);
     }
