@@ -152,8 +152,9 @@ impl UnnestDefect {
     }
 }
 
-/// What blocked one native candidate: a stable machine kind and a one-line
-/// human text, in the form every report projection carries.
+/// What blocked one native candidate, or what planning rejected in a query
+/// before it had one: a stable machine kind and a one-line human text, in the
+/// form every report projection carries.
 ///
 /// The text and type names can quote caller identifiers and SQL; error
 /// boundaries treat this text as client detail and exclude it from operational
@@ -162,24 +163,31 @@ impl UnnestDefect {
 pub struct Blocking {
     kind: &'static str,
     text: String,
-    fields: Vec<(&'static str, String)>,
+    fields: Vec<(&'static str, Value)>,
 }
 
 impl Blocking {
     fn new(kind: &'static str, text: String, fields: Vec<(&'static str, String)>) -> Self {
+        Self::with_values(kind, text, fields.into_iter().map(|(key, value)| (key, Value::String(value))).collect())
+    }
+
+    /// A subject with fields that are not all strings.
+    pub(crate) fn with_values(kind: &'static str, text: String, fields: Vec<(&'static str, Value)>) -> Self {
         Self { kind, text, fields }
     }
 
     /// Stable machine kind: `operator`, `parent_operator`, `aggregate_function`,
     /// `distributed_aggregate`, `window_function`, `unnest`, `scalar_function`, `cast`,
     /// `binary_operator`, `unary_operator`, `literal`, `expression`,
-    /// `column_type`, `ordering`, `source`, or `compiled_contract`.
+    /// `column_type`, `ordering`, `source`, or `compiled_contract` for a
+    /// candidate; `relation_field`, `column_reference`, or
+    /// `repeated_function_call` for a query rejected before it had one.
     pub const fn kind(&self) -> &'static str {
         self.kind
     }
 
-    /// One-line description that reads after "does not support", such as
-    /// ``cast from Int64 to Int32 in `CAST(buys AS INT)` ``.
+    /// One-line description of the subject. That of a candidate reads after
+    /// "does not support", such as ``cast from Int64 to Int32 in `CAST(buys AS INT)` ``.
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -190,7 +198,7 @@ impl Blocking {
         object.insert("kind".to_string(), Value::String(self.kind.to_string()));
         object.insert("text".to_string(), Value::String(self.text.clone()));
         for (key, value) in &self.fields {
-            object.insert((*key).to_string(), Value::String(value.clone()));
+            object.insert((*key).to_string(), value.clone());
         }
         Value::Object(object)
     }
@@ -259,6 +267,30 @@ impl NotSupportedDetail {
 }
 
 impl NotSupportedDetail {
+    /// Whether the blocker is an expression of a join condition that the join
+    /// evaluates while it matches rows.
+    pub(crate) fn blocks_join_condition(&self) -> bool {
+        self.named_expression().is_some_and(|rejection| {
+            matches!(
+                rejection.capability(),
+                ExpressionCapability::JoinResidualShape
+                    | ExpressionCapability::JoinResidualSides
+                    | ExpressionCapability::JoinResidualSideSchema
+                    | ExpressionCapability::JoinResidualCastTarget
+                    | ExpressionCapability::JoinResidualScalarFunction
+            )
+        })
+    }
+
+    /// Whether the blocker is the `IGNORE NULLS` clause of an aggregate.
+    pub(crate) fn blocks_ignore_nulls(&self) -> bool {
+        self.named_expression().is_none()
+            && matches!(
+                self.blocker.as_deref(),
+                Some(PlanBlocker::Aggregate { defect: AggregateDefect::IgnoreNulls, .. })
+            )
+    }
+
     fn named_expression(&self) -> Option<&ExpressionRejection> {
         self.expression
             .as_deref()

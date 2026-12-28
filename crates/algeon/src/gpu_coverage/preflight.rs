@@ -18,14 +18,16 @@ use query_planning::{execution_contracts::SourceChunkPlanningMode, mode::Statist
 
 use super::{
     ALGEON_EXPLAIN_COVERAGE_FUNCTION, COVERAGE_VALIDATOR_RECURSION_REASON_CODE, GPU_COVERAGE_REJECTION_REASON_FACT,
-    model::{QueryGpuRejectionPhase, QueryGpuValidatedUnder},
+    model::{QueryGpuRejectionPhase, QueryGpuRemedy, QueryGpuValidatedUnder},
     recursion_guard::query_mentions_coverage_table_function,
 };
 use crate::{
     error::{
-        DataFusionErrorExt, Error, ErrorCode, ErrorSourceDiagnostics, FailedStatement, Result, client::client_failure,
+        DataFusionErrorExt, Error, ErrorCode, ErrorSourceDiagnostics, FailedStatement, Result,
+        client::{ClientFailure, client_failure},
     },
     planner::NativeOptimizerConfig,
+    report::Blocking,
     session::installed_algeon_native_optimizer_config,
 };
 
@@ -48,6 +50,8 @@ pub(super) struct QueryGpuRejection {
     pub(super) source_error_status: Option<&'static str>,
     /// Client-safe text, shared by every client-visible surface.
     pub(super) detail: String,
+    pub(super) blocking: Option<Blocking>,
+    pub(super) remedy: Option<QueryGpuRemedy>,
     /// Source-chain text for in-process callers. Never serialized.
     pub(super) trusted_diagnostic: String,
 }
@@ -63,6 +67,8 @@ impl QueryGpuRejection {
             phase,
             reason_code: reason_code.into(),
             source_error_status: None,
+            blocking: None,
+            remedy: None,
             trusted_diagnostic: detail.clone(),
             detail,
         }
@@ -70,10 +76,10 @@ impl QueryGpuRejection {
 
     /// Projects the failure as a client sees it: the code and the status
     /// message that executing the statement returns, without its pointer to
-    /// `EXPLAIN GPU`. The source-chain text of the error stays in
-    /// `trusted_diagnostic`.
+    /// `EXPLAIN GPU`, with the typed subject and remedy the error carries. The
+    /// source-chain text of the error stays in `trusted_diagnostic`.
     pub(super) fn from_datafusion_error(phase: QueryGpuRejectionPhase, error: &DataFusionError) -> Self {
-        let (code, detail) = client_failure(error, FailedStatement::Other);
+        let ClientFailure { code, text: detail, blocking, remedy } = client_failure(error, FailedStatement::Other);
         let adapter_error = error.find_algeon_error();
         let reason_code = adapter_error
             .and_then(|adapter_error| adapter_error.fact_value(GPU_COVERAGE_REJECTION_REASON_FACT))
@@ -89,6 +95,8 @@ impl QueryGpuRejection {
             reason_code,
             source_error_status: adapter_error.map(|adapter_error| adapter_error.status().as_str()),
             detail,
+            blocking,
+            remedy,
             trusted_diagnostic,
         }
     }

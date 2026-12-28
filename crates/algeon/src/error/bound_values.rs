@@ -51,11 +51,20 @@ impl Error {
         let Some(details) = error.details.as_mut() else {
             return error;
         };
-        let masked = details.masked_blocking_subject.take().map(|text| ClientDetail::BlockingSubject { text });
+        details.plan_blocking = details.masked_plan_blocking.take();
+        let masked = details
+            .plan_blocking
+            .as_ref()
+            .map(|blocking| ClientDetail::BlockingSubject { text: blocking.text().to_string() });
         let mut omitted = false;
         details.client_detail = match details.client_detail.take() {
             Some(ClientDetail::BlockingSubject { .. }) => masked,
-            Some(ClientDetail::DataFusionText { .. }) => {
+            // An unresolved column can be the name of an expression.
+            Some(
+                ClientDetail::DataFusionText { .. }
+                | ClientDetail::ColumnReference { .. }
+                | ClientDetail::RepeatedFunctionCall { .. },
+            ) => {
                 omitted = true;
                 None
             },

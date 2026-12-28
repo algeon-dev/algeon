@@ -32,7 +32,7 @@ use super::{
     types::{NUMERIC_VERTEX_DTYPES, STRING_VERTEX_DTYPES, supported_vertex_dtypes},
 };
 use crate::{
-    error::{ClientDetail, DataFusionErrorExt, Error, datafusion_error_human_message},
+    error::Error,
     gpu_functions::{
         GpuCallProblem, GpuCallProblems, GpuCallRequest, GpuCallValidation, GpuFunctionAvailability,
         GpuFunctionDescriptor, GpuFunctionFamily, GpuFunctionInvocation, REQUIRED_FEATURE_DISABLED, argument_of,
@@ -109,14 +109,8 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
             };
             let Some(reference) = request.relations.get(argument.name) else {
                 if argument.required {
-                    problems.push(GpuCallProblem {
-                        code: "missing_relation".to_string(),
-                        message: format!("missing required relation role '{}'", argument.name),
-                        details: json!({
-                            "path": format!("relations.{}", argument.name),
-                            "relation_role": argument.name,
-                        }),
-                    });
+                    let message = format!("missing required relation role '{}'", argument.name);
+                    problems.push(GpuCallProblem::of_relation("missing_relation", message, argument.name));
                 }
                 continue;
             };
@@ -150,27 +144,19 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
                             roles.push(role);
                             inputs.push(input);
                         },
-                        Err(error) => problems.push(graph_problem(&error.into(), &relation_details)),
+                        Err(error) => problems.push(graph_problem(&error.into())),
                     }
                 },
                 Err(message) => {
                     relation_details
                         .insert(argument.name.to_string(), json!({"table": reference.table, "resolved": false}));
-                    let mut details = relation_details.clone();
-                    details.insert("path".to_string(), Value::String(format!("relations.{}", argument.name)));
-                    details.insert("relation_role".to_string(), Value::String(argument.name.to_string()));
-                    problems.push(GpuCallProblem {
-                        code: "table_not_found".to_string(),
-                        message,
-                        details: Value::Object(details),
-                    });
+                    problems.push(GpuCallProblem::of_relation("table_not_found", message, argument.name));
                 },
             }
         }
         let relations_resolved = problems.is_empty();
         let mut values = request.options.as_object().cloned().unwrap_or_default();
         let failing_option = |error: &DataFusionError, _: &serde_json::Map<String, Value>| argument_of(error);
-        let project = |error: &DataFusionError| graph_problem(error, &relation_details);
         let node = if relations_resolved {
             problems.check_options(
                 &mut values,
@@ -188,7 +174,7 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
                     )
                 },
                 failing_option,
-                project,
+                graph_problem,
             )
         } else {
             // Without every relation, the value options are still checked on
@@ -197,11 +183,14 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
                 &mut values,
                 |values| Ok(check_value_options(algorithm, &self.config, values)?),
                 failing_option,
-                project,
+                graph_problem,
             );
             None
         };
-        if let Some(invalid) = problems.into_invalid(function_name, relations_resolved, request.normalized_json()) {
+        let normalized = request.normalized_json();
+        if let Some(invalid) =
+            problems.into_invalid(relation_details.clone(), function_name, relations_resolved, normalized)
+        {
             return invalid;
         }
         let node = node.expect("a call without problems has a validated node");
@@ -351,32 +340,8 @@ fn normalized_value_options(
     )
 }
 
-fn graph_problem(error: &DataFusionError, relations: &serde_json::Map<String, Value>) -> GpuCallProblem {
-    let mut details = relations.clone();
-    let typed = error.find_algeon_error();
-    let code = typed.and_then(|error| error.fact_value("reason")).unwrap_or("invalid_argument").to_string();
-    if let Some(argument) = typed.and_then(|error| error.fact_value("argument")) {
-        details.insert("path".to_string(), Value::String(format!("options.{argument}")));
-        details.insert("argument".to_string(), Value::String(argument.to_string()));
-    } else if let Some(role) = typed.and_then(|error| error.fact_value("relation_role")) {
-        let mut path = format!("relations.{role}");
-        details.insert("relation_role".to_string(), Value::String(role.to_string()));
-        if let Some(ClientDetail::RelationField {
-            field, actual_type, expected_types, precision_loss_possible, ..
-        }) = typed.and_then(Error::client_detail)
-        {
-            path = format!("{path}.fields.{field}");
-            details.insert("field".to_string(), json!(field));
-            details.insert("actual_type".to_string(), json!(actual_type.to_string()));
-            details.insert("expected_types".to_string(), json!(type_names(expected_types)));
-            details.insert("precision_loss_possible".to_string(), json!(precision_loss_possible));
-        }
-        details.insert("path".to_string(), Value::String(path));
-    } else {
-        details.insert("path".to_string(), Value::String("options".to_string()));
-    }
-    let message = typed.map_or_else(|| datafusion_error_human_message(error), |error| error.message().to_string());
-    GpuCallProblem { code, message, details: Value::Object(details) }
+fn graph_problem(error: &DataFusionError) -> GpuCallProblem {
+    GpuCallProblem::from_error(error, |error| error.fact_value("reason"), "invalid_argument")
 }
 
 fn schema_json(schema: &Schema) -> Value {

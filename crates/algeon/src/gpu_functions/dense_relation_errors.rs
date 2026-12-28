@@ -3,7 +3,7 @@
 use arrow::datatypes::DataType;
 
 use super::REQUIRED_FEATURE_DISABLED;
-use crate::error::{ClientDetail, Error, ErrorCode};
+use crate::error::{COLUMN_NOT_FOUND, ClientDetail, Error, ErrorCode};
 
 pub(crate) struct DenseRelationErrorContext {
     pub(crate) family: &'static str,
@@ -59,6 +59,9 @@ impl DenseRelationErrorContext {
         .with_client_detail(ClientDetail::OrderingKey { name: key })
     }
 
+    /// Rejection of a relation without the column `field`. It has no remedy: the
+    /// name can come from an option, so either the relation or the option can
+    /// be the one to change.
     pub(crate) fn field_not_found(&self, operation: &'static str, relation_role: &'static str, field: &str) -> Error {
         Error::new(
             ErrorCode::FieldNotFound,
@@ -66,8 +69,13 @@ impl DenseRelationErrorContext {
             format!("{} {relation_role} relation has no field with the requested name", self.family),
         )
         .with_log_safe_fact(self.operation_fact, operation)
+        .with_log_safe_fact("reason", COLUMN_NOT_FOUND)
         .with_log_safe_fact("relation_role", relation_role)
-        .with_client_detail(ClientDetail::Field { name: field.to_string() })
+        .with_client_detail(ClientDetail::RelationFieldName {
+            function_name: operation,
+            relation_role,
+            field: field.to_string(),
+        })
     }
 
     pub(crate) fn unsupported_type(

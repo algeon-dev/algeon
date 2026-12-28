@@ -128,19 +128,29 @@ impl CapabilityReason {
         self.facts().code
     }
 
-    /// The remedy of a candidate rejected with this reason.
+    /// The remedy of a candidate rejected with this reason, or `None` when its
+    /// table remedy does not hold for what `detail` names.
+    ///
+    /// The conditions a join evaluates while it matches rows have none: whether
+    /// a rewrite exists depends on the join type and on the values.
     ///
     /// A reason whose table remedy is to plan for one partition keeps it only
     /// when that lowers the candidate. When the rejected shape remains at one
     /// partition, the candidate carries the engine gap of an unsupported
     /// operator instead, avoiding remedies that cannot resolve the rejection.
-    pub(crate) fn remedy(self, detail: &NotSupportedDetail) -> QueryGpuRemedy {
+    pub(crate) fn remedy(self, detail: &NotSupportedDetail) -> Option<QueryGpuRemedy> {
+        if detail.blocks_join_condition() {
+            return None;
+        }
+        if self == Self::UnsupportedExpression && detail.blocks_ignore_nulls() {
+            return Some(FILTER_OUT_NULLS);
+        }
         let remedy = self.facts().remedy;
-        if detail.single_partition == SinglePartitionOutcome::StillRejected && remedy == SINGLE_PARTITION_REMEDY {
+        Some(if detail.single_partition == SinglePartitionOutcome::StillRejected && remedy == SINGLE_PARTITION_REMEDY {
             OPERATOR_GAP_REMEDY
         } else {
             remedy
-        }
+        })
     }
 
     /// Every projection of this reason.
@@ -342,6 +352,14 @@ const OPERATOR_GAP_REMEDY: QueryGpuRemedy = QueryGpuRemedy::new(
     "unsupported_operator_gap",
     QueryGpuRemedyKind::EngineGap,
     "The physical operator is not yet supported by native lowering; rewrite the query or accept the DataFusion path.",
+);
+
+/// `array_agg(x) IGNORE NULLS`. The filtered call returns the same lists, and
+/// NULL for a group with only null arguments, as DataFusion does.
+const FILTER_OUT_NULLS: QueryGpuRemedy = QueryGpuRemedy::new(
+    "filter_out_nulls",
+    QueryGpuRemedyKind::UserAction,
+    "Remove IGNORE NULLS and require that the argument IS NOT NULL in the FILTER clause of the aggregate.",
 );
 
 /// The remedy for a plan DataFusion shaped for several partitions. The

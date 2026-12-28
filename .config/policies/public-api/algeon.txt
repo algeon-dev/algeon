@@ -724,6 +724,9 @@ pub algeon::error::ClientDetail::BlockingSubject
 pub algeon::error::ClientDetail::BlockingSubject::text: alloc::string::String
 pub algeon::error::ClientDetail::Column
 pub algeon::error::ClientDetail::Column::name: alloc::string::String
+pub algeon::error::ClientDetail::ColumnReference
+pub algeon::error::ClientDetail::ColumnReference::column: alloc::string::String
+pub algeon::error::ClientDetail::ColumnReference::text: alloc::string::String
 pub algeon::error::ClientDetail::DataFusionText
 pub algeon::error::ClientDetail::DataFusionText::text: alloc::string::String
 pub algeon::error::ClientDetail::FeatureNames
@@ -740,6 +743,13 @@ pub algeon::error::ClientDetail::RelationField::field: alloc::string::String
 pub algeon::error::ClientDetail::RelationField::function_name: &'static str
 pub algeon::error::ClientDetail::RelationField::precision_loss_possible: core::option::Option<bool>
 pub algeon::error::ClientDetail::RelationField::relation_role: &'static str
+pub algeon::error::ClientDetail::RelationFieldName
+pub algeon::error::ClientDetail::RelationFieldName::field: alloc::string::String
+pub algeon::error::ClientDetail::RelationFieldName::function_name: &'static str
+pub algeon::error::ClientDetail::RelationFieldName::relation_role: &'static str
+pub algeon::error::ClientDetail::RepeatedFunctionCall
+pub algeon::error::ClientDetail::RepeatedFunctionCall::function_name: alloc::string::String
+pub algeon::error::ClientDetail::RepeatedFunctionCall::text: alloc::string::String
 pub algeon::error::ClientDetail::ResultColumns
 pub algeon::error::ClientDetail::ResultColumns::first: alloc::string::String
 pub algeon::error::ClientDetail::ResultColumns::second: alloc::string::String
@@ -1004,9 +1014,11 @@ pub algeon::gpu_coverage::QueryGpuCugraphCall::inputs_native: bool
 pub algeon::gpu_coverage::QueryGpuCugraphCall::notes: alloc::vec::Vec<alloc::string::String>
 pub algeon::gpu_coverage::QueryGpuCugraphCall::statically_valid: bool
 pub struct algeon::gpu_coverage::QueryGpuPlanningRejection
+pub algeon::gpu_coverage::QueryGpuPlanningRejection::blocking: core::option::Option<algeon::report::Blocking>
 pub algeon::gpu_coverage::QueryGpuPlanningRejection::detail: alloc::string::String
 pub algeon::gpu_coverage::QueryGpuPlanningRejection::phase: algeon::gpu_coverage::QueryGpuRejectionPhase
 pub algeon::gpu_coverage::QueryGpuPlanningRejection::reason_code: alloc::string::String
+pub algeon::gpu_coverage::QueryGpuPlanningRejection::remedy: core::option::Option<algeon::gpu_coverage::QueryGpuRemedy>
 pub algeon::gpu_coverage::QueryGpuPlanningRejection::source_error_status: core::option::Option<alloc::string::String>
 pub algeon::gpu_coverage::QueryGpuPlanningRejection::trusted_diagnostic: alloc::string::String
 pub struct algeon::gpu_coverage::QueryGpuRemedy
@@ -2238,6 +2250,7 @@ pub const algeon::server::ServerOtlpConfig::DEFAULT_EXPORT_INTERVAL: core::time:
 pub struct algeon::server::StaticUserConfig
 pub algeon::server::StaticUserConfig::password_hash: alloc::string::String
 pub algeon::server::StaticUserConfig::username: alloc::string::String
+pub const algeon::server::ACTUAL_TYPE_METADATA_KEY: &str
 pub const algeon::server::ALGEON_SERVER_CONFIG_FILE_ENV: &str
 pub const algeon::server::ALGEON_SERVER_LOG_ENV: &str
 pub const algeon::server::ALGEON_SERVER_LOG_FORMAT_ENV: &str
@@ -2247,9 +2260,17 @@ pub const algeon::server::ERROR_CODE_METADATA_KEY: &str
 pub const algeon::server::ERROR_KIND_METADATA_KEY: &str
 pub const algeon::server::ERROR_OPERATION_METADATA_KEY: &str
 pub const algeon::server::ERROR_STATUS_METADATA_KEY: &str
+pub const algeon::server::EXPECTED_TYPES_METADATA_KEY: &str
+pub const algeon::server::FIELD_METADATA_KEY: &str
+pub const algeon::server::FUNCTION_NAME_METADATA_KEY: &str
 pub const algeon::server::NATIVE_MESSAGE_METADATA_KEY: &str
+pub const algeon::server::PRECISION_LOSS_POSSIBLE_METADATA_KEY: &str
 pub const algeon::server::PREDICATE_ROLE_METADATA_KEY: &str
 pub const algeon::server::REASON_METADATA_KEY: &str
+pub const algeon::server::RELATION_ROLE_METADATA_KEY: &str
+pub const algeon::server::REMEDY_CODE_METADATA_KEY: &str
+pub const algeon::server::REMEDY_KIND_METADATA_KEY: &str
+pub const algeon::server::REMEDY_METADATA_KEY: &str
 pub const algeon::server::REQUIRED_OPTION_METADATA_KEY: &str
 pub const algeon::server::UNSUPPORTED_COLUMN_METADATA_KEY: &str
 pub const algeon::server::UNSUPPORTED_COLUMN_ROLE_METADATA_KEY: &str

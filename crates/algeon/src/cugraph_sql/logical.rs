@@ -12,12 +12,14 @@ use super::{
     CugraphBfsSourceVertex, CugraphForceAtlas2InitialPositionsTable, CugraphForceAtlas2VertexAttributesTable,
     CugraphGraphEdgePredicateTable, CugraphGraphPredicateTable, CugraphSqlConfig,
     definitions::{CugraphArgumentKind, CugraphRelationColumnDefinition, arguments_for_algorithm},
+    error::{PLAN_OPERATION, missing_column, relation_column},
     options, plan,
     planning::{validate_edge_source_schema, validate_predicate_source_schema},
     result_schema_for_params, result_schema_for_vertex_domain,
 };
 use crate::{
-    error::{ClientDetail, Error, ErrorCode, Result},
+    error::{AMBIGUOUS_COLUMN, Error, ErrorCode, Result},
+    gpu_coverage::RENAME_OR_REMOVE_COLUMN,
     gpu_functions::{GpuFunctionInvocation, fmt_input_orderings},
 };
 
@@ -178,11 +180,14 @@ fn call_spec(
     options::validate_graph_directedness(algorithm, &graph_options)
         .map_err(|error| error.with_fact("argument", "directed"))?;
     if weight_policy.requires_weight() && !has_weight {
-        return Err(plan(format!(
-            "{} requires the edges relation to contain a weight field",
-            algorithm.function_name()
-        ))
-        .with_fact("relation_role", CugraphRelationRole::Edges.as_str()));
+        return Err(missing_column(
+            ErrorCode::InvalidExecutionPlan,
+            PLAN_OPERATION,
+            algorithm,
+            CugraphRelationRole::Edges.as_str(),
+            "weight",
+            format!("{} requires the edges relation to contain a weight field", algorithm.function_name()),
+        ));
     }
     if unbound.is_empty() {
         options::validate_duplicate_edges(algorithm, &graph_options, has_weight, has_edge_id)
@@ -208,8 +213,7 @@ fn validate_inputs(
 ) -> Result<super::CugraphVertexIdDomain> {
     validate_contract_column_uniqueness(spec.algorithm, inputs, roles)?;
     let edge_schema = Arc::new(inputs[0].schema().as_arrow().clone());
-    let vertex_domain = validate_edge_source_schema(spec, &edge_schema)
-        .map_err(|error| error.with_fact("relation_role", CugraphRelationRole::Edges.as_str()))?;
+    let vertex_domain = validate_edge_source_schema(spec, &edge_schema)?;
     let source_specs = spec.predicate_source_specs();
     if source_specs.len() != inputs.len() - 1 {
         return Err(plan(format!(
@@ -221,8 +225,7 @@ fn validate_inputs(
     }
     for ((source, input), role) in source_specs.iter().zip(&inputs[1..]).zip(&roles[1..]) {
         let schema = Arc::new(input.schema().as_arrow().clone());
-        validate_predicate_source_schema(spec, role.as_str(), source, &schema, &vertex_domain)
-            .map_err(|error| error.with_fact("relation_role", role.as_str()))?;
+        validate_predicate_source_schema(spec, role.as_str(), source, &schema, &vertex_domain)?;
     }
     reject_unrecognized_columns(spec.algorithm, inputs, roles)?;
     Ok(vertex_domain)
@@ -257,12 +260,12 @@ fn validate_contract_column_uniqueness(
                     .map(|(qualifier, _)| qualifier.map_or_else(|| "<unqualified>".to_string(), ToString::to_string))
                     .collect::<Vec<_>>()
                     .join(", ");
-                return Err(plan(format!(
+                let error = plan(format!(
                     "cuGraph {} relation column '{}' is ambiguous across qualifiers [{qualifiers}]; project one column",
                     role.as_str(),
                     column.name
-                ))
-                .with_fact("relation_role", role.as_str()));
+                ));
+                return Err(relation_column(error, algorithm, role.as_str(), column.name, AMBIGUOUS_COLUMN));
             }
         }
     }
@@ -301,7 +304,7 @@ fn unrecognized_column(
         .map(|column| if column.required { column.name.to_string() } else { format!("{} (optional)", column.name) })
         .collect::<Vec<_>>()
         .join(", ");
-    Error::new(
+    let error = Error::new(
         ErrorCode::InvalidRequest,
         "algeon_datafusion.cugraph_sql.relation",
         format!(
@@ -310,10 +313,9 @@ fn unrecognized_column(
             algorithm.function_name(),
             role.as_str(),
         ),
-    )
-    .with_log_safe_fact("reason", "unrecognized_relation_column")
-    .with_fact("relation_role", role.as_str())
-    .with_client_detail(ClientDetail::Column { name: name.to_string() })
+    );
+    relation_column(error, algorithm, role.as_str(), name, "unrecognized_relation_column")
+        .with_remedy(RENAME_OR_REMOVE_COLUMN)
 }
 
 fn apply_relation_roles(

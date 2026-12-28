@@ -194,7 +194,7 @@ fn rejected_candidate_remedy(result: &NativeLoweringResult) -> QueryGpuRemedy {
     let [CandidateOutcome::NotSupported { capability_reason, detail, .. }] = result.report.outcomes() else {
         panic!("expected one rejected native candidate: {:?}", result.report.outcomes());
     };
-    capability_reason.remedy(detail)
+    capability_reason.remedy(detail).expect("the rejected shape has a remedy")
 }
 
 /// Runs the native optimizer rule, which lowers the plan, optimizes the

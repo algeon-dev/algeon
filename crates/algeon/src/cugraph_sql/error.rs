@@ -1,9 +1,12 @@
 use arrow::datatypes::DataType;
 
 use super::{CugraphAlgorithm, input_types::cast_can_change_values};
-use crate::error::{ClientDetail, Error, ErrorCode};
 #[cfg(not(feature = "cugraph"))]
 use crate::gpu_functions::REQUIRED_FEATURE_DISABLED;
+use crate::{
+    error::{COLUMN_NOT_FOUND, ClientDetail, Error, ErrorCode},
+    gpu_coverage::{CAST_TO_DOUBLE, MATCH_VERTEX_TYPES, PROVIDE_RELATION_COLUMN},
+};
 
 /// Stable feature-off execution rejection for a cuGraph SQL operation.
 ///
@@ -23,10 +26,13 @@ pub(super) fn feature_disabled(algorithm: CugraphAlgorithm) -> Error {
     .with_log_safe_fact("host_fallback", "disabled")
 }
 
+/// Operation of an error about the shape or the invariants of a plan.
+pub(super) const PLAN_OPERATION: &str = "algeon_datafusion.cugraph_sql.plan";
+
 /// A plan whose shape or invariants do not hold. User-supplied option names and
 /// values are rejected through [`invalid_option`] and [`unknown_option`].
 pub(super) fn plan(message: impl Into<String>) -> Error {
-    Error::new(ErrorCode::InvalidExecutionPlan, "algeon_datafusion.cugraph_sql.plan", message)
+    Error::new(ErrorCode::InvalidExecutionPlan, PLAN_OPERATION, message)
 }
 
 /// Rejection of an option value of the wrong type, outside its declared range,
@@ -73,8 +79,38 @@ pub(super) fn unsupported_option(message: impl Into<String>) -> Error {
 /// match the other vertices of the call.
 pub(super) const VERTEX_DTYPE_MISMATCH: &str = "vertex_dtype_mismatch";
 
-/// Rejection of a relation column by its Arrow type. An empty `expected_types`
-/// says that the call cannot read the column with any type.
+/// Rejection of a relation that lacks a column the call requires.
+pub(super) fn missing_column(
+    code: ErrorCode,
+    operation: &'static str,
+    algorithm: CugraphAlgorithm,
+    relation_role: &'static str,
+    field: &'static str,
+    message: impl Into<String>,
+) -> Error {
+    relation_column(Error::new(code, operation, message), algorithm, relation_role, field, COLUMN_NOT_FOUND)
+        .with_remedy(PROVIDE_RELATION_COLUMN)
+}
+
+/// Names the relation column that `error` rejects by its name.
+pub(super) fn relation_column(
+    error: Error,
+    algorithm: CugraphAlgorithm,
+    relation_role: &'static str,
+    field: &str,
+    reason: &'static str,
+) -> Error {
+    let function_name = algorithm.function_name();
+    error
+        .with_log_safe_fact("cugraph_operation", function_name)
+        .with_log_safe_fact("reason", reason)
+        .with_log_safe_fact("relation_role", relation_role)
+        .with_client_detail(ClientDetail::RelationFieldName { function_name, relation_role, field: field.to_string() })
+}
+
+/// Rejection of a relation column by its Arrow type. `expected_types` are the
+/// types to cast the column to; when it is empty, the call cannot read the
+/// column with any type.
 ///
 /// `requirement` completes the sentence that names the accepted types, for a
 /// type the rest of the call decides. The type of the caller's column travels
@@ -101,7 +137,7 @@ pub(super) fn unsupported_column_type(
     if precision_loss_possible == Some(true) {
         message.push_str("; a cast to an accepted type can change its values");
     }
-    Error::new(code, "algeon_datafusion.cugraph_sql.relation_column_type", message)
+    let error = Error::new(code, "algeon_datafusion.cugraph_sql.relation_column_type", message)
         .with_log_safe_fact("cugraph_operation", function_name)
         .with_log_safe_fact("reason", reason)
         .with_log_safe_fact("relation_role", relation_role)
@@ -112,7 +148,14 @@ pub(super) fn unsupported_column_type(
             actual_type: actual_type.clone(),
             expected_types: expected_types.to_vec(),
             precision_loss_possible,
-        })
+        });
+    if reason == VERTEX_DTYPE_MISMATCH {
+        error.with_remedy(MATCH_VERTEX_TYPES)
+    } else if actual_type.is_numeric() && expected_types.contains(&DataType::Float64) {
+        error.with_remedy(CAST_TO_DOUBLE)
+    } else {
+        error
+    }
 }
 
 fn type_alternatives(types: &[DataType]) -> String {

@@ -1,6 +1,6 @@
 //! DataFusion contracts shared by dense-relation SQL families.
 
-use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use cudf::interop::arrow_host::is_supported_arrow_type;
@@ -22,7 +22,7 @@ use super::{
     resolve_input_ordering,
     scalar_arguments::{literal_json, scalar_json, scalar_literal},
 };
-use crate::error::{ClientDetail, DataFusionErrorExt, Error, ErrorCode, Result, datafusion_error_human_message};
+use crate::error::{ClientDetail, DataFusionErrorExt, Error, ErrorCode, Result};
 
 /// Descriptor value for relation fields whose Arrow nullability is not checked
 /// and whose values must be null-free: execution fails the query on a null.
@@ -778,55 +778,15 @@ pub(crate) fn validation_request_schema<'a>(
     })
 }
 
-/// Projects a DataFusion error into validation details; an error without an
-/// adapter cause reports `fallback_code` with the DataFusion message.
-pub(crate) fn validation_error(
-    error: &DataFusionError,
-    details: &mut Value,
-    fallback_code: &'static str,
-) -> (String, String) {
-    let Some(adapter) = error.find_algeon_error() else {
-        details["path"] = Value::String("options".to_string());
-        return (fallback_code.to_string(), datafusion_error_human_message(error));
-    };
-    adapter_validation_error(adapter, details, fallback_code)
-}
-
-pub(crate) fn validation_problem(error: &DataFusionError, base: &Value, fallback_code: &'static str) -> GpuCallProblem {
-    let mut details = base.clone();
-    let (code, message) = validation_error(error, &mut details, fallback_code);
-    GpuCallProblem { code, message, details }
-}
-
-/// Projects the typed rejection and its argument or relation locator into validation details.
-pub(crate) fn adapter_validation_error(
-    error: &Error,
-    details: &mut Value,
-    fallback_code: &'static str,
-) -> (String, String) {
-    let code = match error.code() {
-        ErrorCode::FieldNotFound => "column_not_found",
-        ErrorCode::UnsupportedType => "unsupported_type",
-        _ => error.facts().get("reason").unwrap_or(fallback_code),
-    };
-    let facts = error.facts();
-    // The validation result goes to the caller, so it carries the caller's
-    // field detail along with the facts.
-    let detail =
-        |key| facts.get(key).map(Cow::from).or_else(|| error.client_detail().and_then(|detail| detail.value(key)));
-    let path = match (facts.get("argument"), facts.get("relation_role"), detail("field")) {
-        (Some(argument), _, _) => format!("options.{argument}"),
-        (None, Some(role), Some(field)) => format!("relations.{role}.fields.{field}"),
-        (None, Some(role), None) => format!("relations.{role}"),
-        (None, None, _) => "options".to_string(),
-    };
-    details["path"] = Value::String(path);
-    for key in ["argument", "relation_role", "field", "actual_type", "expected_type", "required_option"] {
-        if let Some(value) = detail(key) {
-            details[key] = Value::String(value.to_string());
+/// Projects a rejection of a dense-relation call for `gpu_validate_call`.
+pub(crate) fn validation_problem(error: &DataFusionError, fallback_code: &'static str) -> GpuCallProblem {
+    fn reason(error: &Error) -> Option<&str> {
+        match error.code() {
+            ErrorCode::UnsupportedType => Some("unsupported_type"),
+            _ => error.fact_value("reason"),
         }
     }
-    (code.to_string(), error.message().to_string())
+    GpuCallProblem::from_error(error, reason, fallback_code)
 }
 
 pub(crate) fn schema_json(schema: &SchemaRef) -> Value {

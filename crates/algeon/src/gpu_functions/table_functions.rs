@@ -17,7 +17,7 @@ use datafusion::{
 use serde_json::{Map, Value};
 
 use super::{
-    GpuCallRequest, GpuCallValidation, GpuFunctionCatalog, GpuFunctionDescriptor,
+    GpuCallProblem, GpuCallProblems, GpuCallRequest, GpuCallValidation, GpuFunctionCatalog, GpuFunctionDescriptor,
     unknown_function::{unknown_gpu_function_error, unknown_gpu_function_message},
 };
 use crate::{
@@ -259,42 +259,42 @@ async fn validate_batch(
             Value::Object(Map::new()),
         ),
         Some(entry) => match GpuCallRequest::parse(call_json) {
-            Err(error) => GpuCallValidation::invalid(
-                error.code,
-                error.message,
-                entry.descriptor.function_name.clone(),
-                Value::Object(Map::new()),
-            ),
+            Err(error) => error.into_invalid(entry.descriptor.function_name.clone()),
             // Each family reports an unavailable function before it reads the
             // request, so availability is the first problem a caller sees.
-            Ok(request) => match common_request_error(&entry.descriptor, &request) {
-                Some((code, message)) if entry.descriptor.availability.is_available() => GpuCallValidation::invalid(
-                    code,
-                    message,
-                    entry.descriptor.function_name.clone(),
+            Ok(request) => {
+                let function_name = &entry.descriptor.function_name;
+                let invalid = relation_role_problems(&entry.descriptor, &request).into_invalid(
+                    Map::new(),
+                    function_name.clone(),
+                    false,
                     request.normalized_json(),
-                ),
-                _ => entry.family.validate(state, &entry.descriptor.function_name, &request).await,
+                );
+                match invalid {
+                    Some(invalid) if entry.descriptor.availability.is_available() => invalid,
+                    _ => entry.family.validate(state, function_name, &request).await,
+                }
             },
         },
     };
     validation_record_batch(row)
 }
 
-fn common_request_error(
-    descriptor: &GpuFunctionDescriptor,
-    request: &GpuCallRequest,
-) -> Option<(&'static str, String)> {
-    let roles = descriptor.relation_role_names().expect("catalog validates descriptor roles");
-    if let Some(role) = request.relations.keys().find(|role| !roles.contains(&role.as_str())) {
-        return Some(("unknown_relation_role", format!("unknown relation role '{role}'")));
+/// The roles of the request that the function does not declare, then the
+/// required ones the request lacks.
+fn relation_role_problems(descriptor: &GpuFunctionDescriptor, request: &GpuCallRequest) -> GpuCallProblems {
+    let mut problems = GpuCallProblems::default();
+    let declared = descriptor.relation_role_names().expect("catalog validates descriptor roles");
+    for role in request.relations.keys().filter(|role| !declared.contains(&role.as_str())) {
+        let message = format!("unknown relation role '{role}'");
+        problems.push(GpuCallProblem::of_relation("unknown_relation_role", message, role));
     }
-    descriptor
-        .required_relation_role_names()
-        .expect("catalog validates descriptor roles")
-        .iter()
-        .find(|role| !request.relations.contains_key(**role))
-        .map(|role| ("missing_relation", format!("missing required relation role '{role}'")))
+    let required = descriptor.required_relation_role_names().expect("catalog validates descriptor roles");
+    for role in required.into_iter().filter(|role| !request.relations.contains_key(*role)) {
+        let message = format!("missing required relation role '{role}'");
+        problems.push(GpuCallProblem::of_relation("missing_relation", message, role));
+    }
+    problems
 }
 
 fn validation_record_batch(row: GpuCallValidation) -> DataFusionResult<RecordBatch> {

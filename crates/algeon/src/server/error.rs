@@ -8,13 +8,19 @@ use tonic::{
     transport::Error as TonicTransportError,
 };
 
-use crate::server::{
-    adapter_error::{
-        DataFusionErrorExt, Error, ErrorCode, ErrorKind, ErrorLogDiagnostics, ErrorSourceDiagnostics, ErrorStatus,
-        Facts, FailedStatement, classify,
-        client::{client_actionable_kind, client_datafusion_error_message, client_message, datafusion_error_variant},
+use crate::{
+    report::Blocking,
+    server::{
+        adapter_error::{
+            DataFusionErrorExt, Error, ErrorCode, ErrorKind, ErrorLogDiagnostics, ErrorSourceDiagnostics, ErrorStatus,
+            Facts, FailedStatement, classify,
+            client::{
+                client_actionable_kind, client_datafusion_error_message, client_message, datafusion_error_variant,
+                datafusion_failure,
+            },
+        },
+        observability::CapturedError,
     },
-    observability::CapturedError,
 };
 
 /// Flight SQL response metadata keys
@@ -63,6 +69,46 @@ pub const REASON_METADATA_KEY: &str = "x-algeon-reason";
 ///
 /// Included only when the corresponding client-safe error projection provides it.
 pub const RULE_METADATA_KEY: &str = "x-algeon-rule";
+/// ASCII metadata key for the SQL name of the GPU function whose relation or
+/// call was rejected.
+///
+/// Example value: `cugraph_personalized_pagerank`.
+pub const FUNCTION_NAME_METADATA_KEY: &str = "x-algeon-function-name";
+/// ASCII metadata key for the relation argument that has the rejected field.
+///
+/// Example value: `edges`.
+pub const RELATION_ROLE_METADATA_KEY: &str = "x-algeon-relation-role";
+/// ASCII metadata key for the name of the rejected field.
+///
+/// Example value: `weight`.
+pub const FIELD_METADATA_KEY: &str = "x-algeon-field";
+/// ASCII metadata key for the Arrow type of the rejected field.
+///
+/// Example value: `Int64`.
+pub const ACTUAL_TYPE_METADATA_KEY: &str = "x-algeon-actual-type";
+/// ASCII metadata key for the Arrow types to cast the rejected field to, as a
+/// JSON array of strings.
+///
+/// Example value: `["Float32","Float64"]`.
+pub const EXPECTED_TYPES_METADATA_KEY: &str = "x-algeon-expected-types";
+/// ASCII metadata key that tells whether a cast to every expected type can
+/// change a value. Absent when the function does not say.
+///
+/// Example value: `true`.
+pub const PRECISION_LOSS_POSSIBLE_METADATA_KEY: &str = "x-algeon-precision-loss-possible";
+/// ASCII metadata key for the code of the change that lets the query plan.
+/// Absent when no fixed sentence is right for every query with this rejection.
+///
+/// Example value: `cast_to_double`.
+pub const REMEDY_CODE_METADATA_KEY: &str = "x-algeon-remedy-code";
+/// ASCII metadata key for the kind of that change.
+///
+/// Example value: `user_action`.
+pub const REMEDY_KIND_METADATA_KEY: &str = "x-algeon-remedy-kind";
+/// ASCII metadata key for the fixed sentence of that change.
+///
+/// Example value: `Cast the input column to DOUBLE if precision loss is acceptable.`
+pub const REMEDY_METADATA_KEY: &str = "x-algeon-remedy";
 /// Flight status metadata key for the SQL option needed to satisfy the failed capability contract.
 ///
 /// Included only when the corresponding client-safe error projection provides it.
@@ -416,12 +462,8 @@ pub(super) fn datafusion_error_to_captured_error(
     if let Some(adapter_error) = error.find_algeon_error() {
         return CapturedError::from_adapter_error(adapter_error);
     }
-    let code = classify(error, statement);
     let message = client_datafusion_error_message(error);
-    let datafusion_error = datafusion_error_variant(error);
-    let mut facts = Facts::new();
-    facts.insert_log_safe("datafusion_error", datafusion_error.to_string());
-    CapturedError::from_datafusion_error(error, code, operation, message, facts)
+    CapturedError::from_datafusion_error(error, &datafusion_failure(error, operation, statement), message)
 }
 
 pub(crate) fn adapter_error_to_status(error: &Error) -> Status {
@@ -596,10 +638,37 @@ fn status_with_error_metadata(mut status: Status, error: &Error) -> Status {
         (UNSUPPORTED_COLUMN_METADATA_KEY, "unsupported_column"),
         (UNSUPPORTED_COLUMN_TYPE_METADATA_KEY, "unsupported_column_type"),
         (UNSUPPORTED_COLUMN_ROLE_METADATA_KEY, "unsupported_column_role"),
-        (BLOCKING_SUBJECT_METADATA_KEY, "blocking_subject"),
+        (FUNCTION_NAME_METADATA_KEY, "function_name"),
+        (RELATION_ROLE_METADATA_KEY, "relation_role"),
+        (FIELD_METADATA_KEY, "field"),
+        (ACTUAL_TYPE_METADATA_KEY, "actual_type"),
+        (EXPECTED_TYPES_METADATA_KEY, "expected_types"),
+        (PRECISION_LOSS_POSSIBLE_METADATA_KEY, "precision_loss_possible"),
     ] {
         let value = error.client_detail().and_then(|detail| detail.value(detail_key));
         insert_metadata_value(status.metadata_mut(), metadata_key, detail_key, value.as_deref(), &mut omitted);
+    }
+    if client_actionable_kind(error) {
+        let blocking = error.blocking();
+        let subject = blocking.as_ref().map(Blocking::text);
+        insert_metadata_value(
+            status.metadata_mut(),
+            BLOCKING_SUBJECT_METADATA_KEY,
+            "blocking_subject",
+            subject,
+            &mut omitted,
+        );
+        if let Some(remedy) = error.remedy() {
+            insert_metadata(status.metadata_mut(), REMEDY_CODE_METADATA_KEY, remedy.code);
+            insert_metadata(status.metadata_mut(), REMEDY_KIND_METADATA_KEY, remedy.kind.as_str());
+            insert_metadata_value(
+                status.metadata_mut(),
+                REMEDY_METADATA_KEY,
+                "remedy",
+                Some(remedy.guidance),
+                &mut omitted,
+            );
+        }
     }
     insert_fact_metadata(status.metadata_mut(), PREDICATE_ROLE_METADATA_KEY, error, "predicate_role", &mut omitted);
     insert_fact_metadata(status.metadata_mut(), REASON_METADATA_KEY, error, "reason", &mut omitted);
@@ -747,6 +816,7 @@ mod tests {
             ClientDetail, QueryFailure,
             client::{MASKED_INTERNAL_ERROR_MESSAGE, MAX_CLIENT_DATAFUSION_MESSAGE_BYTES},
         },
+        gpu_coverage::CAST_TO_DOUBLE,
         gpu_functions::dense_relation_errors::DenseRelationErrorContext,
         native::{ParquetReadStrategyConfig, lower_physical_plan_to_native},
         planner::{FinalPlanDisposition, native},
@@ -2423,6 +2493,63 @@ mod tests {
         );
         let logs = unicode.facts().log_safe_projection().rendered().unwrap_or_default();
         assert!(!logs.contains("訂單金額"), "{logs}");
+    }
+
+    /// The relation field of a rejected call follows the same rules as the
+    /// blocking subject: bounded ASCII in the metadata, all of it in the
+    /// statistics, and nothing of the caller's schema in the logs.
+    #[test]
+    fn relation_field_projections_are_bounded_and_keep_identifiers_out_of_logs() {
+        let rejection = |field: &str| {
+            Error::new(ErrorCode::UnsupportedType, TEST_OPERATION, "a relation column has an unsupported type")
+                .with_log_safe_fact("reason", "unsupported_weight_dtype")
+                .with_client_detail(ClientDetail::RelationField {
+                    function_name: "cugraph_pagerank",
+                    relation_role: "edges",
+                    field: field.to_string(),
+                    actual_type: DataType::Int64,
+                    expected_types: vec![DataType::Float32, DataType::Float64],
+                    precision_loss_possible: Some(true),
+                })
+                .with_remedy(CAST_TO_DOUBLE)
+        };
+        let long = "w".repeat(2 * MAX_CLIENT_FACT_METADATA_VALUE_BYTES);
+        for (field, omitted) in [("weight", None), ("訂單金額", Some("field,blocking_subject")), (&long, None)] {
+            let error = rejection(field);
+            let (status, logs) = with_captured_logs(|| adapter_error_to_status(&error));
+            for (key, expected) in [
+                (BLOCKING_KIND_METADATA_KEY, "relation_field"),
+                (FUNCTION_NAME_METADATA_KEY, "cugraph_pagerank"),
+                (RELATION_ROLE_METADATA_KEY, "edges"),
+                (ACTUAL_TYPE_METADATA_KEY, "Int64"),
+                (EXPECTED_TYPES_METADATA_KEY, r#"["Float32","Float64"]"#),
+                (PRECISION_LOSS_POSSIBLE_METADATA_KEY, "true"),
+                (REMEDY_CODE_METADATA_KEY, "cast_to_double"),
+                (REMEDY_KIND_METADATA_KEY, "user_action"),
+                (REMEDY_METADATA_KEY, CAST_TO_DOUBLE.guidance),
+            ] {
+                assert_metadata_value(&status, key, expected);
+            }
+            let metadata = |key| status.metadata().get(key).map(|value| value.to_str().unwrap());
+            assert_eq!(metadata(OMITTED_FACTS_METADATA_KEY), omitted);
+            assert_eq!(metadata(FIELD_METADATA_KEY).is_none(), omitted.is_some());
+            if field.len() > MAX_CLIENT_FACT_METADATA_VALUE_BYTES {
+                let value = metadata(FIELD_METADATA_KEY).unwrap();
+                assert_eq!(value.len(), MAX_CLIENT_FACT_METADATA_VALUE_BYTES);
+                assert!(value.ends_with("..."), "{value}");
+            }
+            // The caller has the remedy as a sentence of its own, so the status
+            // text is the rejection alone.
+            assert!(!status.message().contains(CAST_TO_DOUBLE.guidance), "{}", status.message());
+
+            let captured = CapturedError::from_adapter_error(&error);
+            let retained = |key: &str| captured.facts.iter().find(|(fact, _)| fact == key).map(|(_, value)| value);
+            assert!(field.starts_with(retained("field").unwrap().trim_end_matches("...")), "{:?}", captured.facts);
+            assert_eq!(retained("remedy").map(String::as_str), Some(CAST_TO_DOUBLE.guidance));
+            assert!(logs.contains("cast_to_double"), "{logs}");
+            // `weight` is also a part of the reason code.
+            assert!(field == "weight" || !logs.contains(field), "{logs}");
+        }
     }
 
     #[test]

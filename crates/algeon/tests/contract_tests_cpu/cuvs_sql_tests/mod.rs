@@ -1141,6 +1141,7 @@ async fn unified_gpu_validation_details_locate_the_failing_argument_or_field() {
         let details: serde_json::Value =
             serde_json::from_str(batch.column(1).as_any().downcast_ref::<StringArray>().unwrap().value(0)).unwrap();
         assert_eq!(error_code, code, "{call}: {details}");
+        assert_eq!(details["provider"], "cuvs", "{call}: {details}");
         for (key, value) in expected.as_object().unwrap() {
             assert_eq!(&details[key], value, "{call}: {details}");
         }
@@ -1367,7 +1368,7 @@ async fn passthrough_columns_follow_the_function_columns_and_are_no_features() {
             "missing_vector_features",
             "feature",
         ),
-        (knn("", "", ", dataset_columns => ['title']"), ErrorCode::FieldNotFound, "", "dataset"),
+        (knn("", "", ", dataset_columns => ['title']"), ErrorCode::FieldNotFound, "column_not_found", "dataset"),
         (knn(", place", "", ", dataset_columns => ['place']"), ErrorCode::UnsupportedType, "", "lists of Booleans"),
         (
             knn(", title", "", ", dataset_columns => ['title', 'title']"),

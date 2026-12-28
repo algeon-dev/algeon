@@ -45,6 +45,10 @@ impl QueryGpuPlanningOutcome {
                     "reason_code": &rejection.reason_code,
                     "source_error_status": &rejection.source_error_status,
                     "detail": &rejection.detail,
+                    "remedy_code": rejection.remedy.map(|remedy| remedy.code),
+                    "remedy_kind": rejection.remedy.map(|remedy| remedy.kind.as_str()),
+                    "remedy": rejection.remedy.map(|remedy| remedy.guidance),
+                    "blocking": rejection.blocking.as_ref().map(Blocking::to_json),
                 },
             }),
         }
@@ -66,6 +70,15 @@ pub struct QueryGpuPlanningRejection {
     /// element adds to it. A failure whose raw text the server withholds has
     /// the same static message here.
     pub detail: String,
+    /// The part of the query that was rejected, when the rejecting site states
+    /// it as typed facts. A final plan that `native_required` rejects names the
+    /// first element that blocks it; every candidate has its own in
+    /// [`QueryGpuCoverage::candidate_outcomes`].
+    pub blocking: Option<Blocking>,
+    /// The change that lets the query plan, when one fixed sentence is right
+    /// for every query rejected for this reason. What differs between those
+    /// queries is in `blocking`.
+    pub remedy: Option<QueryGpuRemedy>,
     /// The source-chain text of the failure, for callers in the planning
     /// process, such as a developer tool that plans its own session.
     ///
@@ -150,6 +163,8 @@ impl QueryGpuCoverage {
             reason_code: rejection.reason_code,
             source_error_status: rejection.source_error_status.map(ToString::to_string),
             detail: rejection.detail,
+            blocking: rejection.blocking,
+            remedy: rejection.remedy,
             trusted_diagnostic: rejection.trusted_diagnostic,
         });
         Self {
@@ -322,10 +337,11 @@ impl QueryGpuCandidateOutcome {
     }
 }
 
-/// Stable category for a prescribed action after a candidate was not selected.
+/// Stable category for a prescribed action after a candidate was not selected
+/// or a query was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryGpuRemedyKind {
-    /// Changing the query or input data can address the candidate reason.
+    /// Changing the query or input data can address the reason.
     UserAction,
     /// Changing a supported session or backend setting can address the reason.
     ConfigAction,
@@ -347,12 +363,13 @@ impl QueryGpuRemedyKind {
     }
 }
 
-/// Stable remedy code and human-readable guidance for a candidate reason.
+/// Stable remedy code and human-readable guidance for a candidate or rejection
+/// reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryGpuRemedy {
     /// Stable identifier of the prescribed action.
     pub code: &'static str,
-    /// Category identifying who or what can address the candidate reason.
+    /// Category identifying who or what can address the reason.
     pub kind: QueryGpuRemedyKind,
     /// Human-readable action guidance included in the coverage projection.
     pub guidance: &'static str,

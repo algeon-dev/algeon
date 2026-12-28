@@ -338,6 +338,298 @@ async fn flight_sql_explain_gpu_reports_native_and_partial_native_local_parquet_
     server.await.unwrap().unwrap();
 }
 
+/// The status that running `sql` ends with, and whether GetFlightInfo already
+/// returned it.
+async fn rejected_status(client: &mut FlightSqlServiceClient<Channel>, sql: &str) -> (tonic::Status, bool) {
+    match client.execute(sql.to_string(), None).await {
+        Err(error) => (unwrap_flight_status(error), true),
+        Ok(info) => {
+            let ticket = info.endpoint[0].ticket.clone().unwrap();
+            (unwrap_flight_status(client.do_get(ticket).await.expect_err(sql)), false)
+        },
+    }
+}
+
+/// Checks that the status of running `sql` and its query statistics state the
+/// subject and the remedy of its rejected `EXPLAIN GPU` summary. Returns the
+/// batch, the subject and whether GetFlightInfo rejected the query.
+async fn assert_rejection_surfaces_agree(
+    client: &mut FlightSqlServiceClient<Channel>,
+    sql: &str,
+) -> (RecordBatch, serde_json::Value, bool) {
+    let info = client.execute(format!("EXPLAIN GPU {sql}"), None).await.unwrap();
+    let (schema, mut batches) = execute_flight_info_with_stream_schema(client, info).await;
+    let batch = batches.remove(0);
+    let summary = |column| {
+        let values = coverage_string_array(&batch, &schema, column);
+        values.is_valid(0).then(|| values.value(0).to_string())
+    };
+    assert_eq!(summary("gpu_path").as_deref(), Some("rejected"), "{sql}");
+    let detail: serde_json::Value = serde_json::from_str(&summary("detail_json").unwrap()).unwrap();
+    let blocking = detail["blocking"].clone();
+    assert_eq!(summary("blocking").as_deref(), blocking["text"].as_str(), "{sql}");
+
+    let (status, at_flight_info) = rejected_status(client, sql).await;
+    let stats = get_query_stats_raw(client, &query_id_from_status(&status)).await;
+    let blocking_text = |key: &str| blocking[key].as_str().map(str::to_string);
+    let (expected_types, lossy) = (&blocking["expected_types"], &blocking["precision_loss_possible"]);
+    for (key, fact, expected) in [
+        (ERROR_CODE_METADATA_KEY, None, summary("reason_code")),
+        (BLOCKING_KIND_METADATA_KEY, Some("blocking_kind"), blocking_text("kind")),
+        (BLOCKING_SUBJECT_METADATA_KEY, Some("blocking_subject"), blocking_text("text")),
+        (FUNCTION_NAME_METADATA_KEY, Some("function_name"), blocking_text("function_name")),
+        (RELATION_ROLE_METADATA_KEY, Some("relation_role"), blocking_text("relation_role")),
+        (FIELD_METADATA_KEY, Some("field"), blocking_text("field")),
+        (ACTUAL_TYPE_METADATA_KEY, Some("actual_type"), blocking_text("actual_type")),
+        (
+            EXPECTED_TYPES_METADATA_KEY,
+            Some("expected_types"),
+            expected_types.is_array().then(|| expected_types.to_string()),
+        ),
+        (
+            PRECISION_LOSS_POSSIBLE_METADATA_KEY,
+            Some("precision_loss_possible"),
+            lossy.is_boolean().then(|| lossy.to_string()),
+        ),
+        (REMEDY_CODE_METADATA_KEY, Some("remedy_code"), summary("remedy_code")),
+        (REMEDY_KIND_METADATA_KEY, Some("remedy_kind"), summary("remedy_kind")),
+        (REMEDY_METADATA_KEY, Some("remedy"), summary("remedy")),
+    ] {
+        let value = status.metadata().get(key).map(|value| value.to_str().unwrap());
+        assert_eq!(value, expected.as_deref(), "{sql}: {key}");
+        let Some(fact) = fact else { continue };
+        let line = stats.lines().find_map(|line| line.strip_prefix(&format!("fact.{fact}=")));
+        assert_eq!(line, expected.as_deref(), "{sql}: {fact}: {stats}");
+    }
+    (batch, blocking, at_flight_info)
+}
+
+/// The rejected summary of a call with a `BIGINT` weight is all a client needs
+/// to correct the call. The corrected query runs on the GPU and weighs each
+/// edge by its count.
+#[cfg(feature = "cugraph")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejected_summary_states_what_the_corrected_call_needs() {
+    const RECOMMEND: &str = "WITH purchase_edges AS (
+             SELECT buyer AS src, item AS dst, COUNT(*) AS weight FROM purchases GROUP BY buyer, item)
+         SELECT p.vertex, p.value FROM cugraph_personalized_pagerank(
+             edges => (SELECT src, dst, weight FROM purchase_edges),
+             personalization => (SELECT 123 AS vertex, 1 AS value),
+             duplicate_edges => 'sum', directed => false) AS p
+         JOIN products AS i ON i.id = p.vertex
+         WHERE p.vertex <> 123 ORDER BY p.value DESC, p.vertex LIMIT 20";
+    let (listener, addr) = free_local_addr();
+    let env = std::collections::BTreeMap::from([
+        ("ALGEON_SERVER_NATIVE_EXECUTION_MODE", "native_required".to_string()),
+        ("ALGEON_SERVER_CUGRAPH_ENABLED", "true".to_string()),
+    ]);
+    let mut config = test_server_config_with_env(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+    for view in [
+        "purchases AS SELECT * FROM (VALUES (123, 1), (123, 1), (123, 1), (123, 2), (5, 1), (5, 3), (5, 3), (7, 2), \
+         (7, 4)) AS t(buyer, item)",
+        "products AS SELECT * FROM (VALUES (1), (2), (3), (4)) AS t(id)",
+        "counted AS SELECT * FROM (VALUES (123, 1, 3.0), (123, 2, 1.0), (5, 1, 1.0), (5, 3, 2.0), (7, 2, 1.0), \
+         (7, 4, 1.0)) AS t(src, dst, count)",
+    ] {
+        client.execute_update(format!("CREATE VIEW {view}"), None).await.unwrap();
+    }
+
+    let (batch, blocking, at_flight_info) = assert_rejection_surfaces_agree(&mut client, RECOMMEND).await;
+    assert!(at_flight_info, "a cuGraph type error fails the logical plan");
+    assert_eq!(batch.num_rows(), 1, "no candidate exists: {batch:?}");
+    let schema = batch.schema();
+    assert_eq!(coverage_string(&batch, &schema, "remedy_kind", 0), "user_action");
+    assert_eq!(coverage_string(&batch, &schema, "remedy_code", 0), "cast_to_double");
+    assert_eq!(
+        coverage_string(&batch, &schema, "remedy", 0),
+        "Cast the input column to DOUBLE if precision loss is acceptable."
+    );
+    assert_eq!(
+        blocking,
+        serde_json::json!({
+            "kind": "relation_field",
+            "text": "field `edges.weight` of cugraph_personalized_pagerank with Arrow type `Int64`",
+            "reason": "unsupported_weight_dtype",
+            "function_name": "cugraph_personalized_pagerank",
+            "relation_role": "edges",
+            "field": "weight",
+            "actual_type": "Int64",
+            "expected_types": ["Float32", "Float64"],
+            "precision_loss_possible": true,
+        })
+    );
+
+    // The role and the field locate the column to cast.
+    let relation = format!("{} => (SELECT ", blocking["relation_role"].as_str().unwrap());
+    let field = blocking["field"].as_str().unwrap();
+    let (head, call) = RECOMMEND.split_once(&relation).unwrap();
+    let corrected =
+        format!("{head}{relation}{}", call.replacen(field, &format!("CAST({field} AS DOUBLE) AS {field}"), 1));
+    let info = client.execute(format!("EXPLAIN GPU {corrected}"), None).await.unwrap();
+    let (schema, batches) = execute_flight_info_with_stream_schema(&mut client, info).await;
+    assert_coverage_summary(&batches[0], &schema, 0, "native");
+    assert!(coverage_string_array(&batches[0], &schema, "remedy_code").is_null(0));
+
+    let ranks = |batches: Vec<RecordBatch>| {
+        let column = |batch: &RecordBatch, index: usize| {
+            (0..batch.num_rows())
+                .map(|row| array_value_to_string(batch.column(index), row).unwrap().parse::<f64>().unwrap())
+                .collect::<Vec<_>>()
+        };
+        batches.iter().flat_map(|batch| column(batch, 0).into_iter().zip(column(batch, 1))).collect::<Vec<_>>()
+    };
+    let weighted = ranks(execute_batches(&mut client, &corrected).await);
+    let from_view = |weight: &str| {
+        let (_, tail) = corrected.split_once("FROM purchase_edges)").unwrap();
+        format!(
+            "SELECT p.vertex, p.value FROM cugraph_personalized_pagerank(
+                 edges => (SELECT src, dst, {weight} AS weight FROM counted){tail}"
+        )
+    };
+    let reference = ranks(execute_batches(&mut client, &from_view("CAST(count AS DOUBLE)")).await);
+    let unweighted = ranks(execute_batches(&mut client, &from_view("1")).await);
+    assert_eq!(weighted.len(), 4);
+    let distance = |other: &[(f64, f64)]| {
+        weighted.iter().zip(other).map(|(a, b)| (a.0 - b.0).abs() + (a.1 - b.1).abs()).fold(0.0, f64::max)
+    };
+    assert!(distance(&reference) < 1e-9, "{weighted:?} {reference:?}");
+    assert!(distance(&unweighted) > 1e-3, "{weighted:?} {unweighted:?}");
+
+    // The other rejections of a call reach every surface the same way.
+    for (sql, remedy) in [
+        ("SELECT * FROM cugraph_pagerank(edges => (SELECT src FROM counted))", Some("provide_relation_column")),
+        (
+            "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst FROM counted))
+             JOIN cugraph_pagerank(edges => (SELECT dst AS src, src AS dst FROM counted)) ON true",
+            Some("alias_each_call"),
+        ),
+        ("SELECT nope FROM counted", None),
+    ] {
+        let (batch, _, at_flight_info) = assert_rejection_surfaces_agree(&mut client, sql).await;
+        assert!(at_flight_info, "{sql}");
+        let code = coverage_string_array(&batch, &batch.schema(), "remedy_code");
+        assert_eq!(code.is_valid(0).then(|| code.value(0)), remedy, "{sql}");
+    }
+    let (_, blocking, _) = assert_rejection_surfaces_agree(&mut client, "SELECT nope FROM counted").await;
+    assert_eq!((&blocking["kind"], &blocking["column"]), (&"column_reference".into(), &"nope".into()));
+
+    // The parameter value reaches no surface, and the facts of the call do.
+    let sql = RECOMMEND.replace("p.vertex <> 123", "p.vertex <> $1");
+    let status = unwrap_flight_status(client.prepare(sql, None).await.unwrap_err());
+    let metadata = |key| status.metadata().get(key).and_then(|value| value.to_str().ok());
+    assert_eq!(metadata(FIELD_METADATA_KEY), Some("weight"));
+    assert_eq!(metadata(REMEDY_CODE_METADATA_KEY), Some("cast_to_double"));
+
+    server.abort();
+}
+
+/// A plan that `native_required` rejects states its first blocking candidate
+/// on the summary row, in the status of DoGet and in the statistics. A remedy
+/// is there only when its sentence is right for every query with that reason.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_required_native_plan_states_its_subject_and_remedy_on_every_surface() {
+    const LISTS: &str = "FROM (VALUES (1, 10), (1, NULL), (1, 30), (2, NULL), (3, 5)) AS t(k, v) GROUP BY k ORDER BY k";
+    let (listener, addr) = free_local_addr();
+    let env =
+        std::collections::BTreeMap::from([("ALGEON_SERVER_NATIVE_EXECUTION_MODE", "native_required".to_string())]);
+    let mut config = test_server_config_with_env(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let dir = tempfile::tempdir().unwrap();
+    write_update_edges_parquet(&dir.path().join("edges.parquet"));
+    config.data_root = Some(dir.path().to_path_buf());
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+
+    let ignore_nulls = format!("SELECT k, array_agg(v) IGNORE NULLS AS vs {LISTS}");
+    for (sql, remedy, facts) in [
+        (
+            "SELECT l.src FROM edges AS l LEFT JOIN edges AS r
+             ON l.src = r.src AND CAST(l.dst AS DOUBLE) IS NOT DISTINCT FROM CAST(r.dst AS DOUBLE)",
+            None,
+            serde_json::json!({"kind": "binary_operator", "left_type": "Float64", "right_type": "Float64"}),
+        ),
+        (
+            "SELECT l.src FROM edges AS l LEFT JOIN edges AS r ON l.src = r.src AND POWER(l.dst, r.dst) > 1",
+            None,
+            serde_json::json!({"kind": "scalar_function", "function": "power"}),
+        ),
+        (
+            ignore_nulls.as_str(),
+            Some("filter_out_nulls"),
+            serde_json::json!({"kind": "aggregate_function", "function": "array_agg", "defect": "ignore_nulls"}),
+        ),
+        (
+            "SELECT random() AS r FROM edges",
+            Some("rewrite_expression"),
+            serde_json::json!({"kind": "scalar_function", "function": "random"}),
+        ),
+    ] {
+        let (batch, blocking, at_flight_info) = assert_rejection_surfaces_agree(&mut client, sql).await;
+        assert!(!at_flight_info, "native lowering runs at execution: {sql}");
+        for (key, value) in facts.as_object().unwrap() {
+            assert_eq!(&blocking[key], value, "{sql}: {blocking}");
+        }
+        let schema = batch.schema();
+        let candidate = coverage_candidate_row(&batch, &schema, "not_supported");
+        for row in [0, candidate] {
+            let code = coverage_string_array(&batch, &schema, "remedy_code");
+            assert_eq!(code.is_valid(row).then(|| code.value(row)), remedy, "{sql}");
+            assert_eq!(coverage_string(&batch, &schema, "blocking", row), blocking["text"], "{sql}");
+            // The expression family and the types of both sides included.
+            let detail: serde_json::Value =
+                serde_json::from_str(coverage_string(&batch, &schema, "detail_json", row)).unwrap();
+            assert_eq!(detail["blocking"], blocking, "{sql}");
+        }
+    }
+
+    // `filter_out_nulls` keeps DataFusion's result, NULL for a group without a
+    // value included, also when the aggregate has a filter and an order.
+    let text = |batches: &[RecordBatch]| {
+        let cell = |batch: &RecordBatch, row| {
+            batch.columns().iter().map(|column| array_value_to_string(column, row).unwrap()).collect::<Vec<_>>()
+        };
+        batches.iter().flat_map(|batch| (0..batch.num_rows()).map(|row| cell(batch, row))).collect::<Vec<_>>()
+    };
+    for (rejected, corrected) in [
+        ("array_agg(v) IGNORE NULLS", "array_agg(v) FILTER (WHERE v IS NOT NULL)"),
+        (
+            "array_agg(v ORDER BY v DESC) FILTER (WHERE v > 5) IGNORE NULLS",
+            "array_agg(v ORDER BY v DESC) FILTER (WHERE v > 5 AND v IS NOT NULL)",
+        ),
+    ] {
+        let expected = SessionContext::new().sql(&format!("SELECT k, {rejected} AS vs {LISTS}")).await.unwrap();
+        let actual = execute_batches(&mut client, &format!("SELECT k, {corrected} AS vs {LISTS}")).await;
+        assert_eq!(text(&actual), text(&expected.collect().await.unwrap()), "{corrected}");
+    }
+
+    // A bound value is a literal of the rejected expression. The subject shows
+    // the expression without it.
+    let mut prepared = client.prepare("SELECT to_hex(src + $1) AS h FROM edges".to_string(), None).await.unwrap();
+    prepared
+        .set_parameters(
+            RecordBatch::try_from_iter([("p0", Arc::new(Int64Array::from(vec![8675309])) as ArrayRef)]).unwrap(),
+        )
+        .unwrap();
+    let info = prepared.execute().await.unwrap();
+    let status = unwrap_flight_status(client.do_get(info.endpoint[0].ticket.clone().unwrap()).await.unwrap_err());
+    let metadata = |key| status.metadata().get(key).and_then(|value| value.to_str().ok());
+    let subject = metadata(BLOCKING_SUBJECT_METADATA_KEY).unwrap();
+    assert!(subject.starts_with("scalar function to_hex in `"), "{subject}");
+    assert_eq!(metadata(REMEDY_CODE_METADATA_KEY), Some("rewrite_expression"));
+    let stats = get_query_stats_raw(&mut client, &query_id_from_status(&status)).await;
+    assert!(stats.contains(&format!("fact.blocking_subject={subject}\n")), "{stats}");
+    for output in [format!("{status:?}"), stats] {
+        assert!(!output.contains("8675309"), "{output}");
+    }
+
+    server.abort();
+}
+
 fn write_explain_gpu_labels_parquet(path: &Path) {
     let schema = Arc::new(Schema::new(vec![Field::new("label", DataType::Utf8, false)]));
     let batch =

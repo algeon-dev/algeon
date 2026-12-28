@@ -28,8 +28,8 @@ use futures::stream;
 use super::{
     CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_ID_COLUMN, CUGRAPH_EDGE_SOURCE_COLUMN, CUGRAPH_EDGE_WEIGHT_COLUMN,
     CugraphAlgorithmSpec, CugraphRelationRole, CugraphVertexIdDomain, PredicateSourceColumnRole,
-    error::{VERTEX_DTYPE_MISMATCH, unsupported_column_type},
-    input_types::{FLOAT_VALUE_DTYPES, accepted_value_dtypes},
+    error::{VERTEX_DTYPE_MISMATCH, missing_column, unsupported_column_type},
+    input_types::FLOAT_VALUE_DTYPES,
     types::NUMERIC_VERTEX_DTYPES,
     vertex_id_domain_for_call,
 };
@@ -210,22 +210,27 @@ pub(super) fn validate_edge_source_schema(
     spec: &CugraphAlgorithmSpec,
     schema: &SchemaRef,
 ) -> Result<CugraphVertexIdDomain> {
-    let src = schema.field_with_name(CUGRAPH_EDGE_SOURCE_COLUMN).map_err(|_| {
-        Error::new(
+    let role = CugraphRelationRole::Edges.as_str();
+    let missing_edge_column = |field, message| {
+        missing_column(
             ErrorCode::FieldNotFound,
             "algeon_datafusion.cugraph_sql.edge_source_schema",
-            "cuGraph edge child is missing canonical source column 'src'",
+            spec.algorithm,
+            role,
+            field,
+            message,
         )
+    };
+    let src = schema.field_with_name(CUGRAPH_EDGE_SOURCE_COLUMN).map_err(|_| {
+        missing_edge_column(CUGRAPH_EDGE_SOURCE_COLUMN, "cuGraph edge child is missing canonical source column 'src'")
     })?;
     let dst = schema.field_with_name(CUGRAPH_EDGE_DESTINATION_COLUMN).map_err(|_| {
-        Error::new(
-            ErrorCode::FieldNotFound,
-            "algeon_datafusion.cugraph_sql.edge_source_schema",
+        missing_edge_column(
+            CUGRAPH_EDGE_DESTINATION_COLUMN,
             "cuGraph edge child is missing canonical destination column 'dst'",
         )
     })?;
     let domain = vertex_id_domain_for_call(spec.algorithm, &spec.params, src.data_type(), dst.data_type())?;
-    let role = CugraphRelationRole::Edges.as_str();
     // Graph admission rejects any other weight dtype; checking here keeps
     // `gpu_validate_call` in agreement with execution.
     if let Ok(weight) = schema.field_with_name(CUGRAPH_EDGE_WEIGHT_COLUMN)
@@ -235,9 +240,8 @@ pub(super) fn validate_edge_source_schema(
     }
     if spec.has_edge_id {
         let edge_id = schema.field_with_name(CUGRAPH_EDGE_ID_COLUMN).map_err(|_| {
-            Error::new(
-                ErrorCode::FieldNotFound,
-                "algeon_datafusion.cugraph_sql.edge_source_schema",
+            missing_edge_column(
+                CUGRAPH_EDGE_ID_COLUMN,
                 "cuGraph edge child is missing canonical edge-id column 'edge_id'",
             )
         })?;
@@ -256,9 +260,12 @@ pub(super) fn validate_predicate_source_schema(
     for role in source {
         let name = role.canonical_name();
         let field = schema.field_with_name(name).map_err(|_| {
-            Error::new(
+            missing_column(
                 ErrorCode::FieldNotFound,
                 "algeon_datafusion.cugraph_sql.side_input_schema",
+                spec.algorithm,
+                relation_role,
+                name,
                 format!("cuGraph side-input child is missing canonical column '{name}'"),
             )
         })?;
@@ -309,7 +316,8 @@ pub(super) fn validate_predicate_source_schema(
 }
 
 /// Rejection of a weight or value column that [`super::input_types`] could not
-/// convert. The accepted types include those it converts.
+/// convert. It converts a narrow integer column, but no cast target is an
+/// integer type: `expected_types` names the types to cast to.
 fn unsupported_value_type(
     spec: &CugraphAlgorithmSpec,
     relation_role: &'static str,
@@ -321,9 +329,9 @@ fn unsupported_value_type(
         relation_role,
         field.name(),
         field.data_type(),
-        &accepted_value_dtypes(),
+        &FLOAT_VALUE_DTYPES,
         reason,
-        "",
+        ", or an integer type of up to 32 bits",
     )
 }
 

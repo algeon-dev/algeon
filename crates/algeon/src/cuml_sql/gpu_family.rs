@@ -116,22 +116,22 @@ impl GpuFunctionFamily for CumlGpuFunctionFamily {
                 },
                 Err(message) => {
                     relation_details.insert(role_name.to_string(), json!({"table": relation.table, "resolved": false}));
-                    problems.push(GpuCallProblem {
-                        code: "table_not_found".to_string(),
-                        message,
-                        details: json!({"provider": "cuml", "operation": operation_name, "relations": relation_details, "path": format!("relations.{role_name}"), "relation_role": role_name}),
-                    });
+                    problems.push(GpuCallProblem::of_relation("table_not_found", message, role_name));
                 },
             }
         }
         let relations_resolved = problems.is_empty();
-        let base = json!({"provider": "cuml", "operation": operation_name, "relations": relation_details});
+        let base = Map::from_iter([
+            ("provider".to_string(), json!("cuml")),
+            ("operation".to_string(), json!(operation_name)),
+            ("relations".to_string(), Value::Object(relation_details)),
+        ]);
         let mut values = request.options.as_object().cloned().unwrap_or_default();
         let bindings = if relations_resolved {
             function.relation_bindings(&inputs, &values).map_err(|errors| {
                 // The check of the options below reports an invalid option.
                 for error in errors.into_iter().filter(|error| error.fact_value("argument").is_none()) {
-                    problems.push(validation_problem(&error.into(), &base, "cuml_validation_failed"));
+                    problems.push(validation_problem(&error.into(), "cuml_validation_failed"));
                 }
             })
         } else {
@@ -139,7 +139,7 @@ impl GpuFunctionFamily for CumlGpuFunctionFamily {
         };
         let failing_option =
             |error: &DataFusionError, values: &Map<String, Value>| function.failing_option(error, values);
-        let project = |error: &DataFusionError| validation_problem(error, &base, "cuml_validation_failed");
+        let project = |error: &DataFusionError| validation_problem(error, "cuml_validation_failed");
         let node = match &bindings {
             Ok(bindings) => problems.check_options(
                 &mut values,
@@ -171,13 +171,15 @@ impl GpuFunctionFamily for CumlGpuFunctionFamily {
                 None
             },
         };
-        if let Some(invalid) = problems.into_invalid(function_name, relations_resolved, request.normalized_json()) {
+        if let Some(invalid) =
+            problems.into_invalid(base.clone(), function_name, relations_resolved, request.normalized_json())
+        {
             return invalid;
         }
         let node = node.expect("a call without problems has a validated node");
         let mut normalized = request.clone();
         normalized.options = Value::Object(node.validated_options().value_options().clone());
-        let mut details = base;
+        let mut details = Value::Object(base);
         details["output_contract"] = json!(output_contract(descriptor.output_contract));
         details["validated_options"] = normalized.options.clone();
         GpuCallValidation {

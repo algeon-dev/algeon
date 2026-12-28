@@ -15,7 +15,7 @@ use query_runtime::observability::{AttemptDisposition, AttemptOutcome, QueryAtte
 use tonic::metadata::MetadataMap;
 
 use crate::server::{
-    adapter_error::{Error, ErrorCode, ErrorSourceDiagnostics, Facts},
+    adapter_error::{Error, ErrorSourceDiagnostics},
     coordinator::{LiveQueryState, QueryTerminalOutcome},
     error::{
         ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY, ERROR_OPERATION_METADATA_KEY, ERROR_STATUS_METADATA_KEY,
@@ -1236,30 +1236,25 @@ impl CapturedError {
             // Query-caller capture keeps the log-safe projection plus the
             // explicitly caller-visible schema details. Operational logs keep
             // using the log-safe projection alone and never see identifiers.
-            facts: error.facts().retained_capture_entries(error.client_detail()),
+            facts: error.retained_capture_entries(),
             diagnostic: source_diagnostics.chain().unwrap_or_else(|| error.message()).to_string(),
             source_chain: source_diagnostics.chain().map(str::to_string),
             root_cause: source_diagnostics.root_cause().map(str::to_string),
         }
     }
 
-    pub(super) fn from_datafusion_error(
-        error: &DataFusionError,
-        code: ErrorCode,
-        operation: &'static str,
-        message: String,
-        facts: Facts,
-    ) -> Self {
+    pub(super) fn from_datafusion_error(error: &DataFusionError, projection: &Error, message: String) -> Self {
+        let code = projection.code();
         let source_diagnostics = ErrorSourceDiagnostics::from_error(error);
         let diagnostic = source_diagnostics.chain().map(str::to_string).unwrap_or_else(|| message.clone());
         Self {
             code: code.as_str().to_string(),
             kind: code.kind().as_str().to_string(),
             status: code.status().as_str().to_string(),
-            operation: operation.to_string(),
+            operation: projection.operation().to_string(),
             diagnostic,
             message,
-            facts: facts.retained_capture_entries(None),
+            facts: projection.retained_capture_entries(),
             source_chain: source_diagnostics.chain().map(str::to_string),
             root_cause: source_diagnostics.root_cause().map(str::to_string),
         }

@@ -1,8 +1,9 @@
 use std::{any::Any, sync::Arc};
 
 use arrow::{
-    array::AsArray,
+    array::{Array, AsArray},
     datatypes::{DataType, Field, Schema},
+    record_batch::RecordBatch,
 };
 use datafusion::{
     common::{
@@ -25,16 +26,17 @@ use query_planning::{
     plan::{NativePlanCostReason, QueryPlanBuilder},
     source::{LocalParquetSource, SourceNode},
 };
+use serde_json::{Value, json};
 
 use super::{physical::candidate_outcomes_from_report, sql::coverage_batch, *};
 use crate::{
     capability::CapabilityReason,
-    error::{Error, ErrorCode, client::MASKED_INTERNAL_ERROR_MESSAGE},
+    error::{ClientDetail, Error, ErrorCode, client::MASKED_INTERNAL_ERROR_MESSAGE},
     final_plan_observation::observe_final_plan,
     native_exec::{AlgeonNativeExec, NativeExecutionConfig},
     native_report::FinalPlanDisposition,
     planner::{GpuExecutionMode, NativeOptimizerConfig},
-    report::{CandidateOutcome, GpuCandidate, NotSupportedDetail, PlanningReport, SinglePartitionOutcome},
+    report::{CandidateOutcome, GpuCandidate, NotSupportedDetail, PlanBlocker, PlanningReport, SinglePartitionOutcome},
     session::AlgeonSessionStateBuilderExt,
 };
 
@@ -574,6 +576,97 @@ async fn masked_rejection_keeps_its_raw_text_in_process_only() {
     assert_eq!(rejection.trusted_diagnostic, rejection.detail);
 }
 
+/// The one row of `coverage` and the `rejection` object of its
+/// `coverage_json`, after a check that both state the same subject and remedy.
+fn rejected_summary(coverage: &QueryGpuCoverage) -> (RecordBatch, Value) {
+    assert_eq!(coverage.gpu_path(), "rejected");
+    let batch = coverage_batch(coverage, ExplainGpuOutputMode::Rows, None).unwrap();
+    let rejection = coverage.to_json()["planning_outcome"]["rejection"].clone();
+    let detail: Value = serde_json::from_str(summary_text(&batch, "detail_json").unwrap()).unwrap();
+    assert_eq!(detail["blocking"], rejection["blocking"]);
+    assert_eq!(summary_text(&batch, "reason_code"), rejection["reason_code"].as_str());
+    assert_eq!(summary_text(&batch, "blocking"), rejection["blocking"]["text"].as_str());
+    for column in ["remedy_code", "remedy_kind", "remedy"] {
+        assert_eq!(summary_text(&batch, column), rejection[column].as_str(), "{column}");
+    }
+    (batch, rejection)
+}
+
+fn summary_text<'a>(batch: &'a RecordBatch, column: &str) -> Option<&'a str> {
+    let values = batch.column_by_name(column).unwrap().as_string::<i32>();
+    values.is_valid(0).then(|| values.value(0))
+}
+
+/// A name DataFusion cannot resolve is a typed subject. No fixed sentence is
+/// right for every such query, so it has no remedy. A failure whose text the
+/// server withholds states neither.
+#[tokio::test]
+async fn unresolved_columns_name_their_subject_without_a_remedy() {
+    let ctx = validation_context(bounded_optimizer_config());
+    for table in ["left_ids", "right_ids"] {
+        ctx.sql(&format!("CREATE TABLE {table} AS VALUES (1), (2)")).await.unwrap().collect().await.unwrap();
+    }
+    for (sql, code, reason, column) in [
+        ("SELECT missing FROM left_ids", "field_not_found", "column_not_found", "missing"),
+        ("SELECT l.nope FROM left_ids AS l", "field_not_found", "column_not_found", "l.nope"),
+        ("SELECT column1 FROM left_ids, right_ids", "datafusion_planning", "ambiguous_column", "column1"),
+    ] {
+        let coverage = validate_query(&ctx, sql).await.unwrap();
+        let (batch, rejection) = rejected_summary(&coverage);
+        assert_eq!(batch.num_rows(), 1, "{sql}");
+        assert_eq!(rejection["reason_code"], code, "{sql}");
+        assert_eq!(
+            rejection["blocking"],
+            json!({"kind": "column_reference", "text": format!("column `{column}`"), "reason": reason, "column": column}),
+            "{sql}"
+        );
+        assert!(rejection["remedy_code"].is_null(), "{sql}");
+    }
+
+    let masked = DataFusionError::External(Box::new(
+        Error::new(ErrorCode::Internal, "algeon_datafusion.test", "invariant broke")
+            .with_client_detail(ClientDetail::RelationFieldName {
+                function_name: "cugraph_bfs",
+                relation_role: "edges",
+                field: "src".to_string(),
+            })
+            .with_remedy(PROVIDE_RELATION_COLUMN),
+    ));
+    let rejection = QueryGpuRejection::from_datafusion_error(QueryGpuRejectionPhase::PhysicalPlanning, &masked);
+    let (_, rejection) = rejected_summary(&QueryGpuCoverage::rejected(validated_under_for_tests(), rejection));
+    assert!(rejection["blocking"].is_null() && rejection["remedy"].is_null(), "{rejection}");
+}
+
+/// A query that plans runs. The subject and the remedy of a candidate that
+/// another candidate covers stay on the candidate row.
+#[test]
+fn a_planned_summary_does_not_ask_for_a_rewrite() {
+    let plan = native_exec_leaf();
+    let candidates = candidate_outcomes_from_report(&PlanningReport::from_outcomes([CandidateOutcome::NotSupported {
+        candidate: GpuCandidate::new("ScalarSubqueryExec", 1),
+        capability_reason: CapabilityReason::UnsupportedOperator,
+        detail: NotSupportedDetail {
+            blocker: Some(Box::new(PlanBlocker::Operator("ScalarSubqueryExec".to_string()))),
+            ..NotSupportedDetail::default()
+        },
+    }]));
+    let observation = observe_final_plan(plan.as_ref());
+    let coverage = QueryGpuCoverage::planned(
+        validated_under_for_tests(),
+        plan.as_ref(),
+        observation,
+        candidates,
+        Vec::new(),
+        None,
+    );
+    assert_eq!(coverage.gpu_path(), "native");
+    let batch = coverage_batch(&coverage, ExplainGpuOutputMode::Rows, None).unwrap();
+    for column in ["blocking", "remedy_code", "remedy_kind", "remedy"] {
+        let values = batch.column_by_name(column).unwrap();
+        assert!(values.is_null(0) && values.is_valid(1), "{column}: {values:?}");
+    }
+}
+
 #[test]
 fn generic_cpu_parent_over_native_fragment_is_partial() {
     let child = native_exec_leaf();
@@ -604,20 +697,19 @@ fn generic_cpu_parent_over_native_fragment_is_partial() {
 
 #[cfg(feature = "cugraph")]
 mod cugraph {
-    use arrow::{
-        array::{ArrayRef, Int64Array},
-        record_batch::RecordBatch,
-    };
+    use arrow::array::{ArrayRef, Int64Array};
     use datafusion::{
-        common::config::ConfigOptions, datasource::memory::MemorySourceConfig,
-        physical_optimizer::PhysicalOptimizerRule, physical_plan::coop::CooperativeExec,
+        common::config::ConfigOptions,
+        datasource::{MemTable, memory::MemorySourceConfig},
+        physical_optimizer::PhysicalOptimizerRule,
+        physical_plan::coop::CooperativeExec,
     };
 
     use super::*;
     use crate::{
         cugraph_sql::{
             CugraphAlgoExec, CugraphAlgorithm, CugraphAlgorithmParams, CugraphAlgorithmSpec,
-            CugraphGraphConstructionPolicy, CugraphGraphOptions, CugraphTriangleCountAllParams,
+            CugraphGraphConstructionPolicy, CugraphGraphOptions, CugraphSqlConfig, CugraphTriangleCountAllParams,
             result_schema_for_params,
         },
         error::DataFusionErrorExt,
@@ -637,6 +729,165 @@ mod cugraph {
         let dst = Arc::new(Int64Array::from(vec![2_i64, 3])) as ArrayRef;
         let batch = RecordBatch::try_new(Arc::clone(&schema), vec![src, dst]).unwrap();
         MemorySourceConfig::try_new_exec(&[vec![batch]], schema, None).unwrap()
+    }
+
+    fn purchases_context() -> SessionContext {
+        let state = SessionStateBuilder::new_with_default_features()
+            .with_algeon_native(bounded_optimizer_config())
+            .try_with_cugraph_sql(CugraphSqlConfig::default())
+            .unwrap()
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        for (table, columns) in [("purchases", vec!["buyer", "item", "quantity"]), ("products", vec!["id"])] {
+            let fields = columns.into_iter().map(|column| Field::new(column, DataType::Int64, false));
+            let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+            let batch = RecordBatch::new_empty(Arc::clone(&schema));
+            ctx.register_table(table, Arc::new(MemTable::try_new(schema, vec![vec![batch]]).unwrap())).unwrap();
+        }
+        ctx
+    }
+
+    /// The remedy names no column of the query, so two queries that share one
+    /// have the same sentence, and each states its own facts.
+    #[tokio::test]
+    async fn a_rejected_call_states_a_fixed_remedy_and_its_own_facts() {
+        const COUNTED_EDGES: &str = "WITH purchase_edges AS (
+             SELECT buyer AS src, item AS dst, COUNT(*) AS weight FROM purchases GROUP BY buyer, item)";
+        const RECOMMEND: &str = "SELECT p.vertex, p.value FROM cugraph_personalized_pagerank(
+             edges => (SELECT src, dst, {weight} FROM purchase_edges),
+             personalization => (SELECT 123 AS vertex, 1 AS value), duplicate_edges => 'sum', directed => false) AS p
+             JOIN products AS i ON i.id = p.vertex WHERE p.vertex <> 123 ORDER BY p.value DESC, p.vertex LIMIT 20";
+        let cast_to_double =
+            Some(("cast_to_double", "Cast the input column to DOUBLE if precision loss is acceptable."));
+        let ctx = purchases_context();
+        for (sql, code, remedy, blocking) in [
+            (
+                format!("{COUNTED_EDGES} {}", RECOMMEND.replace("{weight}", "weight")),
+                "unsupported_type",
+                cast_to_double,
+                json!({
+                    "kind": "relation_field",
+                    "text": "field `edges.weight` of cugraph_personalized_pagerank with Arrow type `Int64`",
+                    "reason": "unsupported_weight_dtype",
+                    "function_name": "cugraph_personalized_pagerank",
+                    "relation_role": "edges",
+                    "field": "weight",
+                    "actual_type": "Int64",
+                    "expected_types": ["Float32", "Float64"],
+                    "precision_loss_possible": true,
+                }),
+            ),
+            (
+                "SELECT * FROM cugraph_personalized_pagerank(
+                     edges => (SELECT buyer AS src, item AS dst FROM purchases),
+                     personalization => (SELECT buyer AS vertex, CAST(1 AS DECIMAL(5, 0)) AS value FROM purchases))"
+                    .to_string(),
+                "unsupported_type",
+                cast_to_double,
+                json!({
+                    "kind": "relation_field",
+                    "text": "field `personalization.value` of cugraph_personalized_pagerank with Arrow type `Decimal128(5, 0)`",
+                    "reason": "unsupported_value_dtype",
+                    "function_name": "cugraph_personalized_pagerank",
+                    "relation_role": "personalization",
+                    "field": "value",
+                    "actual_type": "Decimal128(5, 0)",
+                    "expected_types": ["Float32", "Float64"],
+                    "precision_loss_possible": false,
+                }),
+            ),
+            // No cast makes text a weight in every query.
+            (
+                "SELECT * FROM cugraph_pagerank(
+                     edges => (SELECT buyer AS src, item AS dst, 'heavy' AS weight FROM purchases))"
+                    .to_string(),
+                "unsupported_type",
+                None,
+                json!({
+                    "kind": "relation_field",
+                    "text": "field `edges.weight` of cugraph_pagerank with Arrow type `Utf8`",
+                    "reason": "unsupported_weight_dtype",
+                    "function_name": "cugraph_pagerank",
+                    "relation_role": "edges",
+                    "field": "weight",
+                    "actual_type": "Utf8",
+                    "expected_types": ["Float32", "Float64"],
+                }),
+            ),
+            (
+                "SELECT * FROM cugraph_pagerank(edges => (SELECT buyer AS src, item FROM purchases))".to_string(),
+                "field_not_found",
+                Some(("provide_relation_column", "Give the relation a column with the required name.")),
+                json!({
+                    "kind": "relation_field",
+                    "text": "field `edges.dst` of cugraph_pagerank",
+                    "reason": "column_not_found",
+                    "function_name": "cugraph_pagerank",
+                    "relation_role": "edges",
+                    "field": "dst",
+                }),
+            ),
+            (
+                "SELECT * FROM cugraph_pagerank(
+                     edges => (SELECT buyer AS src, item AS dst, quantity AS wt FROM purchases))"
+                    .to_string(),
+                "invalid_request",
+                Some((
+                    "rename_or_remove_column",
+                    "Rename the column to a name that the relation accepts, or remove it from the relation.",
+                )),
+                json!({
+                    "kind": "relation_field",
+                    "text": "field `edges.wt` of cugraph_pagerank",
+                    "reason": "unrecognized_relation_column",
+                    "function_name": "cugraph_pagerank",
+                    "relation_role": "edges",
+                    "field": "wt",
+                }),
+            ),
+            (
+                "SELECT * FROM cugraph_pagerank(
+                     edges => (SELECT buyer AS src, CAST(item AS VARCHAR) AS dst FROM purchases))"
+                    .to_string(),
+                "unsupported_type",
+                Some(("match_vertex_types", "Give every vertex column and vertex option of the call the same type.")),
+                json!({
+                    "kind": "relation_field",
+                    "text": "field `edges.dst` of cugraph_pagerank with Arrow type `Utf8View`",
+                    "reason": "vertex_dtype_mismatch",
+                    "function_name": "cugraph_pagerank",
+                    "relation_role": "edges",
+                    "field": "dst",
+                    "actual_type": "Utf8View",
+                    "expected_types": ["Int32", "Int64"],
+                }),
+            ),
+            (
+                "SELECT * FROM cugraph_pagerank(edges => (SELECT buyer AS src, item AS dst FROM purchases))
+                 JOIN cugraph_pagerank(edges => (SELECT item AS src, buyer AS dst FROM purchases)) ON true"
+                    .to_string(),
+                "datafusion_planning",
+                Some(("alias_each_call", "Give each call of the GPU function its own alias.")),
+                json!({
+                    "kind": "repeated_function_call",
+                    "text": "repeated call of cugraph_pagerank without an alias",
+                    "reason": "function_alias_required",
+                    "function_name": "cugraph_pagerank",
+                }),
+            ),
+        ] {
+            let coverage = validate_query(&ctx, &sql).await.unwrap();
+            let (batch, rejection) = rejected_summary(&coverage);
+            assert_eq!(batch.num_rows(), 1, "a call that fails to plan has no candidate: {sql}");
+            assert_eq!(rejection["reason_code"], code, "{sql}: {rejection}");
+            assert_eq!(rejection["blocking"], blocking, "{sql}");
+            assert_eq!(rejection["remedy_code"].as_str().zip(rejection["remedy"].as_str()), remedy, "{sql}");
+            assert_eq!(rejection["remedy_kind"].as_str(), remedy.map(|_| "user_action"), "{sql}");
+        }
+
+        // The summary of the first query names all that its correction needs.
+        let corrected = RECOMMEND.replace("{weight}", "CAST(weight AS DOUBLE) AS weight");
+        ctx.state().create_logical_plan(&format!("{COUNTED_EDGES} {corrected}")).await.unwrap();
     }
 
     fn cugraph_spec() -> CugraphAlgorithmSpec {

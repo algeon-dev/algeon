@@ -12,10 +12,14 @@ use datafusion::common::{DataFusionError, SchemaError};
 use query_planning::error::bytes_with_gib;
 
 use super::{
-    ClientDetail, DataFusionErrorExt, Error, ErrorCode, ErrorKind, FailedStatement, classify,
-    datafusion_error_human_message, truncate_with_marker,
+    AMBIGUOUS_COLUMN, COLUMN_NOT_FOUND, ClientDetail, DataFusionErrorExt, Error, ErrorCode, ErrorKind, FailedStatement,
+    classify, datafusion_error_human_message, rejection::FUNCTION_ALIAS_REQUIRED, truncate_with_marker,
 };
-use crate::gpu_functions::has_gpu_function_prefix;
+use crate::{
+    gpu_coverage::{ALIAS_EACH_CALL, QueryGpuRemedy},
+    gpu_functions::has_gpu_function_prefix,
+    report::Blocking,
+};
 
 /// Operation of the temporary error that projects a foreign DataFusion error
 /// without an Algeon identity.
@@ -38,6 +42,17 @@ const MAX_SERVER_DATAFUSION_TRAVERSAL_DEPTH: usize = 32;
 /// Closing clause of the status message that names a blocking plan element. It
 /// sends a caller who only has the status to the report, so the report omits it.
 const BLOCKING_SUBJECT_POINTER: &str = "EXPLAIN GPU lists every blocking candidate";
+
+/// What a query caller sees when a statement fails.
+pub(crate) struct ClientFailure {
+    pub(crate) code: ErrorCode,
+    /// The Flight status message without its pointer to `EXPLAIN GPU`.
+    pub(crate) text: String,
+    /// The part of the query that planning rejected.
+    pub(crate) blocking: Option<Blocking>,
+    /// The one change that is right for every query rejected for this reason.
+    pub(crate) remedy: Option<QueryGpuRemedy>,
+}
 
 /// The texts a query caller sees for one failure.
 pub(crate) struct ClientMessage {
@@ -79,7 +94,7 @@ pub(crate) fn client_message(error: &Error) -> ClientMessage {
 }
 
 pub(super) fn embedded_message(error: &DataFusionError) -> String {
-    render_failure(error, FailedStatement::Other, "internal error while processing the query").1
+    render_failure(error, FailedStatement::Other, "internal error while processing the query").text
 }
 
 fn render_message(error: &Error, internal_message: &str) -> ClientMessage {
@@ -129,13 +144,12 @@ fn client_native_message<'a>(error: &'a Error, status: &str) -> Option<&'a str> 
         .filter(|native| client_actionable_kind(error) && status == error.message() && !status.contains(native))
 }
 
-/// The code and the text a query caller sees when `error` fails a statement.
-/// The text is the Flight status message without its pointer to `EXPLAIN GPU`.
-pub(crate) fn client_failure(error: &DataFusionError, statement: FailedStatement) -> (ErrorCode, String) {
+/// What a query caller sees when `error` fails a statement.
+pub(crate) fn client_failure(error: &DataFusionError, statement: FailedStatement) -> ClientFailure {
     render_failure(error, statement, MASKED_INTERNAL_ERROR_MESSAGE)
 }
 
-fn render_failure(error: &DataFusionError, statement: FailedStatement, internal_message: &str) -> (ErrorCode, String) {
+fn render_failure(error: &DataFusionError, statement: FailedStatement, internal_message: &str) -> ClientFailure {
     let foreign;
     let adapter = match error.find_algeon_error() {
         Some(adapter) => adapter,
@@ -144,7 +158,13 @@ fn render_failure(error: &DataFusionError, statement: FailedStatement, internal_
             &foreign
         },
     };
-    (adapter.code(), render_message(adapter, internal_message).text)
+    let actionable = client_actionable_kind(adapter);
+    ClientFailure {
+        code: adapter.code(),
+        text: render_message(adapter, internal_message).text,
+        blocking: adapter.blocking().filter(|_| actionable),
+        remedy: adapter.remedy().filter(|_| actionable),
+    }
 }
 
 impl Error {
@@ -166,14 +186,35 @@ impl Error {
 }
 
 /// [`Error::from_datafusion_error`] without the source.
-fn datafusion_failure(error: &DataFusionError, operation: &'static str, statement: FailedStatement) -> Error {
+pub(crate) fn datafusion_failure(
+    error: &DataFusionError,
+    operation: &'static str,
+    statement: FailedStatement,
+) -> Error {
     let code = classify(error, statement);
     let adapter = Error::new(code, operation, datafusion_failure_sentence(code))
         .with_log_safe_fact("datafusion_error", datafusion_error_variant(error));
-    if datafusion_text_is_client_text(code) {
-        adapter.with_client_detail(ClientDetail::DataFusionText { text: client_datafusion_error_message(error) })
-    } else {
-        adapter
+    if !datafusion_text_is_client_text(code) {
+        return adapter;
+    }
+    let text = client_datafusion_error_message(error);
+    let DataFusionError::SchemaError(schema, _) = effective_datafusion_error(error) else {
+        return adapter.with_client_detail(ClientDetail::DataFusionText { text });
+    };
+    match schema.as_ref() {
+        SchemaError::FieldNotFound { field, .. } => adapter
+            .with_log_safe_fact("reason", COLUMN_NOT_FOUND)
+            .with_client_detail(ClientDetail::ColumnReference { column: field.flat_name(), text }),
+        SchemaError::AmbiguousReference { field } => adapter
+            .with_log_safe_fact("reason", AMBIGUOUS_COLUMN)
+            .with_client_detail(ClientDetail::ColumnReference { column: field.flat_name(), text }),
+        schema => match repeated_gpu_function(schema) {
+            Some(function) => adapter
+                .with_log_safe_fact("reason", FUNCTION_ALIAS_REQUIRED)
+                .with_client_detail(ClientDetail::RepeatedFunctionCall { function_name: function.to_string(), text })
+                .with_remedy(ALIAS_EACH_CALL),
+            None => adapter.with_client_detail(ClientDetail::DataFusionText { text }),
+        },
     }
 }
 
@@ -431,7 +472,14 @@ fn client_schema_detail_message(detail: &ClientDetail, client_message: &str) -> 
         ClientDetail::RelationField { field, actual_type, .. } => {
             format!("{client_message} (field '{field}' has Arrow type `{actual_type}`)")
         },
-        ClientDetail::Field { name } => format!("{client_message} (field '{name}')"),
+        // A function names a column it requires in its message, which is not
+        // caller text.
+        ClientDetail::RelationFieldName { field, .. } if client_message.contains(&format!("'{field}'")) => {
+            client_message.to_string()
+        },
+        ClientDetail::RelationFieldName { field: name, .. } | ClientDetail::Field { name } => {
+            format!("{client_message} (field '{name}')")
+        },
         ClientDetail::Column { name } => format!("{client_message} (column '{name}')"),
         ClientDetail::FeatureNames { missing, extra } => {
             let missing = (!missing.is_empty()).then(|| format!("missing from the input: {missing}"));
@@ -443,7 +491,9 @@ fn client_schema_detail_message(detail: &ClientDetail, client_message: &str) -> 
         },
         ClientDetail::OrderingKey { name } => format!("{client_message} (ORDER BY key '{name}')"),
         ClientDetail::BlockingSubject { text } => format!("GPU execution does not support {text}"),
-        ClientDetail::DataFusionText { text } => text.clone(),
+        ClientDetail::DataFusionText { text }
+        | ClientDetail::ColumnReference { text, .. }
+        | ClientDetail::RepeatedFunctionCall { text, .. } => text.clone(),
     }
 }
 

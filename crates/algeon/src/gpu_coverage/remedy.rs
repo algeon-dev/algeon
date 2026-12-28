@@ -1,8 +1,49 @@
-//! Stable actionable guidance for native candidate-selection outcomes.
+//! Stable actionable guidance for native candidate-selection outcomes and for
+//! rejected queries.
+//!
+//! Each code has one sentence, which must be right for every query that gets
+//! it. What differs between those queries goes into
+//! [`Blocking`](crate::report::Blocking), and a reason without such a sentence
+//! has no remedy.
 
 use query_planning::plan::NativePlanCostReason;
 
 use super::model::{QueryGpuRemedy, QueryGpuRemedyKind};
+
+/// A numeric relation column whose accepted types include `Float64`.
+pub(crate) const CAST_TO_DOUBLE: QueryGpuRemedy = QueryGpuRemedy::new(
+    "cast_to_double",
+    QueryGpuRemedyKind::UserAction,
+    "Cast the input column to DOUBLE if precision loss is acceptable.",
+);
+
+/// A relation without a column that the call requires.
+pub(crate) const PROVIDE_RELATION_COLUMN: QueryGpuRemedy = QueryGpuRemedy::new(
+    "provide_relation_column",
+    QueryGpuRemedyKind::UserAction,
+    "Give the relation a column with the required name.",
+);
+
+/// A relation with a column that the function does not declare.
+pub(crate) const RENAME_OR_REMOVE_COLUMN: QueryGpuRemedy = QueryGpuRemedy::new(
+    "rename_or_remove_column",
+    QueryGpuRemedyKind::UserAction,
+    "Rename the column to a name that the relation accepts, or remove it from the relation.",
+);
+
+/// Vertex columns of one call whose types differ, each of them accepted.
+pub(crate) const MATCH_VERTEX_TYPES: QueryGpuRemedy = QueryGpuRemedy::new(
+    "match_vertex_types",
+    QueryGpuRemedyKind::UserAction,
+    "Give every vertex column and vertex option of the call the same type.",
+);
+
+/// One relation that reads two calls of a GPU function under the same name.
+pub(crate) const ALIAS_EACH_CALL: QueryGpuRemedy = QueryGpuRemedy::new(
+    "alias_each_call",
+    QueryGpuRemedyKind::UserAction,
+    "Give each call of the GPU function its own alias.",
+);
 
 pub(super) const fn cost_remedy(reason: NativePlanCostReason) -> QueryGpuRemedy {
     match reason {

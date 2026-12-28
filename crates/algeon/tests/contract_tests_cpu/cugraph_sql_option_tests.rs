@@ -393,7 +393,7 @@ async fn cugraph_rejects_edge_columns_it_does_not_recognize() {
         let error = error.find_algeon_error().unwrap();
         assert_eq!(error.code(), ErrorCode::InvalidRequest, "{call}");
         assert_eq!(error.fact_value("reason"), Some("unrecognized_relation_column"), "{call}");
-        assert_eq!(error.client_detail().and_then(|detail| detail.value("column")).as_deref(), Some("usd"), "{call}");
+        assert_eq!(error.client_detail().and_then(|detail| detail.value("field")).as_deref(), Some("usd"), "{call}");
         assert!(error.message().contains("src, dst, weight"), "{call}: {}", error.message());
     }
     let renamed = "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, usd AS weight FROM usd_edges))";
@@ -401,9 +401,12 @@ async fn cugraph_rejects_edge_columns_it_does_not_recognize() {
 
     let call = json!({"relations": {"edges": {"table": "usd_edges"}}, "options": {}});
     let batch =
-        collect(&ctx, &format!("SELECT valid, message FROM gpu_validate_call('cugraph_pagerank', '{call}')")).await;
-    assert!(!batch.column(0).as_any().downcast_ref::<BooleanArray>().unwrap().value(0));
-    assert!(text(&batch, "message", 0).unwrap().contains("weight"));
+        collect(&ctx, &format!("SELECT error_code, details_json FROM gpu_validate_call('cugraph_pagerank', '{call}')"))
+            .await;
+    assert_eq!(text(&batch, "error_code", 0).as_deref(), Some("unrecognized_relation_column"));
+    let details: Value = serde_json::from_str(&text(&batch, "details_json", 0).unwrap()).unwrap();
+    assert_eq!(details["path"], "relations.edges.fields.usd");
+    assert_eq!(details["remedy_code"], "rename_or_remove_column");
 }
 
 /// `duplicate_edges` rejects a rule that graph construction would not apply,
@@ -716,7 +719,7 @@ async fn cugraph_validation_reports_option_and_schema_problems_in_one_row() {
             .to_string();
     let batch = collect(
         &ctx,
-        &format!("SELECT valid, error_code, message FROM {GPU_VALIDATE_CALL_FUNCTION}('{CUGRAPH_PAGERANK_FUNCTION}', '{call}')"),
+        &format!("SELECT valid, error_code, message, details_json FROM {GPU_VALIDATE_CALL_FUNCTION}('{CUGRAPH_PAGERANK_FUNCTION}', '{call}')"),
     )
     .await;
     assert!(!batch.column(0).as_any().downcast_ref::<BooleanArray>().unwrap().value(0));
@@ -727,6 +730,55 @@ async fn cugraph_validation_reports_option_and_schema_problems_in_one_row() {
         assert!(message.contains(problem), "{problem}: {message}");
     }
     assert_eq!(message.matches("; ").count(), 2, "{message}");
+    // The details locate the first problem, and list the others the same way.
+    let details: Value = serde_json::from_str(&text(&batch, "details_json", 0).unwrap()).unwrap();
+    assert_eq!(details["edges"]["resolved"], true, "{details}");
+    let others = details["other_problems"].as_array().unwrap();
+    let paths = [&details, &others[0], &others[1]].map(|problem| problem["path"].as_str().unwrap());
+    assert_eq!((others.len(), paths), (2, ["options.alpha", "options.tolerance", "relations.edges.fields.src"]));
+    assert_eq!(
+        (&others[0]["error_code"], &others[1]["error_code"]),
+        (&json!(INVALID_VALUE), &json!("column_not_found"))
+    );
+    assert_eq!(others[1]["remedy_code"], "provide_relation_column");
+    for problem in others {
+        assert!(message.contains(problem["message"].as_str().unwrap()), "{message}: {problem}");
+    }
+}
+
+/// A request that names the wrong relations reports each role with its place.
+#[tokio::test]
+async fn validation_locates_every_wrong_relation_role() {
+    let ctx = cugraph_context();
+    let validate = async |call: Value| {
+        let sql = format!(
+            "SELECT error_code, message, details_json
+             FROM {GPU_VALIDATE_CALL_FUNCTION}('{CUGRAPH_PERSONALIZED_PAGERANK_FUNCTION}', '{call}')"
+        );
+        let batch = collect(&ctx, &sql).await;
+        let details: Value = serde_json::from_str(&text(&batch, "details_json", 0).unwrap()).unwrap();
+        (text(&batch, "error_code", 0).unwrap(), text(&batch, "message", 0).unwrap(), details)
+    };
+    let (code, message, details) =
+        validate(json!({"relations": {"edge": {"table": "edges"}, "seeds": {"table": "ppr_seeds"}}, "options": {}}))
+            .await;
+    assert_eq!(code, "unknown_relation_role");
+    assert_eq!(message.matches("; ").count(), 3, "{message}");
+    assert_eq!((&details["path"], &details["relation_role"]), (&json!("relations.edge"), &json!("edge")));
+    let others = details["other_problems"].as_array().unwrap().iter();
+    assert_eq!(
+        others.map(|problem| (&problem["error_code"], &problem["path"])).collect::<Vec<_>>(),
+        [
+            (&json!("unknown_relation_role"), &json!("relations.seeds")),
+            (&json!("missing_relation"), &json!("relations.edges")),
+            (&json!("missing_relation"), &json!("relations.personalization")),
+        ]
+    );
+
+    let (code, _, details) =
+        validate(json!({"relations": {"edges": {"table": "edges; DROP TABLE edges"}}, "options": {}})).await;
+    assert_eq!(code, "invalid_table_reference");
+    assert_eq!(details, json!({"path": "relations.edges", "relation_role": "edges"}));
 }
 
 #[tokio::test]
@@ -1011,7 +1063,7 @@ async fn cugraph_rejects_a_column_type_with_typed_facts() {
     let integers = [DataType::Int32, DataType::Int64];
     let strings = [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View];
     let vertices = [integers.as_slice(), &strings].concat();
-    let values = [EXACT_INTEGERS.as_slice(), &[DataType::Float32, DataType::Float64]].concat();
+    let values = vec![DataType::Float32, DataType::Float64];
     let (mismatch, vertex, edge_id, weight, value) = (
         "vertex_dtype_mismatch",
         "unsupported_vertex_dtype",
@@ -1177,6 +1229,7 @@ async fn cugraph_validation_applies_the_type_rules_of_sql_planning() {
     };
     register_table(&ctx, "narrow_weight", &columns(DataType::Int16, DataType::Int32));
     register_table(&ctx, "wide_weight", &columns(DataType::Int64, DataType::Int32));
+    register_table(&ctx, "text_weight", &columns(DataType::Utf8, DataType::Int32));
     ctx.sql("CREATE VIEW literal_weight AS SELECT src, dst, 1 AS weight FROM edges_i32")
         .await
         .unwrap()
@@ -1187,6 +1240,7 @@ async fn cugraph_validation_applies_the_type_rules_of_sql_planning() {
         ("narrow_weight", Some("Int32")),
         ("edges_wide_id", Some("Int64")),
         ("wide_weight", None),
+        ("text_weight", None),
         ("literal_weight", None),
     ] {
         let sql = format!("SELECT * FROM cugraph_sssp(edges => (SELECT * FROM {table}), source_vertex => 1)");
@@ -1204,9 +1258,21 @@ async fn cugraph_validation_applies_the_type_rules_of_sql_planning() {
         } else {
             let details: Value = serde_json::from_str(&text(&batch, "details_json", 0).unwrap()).unwrap();
             assert_eq!(details["path"], "relations.edges.fields.weight");
-            assert_eq!((&details["field"], &details["actual_type"]), (&json!("weight"), &json!("Int64")));
+            assert_eq!(details["field"], "weight");
+            assert_eq!(details["expected_types"], json!(["Float32", "Float64"]));
+            if table == "text_weight" {
+                // Whether a cast changes a value has no answer, and no cast
+                // makes text a weight in every query.
+                for unknown in ["precision_loss_possible", "remedy_code", "remedy_kind", "remedy"] {
+                    assert!(details.get(unknown).is_none(), "{details}");
+                }
+                continue;
+            }
+            assert_eq!(details["actual_type"], "Int64");
             assert_eq!(details["precision_loss_possible"], true);
-            assert_eq!(details["expected_types"].as_array().unwrap().len(), 8);
+            assert_eq!(details["remedy_code"], "cast_to_double");
+            assert_eq!(details["remedy_kind"], "user_action");
+            assert_eq!(details["remedy"], "Cast the input column to DOUBLE if precision loss is acceptable.");
         }
     }
 }

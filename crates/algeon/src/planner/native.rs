@@ -144,19 +144,19 @@ pub(crate) fn final_plan_requirement_error(
             // and role, like the cast, function, or expression text, quote
             // the query caller's own schema and SQL, so they travel as client
             // detail, out of `message()`, which the server logs verbatim.
-            error = match detail.blocking_column() {
-                Some(column) => error.with_client_detail(ClientDetail::UnsupportedColumn {
+            if let Some(column) = detail.blocking_column() {
+                error = error.with_client_detail(ClientDetail::UnsupportedColumn {
                     name: column.name.clone(),
                     data_type: column.data_type.clone(),
                     role: column.role,
-                }),
-                None => {
-                    let masked = detail.blocking_with(LiteralText::Masked).map(|masked| masked.text().to_string());
-                    error.with_blocking_subject(blocking.text().to_string(), masked)
-                },
+                });
             }
-            .with_log_safe_fact("reason", capability_reason.code())
-            .with_log_safe_fact("blocking_kind", blocking.kind());
+            error = error
+                .with_plan_blocking(blocking, detail.blocking_with(LiteralText::Masked))
+                .with_log_safe_fact("reason", capability_reason.code());
+        }
+        if let Some(remedy) = capability_reason.remedy(detail) {
+            error = error.with_remedy(remedy);
         }
     }
     error

@@ -24,6 +24,7 @@ pub(crate) use sql::{coverage_batch, coverage_schema};
 
 pub(crate) use self::{
     preflight::{coverage_validator_recursion_error, gpu_coverage_validation_in_progress},
+    remedy::{ALIAS_EACH_CALL, CAST_TO_DOUBLE, MATCH_VERTEX_TYPES, PROVIDE_RELATION_COLUMN, RENAME_OR_REMOVE_COLUMN},
     sql::gpu_coverage_table_function,
 };
 

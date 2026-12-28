@@ -53,6 +53,7 @@ mod bound_values;
 pub(crate) mod client;
 mod code;
 mod failure;
+mod rejection;
 
 use code::code_for_native_error;
 pub use code::{ErrorCode, ErrorKind, ErrorStatus};
@@ -62,6 +63,9 @@ pub use failure::{QueryFailure, QueryResult};
 /// depending on `algeon-query-planning` itself. A direct dependency on a
 /// different version yields a distinct type that never matches the downcast.
 pub use query_planning::error as native;
+pub(crate) use rejection::{AMBIGUOUS_COLUMN, COLUMN_NOT_FOUND, type_names};
+
+use crate::{gpu_coverage::QueryGpuRemedy, report::Blocking};
 
 type BoxedSourceError = Box<dyn StdError + Send + Sync + 'static>;
 
@@ -121,16 +125,27 @@ pub enum ClientDetail {
         field: String,
         /// Arrow type of the field in the caller's relation.
         actual_type: DataType,
-        /// Arrow types the function accepts for the field in this call. Empty
-        /// when no type fits or when the accepted shapes are not a list of
-        /// types; the message describes them.
+        /// Arrow types to cast the field to, so that the function accepts it in
+        /// this call. Empty when no type fits or when the accepted shapes are
+        /// not a list of types; the message describes them.
         expected_types: Vec<DataType>,
-        /// Whether a cast to every accepted type can change a value. `None`
-        /// when the function does not say.
+        /// Whether a cast to at least one expected type can change a value.
+        /// `None` when no type is accepted or the question has no answer, such
+        /// as for a column that is not numeric.
         precision_loss_possible: Option<bool>,
     },
-    /// A field a rejection names: absent from its relation or named by
-    /// native validation.
+    /// A relation field that a GPU function requires and the relation lacks,
+    /// or that the relation has and the function does not declare. The
+    /// `reason` fact tells which.
+    RelationFieldName {
+        /// SQL name of the GPU function.
+        function_name: &'static str,
+        /// Relation argument that lacks or supplies the field.
+        relation_role: &'static str,
+        /// Name of the field.
+        field: String,
+    },
+    /// A field that native validation names.
     Field {
         /// Caller field identifier named by the rejection.
         name: String,
@@ -174,6 +189,22 @@ pub enum ClientDetail {
         /// DataFusion's message, bounded like other foreign status text.
         text: String,
     },
+    /// A column name that DataFusion could not resolve. The `reason` fact
+    /// tells whether no relation or more than one has it.
+    ColumnReference {
+        /// The name as the statement wrote it, with its qualifier.
+        column: String,
+        /// DataFusion's message, as in [`Self::DataFusionText`].
+        text: String,
+    },
+    /// A GPU function that one relation calls more than once without an
+    /// alias, so that the result columns have equal names.
+    RepeatedFunctionCall {
+        /// SQL name of the GPU function.
+        function_name: String,
+        /// DataFusion's message, as in [`Self::DataFusionText`].
+        text: String,
+    },
 }
 
 impl ClientDetail {
@@ -199,9 +230,32 @@ impl ClientDetail {
                 ("unsupported_column_type", data_type.into()),
                 ("unsupported_column_role", (*role).into()),
             ],
-            Self::RelationField { field, actual_type, .. } => {
-                vec![("field", field.into()), ("actual_type", actual_type.to_string().into())]
+            Self::RelationField {
+                function_name,
+                relation_role,
+                field,
+                actual_type,
+                expected_types,
+                precision_loss_possible,
+            } => {
+                let mut entries = vec![
+                    ("function_name", (*function_name).into()),
+                    ("relation_role", (*relation_role).into()),
+                    ("field", field.into()),
+                    ("actual_type", actual_type.to_string().into()),
+                ];
+                if !expected_types.is_empty() {
+                    entries.push(("expected_types", type_names(expected_types).to_string().into()));
+                }
+                entries
+                    .extend(precision_loss_possible.map(|lossy| ("precision_loss_possible", lossy.to_string().into())));
+                entries
             },
+            Self::RelationFieldName { function_name, relation_role, field } => vec![
+                ("function_name", (*function_name).into()),
+                ("relation_role", (*relation_role).into()),
+                ("field", field.into()),
+            ],
             Self::Field { name } => vec![("field", name.into())],
             Self::Column { name } => vec![("column", name.into())],
             Self::FeatureNames { missing, extra } => [("missing_features", missing), ("extra_features", extra)]
@@ -216,6 +270,8 @@ impl ClientDetail {
             Self::BlockingSubject { text } => vec![("blocking_subject", text.into())],
             // The status message is the only wire surface of this text.
             Self::DataFusionText { .. } => Vec::new(),
+            Self::ColumnReference { column, .. } => vec![("column", column.into())],
+            Self::RepeatedFunctionCall { function_name, .. } => vec![("function_name", function_name.into())],
         }
     }
 
@@ -236,6 +292,11 @@ impl fmt::Debug for ClientDetail {
                 .field("function_name", function_name)
                 .field("relation_role", relation_role)
                 .finish_non_exhaustive(),
+            Self::RelationFieldName { function_name, relation_role, .. } => f
+                .debug_struct("RelationFieldName")
+                .field("function_name", function_name)
+                .field("relation_role", relation_role)
+                .finish_non_exhaustive(),
             Self::Field { .. } => f.debug_struct("Field").finish_non_exhaustive(),
             Self::Column { .. } => f.debug_struct("Column").finish_non_exhaustive(),
             Self::FeatureNames { .. } => f.debug_struct("FeatureNames").finish_non_exhaustive(),
@@ -243,6 +304,8 @@ impl fmt::Debug for ClientDetail {
             Self::OrderingKey { .. } => f.debug_struct("OrderingKey").finish_non_exhaustive(),
             Self::BlockingSubject { .. } => f.debug_struct("BlockingSubject").finish_non_exhaustive(),
             Self::DataFusionText { .. } => f.debug_struct("DataFusionText").finish_non_exhaustive(),
+            Self::ColumnReference { .. } => f.debug_struct("ColumnReference").finish_non_exhaustive(),
+            Self::RepeatedFunctionCall { .. } => f.debug_struct("RepeatedFunctionCall").finish_non_exhaustive(),
         }
     }
 }
@@ -509,6 +572,10 @@ impl Facts {
         let mut entries =
             safe.entries.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect::<Vec<_>>();
         for (key, raw) in client_detail.map(ClientDetail::entries).unwrap_or_default() {
+            // A producer can approve a part of the detail for logs as well.
+            if safe.entries.iter().any(|(safe_key, _)| *safe_key == key) {
+                continue;
+            }
             let (value, value_truncated) =
                 truncate_with_marker(&sanitize_log_text(&raw), MAX_LOG_SAFE_FACT_VALUE_BYTES);
             truncated |= value_truncated;
@@ -719,10 +786,23 @@ impl MemoryDiagnostics {
 #[derive(Clone, Default)]
 struct ErrorDetails {
     client_detail: Option<ClientDetail>,
-    /// The text of [`ClientDetail::BlockingSubject`] with its literals masked,
-    /// for a statement whose parameter values became literals.
-    masked_blocking_subject: Option<String>,
+    /// The plan element that keeps the final plan from running on the GPU.
+    plan_blocking: Option<Blocking>,
+    /// `plan_blocking` with its literals masked, for a statement whose
+    /// parameter values became literals.
+    masked_plan_blocking: Option<Blocking>,
+    remedy: Option<QueryGpuRemedy>,
     memory_diagnostics: Option<MemoryDiagnostics>,
+}
+
+impl ErrorDetails {
+    const fn is_empty(&self) -> bool {
+        self.client_detail.is_none()
+            && self.plan_blocking.is_none()
+            && self.masked_plan_blocking.is_none()
+            && self.remedy.is_none()
+            && self.memory_diagnostics.is_none()
+    }
 }
 
 fn record_memory_fact(slot: &mut Option<Box<ErrorDetails>>, key: &'static str, value: &str) {
@@ -740,7 +820,7 @@ fn set_memory_diagnostics(slot: &mut Option<Box<ErrorDetails>>, memory: Option<M
         },
         (Some(details), None) => {
             details.memory_diagnostics = None;
-            if details.client_detail.is_none() {
+            if details.is_empty() {
                 *slot = None;
             }
         },
@@ -1002,16 +1082,15 @@ impl Error {
     /// attached yet.
     #[must_use]
     pub fn with_client_detail(mut self, detail: ClientDetail) -> Self {
-        self.details.get_or_insert_with(Box::default).client_detail.get_or_insert(detail);
+        let details = self.details.get_or_insert_with(Box::default);
+        if details.client_detail.is_none() {
+            let kind = detail.blocking_kind();
+            details.client_detail = Some(detail);
+            if let Some(kind) = kind {
+                return self.with_log_safe_fact("blocking_kind", kind);
+            }
+        }
         self
-    }
-
-    /// Attaches the plan element that blocks GPU execution, as text with its
-    /// literals and as text with them masked.
-    #[must_use]
-    pub(crate) fn with_blocking_subject(mut self, text: String, masked: Option<String>) -> Self {
-        self.details.get_or_insert_with(Box::default).masked_blocking_subject = masked;
-        self.with_client_detail(ClientDetail::BlockingSubject { text })
     }
 
     /// Replaces this error's fact set with an existing set, preserving its disclosure flags and collision evidence.

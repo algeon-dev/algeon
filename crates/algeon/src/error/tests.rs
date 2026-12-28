@@ -2,6 +2,8 @@ use std::{collections::HashSet, sync::Arc};
 
 use arrow::error::ArrowError;
 use cudf::{ErrorCode as CudfErrorCode, io::parquet::RemoteParquetSource, testing::error::new_with_for_test};
+#[cfg(feature = "server")]
+use datafusion::common::{Column, TableReference};
 use datafusion::common::{DataFusionError, Diagnostic};
 use query_planning::{
     error::{QueryError, QueryErrorCode, QueryErrorKind, QueryErrorStatus},
@@ -1212,6 +1214,29 @@ fn an_error_without_bound_values_keeps_only_text_that_quotes_none() {
         client::client_message(&error.without_bound_values()).text,
         "pagerank did not converge; change the convergence parameters"
     );
+
+    // An unresolved name can be an expression with the value in it. The remedy
+    // of a repeated call is a fixed sentence.
+    let unresolved = DataFusionError::SchemaError(
+        Box::new(SchemaError::FieldNotFound {
+            field: Box::new(Column::new_unqualified("n + 8675309")),
+            valid_fields: Vec::new(),
+        }),
+        Box::new(None),
+    );
+    let error = client::datafusion_failure(&unresolved, "adapter.test", FailedStatement::Other);
+    assert_eq!(error.blocking().unwrap().text(), "column `n + 8675309`");
+    assert!(error.without_bound_values().blocking().is_none());
+    let repeated = DataFusionError::SchemaError(
+        Box::new(SchemaError::DuplicateQualifiedField {
+            qualifier: Box::new(TableReference::bare("cugraph_pagerank")),
+            name: "vertex".to_string(),
+        }),
+        Box::new(None),
+    );
+    let error = client::datafusion_failure(&repeated, "adapter.test", FailedStatement::Other).without_bound_values();
+    assert_eq!(error.client_detail(), None);
+    assert_eq!(error.remedy().map(|remedy| remedy.code), Some("alias_each_call"));
 
     let column = ClientDetail::Column { name: "price".to_string() };
     let error = construction_error("adapter.test").with_client_detail(column.clone()).without_bound_values();
