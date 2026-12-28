@@ -10,7 +10,9 @@
 //! point at the wrong columns.
 //!
 //! Only expressions with a cuDF AST form lower. AND and OR use cuDF's null-aware logical
-//! operators. Casts target Int64, UInt64 or Float64, IN lists hold literals, and interval
+//! operators. IS NOT DISTINCT FROM is `NULL_EQUAL` and IS DISTINCT FROM is its negation; plan
+//! validation keeps floating-point operands out of both
+//! (`is_ast_null_aware_comparison_type`). Casts target Int64, UInt64 or Float64, IN lists hold literals, and interval
 //! arithmetic is accepted only inside a comparison against a datetime difference. Anything
 //! else fails with `UnsupportedExpression`.
 
@@ -381,6 +383,14 @@ fn lower_join_ast_expr(
                 )
             })
         },
+        Expr::IsNotDistinctFrom { left, right } => lower_join_ast_null_equal(context, left, right, residual_columns),
+        Expr::IsDistinctFrom { left, right } => {
+            // `NULL_EQUAL` is never NULL, so NOT gives the exact complement.
+            let equal = lower_join_ast_null_equal(context, left, right, residual_columns)?;
+            AstExpression::unary(AstOperator::Not, equal).map_err(|error| {
+                cudf_query_error("query_engine.join.lower_residual", "failed to build cudf AST IS DISTINCT FROM", error)
+            })
+        },
         Expr::InList { expr, list, negated } => {
             if list.is_empty() {
                 return Err(QueryError::new(
@@ -440,8 +450,6 @@ fn lower_join_ast_expr(
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }
-        | Expr::IsDistinctFrom { .. }
-        | Expr::IsNotDistinctFrom { .. }
         | Expr::Case { .. }
         | Expr::Extract { .. }
         | Expr::DateTrunc { .. } => Err(QueryError::new(
@@ -451,6 +459,20 @@ fn lower_join_ast_expr(
         )
         .with_fact("expression", expr)),
     }
+}
+
+/// Lowers `left IS NOT DISTINCT FROM right`: true for two NULLs, false for one.
+fn lower_join_ast_null_equal(
+    context: &ExecutionContext,
+    left: &Expr,
+    right: &Expr,
+    residual_columns: &JoinResidualColumns,
+) -> Result<AstExpression> {
+    let left = lower_join_ast_expr(context, left, residual_columns)?;
+    let right = lower_join_ast_expr(context, right, residual_columns)?;
+    AstExpression::binary(AstOperator::NullEqual, left, right).map_err(|error| {
+        cudf_query_error("query_engine.join.lower_residual", "failed to build cudf AST null-aware comparison", error)
+    })
 }
 
 /// Rewrites `a <cmp> b +/- interval` (or the mirror image) as `(a - b) <cmp> duration`. The

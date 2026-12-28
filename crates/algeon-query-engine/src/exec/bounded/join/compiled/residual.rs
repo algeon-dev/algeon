@@ -1,9 +1,10 @@
 //! Residual filtering for one-shot equi joins whose predicate cannot run inside the mixed kernel.
 //!
 //! An inner join, or a semi join that builds its right side, with equality keys and a residual
-//! containing CASE, IS DISTINCT FROM, IS NOT DISTINCT FROM, a cast to a type the cuDF AST does not
-//! cast to, or an operation that can fail (`Expr::can_fail`) is classified `KeyedEquiPostFilter`
-//! and always runs as `OneShotEqui`. The equality gather maps pair every key match, and the
+//! containing CASE, IS [NOT] DISTINCT FROM over operands the cuDF AST does not compare as DataFusion
+//! does (`is_ast_null_aware_comparison_type`), a cast to a type the AST does not cast to, or an
+//! operation that can fail (`Expr::can_fail`) is classified `KeyedEquiPostFilter` and always runs
+//! as `OneShotEqui`. The equality gather maps pair every key match, and the
 //! residual removes pairs afterwards, so it is evaluated on the matched pairs only, as DataFusion
 //! evaluates a join filter.
 //! This module gathers a candidate frame that holds every column the residual reads, under

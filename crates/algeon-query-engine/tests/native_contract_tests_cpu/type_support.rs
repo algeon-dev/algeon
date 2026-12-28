@@ -3,7 +3,11 @@ use std::sync::Arc;
 use arrow::datatypes::{Decimal32Type, Decimal64Type, UnionFields, UnionMode, validate_decimal_precision_and_scale};
 use cudf::testing::run_named_cases;
 use query_engine::{exec::preflight_query_plan, rapids_backend::rapids_backend};
-use query_planning::{backend::BackendCapabilities, datatypes::is_narrow_decimal_carry_type, expr::DatePart};
+use query_planning::{
+    backend::BackendCapabilities,
+    datatypes::is_narrow_decimal_carry_type,
+    expr::{CaseWhen, DatePart},
+};
 
 use super::*;
 
@@ -567,13 +571,17 @@ fn list_string_null_predicates_are_rejected_in_native_join_residuals() {
         Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, false), Field::new("tags", list_type, true)]));
     let output_schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, false)]));
     let left_tags_null = || Expr::is_null(Expr::input_column(0, "tags", "tags"));
+    let same_key = Expr::binary(Expr::input_column(0, "key", "key"), BinaryOp::Eq, Expr::input_column(1, "key", "key"));
 
-    // The mixed join evaluates null checks while matching; IS DISTINCT FROM
-    // moves the whole residual to a filter after the equi-join.
+    // The mixed join evaluates null checks while matching; CASE moves the
+    // whole residual to a filter after the equi-join.
     for (other_disjunct, context) in [
         (Expr::is_not_null(Expr::input_column(1, "tags", "tags")), "join residual IS NULL input"),
         (
-            Expr::is_distinct_from(Expr::input_column(0, "key", "key"), Expr::input_column(1, "key", "key")),
+            Expr::case(
+                vec![CaseWhen::new(same_key, Expr::literal(LiteralValue::Boolean(true)))],
+                Expr::literal(LiteralValue::Boolean(false)),
+            ),
             "post-join residual IS NULL input",
         ),
     ] {
@@ -594,6 +602,40 @@ fn list_string_null_predicates_are_rejected_in_native_join_residuals() {
         assert_eq!(error.code(), QueryErrorCode::UnsupportedType, "{context}");
         assert_eq!(error.fact_value("context"), Some(context));
         assert_eq!(error.fact_value("expected"), Some("expected scalar operator value"), "{context}");
+    }
+}
+
+/// A keyless join has no filter after matching to compare `NaN` in.
+#[test]
+fn floating_point_null_aware_comparisons_are_rejected_in_keyless_join_residuals() {
+    for data_type in [DataType::Float32, DataType::Float64] {
+        let schema = Arc::new(Schema::new(vec![Field::new("score", data_type.clone(), true)]));
+        let score = |input| Expr::input_column(input, "score", "score");
+        for residual in [
+            Expr::is_distinct_from(score(0), score(1)),
+            Expr::Not(Box::new(Expr::is_not_distinct_from(score(0), score(1)))),
+        ] {
+            let error = native_validation_error_for_plan(|builder| {
+                let [left, right] = ["left", "right"].map(|name| {
+                    builder.add_source(SourceNode::GpuResident(GpuResidentSource::new(name, Arc::clone(&schema))))
+                });
+                let spec = JoinSpec::new(JoinType::Inner, Vec::new())
+                    .with_residual_predicate(residual.clone())
+                    .with_output_projection(vec![JoinOutputColumn::left(
+                        ColumnRef::input(0, "score", "score"),
+                        "score",
+                    )]);
+                builder.add_join(left, right, spec, Arc::clone(&schema)).unwrap()
+            });
+
+            assert_eq!(error.code(), QueryErrorCode::UnsupportedType, "{residual}");
+            assert_eq!(
+                error.fact_value("reason"),
+                Some("join_residual_null_aware_float_comparison_unsupported"),
+                "{residual}"
+            );
+            assert_eq!(error.fact_value("left_type"), Some(format!("{data_type:?}").as_str()), "{residual}");
+        }
     }
 }
 

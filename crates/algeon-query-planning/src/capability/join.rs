@@ -10,11 +10,12 @@
 use arrow::datatypes::{DataType, Schema};
 
 use super::{
+    expr::expr_is_interval_arithmetic,
     join_strategy::{JoinStrategy, JoinStrategyChoice, JoinStrategyEvidence},
     rejection::{Reason, Rejection, RejectionOwner},
 };
 use crate::{
-    datatypes::is_ast_cast_target,
+    datatypes::{is_ast_cast_target, is_ast_null_aware_comparison_type},
     error::{QueryError, QueryErrorCode, Result},
     expr::{Expr, input_column_type},
     plan::{JoinNode, JoinSide, JoinType, NodeId, QueryPlan, estimated_output_bytes, estimated_output_rows},
@@ -741,20 +742,37 @@ pub(crate) fn join_probe_streams_chunks(join: &JoinNode, form: JoinForm, strateg
 }
 
 /// Residuals the cuDF mixed join cannot evaluate while matching. It evaluates
-/// the residual as an AST expression, which has no CASE, no null-aware
-/// comparison and no cast to a type other than its [cast
-/// targets](is_ast_cast_target), and which checks none of the operations that
-/// can fail ([`Expr::can_fail`]). Such a residual runs as a filter over the
-/// matched rows. That keeps SQL semantics for an inner join, and for a semi
-/// join that keeps each left row with a passing pair once; for any other join
-/// type the set of unmatched rows would change.
+/// the residual as an AST expression, which has no CASE, no cast to a type
+/// other than its [cast targets](is_ast_cast_target) and no null-aware
+/// comparison of some operands ([`ast_evaluates_null_aware_comparison`]), and
+/// which checks none of the operations that can fail ([`Expr::can_fail`]).
+/// Such a residual runs as a filter over the matched rows. That keeps SQL
+/// semantics for an inner join, and for a semi join that keeps each left row
+/// with a passing pair once; for any other join type the set of unmatched
+/// rows would change.
 fn expr_requires_post_join_filter(expr: &Expr, inputs: &[&Schema]) -> bool {
     expr.can_fail(&|column| input_column_type(inputs, column))
         || expr.any(|expr| match expr {
-            Expr::Case { .. } | Expr::IsDistinctFrom { .. } | Expr::IsNotDistinctFrom { .. } => true,
+            Expr::Case { .. } => true,
+            Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right } => {
+                !ast_evaluates_null_aware_comparison(left, right, inputs)
+            },
             Expr::Cast { target_type, .. } => !is_ast_cast_target(target_type),
             _ => false,
         })
+}
+
+/// Whether the AST evaluates `left IS [NOT] DISTINCT FROM right`. Both operand
+/// types must qualify ([`is_ast_null_aware_comparison_type`]); an operand of
+/// unknown type does not. Interval arithmetic does not either: the AST rewrites
+/// it as a difference of both operands, which loses which of them is NULL.
+fn ast_evaluates_null_aware_comparison(left: &Expr, right: &Expr, inputs: &[&Schema]) -> bool {
+    [left, right].into_iter().all(|operand| {
+        !expr_is_interval_arithmetic(operand)
+            && operand
+                .data_type(&|column| input_column_type(inputs, column))
+                .is_some_and(|data_type| is_ast_null_aware_comparison_type(&data_type))
+    })
 }
 
 /// The schemas of `join`'s inputs in order, or none when the plan lacks an
@@ -819,7 +837,8 @@ mod tests {
 
     use super::*;
     use crate::{
-        expr::{BinaryOp, ColumnRef},
+        capability::expr::validate_join_residual_expr_capability,
+        expr::{BinaryOp, CaseWhen, ColumnRef, LiteralValue},
         plan::{JoinKey, JoinOutputColumn, JoinSpec},
     };
 
@@ -940,11 +959,75 @@ mod tests {
         assert_eq!(form(&join), None);
     }
 
+    /// The AST evaluates a null-aware comparison with DataFusion's result
+    /// except over floating-point operands and interval arithmetic.
+    #[test]
+    fn null_aware_residual_runs_while_matching_unless_an_operand_has_no_equivalent_ast_form() {
+        let column = |input| Expr::input_column(input, "value", "value");
+        let form = |join_type: JoinType, build_side: JoinSide, data_type: DataType, residual: &Expr| {
+            let schema = Schema::new(vec![Field::new("value", data_type, true)]);
+            let mut join = single_use_join(join_type);
+            join.spec.build_side = build_side;
+            join.spec = join.spec.with_residual_predicate(residual.clone());
+            classify_join(NodeId::from_index_for_test(2), &join, &[&schema, &schema]).map_err(|error| error.reason)
+        };
+        let anti = JoinType::LeftAnti { null_aware: false };
+        for residual in [Expr::is_distinct_from(column(0), column(1)), Expr::is_not_distinct_from(column(0), column(1))]
+        {
+            for data_type in
+                [DataType::Int32, DataType::Utf8, DataType::Boolean, DataType::Date32, DataType::Decimal128(12, 2)]
+            {
+                for (join_type, build_side, left_match) in [
+                    (JoinType::Inner, JoinSide::Right, false),
+                    (JoinType::Left, JoinSide::Right, false),
+                    (JoinType::Full, JoinSide::Right, false),
+                    (JoinType::LeftSemi, JoinSide::Right, false),
+                    (JoinType::LeftSemi, JoinSide::Left, true),
+                    (anti.clone(), JoinSide::Right, false),
+                    (anti.clone(), JoinSide::Left, true),
+                ] {
+                    assert_eq!(
+                        form(join_type.clone(), build_side, data_type.clone(), &residual),
+                        Ok(JoinForm::KeyedResidual { left_match }),
+                        "{residual} over {data_type} in {join_type} building {build_side}"
+                    );
+                }
+            }
+        }
+
+        let interval = Expr::literal(LiteralValue::IntervalMonthDayNano { months: 0, days: 1, nanoseconds: 0 });
+        let next_day = Expr::binary(column(1), BinaryOp::Add, interval);
+        assert!(
+            validate_join_residual_expr_capability(&Expr::is_distinct_from(column(0), next_day.clone())).is_err(),
+            "the AST takes no interval operand of a null-aware comparison"
+        );
+        for (data_type, residual) in [
+            (DataType::Float32, Expr::is_distinct_from(column(0), column(1))),
+            (DataType::Float64, Expr::is_not_distinct_from(column(0), column(1))),
+            (DataType::Date32, Expr::is_distinct_from(column(0), next_day)),
+        ] {
+            for join_type in [JoinType::Inner, JoinType::LeftSemi] {
+                assert_eq!(
+                    form(join_type, JoinSide::Right, data_type.clone(), &residual),
+                    Ok(JoinForm::KeyedEquiPostFilter),
+                    "{residual} over {data_type}"
+                );
+            }
+            for join_type in [JoinType::Left, JoinType::Full, anti.clone()] {
+                assert_eq!(
+                    form(join_type, JoinSide::Right, data_type.clone(), &residual),
+                    Err(Reason::PostJoinResidualFilterRequiresOneShotEquiJoin),
+                    "{residual} over {data_type}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn post_filter_only_keyed_residual_inner_join_uses_one_shot_filter_path() {
-        let join = single_use_inner_join_with_residual(Expr::is_distinct_from(
+        let join = single_use_inner_join_with_residual(Expr::case(
+            vec![CaseWhen::new(Expr::is_null(Expr::column("left_value")), Expr::column("right_value"))],
             Expr::column("left_value"),
-            Expr::column("right_value"),
         ));
         let decision = keyed_hash_join_strategy_decision(
             &join,

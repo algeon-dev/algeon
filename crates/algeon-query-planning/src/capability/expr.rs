@@ -285,11 +285,12 @@ pub(crate) fn validate_general_expr_capability(expr: &Expr) -> std::result::Resu
 /// Whether the cuDF mixed join evaluates `expr` while matching.
 ///
 /// The residual is an AST over the two input tables, so every column must be
-/// input-qualified to address its table, and only comparisons, boolean logic,
-/// arithmetic, strict casts, `IN` lists and fixed-day interval arithmetic are
-/// admitted. String functions, `CASE`, null-aware comparison, and calendar
-/// intervals have no AST form; see `validate_post_join_residual_expr_capability`
-/// for the filter-after-match path that takes some of them.
+/// input-qualified to address its table, and only comparisons, null-aware
+/// comparisons, boolean logic, arithmetic, strict casts, `IN` lists and
+/// fixed-day interval arithmetic are admitted. String functions, `CASE` and
+/// calendar intervals have no AST form; see
+/// `validate_post_join_residual_expr_capability` for the filter-after-match
+/// path that takes some of them.
 pub(super) fn validate_join_residual_expr_capability(
     expr: &Expr,
 ) -> std::result::Result<(), ExpressionCapabilityRejection> {
@@ -325,10 +326,16 @@ pub(super) fn validate_join_residual_expr_capability(
             validate_join_residual_expr_capability(expr)?;
             validate_in_list_capability(list, "in_list")
         },
-        Expr::IsDistinctFrom { .. } | Expr::IsNotDistinctFrom { .. } => Err(ExpressionCapabilityRejection {
-            reason: "join_residual_expression_family_not_supported",
-            expression_family: expr_family(expr),
-        }),
+        Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right } => {
+            if expr_is_interval_arithmetic(left) || expr_is_interval_arithmetic(right) {
+                return Err(ExpressionCapabilityRejection {
+                    reason: "join_residual_null_aware_comparison_takes_no_interval_arithmetic",
+                    expression_family: expr_family(expr),
+                });
+            }
+            validate_join_residual_expr_capability(left)?;
+            validate_join_residual_expr_capability(right)
+        },
         Expr::Like { .. }
         | Expr::Substring { .. }
         | Expr::Lower(_)
@@ -666,6 +673,11 @@ fn validate_post_join_interval_binary_expr_capability(
 
 fn expr_is_interval_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal(LiteralValue::IntervalMonthDayNano { .. }))
+}
+
+/// A datetime plus or minus an interval literal.
+pub(super) fn expr_is_interval_arithmetic(expr: &Expr) -> bool {
+    matches!(expr, Expr::Binary { left, right, .. } if expr_is_interval_literal(left) || expr_is_interval_literal(right))
 }
 
 pub(crate) fn expr_family(expr: &Expr) -> &'static str {

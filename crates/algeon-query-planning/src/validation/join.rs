@@ -6,8 +6,8 @@
 //! A residual predicate is checked against one of two evaluators, chosen by
 //! the form `classify_join` assigns. The cuDF mixed join evaluates its
 //! residual as an AST expression while matching, and the AST has no string
-//! functions, no `CASE`, no null-aware comparison, no temporal casts, and
-//! divides integers without DataFusion's zero and overflow checks
+//! functions, no `CASE`, no temporal casts, compares a `NaN` as distinct from
+//! itself, and divides integers without DataFusion's zero and overflow checks
 //! (`validate_join_residual_expr`). When the form is `KeyedEquiPostFilter`,
 //! the residual instead runs as a column-wise filter over the matched rows of
 //! an inner or semi join, and `validate_post_join_residual_expr` admits the wider
@@ -33,7 +33,7 @@ use super::{
 use crate::{
     backend::AnalysisContext,
     capability::{JoinForm, classify_join, expr_family},
-    datatypes::{is_supported_arrow_cast, is_supported_ast_cast},
+    datatypes::{is_ast_null_aware_comparison_type, is_supported_arrow_cast, is_supported_ast_cast},
     expr::{BinaryOp, ColumnQualifier, ColumnRef, DatePart, LiteralValue, UnaryMathOp},
     plan::{JoinNode, JoinOutputColumn, JoinSide, JoinType, NodeId},
 };
@@ -478,9 +478,11 @@ pub(crate) fn walk_join_residual_column_sides(
 /// Type check of a residual the cuDF mixed join evaluates as an AST expression
 /// while matching. The AST admits columns, literals, `NOT`, null tests,
 /// numeric casts (`is_supported_ast_cast`), arithmetic without integer
-/// division, comparison, boolean logic, literal `IN` lists and fixed-day
-/// `Date32` interval arithmetic. Every other family is `UnsupportedExpression`
-/// here and may still run through the post-join filter path.
+/// division, comparison, null-aware comparison of non-floating-point operands
+/// (`is_ast_null_aware_comparison_type`), boolean logic, literal `IN` lists
+/// and fixed-day `Date32` interval arithmetic. Every other family is
+/// `UnsupportedExpression` here and may still run through the post-join filter
+/// path.
 fn validate_join_residual_expr(
     expr: &Expr,
     left_schema: &SchemaRef,
@@ -627,6 +629,24 @@ fn validate_join_residual_expr(
             }
             Ok(ArrowDataType::Boolean)
         },
+        Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right } => {
+            let left_type =
+                validate_join_residual_expr(left, left_schema, left_available, right_schema, right_available, ctx)?;
+            let right_type =
+                validate_join_residual_expr(right, left_schema, left_available, right_schema, right_available, ctx)?;
+            require_comparable_types(&left_type, &right_type)?;
+            if !is_ast_null_aware_comparison_type(&left_type) || !is_ast_null_aware_comparison_type(&right_type) {
+                return Err(QueryError::new(
+                    QueryErrorCode::UnsupportedType,
+                    "query_engine.join.validate_residual",
+                    "native join residual AST compares NaN as distinct from itself, unlike DataFusion",
+                )
+                .with_fact("reason", "join_residual_null_aware_float_comparison_unsupported")
+                .with_fact("left_type", format!("{left_type:?}"))
+                .with_fact("right_type", format!("{right_type:?}")));
+            }
+            Ok(ArrowDataType::Boolean)
+        },
         Expr::Alias { expr, .. } => {
             validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)
         },
@@ -650,8 +670,6 @@ fn validate_join_residual_expr(
         | Expr::Abs(_)
         | Expr::UnaryMath { .. }
         | Expr::Round { .. }
-        | Expr::IsDistinctFrom { .. }
-        | Expr::IsNotDistinctFrom { .. }
         | Expr::Case { .. }
         | Expr::Extract { .. }
         | Expr::DateTrunc { .. } => Err(QueryError::new(

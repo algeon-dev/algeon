@@ -871,9 +871,17 @@ pub(in crate::exec::bounded::compiled::execution_tests) fn residual_one_shot_fra
                     Expr::input_column(1, "c_value", "c_value"),
                 ),
                 BinaryOp::And,
-                Expr::is_not_distinct_from(
-                    Expr::input_column(0, "a_id", "a_id"),
-                    Expr::input_column(1, "c_id", "c_id"),
+                // `CASE` has no cuDF AST form, which keeps this join off the mixed join.
+                Expr::case(
+                    vec![CaseWhen::new(
+                        Expr::binary(
+                            Expr::input_column(0, "a_id", "a_id"),
+                            BinaryOp::Eq,
+                            Expr::input_column(1, "c_id", "c_id"),
+                        ),
+                        Expr::literal(LiteralValue::Boolean(true)),
+                    )],
+                    Expr::literal(LiteralValue::Boolean(false)),
                 ),
             ))
             .with_output_projection(vec![

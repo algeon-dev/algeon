@@ -15,7 +15,7 @@ use datafusion::{
 use query_engine::rapids_backend::rapids_backend;
 use query_planning::{
     capability::keyed_join_filters_matched_pairs,
-    datatypes::is_supported_ast_cast,
+    datatypes::{is_ast_null_aware_comparison_type, is_supported_ast_cast},
     plan::{JoinSide as NativeJoinSide, JoinType as NativeJoinType},
     validation::is_integral_type,
 };
@@ -25,6 +25,7 @@ use super::{
     binary_operator_subject, contains_fallible_operation, fallible_operand, is_checked_temporal_arithmetic,
     physical_expr_data_type, validate_physical_expr_contract,
 };
+use crate::native::literal::is_interval_literal_expr;
 
 /// Proof that a join filter satisfies both the general physical-expression
 /// contract and the native join residual contract.
@@ -106,7 +107,9 @@ impl<'a> ValidatedJoinResidual<'a> {
 /// rejected with the reason of the first such operation, which names it.
 /// Arithmetic or a cast over both inputs that cannot fail but that the AST
 /// does not evaluate, such as a floating-point `%`, is admitted only in that
-/// filter.
+/// filter. A floating-point null-aware comparison over both inputs is admitted
+/// only for a join that has the filter, because the AST compares `NaN` as
+/// distinct from itself.
 pub(in crate::native) fn validate_join_residual<'a>(
     filter: &'a JoinFilter,
     left_schema: &SchemaRef,
@@ -115,13 +118,21 @@ pub(in crate::native) fn validate_join_residual<'a>(
 ) -> Result<ValidatedJoinResidual<'a>, ExpressionRejection> {
     let expression = validate_physical_expr_contract(filter.expression(), filter.schema())?;
     let residual = filter.expression();
-    let mut shape = ResidualShape { filter, materializations: Vec::new(), first_post_join_operation: None };
+    let mut shape = ResidualShape {
+        filter,
+        materializations: Vec::new(),
+        first_post_join_operation: None,
+        first_float_null_aware_comparison: None,
+    };
     shape.visit(residual)?;
     // No materialization site can fail, so every checked operation stays in
     // the residual.
     let checked_operation = first_fallible_operation(residual, filter.schema());
     let filters_matched_pairs =
         keyed_join.is_some_and(|(join_type, build_side)| keyed_join_filters_matched_pairs(join_type, build_side));
+    if !filters_matched_pairs && let Some(rejection) = shape.first_float_null_aware_comparison {
+        return Err(rejection);
+    }
     let after_matching = filters_matched_pairs && checked_operation.is_some();
     if !after_matching {
         if let Some(operation) = checked_operation {
@@ -162,6 +173,12 @@ struct ResidualShape<'f> {
     /// evaluate. The filter over matched pairs evaluates it, so it is admitted
     /// only when a checked operation already runs the residual as that filter.
     first_post_join_operation: Option<ExpressionRejection>,
+    /// The rejection of the first null-aware comparison over both inputs that
+    /// the AST does not evaluate as DataFusion does
+    /// ([`is_ast_null_aware_comparison_type`]). Query planning runs a residual
+    /// that has one as the filter over matched pairs, so it is admitted when
+    /// the join has that filter.
+    first_float_null_aware_comparison: Option<ExpressionRejection>,
 }
 
 impl ResidualShape<'_> {
@@ -188,20 +205,25 @@ impl ResidualShape<'_> {
         // rows that match no key and that DataFusion never filters. Only an
         // expression that cannot fail moves before the join.
         if !contains_fallible_operation(expr, schema) {
-            if !self.materializations.iter().any(|site| Arc::ptr_eq(&site.expr, expr)) {
-                self.materializations.push(JoinResidualMaterializationSite { expr: Arc::clone(expr), side });
-            }
+            self.materialize(expr, side);
             return Ok(());
         }
         self.visit_children(expr)
     }
 
+    fn materialize(&mut self, expr: &Arc<dyn PhysicalExpr>, side: DataFusionJoinSide) {
+        if !self.materializations.iter().any(|site| Arc::ptr_eq(&site.expr, expr)) {
+            self.materializations.push(JoinResidualMaterializationSite { expr: Arc::clone(expr), side });
+        }
+    }
+
     /// Admits an expression over both inputs that the AST does not evaluate:
     /// a checked operation, arithmetic or a cast the filter over matched pairs
-    /// evaluates, and `CASE` or a null-aware comparison, which query planning
-    /// evaluates in that filter for an inner join. For a join without that
-    /// filter, lowering rewrites a Boolean `CASE` for the AST, and query
-    /// planning rejects what remains.
+    /// evaluates, and `CASE`, which query planning evaluates in that filter for
+    /// an inner join. For a join without that filter, lowering rewrites a
+    /// Boolean `CASE` for the AST, and query planning rejects what remains.
+    /// Also admits a null-aware comparison, which the AST evaluates unless its
+    /// operands are floating-point.
     fn visit_cross_input(&mut self, expr: &Arc<dyn PhysicalExpr>) -> Result<(), ExpressionRejection> {
         let schema = self.filter.schema();
         if fallible_operand(expr, schema).is_some() {
@@ -213,20 +235,58 @@ impl ResidualShape<'_> {
             }
             return self.visit_children(expr);
         }
-        let null_aware = expr
-            .downcast_ref::<BinaryExpr>()
-            .is_some_and(|binary| matches!(binary.op(), Operator::IsDistinctFrom | Operator::IsNotDistinctFrom));
-        if null_aware || expr.downcast_ref::<CaseExpr>().is_some() {
+        if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
+            && matches!(binary.op(), Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
+        {
+            return self.visit_null_aware_comparison(expr, binary);
+        }
+        if expr.downcast_ref::<CaseExpr>().is_some() {
             return self.visit_children(expr);
         }
         Err(cross_input_rejection(expr, schema))
     }
+
+    fn visit_null_aware_comparison(
+        &mut self,
+        expr: &Arc<dyn PhysicalExpr>,
+        binary: &BinaryExpr,
+    ) -> Result<(), ExpressionRejection> {
+        let schema = self.filter.schema();
+        for operand in [binary.left(), binary.right()] {
+            if self.first_float_null_aware_comparison.is_none()
+                && !is_ast_null_aware_comparison_type(&physical_expr_data_type(operand, schema)?)
+            {
+                self.first_float_null_aware_comparison = Some(
+                    ExpressionRejection::unsupported_type(ExpressionCapability::JoinResidualShape)
+                        .named_by_operator(binary_operator_subject(binary, schema))
+                        .at_expression(expr),
+                );
+            }
+            // The AST compares interval arithmetic only as a difference of
+            // both operands, which loses which of them is NULL.
+            match join_filter_expr_single_side(operand, self.filter) {
+                Some(side) if is_interval_arithmetic(operand) && !contains_fallible_operation(operand, schema) => {
+                    self.materialize(operand, side);
+                },
+                _ => self.visit(operand)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `expr` adds an interval literal to a date or timestamp or subtracts
+/// one.
+fn is_interval_arithmetic(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<BinaryExpr>()
+        .is_some_and(|binary| is_interval_literal_expr(binary.left()) || is_interval_literal_expr(binary.right()))
 }
 
 /// Whether the residual keeps `expr` as an operator over its operands: the
 /// cuDF join AST evaluates it, or, for a decimal `/`, the checked post-join
-/// filter does. The AST has no concatenation, null-aware comparison, bit shift
-/// or regular expression.
+/// filter does. The AST has no concatenation, bit shift or regular expression.
+/// A null-aware comparison depends on its operand types
+/// ([`ResidualShape::visit_null_aware_comparison`]).
 fn is_inline_operator(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
     if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         return !matches!(
