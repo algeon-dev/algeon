@@ -36,9 +36,10 @@ returns `None` for these errors.
 ### What if a plan can't run on the GPU?
 
 An unsupported operator is a [planning decision](./native-lowering.mdx#selection-fallback-and-mixed-execution).
-In `native_preferred` mode the operator can stay on the CPU.
-In `native_required` mode a completed plan that still needs CPU operators
-fails. Once GPU execution starts, Algeon never replays the query on the CPU.
+Under the default `native_required` mode, a completed plan that still needs
+CPU operators fails planning with `final_plan_requirement_unsatisfied` (see
+[execution modes](../integration/execution-modes.mdx) for other modes).
+Once GPU execution starts, Algeon never replays the query on the CPU.
 
 ## Is it safe to retry? {/* #retry-evidence */}
 

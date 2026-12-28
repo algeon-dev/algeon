@@ -93,14 +93,6 @@ The default [execution mode](./integration/execution-modes.mdx),
 `native_required`, rejects plans that still contain DataFusion CPU operators.
 If GPU execution fails, Algeon returns a structured error without retrying on the CPU.
 
-:::warning[Experimental]
-
-APIs and query behavior may change in ways that break existing applications.
-Stability and correctness checks are incomplete. Compare results with a trusted
-reference and check the [roadmap](./reference/roadmap.md) for planned changes.
-
-:::
-
 ## Scope and non-goals {/* #scope */}
 
 - **Memory**. Each query runs on one GPU within a fixed [memory grant](./design/memory-and-query-lifetime.mdx#device-profiles-and-grants).
