@@ -143,11 +143,24 @@ missing `ELSE`. It does not keep a guard, because each pair evaluates every
 part. A branch with an operation that can fail therefore keeps such a join on
 DataFusion.
 
+An operation on the `CASE` moves into its branches. In
+`upper(CASE WHEN a.k > b.k THEN a.s ELSE b.s END) = 'X'`, each input computes
+its own `upper` before the join.
+
 A rewritten condition can hold about 4,000 operators, columns and constants. An
 operator over two `CASE` expressions counts each combination of their
 branches. The join stays on DataFusion above that limit, and the
 [coverage report](./gpu-coverage-report.mdx#what-blocked-a-candidate) names the
-`CASE`.
+`CASE` and the limit.
+
+### Nested join conditions
+
+The evaluator that runs while matching keeps each result that waits for another
+operand in a small memory area of the GPU. A condition can need 24 such results
+in a join with equality keys and 21 in a join without. `FULL` joins with
+equality keys have no such limit. A chain of `AND` or `OR` needs two, whatever
+its length. Only deep nesting such as `a * b - (c * d - (e * f - ...))` reaches the
+limit, and the join then stays on DataFusion.
 
 <details>
 <summary>Expressions that can move before a join</summary>
@@ -157,10 +170,12 @@ Examples include floating-point remainder, integer division or remainder
 by a literal other than `0` or `-1`, and `power` with a literal exponent
 that is not negative.
 
-When they read both inputs, these operations run after matching, and so do
-decimal arithmetic, arithmetic on integers narrower than 32 bits, a `NULL`
-literal and most casts. One such part moves the whole condition there. Joins
-that cannot check pairs after matching stay on DataFusion.
+When they read both inputs, these operations run after matching. So does every
+other expression that a filter evaluates and the join evaluator does not, such
+as `a.s || b.s`, `greatest(a.v, b.v)`, decimal arithmetic, arithmetic on
+integers narrower than 32 bits, a `NULL` literal and most casts. One such part
+moves the whole condition there. Joins that cannot check pairs after matching
+stay on DataFusion.
 
 A `power` that reads both inputs is different. With a literal exponent of 1, 2,
 3 or 4, any native join evaluates it while matching, as a product. Any other
