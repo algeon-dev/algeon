@@ -18,6 +18,7 @@ for GPU availability.
 | Integer `/`, `%` | The divisor is zero, or the dividend is the minimum signed value and the divisor is `-1` for `/`. | `x % -1` is `0`. |
 | Floating-point `%` | Never. | IEEE `fmod`: the sign of the dividend, and `NaN` for a zero divisor or an infinite dividend. |
 | Decimal `/` | The divisor is zero, or the quotient leaves the `i128` range. | DataFusion computes `dividend * 10^k / divisor`, truncated toward zero, where the result scale is the dividend scale plus 4, capped at 38, and the result precision is the digit count of `dividend * 10^k`, capped at 38. A scaled dividend beyond `i128` is not an error while the quotient fits, and neither is a quotient with more digits than the result precision. Decimal `%` is not native. |
+| `power`, `pow` | The base is zero, `-0.0` included, and the exponent is negative. | IEEE 754 otherwise: a negative base with a fractional exponent gives `NaN`, and `power(x, 0)` and `power(1, y)` give 1 even for `NaN`. |
 | `CAST` to an integer type | A valid value is outside the target range, or a float is `NaN` or infinite. | Floats and decimals truncate toward zero first. |
 | `CAST` of `Decimal128` to `Float32` or `Float64` | Never. | Rounds once to the nearest value, with ties to even, as DataFusion does. In a join condition that cuDF evaluates while matching, a `Float64` from a precision above 27 or a scale above 10 can differ in the last bit. |
 | `CAST` to `Decimal128(p, s)` | A valid value does not fit precision `p` after rescaling, or a float is `NaN` or infinite. | Rounds half away from zero where it drops digits. A float is rounded as `round(10^s * value)` in `Float64`. |
@@ -91,7 +92,7 @@ input without `GROUP BY`. `approx_distinct` returns 0. DataFusion rewrites
 
 ## Where checked operations are not evaluated
 
-**Parquet scans** keep integer division, any remainder and timestamp
+**Parquet scans** keep integer division, any remainder, `power` and timestamp
 addition or subtraction out of reader predicates. Filters using these
 operations run after the scan.
 
@@ -105,12 +106,14 @@ for the operation that kept the join on DataFusion.
 <summary>Expressions that can move before a join</summary>
 
 A single-input expression can run before matching if it cannot fail.
-Examples include floating-point remainder and integer division or remainder
-by a literal other than `0` or `-1`.
+Examples include floating-point remainder, integer division or remainder
+by a literal other than `0` or `-1`, and `power` with a literal exponent
+that is not negative.
 
 When these operations or unsupported join casts read both inputs, they
 require a separate check after matching. Without a checked operation to
-trigger that step, the join stays on DataFusion.
+trigger that step, the join stays on DataFusion. A `power` that cannot fail
+is the exception: any native join evaluates it while matching.
 
 </details>
 
