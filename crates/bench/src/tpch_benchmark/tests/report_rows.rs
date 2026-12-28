@@ -397,8 +397,19 @@ fn benchmark_report_partitioned_join_count_sums_runtime_executions_but_status_co
             build_side: "right".to_string(),
             key_count: 1,
             partitioned_hash_join_count: 2,
+            probe_partition_batch_count: Some(3),
+            build_partitioned_bytes: Some(1_000),
+            probe_partitioned_bytes: Some(9_000),
             ..Default::default()
         }],
+        task_runtime_rows: vec![NativeTaskRuntimeMetricRow {
+            compiled_task_id: "t0".to_string(),
+            operator_kind: "aggregate".to_string(),
+            elapsed_ns: 1,
+            max_observed_peak_bytes: Some(64),
+            max_retained_bytes: None,
+        }],
+        partial_aggregate_retained_bytes: 2_000,
         ..Default::default()
     };
     let report = NativeTpchBenchmarkReport {
@@ -422,6 +433,13 @@ fn benchmark_report_partitioned_join_count_sums_runtime_executions_but_status_co
 
     assert_eq!(fields[header_index(&header_fields, "partitioned_join_count")], "2");
     assert_eq!(fields[header_index(&header_fields, "join_partitioning_status")], "partitioned");
+    // Bytes partitioned over the whole join and retained partial states are no allocator peak.
+    assert_eq!(fields[header_index(&header_fields, "peak_memory_operator_class")], "aggregate");
+    assert_eq!(fields[header_index(&header_fields, "peak_memory_operator_class_bytes")], "64");
+    assert!(
+        fields[header_index(&header_fields, "task_high_water_rows")]
+            .contains("operator_class=partition,task_count=3,max_observed_peak_bytes=none,max_retained_bytes=none")
+    );
 }
 
 #[test]

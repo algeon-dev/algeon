@@ -43,7 +43,14 @@ large enough to read efficiently.
 Consider joining orders to customers by ID. A hash join builds a lookup
 table for one input, then probes it with rows from the other. For a large
 build, Algeon can split both inputs by the same hash of the customer ID.
-Each order needs to search only its matching partition.
+Each order needs to search only its matching partition. The number of
+partitions follows the size of the build input and its hash tables. Reading
+more orders does not add partitions.
+
+If one partition still exceeds the grant, the join splits that partition
+again with a different hash. Rows that share one key stay together under any
+hash, so a partition that a second split cannot reduce ends the attempt. The
+error reports `retry_action=repartition_did_not_reduce_partition`.
 
 When orders arrive in chunks, the join can reuse a partition's table across
 chunks. If the [retained tables reach their limit](./memory-and-query-lifetime.mdx#kept-join-tables),

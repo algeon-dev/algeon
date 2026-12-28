@@ -89,6 +89,12 @@ merge. Together, the charges for retained tables and aggregate batches can
 use up to a quarter of the grant. All live GPU allocations still count toward
 the full limit.
 
+A join that streams its second input charges its kept tables once the first
+input is partitioned. It builds them when the first chunk of the second input
+arrives. Until then the attempt counts their bytes as about to be allocated,
+and a [scan sizing its reads](./data-path.mdx#row-groups-source-chunks-and-io-tasks)
+leaves that space free.
+
 ### What can move to host memory? {/* #host-spill */}
 
 With `host_spill_limit_bytes` enabled, the

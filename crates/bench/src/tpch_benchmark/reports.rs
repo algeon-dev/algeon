@@ -528,12 +528,9 @@ impl TaskHighWaterSummary {
         self.max_retained_bytes = self.max_retained_bytes.max(row.max_retained_bytes);
     }
 
-    fn merge_synthetic_high_water(&mut self, task_count: usize, bytes: Option<usize>) {
+    /// Counts tasks that report no allocator peak of their own.
+    fn add_tasks(&mut self, task_count: usize) {
         self.task_count = self.task_count.saturating_add(task_count);
-        if let Some(bytes) = bytes {
-            self.max_observed_peak_bytes = self.max_observed_peak_bytes.max(Some(bytes));
-            self.max_retained_bytes = self.max_retained_bytes.max(Some(bytes));
-        }
     }
 
     fn to_stable_kv_row(self, class: &str) -> String {
@@ -577,18 +574,10 @@ fn task_high_water_summaries(
             row.build_partition_batch_count.unwrap_or(0).saturating_add(row.probe_partition_batch_count.unwrap_or(0))
         })
         .sum::<usize>();
-    let partition_bytes = metrics
-        .join_strategy_rows
-        .iter()
-        .flat_map(|row| [row.build_partitioned_bytes, row.probe_partitioned_bytes])
-        .flatten()
-        .max();
-    summaries.entry("partition").or_default().merge_synthetic_high_water(partition_task_count, partition_bytes);
-
-    summaries.entry("final_merge").or_default().merge_synthetic_high_water(
-        metrics.final_merge_attempts,
-        (metrics.partial_aggregate_retained_bytes > 0).then_some(metrics.partial_aggregate_retained_bytes),
-    );
+    // A join strategy row carries the bytes it partitioned over the whole join, and the aggregate metrics
+    // carry retained partial states. Neither is an allocator peak, so these classes gain task counts only.
+    summaries.entry("partition").or_default().add_tasks(partition_task_count);
+    summaries.entry("final_merge").or_default().add_tasks(metrics.final_merge_attempts);
 
     summaries
 }

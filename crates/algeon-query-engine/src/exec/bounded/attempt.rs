@@ -113,6 +113,12 @@ impl<'a> BoundedExecutionAttempt<'a> {
         self.context.wait_for_attempt_job_end(self.job.as_ref(), since, operation)
     }
 
+    /// Returns whether another lane or source-read job of the attempt ended after `since` or is
+    /// running now. Does not wait. A lane job does not count itself.
+    pub(in crate::exec) fn attempt_job_ended_or_running(&self, since: AttemptJobsEnded) -> bool {
+        self.context.attempt_job_ended_or_running(self.job.as_ref(), since)
+    }
+
     /// Charges `bytes` of a partition hash table that a partitioned hash join
     /// keeps across probe pieces. Returns `None` when the charge would take the
     /// attempt's retained-state total above its cap, and always on a lane

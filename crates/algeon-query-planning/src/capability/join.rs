@@ -380,7 +380,8 @@ pub(crate) fn classify_join(
             ],
         )
     };
-    if spec.output_projection.is_empty() {
+    // The mark column is an output that the projection does not list.
+    if spec.output_projection.is_empty() && spec.join_type.mark_column().is_none() {
         return Err(rejection(Reason::UnsupportedJoinNodeCapability));
     }
     // Semi, anti, and mark joins output only left columns; node validation
@@ -665,6 +666,24 @@ pub fn keyed_hash_join_build_is_large(
     estimated_large
         || input.observed_build_rows.rows().is_some_and(|rows| rows >= options.large_keyed_hash_build_row_threshold)
         || input.build_side_bytes.is_some_and(|bytes| bytes >= options.large_keyed_hash_build_bytes_threshold)
+}
+
+/// Device bytes a cuDF hash join keeps per build row beside the build input:
+/// two 4-byte slots at the default load factor of 0.5, one 4-byte group offset
+/// and one 4-byte row index. Repeated keys cost the same as distinct ones.
+pub const HASH_JOIN_TABLE_BYTES_PER_ROW: u64 = 16;
+
+/// Bytes a hash join keeps resident when it builds on an input of `rows` rows
+/// and `bytes` device bytes: the input and its hash table. `None` on overflow.
+///
+/// Build-side selection compares the two inputs by this size, and the
+/// partitioned hash join sizes its partitions by it, so the side chosen as
+/// the build is also the one the partition count is computed for.
+pub const fn hash_join_build_resident_bytes(rows: u64, bytes: u64) -> Option<u64> {
+    match rows.checked_mul(HASH_JOIN_TABLE_BYTES_PER_ROW) {
+        Some(table_bytes) => table_bytes.checked_add(bytes),
+        None => None,
+    }
 }
 
 /// Whether build rows and bytes actually counted, without any estimate, reach

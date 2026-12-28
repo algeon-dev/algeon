@@ -66,8 +66,8 @@ use aggregate::{
 };
 pub(in crate::exec) use attempt::BoundedExecutionAttempt;
 use chunks::{
-    JOIN_LEAF_READ_AHEAD_BOUNDARY, SourceReadAhead, SourceReadUnit, concatenate_source_read_outputs,
-    is_retryable_chunk_error, join_leaf_prefetch_admitted, read_local_parquet_chunks_required_only,
+    JOIN_LEAF_READ_AHEAD_BOUNDARY, SourceReadAhead, SourceReadSizing, SourceReadUnit, SourceRunStart,
+    concatenate_source_read_outputs, read_local_parquet_chunks_required_only,
 };
 pub(in crate::exec) use facts::RuntimeResourceFacts;
 use facts::attach_source_batch_resource_facts;

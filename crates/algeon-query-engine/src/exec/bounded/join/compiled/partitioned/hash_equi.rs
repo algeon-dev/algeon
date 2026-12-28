@@ -27,9 +27,9 @@
 //! it with a table built for the pair. A retry below a whole build partition builds its own table
 //! for each child.
 //!
-//! The partition count follows `partitioned_join_partition_count` (see `partitioned/mod.rs`); for a
-//! stream probe the probe size is an estimate, and an unknown estimate leaves the build size to
-//! decide.
+//! The partition count follows `partitioned_join_partition_count` for two resident sides and
+//! `streamed_probe_join_partition_count` for a streamed probe (see `partitioned/mod.rs`). A
+//! streamed probe counts its largest piece, never its total.
 //!
 //! A streamed probe holds its build side as one frame per partition, with the kept tables and the
 //! deferred probe slices, until the probe finishes, and the current probe piece in partitioned
@@ -47,22 +47,22 @@ use query_runtime::runtime::resident::GpuHashJoinBuildHandle;
 use super::{
     BTreeMap, BoundedCompiledJoinMaterializeOutput, BoundedCompiledJoinProbeState,
     BoundedCompiledPartitionedJoinBuildState, BoundedCompiledPreparedJoinBuildState, BoundedExecutionAttempt,
-    BoundedJoinLeafLocalParquetSourceStream, BoundedJoinSideFrame, BoundedPartitionRowPolicy,
-    CompiledEqualityJoinPreflightIndices, DeferredProbePartitions, DeferredProbeSlices, GpuDataFrame, Instant,
+    BoundedJoinLeafLocalParquetSourceStream, BoundedJoinSideFrame, CompiledEqualityJoinPreflightIndices,
+    DeferredProbePartitions, DeferredProbeSlices, GpuDataFrame, Instant, JOIN_PARTITION_HASH_SEED,
     JoinMaterializationTxn, JoinNode, JoinSide, JoinStrategy, KeyedHashJoinStrategyOptions, NodeId,
     PARTITIONED_HASH_EQUI_STRATEGY, PartitionedHashEquiJoinFrameStreamProbeState, PartitionedJoinDriverPlan,
     PartitionedJoinHashTables, PartitionedJoinPartitionOutput, PartitionedJoinProbeChunk, PartitionedJoinSide,
     ProbePieceOutputs, ResidentFrameStreamPayload, ResidentFrameStreamSource, ResidentGpuFrame, Result,
     RetainedPartitionHashTables, StreamedPartitionedJoinSummary, VecDeque, bounded_invariant_violation,
     compiled_join_input_columns, compiled_keyed_equality_hash_join_options, concatenate_streamed_hash_join_outputs,
-    cudf_query_error, hash_partition_join_side, join_keys_for_side, materialize_partitioned_join_partition_with_retry,
-    observe_device_memory_bytes, partition_row_range, partitioned_join_partition_count,
-    partitioned_join_target_bytes_for_context, partitioned_streaming_probe_supported,
+    cudf_query_error, hash_join_build_bytes, hash_partition_join_side, join_keys_for_side,
+    materialize_partitioned_join_partition_with_retry, observe_device_memory_bytes, partition_row_range,
+    partitioned_join_partition_count, partitioned_join_target_bytes_for_context, partitioned_streaming_probe_supported,
     prepare_bounded_join_side_input_from_resident_frame, probe_compiled_keyed_equality_join_indices, probe_side,
     record_partitioned_join_operator_metrics, record_streamed_partitioned_hash_join_metrics,
     release_partitioned_join_side, run_partitioned_join_driver, single_partition_join_side,
     slice_partition_join_side_range, split_partitioned_join_side, stream_bounded_join_leaf_local_parquet_source_serial,
-    validate_partitioned_hash_equi_join, with_partition_side,
+    streamed_probe_join_partition_count, validate_partitioned_hash_equi_join, with_partition_side,
 };
 use crate::exec::bounded::{
     compiled::lanes::{AggregateLaneDispatch, LaneHandoff, LaneOutput},
@@ -119,7 +119,8 @@ pub(in crate::exec::bounded::join::compiled) fn execute_compiled_partitioned_has
 
 /// Partitions both sides, joins every pair through the driver, and reports the join metrics.
 ///
-/// The partition count comes from the two sides' bytes. The driver consumes both frames and
+/// The partition count comes from the build side's bytes with its hash table and the probe side's
+/// bytes. The driver consumes both frames and
 /// releases the partitioned sides on success and on error. Each partition is probed once, so no
 /// table is kept. Metrics are recorded after concatenation; the reported output bytes then
 /// reflect the concatenated frame when `preserve_stream` is false.
@@ -133,7 +134,15 @@ fn execute_compiled_partitioned_hash_equi_join_materialize_output(
     preserve_stream: bool,
 ) -> Result<BoundedCompiledJoinMaterializeOutput> {
     validate_partitioned_hash_equi_join(node)?;
-    let partition_count = partitioned_join_partition_count(execution.context(), left.bytes, right.bytes);
+    let (build, probe) = match node.spec.build_side {
+        JoinSide::Left => (&left, &right),
+        JoinSide::Right => (&right, &left),
+    };
+    let partition_count = partitioned_join_partition_count(
+        execution.context(),
+        hash_join_build_bytes(build.rows, build.bytes),
+        probe.bytes,
+    );
     let plan = PartitionedJoinDriverPlan {
         node_id,
         node,
@@ -565,8 +574,8 @@ fn concatenate_piece_outputs(
 
 /// Partitions the resident build frame once and joins a deferred Parquet leaf chunk by chunk.
 ///
-/// The partition count is sized from the build bytes and the leaf's estimated read bytes (zero when
-/// unknown) and is at least the hash-frame-stream minimum. The build partitions are copied into
+/// The partition count is sized from the build side with its hash table and the leaf's largest push batch
+/// (`streamed_probe_join_partition_count`). The build partitions are copied into
 /// one frame each. When the leaf has more than one chunk their tables are kept, and the rows of
 /// partitions without one are deferred. Each chunk is projected, hash-partitioned to the same
 /// count, and joined as one probe piece (`join_partitioned_probe_piece`). The chunk's partitioned
@@ -598,17 +607,29 @@ pub(in crate::exec::bounded::join::compiled) fn execute_compiled_partitioned_has
     let probe_side = probe_side(build_side);
     let build_rows = build.input.rows;
     let build_bytes = build.input.bytes;
-    let probe_estimated_bytes = stream.estimated_source_read_bytes().unwrap_or(0);
-    let partition_count =
-        partitioned_join_partition_count(execution.context(), build.input.bytes, probe_estimated_bytes)
-            .max(BoundedPartitionRowPolicy::default().hash_frame_stream_min_partitions());
+    // The probe below reads the leaf serially, one push batch per piece.
+    let largest_probe_piece_bytes =
+        stream.largest_push_batch_estimated_source_read_bytes(execution.context().memory_control_policy());
+    let partition_count = streamed_probe_join_partition_count(
+        execution.context(),
+        build.input.rows,
+        build.input.bytes,
+        largest_probe_piece_bytes,
+    );
     let partition_target_bytes = partitioned_join_target_bytes_for_context(execution.context());
     let build_keys = join_keys_for_side(node, build_side);
     let probe_keys = join_keys_for_side(node, probe_side);
     let exec_runtime = execution.context().runtime()?;
     let overrides = exec_runtime.exec();
-    let build_partitioned =
-        hash_partition_join_side(execution, build_side, build.input, &build_keys, partition_count, overrides)?;
+    let build_partitioned = hash_partition_join_side(
+        execution,
+        build_side,
+        build.input,
+        &build_keys,
+        partition_count,
+        JOIN_PARTITION_HASH_SEED,
+        overrides,
+    )?;
     let build_partitioned = split_partitioned_join_side(execution, build_side, build_partitioned)?;
     let build_partitioned_bytes = build_partitioned.device_bytes();
     let mut outputs = Vec::new();
@@ -661,8 +682,15 @@ pub(in crate::exec::bounded::join::compiled) fn execute_compiled_partitioned_has
         let probe = prepare_bounded_join_side_input_from_resident_frame(execution, input, &probe_columns, probe_side)?;
         let probe_rows = probe.rows;
         let probe_bytes = probe.bytes;
-        let probe_partitioned =
-            hash_partition_join_side(execution, probe_side, probe, &probe_keys, partition_count, overrides)?;
+        let probe_partitioned = hash_partition_join_side(
+            execution,
+            probe_side,
+            probe,
+            &probe_keys,
+            partition_count,
+            JOIN_PARTITION_HASH_SEED,
+            overrides,
+        )?;
         let probe_partitioned_bytes = probe_partitioned.device_bytes();
         let output = join_partitioned_probe_piece(
             execution,
@@ -705,7 +733,8 @@ pub(in crate::exec::bounded::join::compiled) fn execute_compiled_partitioned_has
 /// Partitions the resident build frame once and returns a lazy `PartitionedLazyStream` state. No
 /// probe chunk is joined yet.
 ///
-/// The inputs' largest frame size stands in for the probe size when sizing the partition count.
+/// The partition count is sized from the build side with its hash table and the inputs' largest frame
+/// (`streamed_probe_join_partition_count`).
 /// The partitions are copied into one frame each, which their kept tables refer to. If that copy
 /// fails or the probe columns cannot be resolved, the inputs and the build partitions are released
 /// here.
@@ -729,26 +758,34 @@ pub(in crate::exec::bounded::join::compiled) fn execute_compiled_partitioned_has
     let probe_side = probe_side(build_side);
     let build_rows = build.input.rows;
     let build_bytes = build.input.bytes;
-    // An unknown probe size leaves the build size to decide the partitions.
-    let probe_estimated_bytes = inputs.max_frame_bytes_hint().unwrap_or(0);
-    let partition_count =
-        partitioned_join_partition_count(execution.context(), build.input.bytes, probe_estimated_bytes)
-            .max(BoundedPartitionRowPolicy::default().hash_frame_stream_min_partitions());
+    let partition_count = streamed_probe_join_partition_count(
+        execution.context(),
+        build.input.rows,
+        build.input.bytes,
+        inputs.max_frame_bytes_hint(),
+    );
     let partition_target_bytes = partitioned_join_target_bytes_for_context(execution.context());
     let build_keys = join_keys_for_side(node, build_side);
     let probe_keys = join_keys_for_side(node, probe_side);
     let exec_runtime = execution.context().runtime()?;
     let overrides = exec_runtime.exec();
-    let build_partitioned =
-        match hash_partition_join_side(execution, build_side, build.input, &build_keys, partition_count, overrides)
-            .and_then(|partitioned| split_partitioned_join_side(execution, build_side, partitioned))
-        {
-            Ok(partitioned) => partitioned,
-            Err(error) => {
-                inputs.release_all(execution);
-                return Err(error);
-            },
-        };
+    let build_partitioned = match hash_partition_join_side(
+        execution,
+        build_side,
+        build.input,
+        &build_keys,
+        partition_count,
+        JOIN_PARTITION_HASH_SEED,
+        overrides,
+    )
+    .and_then(|partitioned| split_partitioned_join_side(execution, build_side, partitioned))
+    {
+        Ok(partitioned) => partitioned,
+        Err(error) => {
+            inputs.release_all(execution);
+            return Err(error);
+        },
+    };
     let build_partitioned_bytes = build_partitioned.device_bytes();
     execution.metrics().record_join_strategy_decision(
         node_id,
@@ -769,12 +806,20 @@ pub(in crate::exec::bounded::join::compiled) fn execute_compiled_partitioned_has
             return Err(error);
         },
     };
+    let hash_tables = match PartitionedJoinHashTables::announced(execution, node, build_side, &build_partitioned) {
+        Ok(hash_tables) => hash_tables,
+        Err(error) => {
+            inputs.release_all(execution);
+            release_partitioned_join_side(build_partitioned);
+            return Err(error);
+        },
+    };
     Ok(BoundedCompiledJoinProbeState::PartitionedLazyStream(PartitionedHashEquiJoinFrameStreamProbeState {
         build_side,
         build_rows,
         build_bytes,
         build_partitioned,
-        hash_tables: PartitionedJoinHashTables::undecided(),
+        hash_tables,
         build_partitioned_bytes,
         inputs,
         partition_count,
@@ -836,12 +881,20 @@ pub(in crate::exec::bounded::join::compiled) fn execute_compiled_partitioned_has
             ("build_partitioned_bytes", build_partitioned_bytes.to_string()),
         ]),
     );
+    let hash_tables = match PartitionedJoinHashTables::announced(execution, node, build_side, &build.partitioned) {
+        Ok(hash_tables) => hash_tables,
+        Err(error) => {
+            inputs.release_all(execution);
+            release_partitioned_join_side(build.partitioned);
+            return Err(error);
+        },
+    };
     Ok(BoundedCompiledJoinProbeState::PartitionedLazyStream(PartitionedHashEquiJoinFrameStreamProbeState {
         build_side,
         build_rows: build.rows,
         build_bytes: build.bytes,
         build_partitioned: build.partitioned,
-        hash_tables: PartitionedJoinHashTables::undecided(),
+        hash_tables,
         build_partitioned_bytes,
         inputs,
         partition_count: build.partition_count,

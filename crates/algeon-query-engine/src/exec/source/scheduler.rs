@@ -1,16 +1,18 @@
 //! Scheduled local Parquet chunk reads and their join protocol.
 //!
-//! `ScheduledLocalParquetRead::spawn` starts one chunk read and the consumer ends it with either
-//! `finish` (take the decoded frame at the commit point) or `abandon` (join and discard).
+//! `ScheduledLocalParquetRead::spawn_prefetch` and `spawn_batch_prefetch` start one read ahead of
+//! its consumer, which ends it with either `finish` (take the decoded frame at the commit point)
+//! or `abandon` (join and discard).
 //! A read runs in one of two arms. From an attempt's root context with an attempt auxiliary
 //! permit free, it is submitted as a `SupervisedWorker` job on the device executor's blocking
 //! lane, holding an `AttemptWorkLease` (that permit plus a leased stream) until it is joined.
-//! Otherwise it runs inline on the caller's context and stream: under an attempt work lease, such
-//! as an execution lane, or on a root context whose permits are all held. The caller never waits
-//! for a permit, because the root coordinator may itself hold every one through its lanes.
+//! A single-chunk read issued under an attempt work lease, such as an execution lane, runs inline
+//! on the caller's context and stream. From a root context whose permits are all held no read is
+//! started: the caller never waits for a permit, because the root coordinator may itself hold
+//! every one through its lanes.
 //!
-//! This module does not count reads outstanding. The join-leaf scheduler keeps at most one
-//! optional read ahead of the required one, and only when `max_source_reads_in_flight` exceeds 1;
+//! This module does not count reads outstanding. A join leaf keeps at most one optional read
+//! ahead of the required one, and only when `max_source_reads_in_flight` exceeds 1;
 //! for an admitted attempt, its auxiliary permits also bound the worker arm. The worker does not
 //! host-synchronize the decode; see `ReadinessEvent`. Design owner:
 //! `website/docs/design/data-path.mdx` and
@@ -59,11 +61,10 @@ static NEXT_SOURCE_READ_SPAN_ID: AtomicU64 = AtomicU64::new(10_000);
 ///
 /// The consumer must end it with `finish` or `abandon`. Both join the worker, observe the
 /// readiness event and record the consumer-join lifecycle events; a plain drop does none of
-/// that. `prefetch` only labels the read for the caller and does not change how it runs.
+/// that.
 pub(in crate::exec) struct ScheduledLocalParquetRead {
     chunk: SourceChunk,
     state: ScheduledLocalParquetReadState,
-    prefetch: bool,
 }
 
 enum ScheduledLocalParquetReadState {
@@ -525,52 +526,17 @@ fn try_acquire_source_read_lease(
 }
 
 impl ScheduledLocalParquetRead {
-    /// Starts a required read of `chunk`.
-    ///
-    /// The calling thread never waits for an attempt auxiliary permit. From an attempt's root
-    /// context with a permit free, the read takes an attempt work lease, is submitted to the
-    /// device executor, and this returns without waiting for it. Otherwise the read completes on
-    /// the calling context and stream before this returns, with a read error deferred to `finish`:
-    /// that covers an attempt work lease context, which already holds a permit, and a root
-    /// context whose permits are all held, possibly by lanes this same thread leased. Errors from
-    /// lease acquisition or submission, including a submission refused during process exit, are
-    /// returned here and nothing is left running. `budget_bytes` and `budget_boundary` are
-    /// forwarded to the bounded chunk read unchanged.
-    pub(in crate::exec) fn spawn(
-        context: ExecutionContext,
-        metrics: ExecutionMetrics,
-        source: LocalParquetSource,
-        chunk: SourceChunk,
-        budget_bytes: u64,
-        budget_boundary: &'static str,
-        attempt: usize,
-    ) -> Result<Self> {
-        if !context.is_attempt_work_lease_context()
-            && let Some((lease, observation)) = try_acquire_source_read_lease(&context, &chunk, attempt)?
-        {
-            return Self::submit_on_lease(
-                lease,
-                context.runtime()?,
-                observation,
-                metrics,
-                source,
-                chunk,
-                budget_bytes,
-                budget_boundary,
-                false,
-            );
-        }
-        let observation = SourceReadObservation::new(&context, &chunk, attempt);
-        Ok(Self::run_inline(context, observation, metrics, source, chunk, budget_bytes, budget_boundary, false))
-    }
-
     /// Starts an optional read of `chunk` ahead of its consumer, or returns `None` when that
     /// would hold the calling thread.
     ///
-    /// From an attempt's root context the read runs only on a free attempt auxiliary permit,
-    /// as in `spawn`; with none free nothing is started or recorded and the caller reads the
-    /// chunk later through `spawn`. From an attempt work lease context the read runs inline, as
-    /// in `spawn`.
+    /// From an attempt's root context the read runs only on a free attempt auxiliary permit: it
+    /// takes an attempt work lease, is submitted to the device executor, and this returns without
+    /// waiting for it. With no permit free nothing is started or recorded and the caller reads
+    /// the chunk itself. From an attempt work lease context, which already holds a permit, the
+    /// read completes on the calling context and stream before this returns, with a read error
+    /// deferred to `finish`. Errors from lease acquisition or submission, including a submission
+    /// refused during process exit, are returned here and nothing is left running. `budget_bytes`
+    /// and `budget_boundary` are forwarded to the bounded chunk read unchanged.
     pub(in crate::exec) fn spawn_prefetch(
         context: ExecutionContext,
         metrics: ExecutionMetrics,
@@ -590,7 +556,6 @@ impl ScheduledLocalParquetRead {
                 chunk,
                 budget_bytes,
                 budget_boundary,
-                true,
             )));
         }
         let Some((lease, observation)) = try_acquire_source_read_lease(&context, &chunk, attempt)? else {
@@ -605,7 +570,6 @@ impl ScheduledLocalParquetRead {
             chunk,
             budget_bytes,
             budget_boundary,
-            true,
         )
         .map(Some)
     }
@@ -651,18 +615,12 @@ impl ScheduledLocalParquetRead {
                 consumer,
                 observation,
             },
-            prefetch: true,
         }))
     }
 
-    // A read issued from an attempt work lease already holds that attempt's auxiliary permit,
-    // and a root context with no permit free may be the holder of every one through its own
-    // lanes. Leasing, or waiting for, another permit could then make a permit holder wait on
-    // itself, so the read runs on the caller's own context and stream instead.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "source-read inputs (file/chunk identity, reader state, budgets) are distinct domain values"
-    )]
+    // A read issued from an attempt work lease already holds that attempt's auxiliary permit.
+    // Leasing, or waiting for, another permit could then make a permit holder wait on itself,
+    // so the read runs on the caller's own context and stream instead.
     fn run_inline(
         context: ExecutionContext,
         observation: Option<Arc<SourceReadObservation>>,
@@ -671,7 +629,6 @@ impl ScheduledLocalParquetRead {
         chunk: SourceChunk,
         budget_bytes: u64,
         budget_boundary: &'static str,
-        prefetch: bool,
     ) -> Self {
         let queue_start = SourceReadQueueStart::new(observation.as_deref());
         let result = run_source_read_worker(
@@ -679,11 +636,7 @@ impl ScheduledLocalParquetRead {
             observation.clone(),
             read_local_parquet_chunk_worker(context, source, chunk.clone(), budget_bytes, budget_boundary, metrics),
         );
-        Self {
-            chunk,
-            state: ScheduledLocalParquetReadState::Inline { result: Box::new(result), observation },
-            prefetch,
-        }
+        Self { chunk, state: ScheduledLocalParquetReadState::Inline { result: Box::new(result), observation } }
     }
 
     #[expect(
@@ -699,7 +652,6 @@ impl ScheduledLocalParquetRead {
         chunk: SourceChunk,
         budget_bytes: u64,
         budget_boundary: &'static str,
-        prefetch: bool,
     ) -> Result<Self> {
         let queue_start = SourceReadQueueStart::new(observation.as_deref());
         let thread_context = source_read_lease.context().clone();
@@ -734,12 +686,7 @@ impl ScheduledLocalParquetRead {
                 consumer,
                 observation,
             },
-            prefetch,
         })
-    }
-
-    pub(in crate::exec) fn is_prefetch(&self) -> bool {
-        self.prefetch
     }
 
     /// Joins the read and returns its frame once the decode has completed on the device.

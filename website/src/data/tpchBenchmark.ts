@@ -1,4 +1,4 @@
-// Generated from lanes-2e14f1c6b/tpch/*/q*.tsv, layout.json and page-cache.json.
+// Generated from limits-e603e9080/tpch/*/q*.tsv, tpch-memory/*/*/q*.tsv, layout.json and page-cache.json.
 // Do not hand-edit benchmark values; regenerate from the run directory.
 
 export type TpchBenchmarkRow = {
@@ -15,8 +15,7 @@ export type TpchBenchmarkRow = {
   parityStatus: string;
   rowGroupsSelected: number;
   parquetFiles: number;
-  peakMemoryOperatorClass: string;
-  peakMemoryOperatorClassBytes: number;
+  peakGpuMemoryBytes: number;
   sourcePredicatePushdownStatus: string;
   partitionedJoinCount: number;
   joinPartitioningStatus: string;
@@ -25,6 +24,22 @@ export type TpchBenchmarkRow = {
   sourceReadTimeMs: number | null;
   operatorTimeMs: number | null;
   materializationTimeMs: number | null;
+};
+
+/** The GPU path under one per-attempt memory limit. */
+export type TpchMemoryLimit = {
+  limitBytes: number;
+  completedCount: number;
+  /** Null when a query exceeded the limit. */
+  gpuTotalMs: number | null;
+  maxPeakGpuMemoryBytes: number;
+  pageCache: {totalBytes: number; residentFractionBefore: number; residentFractionAfter: number};
+  rows: readonly {
+    queryId: string;
+    gpuMs: number | null;
+    peakGpuMemoryBytes: number | null;
+    failureCode: string | null;
+  }[];
 };
 
 export const tpchBenchmark = {
@@ -37,11 +52,11 @@ export const tpchBenchmark = {
     "memoryVisibleGiB": 249.7,
     "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
     "gpuMemoryGB": 96,
-    "gpuDriver": "595.99.02",
+    "gpuDriver": "595.112.07",
     "cudaToolkit": "13.2",
     "storage": "EC2 instance-store NVMe",
     "parquetIo": "KvikIO compatibility mode with Algeon's default 64 I/O threads and 4 MiB tasks; GPUDirect Storage not used",
-    "dataFusionVersion": "55.1.0",
+    "dataFusionVersion": "56.0.0",
     "cpuTargetPartitions": 32,
     "cpuBatchSize": 32768,
     "nativeProfile": "sf100_gpu_throughput",
@@ -67,21 +82,21 @@ export const tpchBenchmark = {
       "datafusion.execution.parquet.pruning": true,
       "datafusion.execution.parquet.enable_page_index": true
     },
-    "sourceRevision": "2e14f1c6b458b7aef16a8c467eed89a142c833df",
-    "cudfRevision": "f8a9a3a8d127295f3b7cdb7a7de708fb4b9b0369",
-    "treeHash": "29b33cad3732522cc5507bd87eb33b7aca3ad4b7",
-    "measuredAtUtcDate": "2026-12-01",
+    "sourceRevision": "e603e908040bc65d0a7938efeacf9cdf4cb58c72",
+    "cudfRevision": "7296622515aa0800bd5f8232364ca9915e8d2746",
+    "treeHash": "3d5401fabf582ac1cfa930f5bceb84db822453a5",
+    "measuredAtUtcDate": "2026-12-27",
     "worktreeChanges": false,
     "binarySha256": {
-      "native_tpch_benchmark": "8e4477bc7c4d7a6cd24841861f36420668a3423c00d6317b4ab74f306b7b05dc",
-      "tpcds_gpu_cpu_bench": "67c165a97ded38ff178a14382e1b12b82bf2393df5fe56231e4b831d68ddad44",
-      "native_tpcds_parity_report": "7848472886c8a50a02394941571089fef9c03333a4c7a4f183008663c4a0c1b0",
-      "algeon_server": "2bcbc91d4b3591c26c94aa28216f465a303d6ede35c327a8ef13df2315ff85f5",
-      "algeon_tools": "43bcd62ff3cbe33c351a27fcf734831a4934bc20627865a5e9954d064fa78cc2"
+      "native_tpch_benchmark": "9d1359ca51b6c112df0e1672a730df89f0fefd398b19374fe3ac20f28bb703d0",
+      "tpcds_gpu_cpu_bench": "6255d8a04abd57ef42a8bdc0842d4f7da2cfa5883ab09e60b0f558d3f2e6f26e",
+      "native_tpcds_parity_report": "6397e8936481d2452c2eb03b9e37f58059bc9f10306b47265f0ac5168d74b710",
+      "algeon_server": "9c6da3aaae62584a87384fe76ebf00880081a3584a196bdc1c5a44adc6510e64",
+      "algeon_tools": "36675b78b9b4aec65358c5e24cc66407508e3a169b2f44f38259e6cc72ad1666"
     },
     "nativeLibSha256": {
-      "libcudf_rust.so": "d0da21b260f2034d77f3153ac1729b566818d6fbf855c22fad5b68249202412e",
-      "libcudf.so": "736c9233748a3e9785ddc2fdfa9a85de17cae3f536047d7e5503e287ae5871bc"
+      "libcudf_rust.so": "c1073007c4b6d273075cb0ca16b62a945d6192b67c7a7a679775486b05c884f9",
+      "libcudf.so": "d8a0f84f84b0058fea4ca95813f63271367f9b7ac6ae77ba80de414d00d7f9dc"
     }
   },
   "config": {
@@ -116,13 +131,13 @@ export const tpchBenchmark = {
     "parquetPushdownFilters": "session_default",
     "relationalExecution": "native_no_datafusion_cpu",
     "nativeMemoryPolicy": "bounded",
-    "nativeProfileName": "sf100_gpu_throughput",
-    "nativeProfileSource": "env_profile",
-    "nativeDeviceBudgetPolicy": "automatic",
-    "nativeDeviceBudgetBytes": 101390548992,
-    "nativeMaxSourceChunkBytes": 34359738368,
-    "nativeMaxRowGroupsPerChunk": 1024,
-    "nativeMaxRetryAttempts": 4,
+    "nativeProfileName": "custom",
+    "nativeProfileSource": "custom_overrides",
+    "nativeDeviceBudgetPolicy": "explicit",
+    "nativeDeviceBudgetBytes": 68719476736,
+    "nativeMaxSourceChunkBytes": null,
+    "nativeMaxRowGroupsPerChunk": 1,
+    "nativeMaxRetryAttempts": 3,
     "nativeMinRetryChunkRowGroups": 1,
     "nativeSourceChunkPlanningMode": "parquet_throughput",
     "nativeMaxSourceReadsInFlight": 2,
@@ -467,574 +482,1569 @@ export const tpchBenchmark = {
       },
       "summary": {
         "queryCount": 22,
-        "cpuTotalMs": 48160.893,
-        "gpuTotalMs": 11257.728,
-        "speedup": 4.278,
-        "cpuPlanningTotalMs": 100.36,
-        "gpuPlanningTotalMs": 163.455,
-        "cpuPlanningShare": 0.00208,
-        "gpuPlanningShare": 0.01452,
+        "cpuTotalMs": 46177.447,
+        "gpuTotalMs": 9821.78,
+        "speedup": 4.702,
+        "cpuPlanningTotalMs": 97.043,
+        "gpuPlanningTotalMs": 253.434,
+        "cpuPlanningShare": 0.0021,
+        "gpuPlanningShare": 0.0258,
         "nativeQueryCount": 22,
         "parityMatchedCount": 22,
         "allPlanningAccepted": true,
         "allRuntimeSucceeded": true,
         "allParityMatched": true,
-        "maxPeakMemoryOperatorClassBytes": 45985590268,
+        "maxPeakGpuMemoryBytes": 27282800028,
         "parquetFilesSummedAcrossQueries": 400,
         "rowGroupsSelectedSummedAcrossQueries": 37345,
-        "fastestSpeedupQuery": "Q18",
-        "slowestSpeedupQuery": "Q14"
+        "fastestSpeedupQuery": "Q21",
+        "slowestSpeedupQuery": "Q12"
       },
       "rows": [
         {
           "queryId": "Q01",
-          "cpuMs": 2153.434,
-          "gpuMs": 773.465,
-          "speedup": 2.784,
-          "cpuPlanningMs": 3.435,
-          "gpuPlanningMs": 5.114,
-          "cpuExecutionMs": 2149.937,
-          "gpuExecutionMs": 768.351,
+          "cpuMs": 2362.377,
+          "gpuMs": 640.595,
+          "speedup": 3.688,
+          "cpuPlanningMs": 3.618,
+          "gpuPlanningMs": 9.721,
+          "cpuExecutionMs": 2358.606,
+          "gpuExecutionMs": 630.79,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 1435,
           "parquetFiles": 5,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 15025026093,
+          "peakGpuMemoryBytes": 24822703191,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 0,
           "joinPartitioningStatus": "no_joins",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 612.337,
-          "sourceReadTimeMs": 617.753,
-          "operatorTimeMs": 567.412,
+          "parquetReadTimeMs": 613.165,
+          "sourceReadTimeMs": 620.404,
+          "operatorTimeMs": 498.27,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q02",
-          "cpuMs": 700.713,
-          "gpuMs": 152.796,
-          "speedup": 4.586,
-          "cpuPlanningMs": 7.072,
-          "gpuPlanningMs": 9.558,
-          "cpuExecutionMs": 693.536,
-          "gpuExecutionMs": 142.981,
+          "cpuMs": 744.913,
+          "gpuMs": 152.068,
+          "speedup": 4.899,
+          "cpuPlanningMs": 6.685,
+          "gpuPlanningMs": 10.146,
+          "cpuExecutionMs": 738.2,
+          "gpuExecutionMs": 141.841,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 515,
           "parquetFiles": 35,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 4067024959,
+          "peakGpuMemoryBytes": 4067219087,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 0,
           "joinPartitioningStatus": "not_partitioned",
-          "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 108.918,
-          "sourceReadTimeMs": 109.012,
-          "operatorTimeMs": 86.483,
-          "materializationTimeMs": 0.18
+          "aggregateMergeStatus": "not_applicable",
+          "parquetReadTimeMs": 116.278,
+          "sourceReadTimeMs": 116.376,
+          "operatorTimeMs": 99.591,
+          "materializationTimeMs": 0.142
         },
         {
           "queryId": "Q03",
-          "cpuMs": 1420.075,
-          "gpuMs": 544.511,
-          "speedup": 2.608,
-          "cpuPlanningMs": 4.161,
-          "gpuPlanningMs": 8.375,
-          "cpuExecutionMs": 1415.706,
-          "gpuExecutionMs": 536.007,
+          "cpuMs": 1452.874,
+          "gpuMs": 471.35,
+          "speedup": 3.082,
+          "cpuPlanningMs": 4.086,
+          "gpuPlanningMs": 13.522,
+          "cpuExecutionMs": 1448.548,
+          "gpuExecutionMs": 457.657,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 1950,
           "parquetFiles": 15,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 28055954962,
+          "peakGpuMemoryBytes": 12838191080,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 378.885,
-          "sourceReadTimeMs": 380.364,
-          "operatorTimeMs": 98.301,
+          "parquetReadTimeMs": 562.636,
+          "sourceReadTimeMs": 565.058,
+          "operatorTimeMs": 94.221,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q04",
-          "cpuMs": 704.31,
-          "gpuMs": 288.019,
-          "speedup": 2.445,
-          "cpuPlanningMs": 3.178,
-          "gpuPlanningMs": 4.521,
-          "cpuExecutionMs": 701.062,
-          "gpuExecutionMs": 283.245,
+          "cpuMs": 725.031,
+          "gpuMs": 286.576,
+          "speedup": 2.53,
+          "cpuPlanningMs": 3.294,
+          "gpuPlanningMs": 9.99,
+          "cpuExecutionMs": 721.924,
+          "gpuExecutionMs": 276.839,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 1855,
           "parquetFiles": 10,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 18884940423,
+          "peakGpuMemoryBytes": 16783227376,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 0,
           "joinPartitioningStatus": "not_partitioned",
           "aggregateMergeStatus": "not_applicable",
-          "parquetReadTimeMs": 230.931,
-          "sourceReadTimeMs": 230.939,
-          "operatorTimeMs": 55.641,
+          "parquetReadTimeMs": 368.332,
+          "sourceReadTimeMs": 368.35,
+          "operatorTimeMs": 48.469,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q05",
-          "cpuMs": 2209.591,
-          "gpuMs": 697.587,
-          "speedup": 3.167,
-          "cpuPlanningMs": 5.621,
-          "gpuPlanningMs": 8.945,
-          "cpuExecutionMs": 2204.037,
-          "gpuExecutionMs": 688.642,
+          "cpuMs": 2231.331,
+          "gpuMs": 574.369,
+          "speedup": 3.885,
+          "cpuPlanningMs": 4.767,
+          "gpuPlanningMs": 14.108,
+          "cpuExecutionMs": 2226.45,
+          "gpuExecutionMs": 560.422,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 1970,
           "parquetFiles": 30,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 45985590268,
-          "sourcePredicatePushdownStatus": "absent,pruning_only",
+          "peakGpuMemoryBytes": 15873282326,
+          "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 10,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 455.086,
-          "sourceReadTimeMs": 455.264,
-          "operatorTimeMs": 127.376,
-          "materializationTimeMs": 0.043
+          "parquetReadTimeMs": 624.842,
+          "sourceReadTimeMs": 628.07,
+          "operatorTimeMs": 158.668,
+          "materializationTimeMs": 0.025
         },
         {
           "queryId": "Q06",
-          "cpuMs": 716.129,
-          "gpuMs": 285.456,
-          "speedup": 2.509,
-          "cpuPlanningMs": 2.093,
-          "gpuPlanningMs": 3.473,
-          "cpuExecutionMs": 714.036,
-          "gpuExecutionMs": 282.0,
+          "cpuMs": 575.211,
+          "gpuMs": 299.678,
+          "speedup": 1.919,
+          "cpuPlanningMs": 2.455,
+          "gpuPlanningMs": 8.29,
+          "cpuExecutionMs": 572.789,
+          "gpuExecutionMs": 291.256,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 1435,
           "parquetFiles": 5,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 11164973064,
+          "peakGpuMemoryBytes": 12764524559,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 0,
           "joinPartitioningStatus": "no_joins",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 409.646,
-          "sourceReadTimeMs": 414.759,
-          "operatorTimeMs": 93.922,
+          "parquetReadTimeMs": 451.065,
+          "sourceReadTimeMs": 456.671,
+          "operatorTimeMs": 99.071,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q07",
-          "cpuMs": 4061.415,
-          "gpuMs": 633.523,
-          "speedup": 6.411,
-          "cpuPlanningMs": 6.315,
-          "gpuPlanningMs": 11.796,
-          "cpuExecutionMs": 4055.1,
-          "gpuExecutionMs": 621.727,
+          "cpuMs": 4088.981,
+          "gpuMs": 560.178,
+          "speedup": 7.299,
+          "cpuPlanningMs": 5.572,
+          "gpuPlanningMs": 17.18,
+          "cpuExecutionMs": 4083.409,
+          "gpuExecutionMs": 542.79,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 1970,
           "parquetFiles": 30,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 26939981958,
+          "peakGpuMemoryBytes": 15475849576,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "not_applicable",
-          "parquetReadTimeMs": 479.286,
-          "sourceReadTimeMs": 479.485,
-          "operatorTimeMs": 98.444,
+          "parquetReadTimeMs": 659.417,
+          "sourceReadTimeMs": 660.665,
+          "operatorTimeMs": 149.003,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q08",
-          "cpuMs": 2356.062,
-          "gpuMs": 680.157,
-          "speedup": 3.464,
-          "cpuPlanningMs": 7.575,
-          "gpuPlanningMs": 11.677,
-          "cpuExecutionMs": 2348.498,
-          "gpuExecutionMs": 668.465,
+          "cpuMs": 2356.233,
+          "gpuMs": 599.556,
+          "speedup": 3.93,
+          "cpuPlanningMs": 6.143,
+          "gpuPlanningMs": 16.334,
+          "cpuExecutionMs": 2350.279,
+          "gpuExecutionMs": 583.644,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 2030,
           "parquetFiles": 40,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 32783067171,
+          "peakGpuMemoryBytes": 13726087979,
           "sourcePredicatePushdownStatus": "absent,pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
-          "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 564.024,
-          "sourceReadTimeMs": 564.259,
-          "operatorTimeMs": 95.646,
-          "materializationTimeMs": 0.043
+          "aggregateMergeStatus": "not_applicable",
+          "parquetReadTimeMs": 866.616,
+          "sourceReadTimeMs": 867.347,
+          "operatorTimeMs": 77.863,
+          "materializationTimeMs": 0.025
         },
         {
           "queryId": "Q09",
-          "cpuMs": 4536.664,
-          "gpuMs": 967.448,
-          "speedup": 4.689,
-          "cpuPlanningMs": 5.669,
-          "gpuPlanningMs": 8.29,
-          "cpuExecutionMs": 4531.034,
-          "gpuExecutionMs": 959.158,
+          "cpuMs": 4580.972,
+          "gpuMs": 787.954,
+          "speedup": 5.814,
+          "cpuPlanningMs": 5.296,
+          "gpuPlanningMs": 13.499,
+          "cpuExecutionMs": 4575.606,
+          "gpuExecutionMs": 774.803,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 2350,
           "parquetFiles": 30,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 39027589177,
+          "peakGpuMemoryBytes": 18352284593,
           "sourcePredicatePushdownStatus": "absent,pruning_only",
           "partitionedJoinCount": 10,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 625.619,
-          "sourceReadTimeMs": 626.09,
-          "operatorTimeMs": 232.444,
+          "parquetReadTimeMs": 823.411,
+          "sourceReadTimeMs": 839.908,
+          "operatorTimeMs": 304.759,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q10",
-          "cpuMs": 1737.304,
-          "gpuMs": 691.014,
-          "speedup": 2.514,
-          "cpuPlanningMs": 5.601,
-          "gpuPlanningMs": 10.607,
-          "cpuExecutionMs": 1731.703,
-          "gpuExecutionMs": 680.407,
+          "cpuMs": 1759.281,
+          "gpuMs": 621.836,
+          "speedup": 2.829,
+          "cpuPlanningMs": 4.756,
+          "gpuPlanningMs": 15.363,
+          "cpuExecutionMs": 1754.622,
+          "gpuExecutionMs": 606.302,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 1955,
           "parquetFiles": 20,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 24052274994,
+          "peakGpuMemoryBytes": 11517645990,
           "sourcePredicatePushdownStatus": "absent,pruning_only",
           "partitionedJoinCount": 10,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 439.091,
-          "sourceReadTimeMs": 444.919,
-          "operatorTimeMs": 130.503,
+          "parquetReadTimeMs": 566.987,
+          "sourceReadTimeMs": 570.865,
+          "operatorTimeMs": 191.156,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q11",
-          "cpuMs": 464.816,
-          "gpuMs": 137.91,
-          "speedup": 3.37,
-          "cpuPlanningMs": 4.911,
-          "gpuPlanningMs": 6.928,
-          "cpuExecutionMs": 459.675,
-          "gpuExecutionMs": 131.142,
+          "cpuMs": 489.162,
+          "gpuMs": 95.477,
+          "speedup": 5.123,
+          "cpuPlanningMs": 4.502,
+          "gpuPlanningMs": 7.463,
+          "cpuExecutionMs": 484.02,
+          "gpuExecutionMs": 88.015,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 440,
           "parquetFiles": 15,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 6720312774,
+          "peakGpuMemoryBytes": 6720312716,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
-          "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 57.436,
-          "sourceReadTimeMs": 57.492,
-          "operatorTimeMs": 7.223,
+          "aggregateMergeStatus": "not_applicable",
+          "parquetReadTimeMs": 57.644,
+          "sourceReadTimeMs": 57.697,
+          "operatorTimeMs": 8.131,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q12",
-          "cpuMs": 1178.515,
-          "gpuMs": 457.771,
-          "speedup": 2.574,
-          "cpuPlanningMs": 3.503,
-          "gpuPlanningMs": 6.781,
-          "cpuExecutionMs": 1175.066,
-          "gpuExecutionMs": 450.99,
+          "cpuMs": 711.338,
+          "gpuMs": 426.336,
+          "speedup": 1.668,
+          "cpuPlanningMs": 3.517,
+          "gpuPlanningMs": 12.277,
+          "cpuExecutionMs": 707.976,
+          "gpuExecutionMs": 414.35,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 1855,
           "parquetFiles": 10,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 31839015567,
+          "peakGpuMemoryBytes": 15366161117,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "partitioned",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 352.223,
-          "sourceReadTimeMs": 352.24,
-          "operatorTimeMs": 44.63,
+          "parquetReadTimeMs": 462.682,
+          "sourceReadTimeMs": 462.719,
+          "operatorTimeMs": 101.037,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q13",
-          "cpuMs": 1694.262,
-          "gpuMs": 350.709,
-          "speedup": 4.831,
-          "cpuPlanningMs": 2.735,
-          "gpuPlanningMs": 3.82,
-          "cpuExecutionMs": 1691.785,
-          "gpuExecutionMs": 346.784,
+          "cpuMs": 1784.397,
+          "gpuMs": 304.637,
+          "speedup": 5.857,
+          "cpuPlanningMs": 2.73,
+          "gpuPlanningMs": 5.266,
+          "cpuExecutionMs": 1781.666,
+          "gpuExecutionMs": 299.421,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 515,
           "parquetFiles": 10,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 17568893531,
+          "peakGpuMemoryBytes": 23322808630,
           "sourcePredicatePushdownStatus": "absent,pruning_only",
           "partitionedJoinCount": 0,
           "joinPartitioningStatus": "not_partitioned",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 265.67,
-          "sourceReadTimeMs": 265.68,
-          "operatorTimeMs": 118.366,
+          "parquetReadTimeMs": 341.767,
+          "sourceReadTimeMs": 341.776,
+          "operatorTimeMs": 118.935,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q14",
-          "cpuMs": 774.581,
-          "gpuMs": 431.83,
-          "speedup": 1.794,
-          "cpuPlanningMs": 3.359,
-          "gpuPlanningMs": 6.738,
-          "cpuExecutionMs": 771.237,
-          "gpuExecutionMs": 425.092,
+          "cpuMs": 815.236,
+          "gpuMs": 395.443,
+          "speedup": 2.062,
+          "cpuPlanningMs": 3.36,
+          "gpuPlanningMs": 11.273,
+          "cpuExecutionMs": 812.104,
+          "gpuExecutionMs": 384.17,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 1490,
           "parquetFiles": 10,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 23311421171,
+          "peakGpuMemoryBytes": 11593940652,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "partitioned",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 359.447,
-          "sourceReadTimeMs": 370.419,
-          "operatorTimeMs": 42.798,
+          "parquetReadTimeMs": 581.295,
+          "sourceReadTimeMs": 582.943,
+          "operatorTimeMs": 68.414,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q15",
-          "cpuMs": 1545.901,
-          "gpuMs": 410.279,
-          "speedup": 3.768,
-          "cpuPlanningMs": 4.796,
-          "gpuPlanningMs": 7.204,
-          "cpuExecutionMs": 1541.059,
-          "gpuExecutionMs": 403.182,
+          "cpuMs": 1622.333,
+          "gpuMs": 376.728,
+          "speedup": 4.306,
+          "cpuPlanningMs": 5.412,
+          "gpuPlanningMs": 11.583,
+          "cpuExecutionMs": 1617.467,
+          "gpuExecutionMs": 365.222,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 1445,
           "parquetFiles": 10,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 9717111109,
+          "peakGpuMemoryBytes": 12317434817,
           "sourcePredicatePushdownStatus": "absent,pruning_only",
           "partitionedJoinCount": 0,
           "joinPartitioningStatus": "not_partitioned",
-          "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 512.024,
-          "sourceReadTimeMs": 513.952,
-          "operatorTimeMs": 81.871,
+          "aggregateMergeStatus": "not_applicable",
+          "parquetReadTimeMs": 582.463,
+          "sourceReadTimeMs": 583.559,
+          "operatorTimeMs": 67.863,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q16",
-          "cpuMs": 443.024,
-          "gpuMs": 134.621,
-          "speedup": 3.291,
-          "cpuPlanningMs": 3.691,
-          "gpuPlanningMs": 4.739,
-          "cpuExecutionMs": 439.236,
-          "gpuExecutionMs": 129.882,
+          "cpuMs": 441.608,
+          "gpuMs": 126.191,
+          "speedup": 3.5,
+          "cpuPlanningMs": 3.827,
+          "gpuPlanningMs": 5.798,
+          "cpuExecutionMs": 437.781,
+          "gpuExecutionMs": 120.546,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 490,
           "parquetFiles": 15,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 3344714835,
+          "peakGpuMemoryBytes": 3344714821,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
-          "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 71.616,
-          "sourceReadTimeMs": 71.625,
-          "operatorTimeMs": 34.897,
+          "aggregateMergeStatus": "not_applicable",
+          "parquetReadTimeMs": 68.607,
+          "sourceReadTimeMs": 68.618,
+          "operatorTimeMs": 31.172,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q17",
-          "cpuMs": 3962.903,
-          "gpuMs": 972.239,
-          "speedup": 4.076,
-          "cpuPlanningMs": 3.962,
-          "gpuPlanningMs": 6.074,
-          "cpuExecutionMs": 3959.1,
-          "gpuExecutionMs": 966.239,
+          "cpuMs": 4083.097,
+          "gpuMs": 764.366,
+          "speedup": 5.342,
+          "cpuPlanningMs": 3.985,
+          "gpuPlanningMs": 10.985,
+          "cpuExecutionMs": 4079.086,
+          "gpuExecutionMs": 753.122,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 2925,
           "parquetFiles": 15,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 32011924009,
+          "peakGpuMemoryBytes": 27282800028,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 575.056,
-          "sourceReadTimeMs": 596.216,
-          "operatorTimeMs": 427.927,
+          "parquetReadTimeMs": 820.799,
+          "sourceReadTimeMs": 825.644,
+          "operatorTimeMs": 275.696,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q18",
-          "cpuMs": 7594.32,
-          "gpuMs": 679.053,
-          "speedup": 11.184,
-          "cpuPlanningMs": 3.967,
-          "gpuPlanningMs": 6.273,
-          "cpuExecutionMs": 7590.091,
-          "gpuExecutionMs": 672.939,
+          "cpuMs": 5063.329,
+          "gpuMs": 549.094,
+          "speedup": 9.221,
+          "cpuPlanningMs": 4.154,
+          "gpuPlanningMs": 11.903,
+          "cpuExecutionMs": 5059.352,
+          "gpuExecutionMs": 537.175,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 3385,
           "parquetFiles": 20,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 31611817841,
+          "peakGpuMemoryBytes": 17635077156,
           "sourcePredicatePushdownStatus": "absent,pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 445.12,
-          "sourceReadTimeMs": 445.426,
-          "operatorTimeMs": 175.478,
+          "parquetReadTimeMs": 597.998,
+          "sourceReadTimeMs": 602.426,
+          "operatorTimeMs": 105.413,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q19",
-          "cpuMs": 1303.633,
-          "gpuMs": 577.455,
-          "speedup": 2.258,
-          "cpuPlanningMs": 3.799,
-          "gpuPlanningMs": 6.331,
-          "cpuExecutionMs": 1299.914,
-          "gpuExecutionMs": 570.908,
+          "cpuMs": 1334.397,
+          "gpuMs": 479.502,
+          "speedup": 2.783,
+          "cpuPlanningMs": 4.122,
+          "gpuPlanningMs": 10.959,
+          "cpuExecutionMs": 1330.6,
+          "gpuExecutionMs": 468.627,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 1490,
           "parquetFiles": 10,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 18593161177,
+          "peakGpuMemoryBytes": 9023324134,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "partitioned",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 443.009,
-          "sourceReadTimeMs": 458.089,
-          "operatorTimeMs": 96.569,
+          "parquetReadTimeMs": 700.911,
+          "sourceReadTimeMs": 708.464,
+          "operatorTimeMs": 115.55,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q20",
-          "cpuMs": 1504.697,
-          "gpuMs": 556.247,
-          "speedup": 2.705,
-          "cpuPlanningMs": 5.084,
-          "gpuPlanningMs": 7.637,
-          "cpuExecutionMs": 1499.612,
-          "gpuExecutionMs": 548.76,
+          "cpuMs": 1763.152,
+          "gpuMs": 543.226,
+          "speedup": 3.246,
+          "cpuPlanningMs": 4.835,
+          "gpuPlanningMs": 12.172,
+          "cpuExecutionMs": 1758.095,
+          "gpuExecutionMs": 531.122,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 1930,
           "parquetFiles": 25,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 13031913087,
+          "peakGpuMemoryBytes": 17668339298,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 576.396,
-          "sourceReadTimeMs": 576.585,
-          "operatorTimeMs": 132.603,
+          "parquetReadTimeMs": 661.514,
+          "sourceReadTimeMs": 661.793,
+          "operatorTimeMs": 131.133,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q21",
-          "cpuMs": 6754.908,
-          "gpuMs": 683.145,
-          "speedup": 9.888,
-          "cpuPlanningMs": 5.938,
-          "gpuPlanningMs": 12.892,
-          "cpuExecutionMs": 6748.789,
-          "gpuExecutionMs": 670.355,
+          "cpuMs": 6835.157,
+          "gpuMs": 637.536,
+          "speedup": 10.721,
+          "cpuPlanningMs": 5.412,
+          "gpuPlanningMs": 18.456,
+          "cpuExecutionMs": 6829.745,
+          "gpuExecutionMs": 618.785,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 3305,
           "parquetFiles": 25,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 31281866724,
+          "peakGpuMemoryBytes": 26811463305,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "not_applicable",
-          "parquetReadTimeMs": 548.399,
-          "sourceReadTimeMs": 548.418,
-          "operatorTimeMs": 121.88,
+          "parquetReadTimeMs": 869.206,
+          "sourceReadTimeMs": 869.248,
+          "operatorTimeMs": 110.378,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q22",
-          "cpuMs": 343.636,
-          "gpuMs": 152.493,
-          "speedup": 2.253,
-          "cpuPlanningMs": 3.895,
-          "gpuPlanningMs": 5.682,
-          "cpuExecutionMs": 339.832,
-          "gpuExecutionMs": 146.774,
+          "cpuMs": 357.037,
+          "gpuMs": 129.084,
+          "speedup": 2.766,
+          "cpuPlanningMs": 4.515,
+          "gpuPlanningMs": 7.146,
+          "cpuExecutionMs": 352.189,
+          "gpuExecutionMs": 121.885,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 610,
           "parquetFiles": 15,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 3501396873,
+          "peakGpuMemoryBytes": 3852976923,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 0,
           "joinPartitioningStatus": "not_partitioned",
           "aggregateMergeStatus": "not_applicable",
-          "parquetReadTimeMs": 119.245,
-          "sourceReadTimeMs": 119.323,
-          "operatorTimeMs": 26.581,
+          "parquetReadTimeMs": 99.677,
+          "sourceReadTimeMs": 99.763,
+          "operatorTimeMs": 18.745,
           "materializationTimeMs": 0.0
+        }
+      ],
+      "memoryLimits": [
+        {
+          "limitBytes": 68719476736,
+          "completedCount": 22,
+          "gpuTotalMs": 9796.515,
+          "maxPeakGpuMemoryBytes": 27282800028,
+          "pageCache": {
+            "totalBytes": 35790809382,
+            "residentFractionBefore": 1.0,
+            "residentFractionAfter": 1.0
+          },
+          "rows": [
+            {
+              "queryId": "Q01",
+              "gpuMs": 646.592,
+              "peakGpuMemoryBytes": 23582690477,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q02",
+              "gpuMs": 147.445,
+              "peakGpuMemoryBytes": 4067219087,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q03",
+              "gpuMs": 468.488,
+              "peakGpuMemoryBytes": 12838191080,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q04",
+              "gpuMs": 284.135,
+              "peakGpuMemoryBytes": 16825714615,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q05",
+              "gpuMs": 580.115,
+              "peakGpuMemoryBytes": 15873282326,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q06",
+              "gpuMs": 292.278,
+              "peakGpuMemoryBytes": 12515671003,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q07",
+              "gpuMs": 562.323,
+              "peakGpuMemoryBytes": 18391734644,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q08",
+              "gpuMs": 603.025,
+              "peakGpuMemoryBytes": 13825705257,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q09",
+              "gpuMs": 807.488,
+              "peakGpuMemoryBytes": 19669188927,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q10",
+              "gpuMs": 616.362,
+              "peakGpuMemoryBytes": 11345585557,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q11",
+              "gpuMs": 95.934,
+              "peakGpuMemoryBytes": 6720312716,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q12",
+              "gpuMs": 419.758,
+              "peakGpuMemoryBytes": 15366161117,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q13",
+              "gpuMs": 294.171,
+              "peakGpuMemoryBytes": 23322808630,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q14",
+              "gpuMs": 398.674,
+              "peakGpuMemoryBytes": 11593940652,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q15",
+              "gpuMs": 367.514,
+              "peakGpuMemoryBytes": 12317434817,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q16",
+              "gpuMs": 125.461,
+              "peakGpuMemoryBytes": 3344714821,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q17",
+              "gpuMs": 768.735,
+              "peakGpuMemoryBytes": 27282800028,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q18",
+              "gpuMs": 546.47,
+              "peakGpuMemoryBytes": 17635077156,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q19",
+              "gpuMs": 469.161,
+              "peakGpuMemoryBytes": 9023324134,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q20",
+              "gpuMs": 533.726,
+              "peakGpuMemoryBytes": 17668330970,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q21",
+              "gpuMs": 641.104,
+              "peakGpuMemoryBytes": 26811463305,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q22",
+              "gpuMs": 127.556,
+              "peakGpuMemoryBytes": 3852976923,
+              "failureCode": null
+            }
+          ]
+        },
+        {
+          "limitBytes": 51539607552,
+          "completedCount": 22,
+          "gpuTotalMs": 9882.005,
+          "maxPeakGpuMemoryBytes": 26811463305,
+          "pageCache": {
+            "totalBytes": 35790809382,
+            "residentFractionBefore": 1.0,
+            "residentFractionAfter": 1.0
+          },
+          "rows": [
+            {
+              "queryId": "Q01",
+              "gpuMs": 671.818,
+              "peakGpuMemoryBytes": 16251313145,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q02",
+              "gpuMs": 149.603,
+              "peakGpuMemoryBytes": 4067219087,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q03",
+              "gpuMs": 466.009,
+              "peakGpuMemoryBytes": 12838191080,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q04",
+              "gpuMs": 280.262,
+              "peakGpuMemoryBytes": 16825714611,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q05",
+              "gpuMs": 574.265,
+              "peakGpuMemoryBytes": 15873282326,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q06",
+              "gpuMs": 297.636,
+              "peakGpuMemoryBytes": 9503082823,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q07",
+              "gpuMs": 567.797,
+              "peakGpuMemoryBytes": 18165848187,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q08",
+              "gpuMs": 593.995,
+              "peakGpuMemoryBytes": 13726087975,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q09",
+              "gpuMs": 814.715,
+              "peakGpuMemoryBytes": 18625705369,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q10",
+              "gpuMs": 609.605,
+              "peakGpuMemoryBytes": 11517645990,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q11",
+              "gpuMs": 95.873,
+              "peakGpuMemoryBytes": 6720312716,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q12",
+              "gpuMs": 422.204,
+              "peakGpuMemoryBytes": 17302859034,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q13",
+              "gpuMs": 311.635,
+              "peakGpuMemoryBytes": 17245884333,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q14",
+              "gpuMs": 388.995,
+              "peakGpuMemoryBytes": 11593940652,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q15",
+              "gpuMs": 367.816,
+              "peakGpuMemoryBytes": 9448552884,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q16",
+              "gpuMs": 124.893,
+              "peakGpuMemoryBytes": 3344714821,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q17",
+              "gpuMs": 797.839,
+              "peakGpuMemoryBytes": 24427113350,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q18",
+              "gpuMs": 572.382,
+              "peakGpuMemoryBytes": 21858648396,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q19",
+              "gpuMs": 482.984,
+              "peakGpuMemoryBytes": 8983319018,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q20",
+              "gpuMs": 524.927,
+              "peakGpuMemoryBytes": 12746020986,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q21",
+              "gpuMs": 637.926,
+              "peakGpuMemoryBytes": 26811463305,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q22",
+              "gpuMs": 128.826,
+              "peakGpuMemoryBytes": 3852976923,
+              "failureCode": null
+            }
+          ]
+        },
+        {
+          "limitBytes": 34359738368,
+          "completedCount": 22,
+          "gpuTotalMs": 10304.056,
+          "maxPeakGpuMemoryBytes": 20801920256,
+          "pageCache": {
+            "totalBytes": 35790809382,
+            "residentFractionBefore": 1.0,
+            "residentFractionAfter": 1.0
+          },
+          "rows": [
+            {
+              "queryId": "Q01",
+              "gpuMs": 702.006,
+              "peakGpuMemoryBytes": 9275367646,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q02",
+              "gpuMs": 145.576,
+              "peakGpuMemoryBytes": 4067219087,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q03",
+              "gpuMs": 463.714,
+              "peakGpuMemoryBytes": 12838191080,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q04",
+              "gpuMs": 287.383,
+              "peakGpuMemoryBytes": 16783236600,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q05",
+              "gpuMs": 572.554,
+              "peakGpuMemoryBytes": 15873282326,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q06",
+              "gpuMs": 344.146,
+              "peakGpuMemoryBytes": 5408534121,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q07",
+              "gpuMs": 573.537,
+              "peakGpuMemoryBytes": 15455193197,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q08",
+              "gpuMs": 605.933,
+              "peakGpuMemoryBytes": 13825705257,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q09",
+              "gpuMs": 807.016,
+              "peakGpuMemoryBytes": 18825787468,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q10",
+              "gpuMs": 610.859,
+              "peakGpuMemoryBytes": 12119827331,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q11",
+              "gpuMs": 94.817,
+              "peakGpuMemoryBytes": 6720312716,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q12",
+              "gpuMs": 429.23,
+              "peakGpuMemoryBytes": 15366161205,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q13",
+              "gpuMs": 303.882,
+              "peakGpuMemoryBytes": 12014624057,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q14",
+              "gpuMs": 398.969,
+              "peakGpuMemoryBytes": 11593940652,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q15",
+              "gpuMs": 398.274,
+              "peakGpuMemoryBytes": 6411419999,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q16",
+              "gpuMs": 126.743,
+              "peakGpuMemoryBytes": 3344714821,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q17",
+              "gpuMs": 810.54,
+              "peakGpuMemoryBytes": 20801920256,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q18",
+              "gpuMs": 558.631,
+              "peakGpuMemoryBytes": 14666456224,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q19",
+              "gpuMs": 485.633,
+              "peakGpuMemoryBytes": 8983319018,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q20",
+              "gpuMs": 549.085,
+              "peakGpuMemoryBytes": 9135040284,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q21",
+              "gpuMs": 906.208,
+              "peakGpuMemoryBytes": 20741759721,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q22",
+              "gpuMs": 129.32,
+              "peakGpuMemoryBytes": 3852976923,
+              "failureCode": null
+            }
+          ]
+        },
+        {
+          "limitBytes": 25769803776,
+          "completedCount": 22,
+          "gpuTotalMs": 10711.176,
+          "maxPeakGpuMemoryBytes": 20741759721,
+          "pageCache": {
+            "totalBytes": 35790809382,
+            "residentFractionBefore": 1.0,
+            "residentFractionAfter": 1.0
+          },
+          "rows": [
+            {
+              "queryId": "Q01",
+              "gpuMs": 844.445,
+              "peakGpuMemoryBytes": 10142012603,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q02",
+              "gpuMs": 146.439,
+              "peakGpuMemoryBytes": 4067219087,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q03",
+              "gpuMs": 465.403,
+              "peakGpuMemoryBytes": 12838191080,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q04",
+              "gpuMs": 282.655,
+              "peakGpuMemoryBytes": 16773384656,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q05",
+              "gpuMs": 577.739,
+              "peakGpuMemoryBytes": 15873282326,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q06",
+              "gpuMs": 391.122,
+              "peakGpuMemoryBytes": 7025177988,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q07",
+              "gpuMs": 561.523,
+              "peakGpuMemoryBytes": 15450193121,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q08",
+              "gpuMs": 599.606,
+              "peakGpuMemoryBytes": 13825705257,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q09",
+              "gpuMs": 851.657,
+              "peakGpuMemoryBytes": 18423600111,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q10",
+              "gpuMs": 619.793,
+              "peakGpuMemoryBytes": 12118602671,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q11",
+              "gpuMs": 95.571,
+              "peakGpuMemoryBytes": 6720468976,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q12",
+              "gpuMs": 428.909,
+              "peakGpuMemoryBytes": 13793228863,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q13",
+              "gpuMs": 333.526,
+              "peakGpuMemoryBytes": 9342621756,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q14",
+              "gpuMs": 400.423,
+              "peakGpuMemoryBytes": 11593940652,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q15",
+              "gpuMs": 469.367,
+              "peakGpuMemoryBytes": 5363141545,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q16",
+              "gpuMs": 126.217,
+              "peakGpuMemoryBytes": 3344714821,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q17",
+              "gpuMs": 828.622,
+              "peakGpuMemoryBytes": 18634658970,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q18",
+              "gpuMs": 572.506,
+              "peakGpuMemoryBytes": 12795200700,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q19",
+              "gpuMs": 494.441,
+              "peakGpuMemoryBytes": 8983319018,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q20",
+              "gpuMs": 593.741,
+              "peakGpuMemoryBytes": 8604925594,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q21",
+              "gpuMs": 899.672,
+              "peakGpuMemoryBytes": 20741759721,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q22",
+              "gpuMs": 127.799,
+              "peakGpuMemoryBytes": 3852976923,
+              "failureCode": null
+            }
+          ]
+        },
+        {
+          "limitBytes": 17179869184,
+          "completedCount": 22,
+          "gpuTotalMs": 11471.356,
+          "maxPeakGpuMemoryBytes": 16603606629,
+          "pageCache": {
+            "totalBytes": 35790809382,
+            "residentFractionBefore": 1.0,
+            "residentFractionAfter": 1.0
+          },
+          "rows": [
+            {
+              "queryId": "Q01",
+              "gpuMs": 954.95,
+              "peakGpuMemoryBytes": 5258308367,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q02",
+              "gpuMs": 144.71,
+              "peakGpuMemoryBytes": 4067219087,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q03",
+              "gpuMs": 483.016,
+              "peakGpuMemoryBytes": 7343398444,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q04",
+              "gpuMs": 281.331,
+              "peakGpuMemoryBytes": 11244980182,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q05",
+              "gpuMs": 591.573,
+              "peakGpuMemoryBytes": 12921039568,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q06",
+              "gpuMs": 453.004,
+              "peakGpuMemoryBytes": 2885418888,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q07",
+              "gpuMs": 606.903,
+              "peakGpuMemoryBytes": 10989246753,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q08",
+              "gpuMs": 619.596,
+              "peakGpuMemoryBytes": 10097678365,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q09",
+              "gpuMs": 996.741,
+              "peakGpuMemoryBytes": 13306880869,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q10",
+              "gpuMs": 710.599,
+              "peakGpuMemoryBytes": 9821983424,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q11",
+              "gpuMs": 95.664,
+              "peakGpuMemoryBytes": 6720625236,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q12",
+              "gpuMs": 457.306,
+              "peakGpuMemoryBytes": 11437803091,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q13",
+              "gpuMs": 344.543,
+              "peakGpuMemoryBytes": 6660908121,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q14",
+              "gpuMs": 390.994,
+              "peakGpuMemoryBytes": 8341331714,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q15",
+              "gpuMs": 511.72,
+              "peakGpuMemoryBytes": 3803884948,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q16",
+              "gpuMs": 144.656,
+              "peakGpuMemoryBytes": 3344714821,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q17",
+              "gpuMs": 889.946,
+              "peakGpuMemoryBytes": 12228166488,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q18",
+              "gpuMs": 577.976,
+              "peakGpuMemoryBytes": 10236471884,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q19",
+              "gpuMs": 543.583,
+              "peakGpuMemoryBytes": 6089362894,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q20",
+              "gpuMs": 643.958,
+              "peakGpuMemoryBytes": 6798172790,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q21",
+              "gpuMs": 899.464,
+              "peakGpuMemoryBytes": 16603606629,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q22",
+              "gpuMs": 129.123,
+              "peakGpuMemoryBytes": 3852976923,
+              "failureCode": null
+            }
+          ]
+        },
+        {
+          "limitBytes": 12884901888,
+          "completedCount": 22,
+          "gpuTotalMs": 12564.752,
+          "maxPeakGpuMemoryBytes": 12624606828,
+          "pageCache": {
+            "totalBytes": 35790809382,
+            "residentFractionBefore": 1.0,
+            "residentFractionAfter": 1.0
+          },
+          "rows": [
+            {
+              "queryId": "Q01",
+              "gpuMs": 1040.412,
+              "peakGpuMemoryBytes": 6385999464,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q02",
+              "gpuMs": 142.048,
+              "peakGpuMemoryBytes": 4067219087,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q03",
+              "gpuMs": 501.602,
+              "peakGpuMemoryBytes": 6726218923,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q04",
+              "gpuMs": 274.555,
+              "peakGpuMemoryBytes": 8520156252,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q05",
+              "gpuMs": 613.58,
+              "peakGpuMemoryBytes": 8880117973,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q06",
+              "gpuMs": 514.103,
+              "peakGpuMemoryBytes": 2007728304,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q07",
+              "gpuMs": 699.442,
+              "peakGpuMemoryBytes": 9326662022,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q08",
+              "gpuMs": 621.564,
+              "peakGpuMemoryBytes": 7754394423,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q09",
+              "gpuMs": 1243.598,
+              "peakGpuMemoryBytes": 11019822173,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q10",
+              "gpuMs": 800.292,
+              "peakGpuMemoryBytes": 8785809168,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q11",
+              "gpuMs": 99.715,
+              "peakGpuMemoryBytes": 6314108824,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q12",
+              "gpuMs": 504.351,
+              "peakGpuMemoryBytes": 9605140432,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q13",
+              "gpuMs": 376.5,
+              "peakGpuMemoryBytes": 5003844177,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q14",
+              "gpuMs": 415.28,
+              "peakGpuMemoryBytes": 6481026451,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q15",
+              "gpuMs": 562.806,
+              "peakGpuMemoryBytes": 2947249003,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q16",
+              "gpuMs": 145.285,
+              "peakGpuMemoryBytes": 3344714821,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q17",
+              "gpuMs": 1035.673,
+              "peakGpuMemoryBytes": 11240881456,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q18",
+              "gpuMs": 652.407,
+              "peakGpuMemoryBytes": 8745799492,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q19",
+              "gpuMs": 588.846,
+              "peakGpuMemoryBytes": 4564711369,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q20",
+              "gpuMs": 677.865,
+              "peakGpuMemoryBytes": 5894613906,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q21",
+              "gpuMs": 927.363,
+              "peakGpuMemoryBytes": 12624606828,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q22",
+              "gpuMs": 127.465,
+              "peakGpuMemoryBytes": 3852976923,
+              "failureCode": null
+            }
+          ]
+        },
+        {
+          "limitBytes": 8589934592,
+          "completedCount": 22,
+          "gpuTotalMs": 15378.592,
+          "maxPeakGpuMemoryBytes": 8537592474,
+          "pageCache": {
+            "totalBytes": 35790809382,
+            "residentFractionBefore": 1.0,
+            "residentFractionAfter": 1.0
+          },
+          "rows": [
+            {
+              "queryId": "Q01",
+              "gpuMs": 1291.431,
+              "peakGpuMemoryBytes": 4131496369,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q02",
+              "gpuMs": 147.191,
+              "peakGpuMemoryBytes": 5163207564,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q03",
+              "gpuMs": 562.968,
+              "peakGpuMemoryBytes": 5617372785,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q04",
+              "gpuMs": 299.727,
+              "peakGpuMemoryBytes": 5665294530,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q05",
+              "gpuMs": 660.105,
+              "peakGpuMemoryBytes": 6071320360,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q06",
+              "gpuMs": 601.628,
+              "peakGpuMemoryBytes": 1505131020,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q07",
+              "gpuMs": 889.597,
+              "peakGpuMemoryBytes": 6247944272,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q08",
+              "gpuMs": 652.73,
+              "peakGpuMemoryBytes": 5863334811,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q09",
+              "gpuMs": 2389.874,
+              "peakGpuMemoryBytes": 8537592474,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q10",
+              "gpuMs": 972.455,
+              "peakGpuMemoryBytes": 8250301806,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q11",
+              "gpuMs": 101.924,
+              "peakGpuMemoryBytes": 6268233716,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q12",
+              "gpuMs": 656.566,
+              "peakGpuMemoryBytes": 7404091602,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q13",
+              "gpuMs": 444.437,
+              "peakGpuMemoryBytes": 3800018353,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q14",
+              "gpuMs": 474.32,
+              "peakGpuMemoryBytes": 4543798820,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q15",
+              "gpuMs": 639.647,
+              "peakGpuMemoryBytes": 2234414937,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q16",
+              "gpuMs": 148.21,
+              "peakGpuMemoryBytes": 3344871089,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q17",
+              "gpuMs": 1145.33,
+              "peakGpuMemoryBytes": 7376406080,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q18",
+              "gpuMs": 680.927,
+              "peakGpuMemoryBytes": 6947772232,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q19",
+              "gpuMs": 681.353,
+              "peakGpuMemoryBytes": 2800557716,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q20",
+              "gpuMs": 773.423,
+              "peakGpuMemoryBytes": 4475165883,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q21",
+              "gpuMs": 1037.36,
+              "peakGpuMemoryBytes": 6780867927,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q22",
+              "gpuMs": 127.389,
+              "peakGpuMemoryBytes": 3852976923,
+              "failureCode": null
+            }
+          ]
         }
       ]
     },
@@ -1367,581 +2377,1286 @@ export const tpchBenchmark = {
       },
       "pageCache": {
         "totalBytes": 181375044064,
-        "residentFractionBefore": 0.0,
-        "residentFractionAfter": 0.508
+        "residentFractionBefore": 0.8616,
+        "residentFractionAfter": 0.4657
       },
       "summary": {
         "queryCount": 22,
-        "cpuTotalMs": 257283.876,
-        "gpuTotalMs": 54895.325,
-        "speedup": 4.687,
-        "cpuPlanningTotalMs": 119.979,
-        "gpuPlanningTotalMs": 291.02,
-        "cpuPlanningShare": 0.00047,
-        "gpuPlanningShare": 0.0053,
+        "cpuTotalMs": 242131.374,
+        "gpuTotalMs": 46235.138,
+        "speedup": 5.237,
+        "cpuPlanningTotalMs": 117.644,
+        "gpuPlanningTotalMs": 729.86,
+        "cpuPlanningShare": 0.00049,
+        "gpuPlanningShare": 0.01579,
         "nativeQueryCount": 22,
         "parityMatchedCount": 22,
         "allPlanningAccepted": true,
         "allRuntimeSucceeded": true,
         "allParityMatched": true,
-        "maxPeakMemoryOperatorClassBytes": 144001355616,
+        "maxPeakGpuMemoryBytes": 55449323912,
         "parquetFilesSummedAcrossQueries": 405,
         "rowGroupsSelectedSummedAcrossQueries": 192790,
         "fastestSpeedupQuery": "Q18",
-        "slowestSpeedupQuery": "Q14"
+        "slowestSpeedupQuery": "Q12"
       },
       "rows": [
         {
           "queryId": "Q01",
-          "cpuMs": 10326.206,
-          "gpuMs": 3810.178,
-          "speedup": 2.71,
-          "cpuPlanningMs": 4.181,
-          "gpuPlanningMs": 9.293,
-          "cpuExecutionMs": 10321.923,
-          "gpuExecutionMs": 3801.021,
+          "cpuMs": 11250.71,
+          "gpuMs": 3079.08,
+          "speedup": 3.654,
+          "cpuPlanningMs": 4.554,
+          "gpuPlanningMs": 29.379,
+          "cpuExecutionMs": 11246.067,
+          "gpuExecutionMs": 3049.893,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 7155,
           "parquetFiles": 5,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 15063039396,
+          "peakGpuMemoryBytes": 18441501979,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 0,
           "joinPartitioningStatus": "no_joins",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 3325.18,
-          "sourceReadTimeMs": 3363.813,
-          "operatorTimeMs": 3093.891,
+          "parquetReadTimeMs": 3348.914,
+          "sourceReadTimeMs": 3390.985,
+          "operatorTimeMs": 2207.672,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q02",
-          "cpuMs": 3107.641,
-          "gpuMs": 357.027,
-          "speedup": 8.704,
-          "cpuPlanningMs": 7.457,
-          "gpuPlanningMs": 10.66,
-          "cpuExecutionMs": 3100.073,
-          "gpuExecutionMs": 346.657,
+          "cpuMs": 3204.635,
+          "gpuMs": 343.156,
+          "speedup": 9.339,
+          "cpuPlanningMs": 6.442,
+          "gpuPlanningMs": 13.009,
+          "cpuExecutionMs": 3198.316,
+          "gpuExecutionMs": 330.193,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 2455,
           "parquetFiles": 35,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 20310039405,
+          "peakGpuMemoryBytes": 20311008552,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
-          "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 270.209,
-          "sourceReadTimeMs": 270.316,
-          "operatorTimeMs": 249.834,
-          "materializationTimeMs": 0.419
+          "aggregateMergeStatus": "not_applicable",
+          "parquetReadTimeMs": 290.19,
+          "sourceReadTimeMs": 290.306,
+          "operatorTimeMs": 245.21,
+          "materializationTimeMs": 0.689
         },
         {
           "queryId": "Q03",
-          "cpuMs": 7292.911,
-          "gpuMs": 2762.703,
-          "speedup": 2.64,
-          "cpuPlanningMs": 5.417,
-          "gpuPlanningMs": 20.201,
-          "cpuExecutionMs": 7287.655,
-          "gpuExecutionMs": 2742.502,
+          "cpuMs": 7333.002,
+          "gpuMs": 2188.891,
+          "speedup": 3.35,
+          "cpuPlanningMs": 4.878,
+          "gpuPlanningMs": 46.852,
+          "cpuExecutionMs": 7327.794,
+          "gpuExecutionMs": 2142.607,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 9725,
           "parquetFiles": 15,
-          "peakMemoryOperatorClass": "partition",
-          "peakMemoryOperatorClassBytes": 64690470840,
+          "peakGpuMemoryBytes": 20142721791,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 10,
           "joinPartitioningStatus": "partitioned",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 1849.09,
-          "sourceReadTimeMs": 1849.993,
-          "operatorTimeMs": 520.659,
+          "parquetReadTimeMs": 2733.816,
+          "sourceReadTimeMs": 2745.102,
+          "operatorTimeMs": 676.841,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q04",
-          "cpuMs": 3922.081,
-          "gpuMs": 1626.253,
-          "speedup": 2.412,
-          "cpuPlanningMs": 4.255,
-          "gpuPlanningMs": 7.936,
-          "cpuExecutionMs": 3918.123,
-          "gpuExecutionMs": 1618.449,
+          "cpuMs": 4033.73,
+          "gpuMs": 1174.921,
+          "speedup": 3.433,
+          "cpuPlanningMs": 4.217,
+          "gpuPlanningMs": 33.091,
+          "cpuExecutionMs": 4029.685,
+          "gpuExecutionMs": 1141.224,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 9255,
           "parquetFiles": 10,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 33884533484,
+          "peakGpuMemoryBytes": 17729363775,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 0,
           "joinPartitioningStatus": "not_partitioned",
           "aggregateMergeStatus": "not_applicable",
-          "parquetReadTimeMs": 1309.966,
-          "sourceReadTimeMs": 1309.99,
-          "operatorTimeMs": 289.523,
+          "parquetReadTimeMs": 1819.115,
+          "sourceReadTimeMs": 1819.202,
+          "operatorTimeMs": 241.206,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q05",
-          "cpuMs": 12045.874,
-          "gpuMs": 3390.822,
-          "speedup": 3.552,
-          "cpuPlanningMs": 6.912,
-          "gpuPlanningMs": 15.045,
-          "cpuExecutionMs": 12038.962,
-          "gpuExecutionMs": 3375.65,
+          "cpuMs": 12200.006,
+          "gpuMs": 2695.275,
+          "speedup": 4.526,
+          "cpuPlanningMs": 6.055,
+          "gpuPlanningMs": 41.148,
+          "cpuExecutionMs": 12194.116,
+          "gpuExecutionMs": 2654.912,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 9770,
           "parquetFiles": 30,
-          "peakMemoryOperatorClass": "partition",
-          "peakMemoryOperatorClassBytes": 144001355616,
-          "sourcePredicatePushdownStatus": "absent,pruning_only",
+          "peakGpuMemoryBytes": 18169622589,
+          "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 10,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 2116.833,
-          "sourceReadTimeMs": 2117.925,
-          "operatorTimeMs": 668.856,
-          "materializationTimeMs": 0.051
+          "parquetReadTimeMs": 3073.414,
+          "sourceReadTimeMs": 3104.559,
+          "operatorTimeMs": 1212.703,
+          "materializationTimeMs": 0.031
         },
         {
           "queryId": "Q06",
-          "cpuMs": 3456.362,
-          "gpuMs": 1198.668,
-          "speedup": 2.884,
-          "cpuPlanningMs": 2.993,
-          "gpuPlanningMs": 6.735,
-          "cpuExecutionMs": 3453.43,
-          "gpuExecutionMs": 1191.933,
+          "cpuMs": 2707.376,
+          "gpuMs": 1332.71,
+          "speedup": 2.031,
+          "cpuPlanningMs": 3.481,
+          "gpuPlanningMs": 28.351,
+          "cpuExecutionMs": 2704.151,
+          "gpuExecutionMs": 1304.754,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 7155,
           "parquetFiles": 5,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 13962530340,
+          "peakGpuMemoryBytes": 10661500038,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 0,
           "joinPartitioningStatus": "no_joins",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 1891.837,
-          "sourceReadTimeMs": 1906.719,
-          "operatorTimeMs": 402.315,
+          "parquetReadTimeMs": 2173.075,
+          "sourceReadTimeMs": 2187.402,
+          "operatorTimeMs": 390.249,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q07",
-          "cpuMs": 21936.131,
-          "gpuMs": 3007.442,
-          "speedup": 7.294,
-          "cpuPlanningMs": 7.445,
-          "gpuPlanningMs": 26.745,
-          "cpuExecutionMs": 21928.561,
-          "gpuExecutionMs": 2980.952,
+          "cpuMs": 22033.33,
+          "gpuMs": 2581.013,
+          "speedup": 8.537,
+          "cpuPlanningMs": 6.791,
+          "gpuPlanningMs": 52.663,
+          "cpuExecutionMs": 22026.299,
+          "gpuExecutionMs": 2526.176,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 9770,
           "parquetFiles": 30,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 55136614279,
+          "peakGpuMemoryBytes": 36652408571,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 10,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "not_applicable",
-          "parquetReadTimeMs": 2254.689,
-          "sourceReadTimeMs": 2255.776,
-          "operatorTimeMs": 479.868,
+          "parquetReadTimeMs": 3042.75,
+          "sourceReadTimeMs": 3055.639,
+          "operatorTimeMs": 897.014,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q08",
-          "cpuMs": 11439.176,
-          "gpuMs": 3203.014,
-          "speedup": 3.571,
-          "cpuPlanningMs": 9.061,
-          "gpuPlanningMs": 17.84,
-          "cpuExecutionMs": 11430.113,
-          "gpuExecutionMs": 3185.175,
+          "cpuMs": 11766.031,
+          "gpuMs": 2524.574,
+          "speedup": 4.661,
+          "cpuPlanningMs": 7.91,
+          "gpuPlanningMs": 44.474,
+          "cpuExecutionMs": 11758.411,
+          "gpuExecutionMs": 2480.549,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 10040,
           "parquetFiles": 40,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 38188057376,
+          "peakGpuMemoryBytes": 18002816723,
           "sourcePredicatePushdownStatus": "absent,pruning_only",
           "partitionedJoinCount": 15,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 2674.407,
-          "sourceReadTimeMs": 2675.491,
-          "operatorTimeMs": 448.616,
-          "materializationTimeMs": 0.045
+          "parquetReadTimeMs": 4055.86,
+          "sourceReadTimeMs": 4066.131,
+          "operatorTimeMs": 385.678,
+          "materializationTimeMs": 0.027
         },
         {
           "queryId": "Q09",
-          "cpuMs": 22912.191,
-          "gpuMs": 4586.316,
-          "speedup": 4.996,
-          "cpuPlanningMs": 6.95,
-          "gpuPlanningMs": 12.353,
-          "cpuExecutionMs": 22905.395,
-          "gpuExecutionMs": 4574.108,
+          "cpuMs": 23062.428,
+          "gpuMs": 4053.908,
+          "speedup": 5.689,
+          "cpuPlanningMs": 6.471,
+          "gpuPlanningMs": 39.395,
+          "cpuExecutionMs": 23055.957,
+          "gpuExecutionMs": 4014.513,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 11665,
           "parquetFiles": 30,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 79821199703,
+          "peakGpuMemoryBytes": 55449323912,
           "sourcePredicatePushdownStatus": "absent,pruning_only",
           "partitionedJoinCount": 15,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 2853.089,
-          "sourceReadTimeMs": 2854.645,
-          "operatorTimeMs": 1244.473,
+          "parquetReadTimeMs": 4209.909,
+          "sourceReadTimeMs": 4276.3,
+          "operatorTimeMs": 2062.391,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q10",
-          "cpuMs": 8914.763,
-          "gpuMs": 3390.397,
-          "speedup": 2.629,
-          "cpuPlanningMs": 6.7,
-          "gpuPlanningMs": 22.092,
-          "cpuExecutionMs": 8908.006,
-          "gpuExecutionMs": 3368.293,
+          "cpuMs": 8666.305,
+          "gpuMs": 3015.346,
+          "speedup": 2.874,
+          "cpuPlanningMs": 5.653,
+          "gpuPlanningMs": 49.057,
+          "cpuExecutionMs": 8660.473,
+          "gpuExecutionMs": 2966.289,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 9730,
           "parquetFiles": 20,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 50794354174,
+          "peakGpuMemoryBytes": 34592407980,
           "sourcePredicatePushdownStatus": "absent,pruning_only",
           "partitionedJoinCount": 10,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 2003.756,
-          "sourceReadTimeMs": 2004.968,
-          "operatorTimeMs": 705.396,
+          "parquetReadTimeMs": 2946.21,
+          "sourceReadTimeMs": 2953.128,
+          "operatorTimeMs": 1207.0,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q11",
-          "cpuMs": 2510.002,
-          "gpuMs": 600.465,
-          "speedup": 4.18,
-          "cpuPlanningMs": 5.125,
-          "gpuPlanningMs": 7.626,
-          "cpuExecutionMs": 2505.235,
-          "gpuExecutionMs": 592.919,
+          "cpuMs": 2588.036,
+          "gpuMs": 360.271,
+          "speedup": 7.184,
+          "cpuPlanningMs": 5.054,
+          "gpuPlanningMs": 10.28,
+          "cpuExecutionMs": 2583.276,
+          "gpuExecutionMs": 348.936,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 2145,
           "parquetFiles": 15,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 33602344034,
+          "peakGpuMemoryBytes": 25408007492,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
-          "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 200.362,
-          "sourceReadTimeMs": 200.423,
-          "operatorTimeMs": 19.995,
+          "aggregateMergeStatus": "not_applicable",
+          "parquetReadTimeMs": 335.032,
+          "sourceReadTimeMs": 335.605,
+          "operatorTimeMs": 31.868,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q12",
-          "cpuMs": 5681.707,
-          "gpuMs": 2258.744,
-          "speedup": 2.515,
-          "cpuPlanningMs": 4.433,
-          "gpuPlanningMs": 16.727,
-          "cpuExecutionMs": 5677.235,
-          "gpuExecutionMs": 2241.871,
+          "cpuMs": 3460.781,
+          "gpuMs": 1978.538,
+          "speedup": 1.749,
+          "cpuPlanningMs": 4.564,
+          "gpuPlanningMs": 41.933,
+          "cpuExecutionMs": 3456.181,
+          "gpuExecutionMs": 1936.605,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 9255,
           "parquetFiles": 10,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 65304614664,
+          "peakGpuMemoryBytes": 40426884978,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "partitioned",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 1631.3,
-          "sourceReadTimeMs": 1631.354,
-          "operatorTimeMs": 284.995,
+          "parquetReadTimeMs": 2211.305,
+          "sourceReadTimeMs": 2211.535,
+          "operatorTimeMs": 731.0,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q13",
-          "cpuMs": 9894.752,
-          "gpuMs": 1492.942,
-          "speedup": 6.628,
-          "cpuPlanningMs": 3.108,
-          "gpuPlanningMs": 4.68,
-          "cpuExecutionMs": 9891.687,
-          "gpuExecutionMs": 1488.237,
+          "cpuMs": 10147.58,
+          "gpuMs": 1418.766,
+          "speedup": 7.152,
+          "cpuPlanningMs": 3.203,
+          "gpuPlanningMs": 9.906,
+          "cpuExecutionMs": 10144.219,
+          "gpuExecutionMs": 1408.449,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 2570,
           "parquetFiles": 10,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 20248416276,
+          "peakGpuMemoryBytes": 28620778418,
           "sourcePredicatePushdownStatus": "absent,pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "partitioned",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 1495.793,
-          "sourceReadTimeMs": 1495.819,
-          "operatorTimeMs": 594.484,
+          "parquetReadTimeMs": 1543.715,
+          "sourceReadTimeMs": 1543.754,
+          "operatorTimeMs": 673.784,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q14",
-          "cpuMs": 3768.776,
-          "gpuMs": 2098.198,
-          "speedup": 1.796,
-          "cpuPlanningMs": 4.335,
-          "gpuPlanningMs": 15.301,
-          "cpuExecutionMs": 3764.439,
-          "gpuExecutionMs": 2082.656,
+          "cpuMs": 3920.37,
+          "gpuMs": 1726.491,
+          "speedup": 2.271,
+          "cpuPlanningMs": 4.576,
+          "gpuPlanningMs": 37.553,
+          "cpuExecutionMs": 3915.845,
+          "gpuExecutionMs": 1689.504,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 7420,
           "parquetFiles": 10,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 28538164626,
+          "peakGpuMemoryBytes": 16190091166,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "partitioned",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 1751.76,
-          "sourceReadTimeMs": 1763.8,
-          "operatorTimeMs": 265.293,
+          "parquetReadTimeMs": 2442.457,
+          "sourceReadTimeMs": 2460.367,
+          "operatorTimeMs": 463.654,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q15",
-          "cpuMs": 7118.95,
-          "gpuMs": 1838.78,
-          "speedup": 3.872,
-          "cpuPlanningMs": 5.392,
-          "gpuPlanningMs": 11.88,
-          "cpuExecutionMs": 7113.114,
-          "gpuExecutionMs": 1826.899,
+          "cpuMs": 7409.739,
+          "gpuMs": 1528.743,
+          "speedup": 4.847,
+          "cpuPlanningMs": 6.59,
+          "gpuPlanningMs": 34.124,
+          "cpuExecutionMs": 7403.199,
+          "gpuExecutionMs": 1494.853,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 7190,
           "parquetFiles": 10,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 10955136631,
+          "peakGpuMemoryBytes": 13779461481,
           "sourcePredicatePushdownStatus": "absent,pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 2560.119,
-          "sourceReadTimeMs": 2575.34,
-          "operatorTimeMs": 390.897,
+          "parquetReadTimeMs": 2510.369,
+          "sourceReadTimeMs": 2522.633,
+          "operatorTimeMs": 313.493,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q16",
-          "cpuMs": 1944.6,
-          "gpuMs": 466.646,
-          "speedup": 4.167,
-          "cpuPlanningMs": 3.815,
-          "gpuPlanningMs": 5.683,
-          "cpuExecutionMs": 1940.785,
-          "gpuExecutionMs": 460.902,
+          "cpuMs": 1908.666,
+          "gpuMs": 429.296,
+          "speedup": 4.446,
+          "cpuPlanningMs": 3.922,
+          "gpuPlanningMs": 8.515,
+          "cpuExecutionMs": 1904.744,
+          "gpuExecutionMs": 420.781,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 2405,
           "parquetFiles": 15,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 16722977961,
+          "peakGpuMemoryBytes": 13552847163,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 198.325,
-          "sourceReadTimeMs": 198.337,
-          "operatorTimeMs": 140.654,
+          "parquetReadTimeMs": 299.899,
+          "sourceReadTimeMs": 299.927,
+          "operatorTimeMs": 137.1,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q17",
-          "cpuMs": 22586.543,
-          "gpuMs": 4588.067,
-          "speedup": 4.923,
-          "cpuPlanningMs": 4.714,
-          "gpuPlanningMs": 9.833,
-          "cpuExecutionMs": 22582.051,
-          "gpuExecutionMs": 4578.267,
+          "cpuMs": 23270.446,
+          "gpuMs": 4420.219,
+          "speedup": 5.265,
+          "cpuPlanningMs": 4.802,
+          "gpuPlanningMs": 32.933,
+          "cpuExecutionMs": 23265.644,
+          "gpuExecutionMs": 4387.286,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 14575,
           "parquetFiles": 15,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 33569695549,
+          "peakGpuMemoryBytes": 54183489740,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 4163.731,
-          "sourceReadTimeMs": 4165.048,
-          "operatorTimeMs": 2039.159,
+          "parquetReadTimeMs": 3729.494,
+          "sourceReadTimeMs": 3747.079,
+          "operatorTimeMs": 3049.694,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q18",
-          "cpuMs": 43434.22,
-          "gpuMs": 3277.688,
-          "speedup": 13.251,
-          "cpuPlanningMs": 5.4,
-          "gpuPlanningMs": 10.559,
-          "cpuExecutionMs": 43428.82,
-          "gpuExecutionMs": 3267.13,
+          "cpuMs": 27266.321,
+          "gpuMs": 2440.827,
+          "speedup": 11.171,
+          "cpuPlanningMs": 5.86,
+          "gpuPlanningMs": 39.384,
+          "cpuExecutionMs": 27259.929,
+          "gpuExecutionMs": 2402.601,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 16880,
           "parquetFiles": 20,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 42415072215,
+          "peakGpuMemoryBytes": 45018059331,
           "sourcePredicatePushdownStatus": "absent,pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 2602.846,
-          "sourceReadTimeMs": 2603.885,
-          "operatorTimeMs": 890.035,
+          "parquetReadTimeMs": 2985.391,
+          "sourceReadTimeMs": 3002.982,
+          "operatorTimeMs": 631.462,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q19",
-          "cpuMs": 5993.442,
-          "gpuMs": 2678.415,
-          "speedup": 2.238,
-          "cpuPlanningMs": 4.799,
-          "gpuPlanningMs": 11.151,
-          "cpuExecutionMs": 5988.49,
-          "gpuExecutionMs": 2667.283,
+          "cpuMs": 6023.079,
+          "gpuMs": 2264.375,
+          "speedup": 2.66,
+          "cpuPlanningMs": 5.34,
+          "gpuPlanningMs": 32.637,
+          "cpuExecutionMs": 6017.739,
+          "gpuExecutionMs": 2232.067,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 7420,
           "parquetFiles": 10,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 21472633403,
+          "peakGpuMemoryBytes": 10924684237,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "partitioned",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 2075.47,
-          "sourceReadTimeMs": 2099.043,
-          "operatorTimeMs": 528.47,
+          "parquetReadTimeMs": 3528.056,
+          "sourceReadTimeMs": 3619.225,
+          "operatorTimeMs": 495.172,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q20",
-          "cpuMs": 7338.314,
-          "gpuMs": 2396.132,
-          "speedup": 3.063,
-          "cpuPlanningMs": 6.1,
-          "gpuPlanningMs": 11.191,
-          "cpuExecutionMs": 7332.328,
-          "gpuExecutionMs": 2385.007,
+          "cpuMs": 7681.344,
+          "gpuMs": 2352.236,
+          "speedup": 3.266,
+          "cpuPlanningMs": 5.835,
+          "gpuPlanningMs": 34.233,
+          "cpuExecutionMs": 7675.376,
+          "gpuExecutionMs": 2318.217,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 9565,
           "parquetFiles": 25,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 19567919097,
+          "peakGpuMemoryBytes": 29854412937,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "thresholded",
-          "parquetReadTimeMs": 2926.233,
-          "sourceReadTimeMs": 2927.284,
-          "operatorTimeMs": 605.504,
+          "parquetReadTimeMs": 3147.816,
+          "sourceReadTimeMs": 3149.224,
+          "operatorTimeMs": 613.204,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q21",
-          "cpuMs": 40014.632,
-          "gpuMs": 5347.03,
-          "speedup": 7.484,
-          "cpuPlanningMs": 7.089,
-          "gpuPlanningMs": 30.658,
-          "cpuExecutionMs": 40007.676,
-          "gpuExecutionMs": 5316.327,
+          "cpuMs": 40539.91,
+          "gpuMs": 3844.21,
+          "speedup": 10.546,
+          "cpuPlanningMs": 6.492,
+          "gpuPlanningMs": 58.59,
+          "cpuExecutionMs": 40532.912,
+          "gpuExecutionMs": 3785.46,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 23605,
           "parquetFiles": 30,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 50338377869,
+          "peakGpuMemoryBytes": 24784210963,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 5,
           "joinPartitioningStatus": "mixed",
           "aggregateMergeStatus": "not_applicable",
-          "parquetReadTimeMs": 4523.332,
-          "sourceReadTimeMs": 4523.416,
-          "operatorTimeMs": 607.246,
+          "parquetReadTimeMs": 5880.615,
+          "sourceReadTimeMs": 5880.931,
+          "operatorTimeMs": 808.368,
           "materializationTimeMs": 0.0
         },
         {
           "queryId": "Q22",
-          "cpuMs": 1644.602,
-          "gpuMs": 519.398,
-          "speedup": 3.166,
-          "cpuPlanningMs": 4.298,
-          "gpuPlanningMs": 6.831,
-          "cpuExecutionMs": 1640.434,
-          "gpuExecutionMs": 512.744,
+          "cpuMs": 1657.549,
+          "gpuMs": 482.292,
+          "speedup": 3.437,
+          "cpuPlanningMs": 4.954,
+          "gpuPlanningMs": 12.353,
+          "cpuExecutionMs": 1652.595,
+          "gpuExecutionMs": 469.935,
           "planningOutcome": "selected",
           "runtimeOutcome": "succeeded",
           "parityStatus": "matched",
           "rowGroupsSelected": 3040,
           "parquetFiles": 15,
-          "peakMemoryOperatorClass": "aggregate",
-          "peakMemoryOperatorClassBytes": 17855889073,
+          "peakGpuMemoryBytes": 15834983687,
           "sourcePredicatePushdownStatus": "pruning_only",
           "partitionedJoinCount": 0,
           "joinPartitioningStatus": "not_partitioned",
           "aggregateMergeStatus": "not_applicable",
-          "parquetReadTimeMs": 330.715,
-          "sourceReadTimeMs": 330.811,
-          "operatorTimeMs": 185.326,
+          "parquetReadTimeMs": 399.77,
+          "sourceReadTimeMs": 399.875,
+          "operatorTimeMs": 159.371,
           "materializationTimeMs": 0.0
+        }
+      ],
+      "memoryLimits": [
+        {
+          "limitBytes": 68719476736,
+          "completedCount": 22,
+          "gpuTotalMs": 46460.064,
+          "maxPeakGpuMemoryBytes": 55390583271,
+          "pageCache": {
+            "totalBytes": 181375044064,
+            "residentFractionBefore": 1.0,
+            "residentFractionAfter": 1.0
+          },
+          "rows": [
+            {
+              "queryId": "Q01",
+              "gpuMs": 2985.446,
+              "peakGpuMemoryBytes": 18439806890,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q02",
+              "gpuMs": 345.551,
+              "peakGpuMemoryBytes": 20311008552,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q03",
+              "gpuMs": 2150.791,
+              "peakGpuMemoryBytes": 19227672823,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q04",
+              "gpuMs": 1168.207,
+              "peakGpuMemoryBytes": 17729363771,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q05",
+              "gpuMs": 2657.397,
+              "peakGpuMemoryBytes": 22452917048,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q06",
+              "gpuMs": 1478.483,
+              "peakGpuMemoryBytes": 10661537088,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q07",
+              "gpuMs": 2580.517,
+              "peakGpuMemoryBytes": 39448370432,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q08",
+              "gpuMs": 2674.814,
+              "peakGpuMemoryBytes": 22286111182,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q09",
+              "gpuMs": 4059.656,
+              "peakGpuMemoryBytes": 55390583271,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q10",
+              "gpuMs": 2965.561,
+              "peakGpuMemoryBytes": 34592407984,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q11",
+              "gpuMs": 357.962,
+              "peakGpuMemoryBytes": 25408007492,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q12",
+              "gpuMs": 2003.778,
+              "peakGpuMemoryBytes": 37116566120,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q13",
+              "gpuMs": 1341.675,
+              "peakGpuMemoryBytes": 28620778418,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q14",
+              "gpuMs": 1718.798,
+              "peakGpuMemoryBytes": 16190091166,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q15",
+              "gpuMs": 1614.903,
+              "peakGpuMemoryBytes": 14586482484,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q16",
+              "gpuMs": 423.293,
+              "peakGpuMemoryBytes": 15414801407,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q17",
+              "gpuMs": 4493.722,
+              "peakGpuMemoryBytes": 54183643860,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q18",
+              "gpuMs": 2436.216,
+              "peakGpuMemoryBytes": 42166791131,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q19",
+              "gpuMs": 2254.495,
+              "peakGpuMemoryBytes": 9252084225,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q20",
+              "gpuMs": 2331.76,
+              "peakGpuMemoryBytes": 29847724194,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q21",
+              "gpuMs": 3932.078,
+              "peakGpuMemoryBytes": 23995935808,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q22",
+              "gpuMs": 484.961,
+              "peakGpuMemoryBytes": 15834983687,
+              "failureCode": null
+            }
+          ]
+        },
+        {
+          "limitBytes": 51539607552,
+          "completedCount": 22,
+          "gpuTotalMs": 47352.606,
+          "maxPeakGpuMemoryBytes": 46904722502,
+          "pageCache": {
+            "totalBytes": 181375044064,
+            "residentFractionBefore": 1.0,
+            "residentFractionAfter": 1.0
+          },
+          "rows": [
+            {
+              "queryId": "Q01",
+              "gpuMs": 3164.266,
+              "peakGpuMemoryBytes": 13865144781,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q02",
+              "gpuMs": 357.389,
+              "peakGpuMemoryBytes": 25791726688,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q03",
+              "gpuMs": 2172.729,
+              "peakGpuMemoryBytes": 19227672823,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q04",
+              "gpuMs": 1165.12,
+              "peakGpuMemoryBytes": 17729363775,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q05",
+              "gpuMs": 2657.915,
+              "peakGpuMemoryBytes": 22452917048,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q06",
+              "gpuMs": 1392.499,
+              "peakGpuMemoryBytes": 7818485079,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q07",
+              "gpuMs": 2552.598,
+              "peakGpuMemoryBytes": 36419332722,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q08",
+              "gpuMs": 2524.212,
+              "peakGpuMemoryBytes": 22286111182,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q09",
+              "gpuMs": 4661.585,
+              "peakGpuMemoryBytes": 46904722502,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q10",
+              "gpuMs": 2974.008,
+              "peakGpuMemoryBytes": 34592408000,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q11",
+              "gpuMs": 353.399,
+              "peakGpuMemoryBytes": 25408007576,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q12",
+              "gpuMs": 1948.179,
+              "peakGpuMemoryBytes": 34702599540,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q13",
+              "gpuMs": 1453.932,
+              "peakGpuMemoryBytes": 22157729518,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q14",
+              "gpuMs": 1746.21,
+              "peakGpuMemoryBytes": 16190091166,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q15",
+              "gpuMs": 1619.669,
+              "peakGpuMemoryBytes": 10585042453,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q16",
+              "gpuMs": 426.983,
+              "peakGpuMemoryBytes": 15415553007,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q17",
+              "gpuMs": 4431.444,
+              "peakGpuMemoryBytes": 37582558372,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q18",
+              "gpuMs": 2628.924,
+              "peakGpuMemoryBytes": 35525833223,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q19",
+              "gpuMs": 2295.161,
+              "peakGpuMemoryBytes": 9252084225,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q20",
+              "gpuMs": 2459.072,
+              "peakGpuMemoryBytes": 24005884137,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q21",
+              "gpuMs": 3894.826,
+              "peakGpuMemoryBytes": 23983820843,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q22",
+              "gpuMs": 472.486,
+              "peakGpuMemoryBytes": 15834983687,
+              "failureCode": null
+            }
+          ]
+        },
+        {
+          "limitBytes": 34359738368,
+          "completedCount": 21,
+          "gpuTotalMs": null,
+          "maxPeakGpuMemoryBytes": 32878115549,
+          "pageCache": {
+            "totalBytes": 181375044064,
+            "residentFractionBefore": 1.0,
+            "residentFractionAfter": 1.0
+          },
+          "rows": [
+            {
+              "queryId": "Q01",
+              "gpuMs": 3341.395,
+              "peakGpuMemoryBytes": 9121187881,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q02",
+              "gpuMs": 362.363,
+              "peakGpuMemoryBytes": 25791726688,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q03",
+              "gpuMs": 2236.896,
+              "peakGpuMemoryBytes": 19227672823,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q04",
+              "gpuMs": 1168.652,
+              "peakGpuMemoryBytes": 17730650957,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q05",
+              "gpuMs": 2745.93,
+              "peakGpuMemoryBytes": 22452917048,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q06",
+              "gpuMs": 1690.11,
+              "peakGpuMemoryBytes": 5438664949,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q07",
+              "gpuMs": 2959.599,
+              "peakGpuMemoryBytes": 27512783297,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q08",
+              "gpuMs": 2635.954,
+              "peakGpuMemoryBytes": 22286101255,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q09",
+              "gpuMs": null,
+              "peakGpuMemoryBytes": null,
+              "failureCode": "query_memory_limit_exceeded"
+            },
+            {
+              "queryId": "Q10",
+              "gpuMs": 3133.205,
+              "peakGpuMemoryBytes": 32878115549,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q11",
+              "gpuMs": 345.712,
+              "peakGpuMemoryBytes": 24348017532,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q12",
+              "gpuMs": 2203.117,
+              "peakGpuMemoryBytes": 30643298592,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q13",
+              "gpuMs": 1397.775,
+              "peakGpuMemoryBytes": 17277852473,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q14",
+              "gpuMs": 1756.029,
+              "peakGpuMemoryBytes": 16190091254,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q15",
+              "gpuMs": 1763.568,
+              "peakGpuMemoryBytes": 7822114834,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q16",
+              "gpuMs": 429.348,
+              "peakGpuMemoryBytes": 15412239743,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q17",
+              "gpuMs": 4777.833,
+              "peakGpuMemoryBytes": 24891348912,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q18",
+              "gpuMs": 2718.307,
+              "peakGpuMemoryBytes": 27286568830,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q19",
+              "gpuMs": 2281.248,
+              "peakGpuMemoryBytes": 9252084225,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q20",
+              "gpuMs": 2468.385,
+              "peakGpuMemoryBytes": 17785708991,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q21",
+              "gpuMs": 3920.096,
+              "peakGpuMemoryBytes": 23202818115,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q22",
+              "gpuMs": 479.955,
+              "peakGpuMemoryBytes": 15834983687,
+              "failureCode": null
+            }
+          ]
+        },
+        {
+          "limitBytes": 25769803776,
+          "completedCount": 20,
+          "gpuTotalMs": null,
+          "maxPeakGpuMemoryBytes": 25568350925,
+          "pageCache": {
+            "totalBytes": 181375044064,
+            "residentFractionBefore": 1.0,
+            "residentFractionAfter": 1.0
+          },
+          "rows": [
+            {
+              "queryId": "Q01",
+              "gpuMs": 4203.68,
+              "peakGpuMemoryBytes": 11675672299,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q02",
+              "gpuMs": null,
+              "peakGpuMemoryBytes": null,
+              "failureCode": "query_memory_limit_exceeded"
+            },
+            {
+              "queryId": "Q03",
+              "gpuMs": 2303.739,
+              "peakGpuMemoryBytes": 19227672823,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q04",
+              "gpuMs": 1168.838,
+              "peakGpuMemoryBytes": 17730650953,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q05",
+              "gpuMs": 2816.866,
+              "peakGpuMemoryBytes": 22452910005,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q06",
+              "gpuMs": 1962.069,
+              "peakGpuMemoryBytes": 5660658984,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q07",
+              "gpuMs": 3514.767,
+              "peakGpuMemoryBytes": 23154725617,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q08",
+              "gpuMs": 2694.931,
+              "peakGpuMemoryBytes": 22286111182,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q09",
+              "gpuMs": null,
+              "peakGpuMemoryBytes": null,
+              "failureCode": "query_memory_limit_exceeded"
+            },
+            {
+              "queryId": "Q10",
+              "gpuMs": 3278.531,
+              "peakGpuMemoryBytes": 23954731724,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q11",
+              "gpuMs": 343.257,
+              "peakGpuMemoryBytes": 22268120864,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q12",
+              "gpuMs": 2855.101,
+              "peakGpuMemoryBytes": 24813867197,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q13",
+              "gpuMs": 1691.626,
+              "peakGpuMemoryBytes": 14667305960,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q14",
+              "gpuMs": 1768.567,
+              "peakGpuMemoryBytes": 16189678139,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q15",
+              "gpuMs": 2206.6,
+              "peakGpuMemoryBytes": 7408047841,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q16",
+              "gpuMs": 433.12,
+              "peakGpuMemoryBytes": 15412239751,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q17",
+              "gpuMs": 4917.952,
+              "peakGpuMemoryBytes": 18740957253,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q18",
+              "gpuMs": 2836.931,
+              "peakGpuMemoryBytes": 24254785763,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q19",
+              "gpuMs": 2281.666,
+              "peakGpuMemoryBytes": 9252540800,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q20",
+              "gpuMs": 2929.039,
+              "peakGpuMemoryBytes": 17785708991,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q21",
+              "gpuMs": 4116.437,
+              "peakGpuMemoryBytes": 25568350925,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q22",
+              "gpuMs": 477.404,
+              "peakGpuMemoryBytes": 15834983687,
+              "failureCode": null
+            }
+          ]
+        },
+        {
+          "limitBytes": 17179869184,
+          "completedCount": 15,
+          "gpuTotalMs": null,
+          "maxPeakGpuMemoryBytes": 16735293728,
+          "pageCache": {
+            "totalBytes": 181375044064,
+            "residentFractionBefore": 1.0,
+            "residentFractionAfter": 1.0
+          },
+          "rows": [
+            {
+              "queryId": "Q01",
+              "gpuMs": 4749.161,
+              "peakGpuMemoryBytes": 5273991884,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q02",
+              "gpuMs": null,
+              "peakGpuMemoryBytes": null,
+              "failureCode": "query_memory_limit_exceeded"
+            },
+            {
+              "queryId": "Q03",
+              "gpuMs": 2618.411,
+              "peakGpuMemoryBytes": 12731056044,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q04",
+              "gpuMs": 1202.492,
+              "peakGpuMemoryBytes": 12134984442,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q05",
+              "gpuMs": 3443.518,
+              "peakGpuMemoryBytes": 16735293728,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q06",
+              "gpuMs": 2287.504,
+              "peakGpuMemoryBytes": 2893241004,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q07",
+              "gpuMs": null,
+              "peakGpuMemoryBytes": null,
+              "failureCode": "query_memory_limit_exceeded"
+            },
+            {
+              "queryId": "Q08",
+              "gpuMs": 2801.202,
+              "peakGpuMemoryBytes": 15217775839,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q09",
+              "gpuMs": null,
+              "peakGpuMemoryBytes": null,
+              "failureCode": "query_memory_limit_exceeded"
+            },
+            {
+              "queryId": "Q10",
+              "gpuMs": null,
+              "peakGpuMemoryBytes": null,
+              "failureCode": "query_memory_limit_exceeded"
+            },
+            {
+              "queryId": "Q11",
+              "gpuMs": null,
+              "peakGpuMemoryBytes": null,
+              "failureCode": "query_memory_limit_exceeded"
+            },
+            {
+              "queryId": "Q12",
+              "gpuMs": null,
+              "peakGpuMemoryBytes": null,
+              "failureCode": "query_memory_limit_exceeded"
+            },
+            {
+              "queryId": "Q13",
+              "gpuMs": 1826.466,
+              "peakGpuMemoryBytes": 10582867366,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q14",
+              "gpuMs": 2032.51,
+              "peakGpuMemoryBytes": 11093937330,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q15",
+              "gpuMs": 2421.114,
+              "peakGpuMemoryBytes": 5999236463,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q16",
+              "gpuMs": 435.774,
+              "peakGpuMemoryBytes": 16117829356,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q17",
+              "gpuMs": 5471.349,
+              "peakGpuMemoryBytes": 14493718260,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q18",
+              "gpuMs": null,
+              "peakGpuMemoryBytes": null,
+              "failureCode": "query_memory_limit_exceeded"
+            },
+            {
+              "queryId": "Q19",
+              "gpuMs": 2657.2,
+              "peakGpuMemoryBytes": 7982922976,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q20",
+              "gpuMs": 3203.125,
+              "peakGpuMemoryBytes": 15215395064,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q21",
+              "gpuMs": 4778.801,
+              "peakGpuMemoryBytes": 16586163330,
+              "failureCode": null
+            },
+            {
+              "queryId": "Q22",
+              "gpuMs": 478.012,
+              "peakGpuMemoryBytes": 14427911933,
+              "failureCode": null
+            }
+          ]
         }
       ]
     }
   ]
-} as const satisfies { datasets: readonly { rows: readonly TpchBenchmarkRow[]; [key: string]: unknown }[]; [key: string]: unknown };
+} as const satisfies { datasets: readonly { rows: readonly TpchBenchmarkRow[]; memoryLimits: readonly TpchMemoryLimit[]; [key: string]: unknown }[]; [key: string]: unknown };

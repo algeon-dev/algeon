@@ -1,13 +1,36 @@
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
 
-use query_planning::chunk::assembly::proportional_bytes;
-use query_runtime::observability::SourceReadFact;
+use query_planning::{chunk::assembly::proportional_bytes, error::QueryErrorCode};
+use query_runtime::{observability::SourceReadFact, runtime::AttemptJobsEnded};
 
 use super::{BoundedExecutionAttempt, QueryError, Result, RetryFacts, SourceChunk, SourceChunkBatch};
 use crate::exec::retry::{RetryLimits, is_retryable_resource_error};
 
 pub(in crate::exec::bounded) fn is_retryable_chunk_error(error: &QueryError) -> bool {
     is_retryable_resource_error(error)
+}
+
+/// The attempt's count of ended jobs when the latest run of a source unit began. The shrink of a
+/// rejected unit reads it to tell whether another job returned memory during that run.
+#[derive(Default)]
+pub(in crate::exec::bounded) struct SourceRunStart(Cell<Option<AttemptJobsEnded>>);
+
+impl SourceRunStart {
+    /// Marks the start of a run. The run of a retried unit calls it before it allocates.
+    pub(in crate::exec::bounded) fn mark(&self, execution: &BoundedExecutionAttempt<'_>) {
+        self.0.set(Some(execution.attempt_jobs_ended()));
+    }
+}
+
+/// Whether the chunks of a read started ahead of its consumer are read again when they are needed.
+///
+/// Such a read runs beside the work of the chunks before it. When it finds no memory, the attempt
+/// can still complete without it, because by the time its chunks are needed that work has ended
+/// and released its memory. This holds for a query-cap rejection and for an exhausted device. The
+/// required read that follows gets no such second chance: physical exhaustion ends the attempt
+/// there (`ResourceFailureRecovery::Terminal`).
+pub(in crate::exec::bounded) fn read_ahead_failure_leaves_required_read(error: &QueryError) -> bool {
+    is_retryable_chunk_error(error) || error.code() == QueryErrorCode::DeviceOutOfMemory
 }
 
 /// One unit of a serial source read: a multi-chunk batch, or one chunk at its retry attempt.
@@ -56,6 +79,7 @@ impl SourceReadUnit {
         execution: &BoundedExecutionAttempt<'_>,
         error: QueryError,
         limits: RetryLimits,
+        run_start: &SourceRunStart,
     ) -> Result<Vec<Self>> {
         match self {
             Self::Batch(batch) => {
@@ -63,9 +87,12 @@ impl SourceReadUnit {
                 execution.record_source_read(SourceReadFact::ChunkRetried);
                 Ok(vec![Self::of(left), Self::of(right)])
             },
-            Self::Chunk { chunk, attempt } => Ok(shrink_source_chunk(execution, &chunk, attempt, error, limits)?
-                .map(|(chunk, attempt)| Self::Chunk { chunk: Box::new(chunk), attempt })
-                .into()),
+            Self::Chunk { chunk, attempt } => {
+                Ok(shrink_source_chunk(execution, &chunk, attempt, error, limits, run_start)?
+                    .into_iter()
+                    .map(|(chunk, attempt)| Self::Chunk { chunk: Box::new(chunk), attempt })
+                    .collect())
+            },
         }
     }
 }
@@ -81,13 +108,14 @@ pub(in crate::exec::bounded) fn shrink_source_batch(
     attempt: usize,
     error: QueryError,
     limits: RetryLimits,
+    run_start: &SourceRunStart,
 ) -> Result<Vec<(SourceChunkBatch, usize)>> {
     if !batch.is_singleton() {
         let (left, right) = batch.split_for_retry().expect("a multi-chunk source batch splits in two");
         execution.record_source_read(SourceReadFact::ChunkRetried);
         return Ok(vec![(left, 1), (right, 1)]);
     }
-    let halves = shrink_source_chunk(execution, &batch.chunks[0], attempt, error, limits)?;
+    let halves = shrink_source_chunk(execution, &batch.chunks[0], attempt, error, limits, run_start)?;
     Ok(halves
         .into_iter()
         .map(|(chunk, attempt)| {
@@ -102,21 +130,31 @@ pub(in crate::exec::bounded) fn shrink_source_batch(
         .collect())
 }
 
-/// The two row-group halves that replace `chunk` at `attempt + 1` after a query-cap rejection,
-/// with `SourceReadFact::ChunkRetried` recorded. A chunk at `max_attempts` or at the minimum
-/// row groups fails with `error` and `chunk_retry_facts` instead.
+/// The chunks that replace `chunk` at `attempt + 1` after a query-cap rejection, with
+/// `SourceReadFact::ChunkRetried` recorded: its two row-group halves, or the chunk itself when it
+/// is at the minimum row groups and another lane or source-read job of the attempt ended since
+/// `run_start` or is still running. Reads sized to the attempt's free bytes reach the minimum
+/// without a rejection, so a rejection there can come from memory such a job holds, and
+/// `RetryWork` waits for a running one to end before it runs the replacement. A chunk at
+/// `max_attempts`, or at the minimum with no such job, fails with `error` and `chunk_retry_facts`
+/// instead.
 fn shrink_source_chunk(
     execution: &BoundedExecutionAttempt<'_>,
     chunk: &SourceChunk,
     attempt: usize,
     error: QueryError,
     limits: RetryLimits,
-) -> Result<[(SourceChunk, usize); 2]> {
-    if attempt < limits.max_attempts
-        && let Some((left, right)) = split_retryable_chunk(chunk, limits.min_split_row_groups)
-    {
-        execution.record_source_read(SourceReadFact::ChunkRetried);
-        return Ok([(left, attempt + 1), (right, attempt + 1)]);
+    run_start: &SourceRunStart,
+) -> Result<Vec<(SourceChunk, usize)>> {
+    if attempt < limits.max_attempts {
+        if let Some((left, right)) = split_retryable_chunk(chunk, limits.min_split_row_groups) {
+            execution.record_source_read(SourceReadFact::ChunkRetried);
+            return Ok(vec![(left, attempt + 1), (right, attempt + 1)]);
+        }
+        if run_start.0.get().is_some_and(|since| execution.attempt_job_ended_or_running(since)) {
+            execution.record_source_read(SourceReadFact::ChunkRetried);
+            return Ok(vec![(chunk.clone(), attempt + 1)]);
+        }
     }
     Err(chunk_retry_facts(chunk, execution).attach_to_error(error))
 }
@@ -133,6 +171,14 @@ fn split_retryable_chunk(chunk: &SourceChunk, min_retry_chunk_row_groups: usize)
         return None;
     }
     split_chunk_at(chunk, chunk.row_group_indexes.len() / 2)
+}
+
+/// Row groups per part when a chunk of `row_groups` is cut into the fewest equal parts by row
+/// group, so that each part is at most `fit` of the chunk's `whole` at its mean row-group size.
+/// A part has at least one row group.
+pub(in crate::exec::bounded) fn equal_part_row_groups(row_groups: usize, fit: u64, whole: u64) -> usize {
+    let fitting = (row_groups as u128 * u128::from(fit) / u128::from(whole.max(1))).max(1) as usize;
+    row_groups.div_ceil(row_groups.div_ceil(fitting).max(1)).max(1)
 }
 
 /// Splits a chunk before its row group at position `split_at`, in file order. `None` when a part

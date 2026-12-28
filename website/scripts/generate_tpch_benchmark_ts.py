@@ -8,13 +8,16 @@ Usage:
 
 The run directory comes from scripts/dev/relational_benchmarks_driver.py. For each of the
 datasets sf100 and sf500 it holds tpch/ID/q01.tsv to q22.tsv (one bench process per
-query), layout.json (fixture/tpc/describe_layout.py) and page-cache.json, and it holds
-environment.json once for the whole run.
+query), layout.json (fixture/tpc/describe_layout.py) and page-cache.json, and
+tpch-memory/ID/LIMITgib/ with q01.tsv to q22.tsv and page-cache.json for the GPU path under
+each per-attempt memory limit. environment.json covers the whole run. The driver has checked
+every row.
 
 The generator refuses a TSV from a bench binary that predates the planning boundary, a TSV
 that read another source than a local Parquet root, a preamble that differs between the 22
-files of a dataset, a config that differs between datasets, and a layout that disagrees
-with the TSV's dataset metadata.
+files of a dataset, a config that differs between datasets, a layout that disagrees
+with the TSV's dataset metadata, and memory limits whose largest is not the limit of the
+tpch/ID run.
 """
 from __future__ import annotations
 
@@ -36,6 +39,8 @@ NEW_COLUMNS = ("cpu_planning_ms", "native_planning_ms", "cpu_execution_ms", "nat
 PER_QUERY_KEYS = {"tpch_benchmark_query_ids"}
 PER_DATASET_KEYS = {"tpch_benchmark_dataset_mode"}
 SAMPLE_TOLERANCE_MS = 5e-4
+# u64::MAX: the source chunk size is unset and chunks follow the memory grant.
+UNSET_SOURCE_CHUNK_BYTES = 2**64 - 1
 
 
 def fail(message: str) -> None:
@@ -181,8 +186,7 @@ def website_row(r: dict[str, str], path: Path) -> dict:
         "parityStatus": r.get("parity_status", ""),
         "rowGroupsSelected": inum(r.get("row_groups_selected")),
         "parquetFiles": inum(r.get("parquet_files")),
-        "peakMemoryOperatorClass": r.get("peak_memory_operator_class", "") or "",
-        "peakMemoryOperatorClassBytes": inum(r.get("peak_memory_operator_class_bytes")),
+        "peakGpuMemoryBytes": inum(r.get("allocator_high_water_bytes")),
         "sourcePredicatePushdownStatus": r.get("source_predicate_pushdown_status", "") or "",
         "partitionedJoinCount": inum(r.get("partitioned_join_count")),
         "joinPartitioningStatus": r.get("join_partitioning_status", "") or "",
@@ -192,6 +196,46 @@ def website_row(r: dict[str, str], path: Path) -> dict:
         "operatorTimeMs": fnum(r.get("operator_time_ms")),
         "materializationTimeMs": fnum(r.get("materialization_time_ms")),
     }
+
+
+def memory_limit_row(r: dict[str, str]) -> dict:
+    succeeded = r["runtime_outcome"] == "succeeded"
+    return {
+        "queryId": r["query_id"].upper(),
+        "gpuMs": fnum(r["native_wall_ms"]) if succeeded else None,
+        "peakGpuMemoryBytes": inum(r["allocator_high_water_bytes"]) if succeeded else None,
+        "failureCode": None if succeeded else r["runtime_failure_code"],
+    }
+
+
+def load_memory_limits(run_dir: Path, dataset_id: str, main_limit_bytes: int) -> list[dict]:
+    """The GPU path under each per-attempt memory limit, largest limit first.
+
+    The page takes the limit of the main run from the first entry, so that entry must have
+    `main_limit_bytes`."""
+    limits = []
+    for directory in (path for path in (run_dir / "tpch-memory" / dataset_id).iterdir() if path.is_dir()):
+        loaded = [load_tsv(directory / f"{query}.tsv") for query in QUERY_IDS]
+        budgets = {int(required_meta(meta, "tpch_benchmark_native_device_budget_bytes", directory)) for meta, _ in loaded}
+        if len(budgets) != 1:
+            fail(f"{directory}: the queries ran under different limits {sorted(budgets)}")
+        rows = [memory_limit_row(tsv_rows[0]) for _, tsv_rows in loaded]
+        completed = [row for row in rows if row["failureCode"] is None]
+        limits.append(
+            {
+                "limitBytes": budgets.pop(),
+                "completedCount": len(completed),
+                "gpuTotalMs": round(sum(row["gpuMs"] for row in completed), 3) if len(completed) == len(rows) else None,
+                "maxPeakGpuMemoryBytes": max(row["peakGpuMemoryBytes"] for row in completed),
+                "pageCache": page_cache_record(json.loads((directory / "page-cache.json").read_text())),
+                "rows": rows,
+            }
+        )
+    limits.sort(key=lambda limit: -limit["limitBytes"])
+    if not limits or limits[0]["limitBytes"] != main_limit_bytes:
+        fail(f"{dataset_id}: the largest tpch-memory limit is {limits[0]['limitBytes'] if limits else None}, "
+             f"expected the main run's {main_limit_bytes}")
+    return limits
 
 
 def summarize(rows: list[dict[str, str]], website_rows: list[dict]) -> dict:
@@ -214,7 +258,7 @@ def summarize(rows: list[dict[str, str]], website_rows: list[dict]) -> dict:
         "allPlanningAccepted": all(r["planning_outcome"] == "selected" for r in rows),
         "allRuntimeSucceeded": all(r["runtime_outcome"] == "succeeded" for r in rows),
         "allParityMatched": all(r["parity_status"] == "matched" for r in rows),
-        "maxPeakMemoryOperatorClassBytes": max(r["peakMemoryOperatorClassBytes"] for r in website_rows),
+        "maxPeakGpuMemoryBytes": max(r["peakGpuMemoryBytes"] for r in website_rows),
         "parquetFilesSummedAcrossQueries": sum(r["parquetFiles"] for r in website_rows),
         "rowGroupsSelectedSummedAcrossQueries": sum(r["rowGroupsSelected"] for r in website_rows),
         "fastestSpeedupQuery": max(speedups, key=lambda x: x[1])[0],
@@ -226,6 +270,7 @@ def build_config(meta: dict[str, str], path: Path) -> dict:
     def req(name: str) -> str:
         return required_meta(meta, f"tpch_benchmark_{name}", path)
 
+    source_chunk_bytes = int(req("native_max_source_chunk_bytes"))
     return {
         "queryIds": QUERY_IDS,
         "warmups": int(req("warmups")),
@@ -239,7 +284,7 @@ def build_config(meta: dict[str, str], path: Path) -> dict:
         "nativeProfileSource": req("native_profile_source"),
         "nativeDeviceBudgetPolicy": req("native_device_budget_policy"),
         "nativeDeviceBudgetBytes": int(req("native_device_budget_bytes")),
-        "nativeMaxSourceChunkBytes": int(req("native_max_source_chunk_bytes")),
+        "nativeMaxSourceChunkBytes": None if source_chunk_bytes == UNSET_SOURCE_CHUNK_BYTES else source_chunk_bytes,
         "nativeMaxRowGroupsPerChunk": int(req("native_max_row_groups_per_chunk")),
         "nativeMaxRetryAttempts": int(req("native_max_retry_attempts")),
         "nativeMinRetryChunkRowGroups": int(req("native_min_retry_chunk_row_groups")),
@@ -275,8 +320,7 @@ TYPE_BLOCK = """export type TpchBenchmarkRow = {
   parityStatus: string;
   rowGroupsSelected: number;
   parquetFiles: number;
-  peakMemoryOperatorClass: string;
-  peakMemoryOperatorClassBytes: number;
+  peakGpuMemoryBytes: number;
   sourcePredicatePushdownStatus: string;
   partitionedJoinCount: number;
   joinPartitioningStatus: string;
@@ -285,6 +329,22 @@ TYPE_BLOCK = """export type TpchBenchmarkRow = {
   sourceReadTimeMs: number | null;
   operatorTimeMs: number | null;
   materializationTimeMs: number | null;
+};
+
+/** The GPU path under one per-attempt memory limit. */
+export type TpchMemoryLimit = {
+  limitBytes: number;
+  completedCount: number;
+  /** Null when a query exceeded the limit. */
+  gpuTotalMs: number | null;
+  maxPeakGpuMemoryBytes: number;
+  pageCache: {totalBytes: number; residentFractionBefore: number; residentFractionAfter: number};
+  rows: readonly {
+    queryId: string;
+    gpuMs: number | null;
+    peakGpuMemoryBytes: number | null;
+    failureCode: string | null;
+  }[];
 };
 """
 
@@ -312,6 +372,7 @@ def main() -> None:
                 "pageCache": page_cache_record(page_cache),
                 "summary": summarize(rows, website_rows),
                 "rows": website_rows,
+                "memoryLimits": load_memory_limits(args.run_dir, dataset_id, configs[dataset_id]["nativeDeviceBudgetBytes"]),
             }
         )
     first = DATASETS[0][0]
@@ -323,11 +384,11 @@ def main() -> None:
     payload = {"environment": environment, "config": configs[first], "datasets": datasets}
     body = json.dumps(payload, indent=2)
     text = (
-        f"// Generated from {args.run_dir.name}/tpch/*/q*.tsv, layout.json and page-cache.json.\n"
+        f"// Generated from {args.run_dir.name}/tpch/*/q*.tsv, tpch-memory/*/*/q*.tsv, layout.json and page-cache.json.\n"
         f"// Do not hand-edit benchmark values; regenerate from the run directory.\n\n"
         f"{TYPE_BLOCK}\n"
         f"export const tpchBenchmark = {body} as const satisfies "
-        f"{{ datasets: readonly {{ rows: readonly TpchBenchmarkRow[]; [key: string]: unknown }}[]; [key: string]: unknown }};\n"
+        f"{{ datasets: readonly {{ rows: readonly TpchBenchmarkRow[]; memoryLimits: readonly TpchMemoryLimit[]; [key: string]: unknown }}[]; [key: string]: unknown }};\n"
     )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(text)

@@ -16,7 +16,7 @@ use arrow::{
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
-use cudf::testing::{event::EventSynchronizeFault, stream::StreamSynchronizeBlock};
+use cudf::testing::{event::EventSynchronizeFault, memory::PhysicalAllocationFault, stream::StreamSynchronizeBlock};
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 use query_planning::{
     admission::{AttemptCapabilityEvidence, admit},
@@ -1821,8 +1821,8 @@ fn multi_chunk_join_leaf_read_ahead_prefetches_and_releases_on_early_stop() {
 }
 
 /// Materializing a filtered join leaf reads its batches ahead of the filter. Under a cap that
-/// holds one batch's read but not two, the reads that do not fit are discarded and read again:
-/// every row arrives once and no batch is cut.
+/// holds one planned batch's read but not two, the leaf cuts the batches so that two reads fit:
+/// every row arrives once, and no read is discarded or retried.
 #[test]
 fn filtered_join_leaf_materialization_reads_ahead_within_the_cap() {
     use query_planning::plan::NodeId;
@@ -1839,14 +1839,16 @@ fn filtered_join_leaf_materialization_reads_ahead_within_the_cap() {
     let schema =
         Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false), Field::new("v", DataType::Int64, true)]));
     let source_node_id = NodeId::from_index_for_test(0);
-    // A batch of four 250,000-row files decodes to 12 MB and holds its 12 MB of pages while it does.
+    // A 250,000-row file decodes to 3 MB and holds 3 MB of pages while it does. The tight case
+    // declares those sizes, so the leaf sees that two reads of a planned batch exceed the cap.
     for (label, rows, cap_bytes) in [("roomy", 2_000, None), ("tight", 250_000, Some(32 * 1024 * 1024))] {
         let dir = unique_temp_dir("query-engine-filtered-join-leaf-read-ahead");
         let (paths, _) = single_row_group_files_source(&dir, 1, rows, 1, &schema);
         let plan = row_grouped_count_plan(&paths[0], &schema);
         let test_context = backend.admit(&plan, cap_bytes).expect("multi-file plan admits");
         let context: &ExecutionContext = test_context.context.context();
-        let (_, source) = single_row_group_files_source(&dir, FILES, rows, read_ahead_chunk_bytes(context), &schema);
+        let file_bytes = if cap_bytes.is_some() { 13 * rows as u64 } else { read_ahead_chunk_bytes(context) };
+        let (_, source) = single_row_group_files_source(&dir, FILES, rows, file_bytes, &schema);
         let metrics = ExecutionMetrics::detached("filtered-join-leaf-read-ahead");
         let metrics_context = metrics.scope_context(context).expect("metrics scope applies");
         let mut execution =
@@ -1879,8 +1881,8 @@ fn filtered_join_leaf_materialization_reads_ahead_within_the_cap() {
         assert_eq!(frame.frame.num_rows(), KEPT_ROWS as usize, "{label}");
         let facts = metrics.snapshot();
         assert!(facts.source_read_prefetches_started > 0, "{label}: the filtered leaf must read ahead");
-        assert_eq!(facts.source_read_prefetches_abandoned > 0, cap_bytes.is_some(), "{label}");
-        assert_eq!(facts.retry_count, 0, "{label}: a discarded read is repeated whole");
+        assert_eq!(facts.source_read_prefetches_abandoned, 0, "{label}: no read ahead exceeds the cap");
+        assert_eq!(facts.retry_count, 0, "{label}: no required read exceeds the cap");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -1902,7 +1904,7 @@ fn join_leaf_read_ahead_joins_its_pending_read_and_keeps_non_retryable_failures(
     use query_planning::plan::NodeId;
 
     use crate::exec::bounded::{
-        BoundedExecutionAttempt, JOIN_LEAF_READ_AHEAD_BOUNDARY, SourceReadAhead,
+        BoundedExecutionAttempt, JOIN_LEAF_READ_AHEAD_BOUNDARY, SourceReadAhead, SourceReadSizing,
         plan_bounded_join_leaf_local_parquet_source_stream,
     };
 
@@ -1913,6 +1915,7 @@ fn join_leaf_read_ahead_joins_its_pending_read_and_keeps_non_retryable_failures(
     let (paths, _) = single_row_group_files_source(&dir, 1, 100, 1, &schema);
     let plan = row_grouped_count_plan(&paths[0], &schema);
     let source_node_id = NodeId::from_index_for_test(0);
+    let sizing = SourceReadSizing::new(1);
 
     // 1. Cancellation while the next batch's read starts.
     {
@@ -1933,10 +1936,10 @@ fn join_leaf_read_ahead_joins_its_pending_read_and_keeps_non_retryable_failures(
         )
         .expect("leaf plans");
         let batches = read_ahead_test_batches(context, leaf.chunks());
-        let read_ahead = SourceReadAhead::try_new(&execution, None, JOIN_LEAF_READ_AHEAD_BOUNDARY)
+        let read_ahead = SourceReadAhead::try_new(&execution, JOIN_LEAF_READ_AHEAD_BOUNDARY)
             .expect("prefetch is enabled on the attempt root");
         let current = read_ahead
-            .take_and_prefetch_next(&execution, &source, &batches[0].chunks, Some(batches[1].clone()), 0)
+            .take_and_prefetch_next(&execution, &source, &batches[0].chunks, Some(batches[1].clone()), 0, &sizing)
             .expect("nothing is pending for the first batch");
         assert!(current.is_none(), "the first batch is read inline by the caller");
         assert_eq!(metrics.snapshot().source_read_prefetches_started, 1);
@@ -1948,6 +1951,7 @@ fn join_leaf_read_ahead_joins_its_pending_read_and_keeps_non_retryable_failures(
             &batches[1].chunks,
             Some(batches[2].clone()),
             0,
+            &sizing,
         ) {
             Ok(_) => panic!("starting the next batch must observe the cancellation"),
             Err(error) => error,
@@ -1971,15 +1975,15 @@ fn join_leaf_read_ahead_joins_its_pending_read_and_keeps_non_retryable_failures(
         plan_bounded_join_leaf_local_parquet_source_stream(&metrics_context, &source, source_node_id, false, &metrics)
             .expect("leaf plans");
     let batches = read_ahead_test_batches(context, leaf.chunks());
-    let read_ahead = SourceReadAhead::try_new(&execution, None, JOIN_LEAF_READ_AHEAD_BOUNDARY)
+    let read_ahead = SourceReadAhead::try_new(&execution, JOIN_LEAF_READ_AHEAD_BOUNDARY)
         .expect("prefetch is enabled on the attempt root");
     read_ahead
-        .take_and_prefetch_next(&execution, &source, &batches[0].chunks, Some(batches[1].clone()), 0)
+        .take_and_prefetch_next(&execution, &source, &batches[0].chunks, Some(batches[1].clone()), 0, &sizing)
         .expect("nothing is pending for the first batch");
     assert_eq!(metrics.snapshot().source_read_prefetches_started, 1);
     let error = {
         let _fault = EventSynchronizeFault::inject();
-        let result = read_ahead.take_and_prefetch_next(&execution, &source, &batches[1].chunks, None, 0);
+        let result = read_ahead.take_and_prefetch_next(&execution, &source, &batches[1].chunks, None, 0, &sizing);
         match result {
             Ok(_) => panic!("a failed readiness of the prefetched batch must be returned"),
             Err(error) => error,
@@ -1995,4 +1999,138 @@ fn join_leaf_read_ahead_joins_its_pending_read_and_keeps_non_retryable_failures(
         .map(|_| context.try_acquire_attempt_work_lease(|| None).expect("lease reacquire ok"))
         .collect::<Vec<_>>();
     assert!(reacquired.iter().all(Option::is_some), "the failed prefetch released its auxiliary permit");
+}
+
+/// A read-ahead that exhausts the device leaves its batch to the inline read and
+/// ends the read-ahead, so optional work does not fail the query.
+#[test]
+fn join_leaf_read_ahead_that_exhausts_the_device_leaves_its_batch_to_the_inline_read() {
+    use query_planning::plan::NodeId;
+
+    use crate::exec::bounded::{
+        BoundedExecutionAttempt, JOIN_LEAF_READ_AHEAD_BOUNDARY, SourceReadAhead, SourceReadSizing,
+        plan_bounded_join_leaf_local_parquet_source_stream,
+    };
+
+    let backend = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    let dir = unique_temp_dir("query-engine-join-leaf-read-ahead-exhausted");
+    let schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false), Field::new("v", DataType::Int64, true)]));
+    let (paths, _) = single_row_group_files_source(&dir, 1, 100, 1, &schema);
+    let test_context =
+        backend.admit(&row_grouped_count_plan(&paths[0], &schema), None).expect("multi-file plan admits");
+    let context: &ExecutionContext = test_context.context.context();
+    let (_, source) = single_row_group_files_source(&dir, 12, 100, read_ahead_chunk_bytes(context), &schema);
+    let metrics = ExecutionMetrics::detached("join-leaf-read-ahead-exhausted");
+    let metrics_context = metrics.scope_context(context).expect("metrics scope applies");
+    let execution = BoundedExecutionAttempt::new(&metrics_context, metrics_context.device_budget_bytes(), &metrics);
+    let leaf = plan_bounded_join_leaf_local_parquet_source_stream(
+        &metrics_context,
+        &source,
+        NodeId::from_index_for_test(0),
+        false,
+        &metrics,
+    )
+    .expect("leaf plans");
+    let batches = read_ahead_test_batches(context, leaf.chunks());
+    let read_ahead = SourceReadAhead::try_new(&execution, JOIN_LEAF_READ_AHEAD_BOUNDARY)
+        .expect("prefetch is enabled on the attempt root");
+    let domain = context.attempt_allocation_domain_usage().expect("domain usage reads").expect("admitted attempt");
+    let fault = PhysicalAllocationFault::inject(domain.domain_id);
+    let sizing = SourceReadSizing::new(1);
+    let take = |batch: usize, next: Option<usize>| {
+        read_ahead
+            .take_and_prefetch_next(
+                &execution,
+                &source,
+                &batches[batch].chunks,
+                next.map(|next| batches[next].clone()),
+                0,
+                &sizing,
+            )
+            .unwrap_or_else(|error| panic!("batch {batch}: {error}"))
+    };
+
+    assert!(take(0, Some(1)).is_none(), "the first batch is read inline by the caller");
+    assert!(take(1, None).is_none(), "the batch whose read-ahead failed is read inline by the caller");
+    drop(fault);
+    read_ahead.resume();
+    assert!(take(1, Some(2)).is_none());
+    assert!(take(2, None).is_none(), "no read starts ahead after the device was exhausted");
+    let facts = metrics.snapshot();
+    assert_eq!((facts.source_read_prefetches_started, facts.source_read_prefetches_abandoned), (1, 1));
+}
+
+/// A read-ahead that a query-cap retry released starts no read until its consumer resumes it,
+/// so the retries of one unit do not restart the read whose memory they took back. One that
+/// its owner released stays stopped.
+#[test]
+fn join_leaf_read_ahead_released_by_a_retry_waits_for_its_consumer_to_resume() {
+    use query_planning::plan::NodeId;
+
+    use crate::exec::bounded::{
+        BoundedExecutionAttempt, JOIN_LEAF_READ_AHEAD_BOUNDARY, SourceReadAhead, SourceReadSizing,
+        plan_bounded_join_leaf_local_parquet_source_stream,
+    };
+
+    let backend = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    let dir = unique_temp_dir("query-engine-join-leaf-read-ahead-paused");
+    let schema =
+        Arc::new(Schema::new(vec![Field::new("k", DataType::Int32, false), Field::new("v", DataType::Int64, true)]));
+    let (paths, _) = single_row_group_files_source(&dir, 1, 100, 1, &schema);
+    let test_context =
+        backend.admit(&row_grouped_count_plan(&paths[0], &schema), None).expect("multi-file plan admits");
+    let context: &ExecutionContext = test_context.context.context();
+    let (_, source) = single_row_group_files_source(&dir, 12, 100, read_ahead_chunk_bytes(context), &schema);
+    let metrics = ExecutionMetrics::detached("join-leaf-read-ahead-paused");
+    let metrics_context = metrics.scope_context(context).expect("metrics scope applies");
+    let execution = BoundedExecutionAttempt::new(&metrics_context, metrics_context.device_budget_bytes(), &metrics);
+    let leaf = plan_bounded_join_leaf_local_parquet_source_stream(
+        &metrics_context,
+        &source,
+        NodeId::from_index_for_test(0),
+        false,
+        &metrics,
+    )
+    .expect("leaf plans");
+    let batches = read_ahead_test_batches(context, leaf.chunks());
+    let read_ahead = SourceReadAhead::try_new(&execution, JOIN_LEAF_READ_AHEAD_BOUNDARY)
+        .expect("prefetch is enabled on the attempt root");
+    let sizing = SourceReadSizing::new(1);
+    let take = |batch: usize, next: usize| {
+        read_ahead
+            .take_and_prefetch_next(
+                &execution,
+                &source,
+                &batches[batch].chunks,
+                Some(batches[next].clone()),
+                0,
+                &sizing,
+            )
+            .unwrap_or_else(|error| panic!("batch {batch}: {error}"))
+    };
+    let started_and_abandoned = || {
+        let facts = metrics.snapshot();
+        (facts.source_read_prefetches_started, facts.source_read_prefetches_abandoned)
+    };
+
+    assert!(take(0, 1).is_none(), "the first batch is read inline by the caller");
+    assert_eq!(started_and_abandoned(), (1, 0));
+    assert!(execution.context().release_read_ahead(), "the retry takes the pending read back");
+    assert!(take(0, 1).is_none(), "the retried batch is read inline by the caller");
+    assert_eq!(started_and_abandoned(), (1, 1), "a retry of the same batch starts no read ahead");
+
+    read_ahead.resume();
+    assert!(take(1, 2).is_none());
+    assert_eq!(started_and_abandoned(), (2, 1), "the read-ahead starts again after a batch completed");
+    assert!(execution.context().release_read_ahead(), "a later retry takes the resumed read back");
+    assert_eq!(started_and_abandoned(), (2, 2));
+
+    read_ahead.resume();
+    assert!(take(1, 2).is_none());
+    assert_eq!(started_and_abandoned(), (3, 2));
+    assert!(read_ahead.release());
+    read_ahead.resume();
+    assert!(take(1, 2).is_none());
+    assert_eq!(started_and_abandoned(), (3, 3), "a read-ahead its owner released stays stopped");
 }

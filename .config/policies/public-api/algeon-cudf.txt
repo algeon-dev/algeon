@@ -1344,6 +1344,8 @@ impl core::default::Default for cudf::frame::dataframe::ConcatByNameOptions
 pub fn cudf::frame::dataframe::ConcatByNameOptions::default() -> Self
 pub struct cudf::frame::dataframe::DataFrame
 impl cudf::DataFrame
+pub const cudf::DataFrame::DEFAULT_HASH_PARTITION_SEED: u32
+impl cudf::DataFrame
 pub fn cudf::DataFrame::assign<I, S>(&self, I) -> cudf::core::error::Result<Self> where I: core::iter::traits::collect::IntoIterator<Item = (S, cudf::Series)>, S: core::convert::AsRef<str>
 pub fn cudf::DataFrame::with_column(&self, &str, impl cudf::IntoSeries) -> cudf::core::error::Result<Self>
 impl cudf::DataFrame
@@ -1686,6 +1688,7 @@ pub fn cudf::FrameOps<'_>::full_join_indices(&self, &cudf::DataFrame, cudf::Data
 pub fn cudf::FrameOps<'_>::gather(&self, &cudf::Series) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::hash_join_pre_build_reservation_size_bytes<I, S>(&self, I, cudf::DataFrameHashJoinOptions) -> cudf::core::error::Result<usize> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
 pub fn cudf::FrameOps<'_>::hash_partition_by<I, S>(&self, I, usize) -> cudf::core::error::Result<cudf::frame::dataframe::HashPartitionedDataFrame> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
+pub fn cudf::FrameOps<'_>::hash_partition_by_seeded<I, S>(&self, I, usize, u32) -> cudf::core::error::Result<cudf::frame::dataframe::HashPartitionedDataFrame> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
 pub fn cudf::FrameOps<'_>::head(&self, usize) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::inner_join_indices(&self, &cudf::DataFrame, cudf::DataFrameJoinOptions) -> cudf::core::error::Result<cudf::DataFrameJoinPairIndices>
 pub fn cudf::FrameOps<'_>::left_anti_join(&self, &cudf::DataFrame, cudf::DataFrameJoinOptions) -> cudf::core::error::Result<cudf::DataFrame>
@@ -2005,6 +2008,8 @@ impl cudf::Series
 pub fn cudf::Series::from_column(cudf::core::Column) -> cudf::core::error::Result<Self>
 pub fn cudf::Series::from_scalar(&cudf::core::scalar::Scalar, usize) -> cudf::core::error::Result<Self>
 impl cudf::Series
+pub fn cudf::Series::list_element_dtype(&self) -> cudf::core::error::Result<cudf::core::types::DataType>
+impl cudf::Series
 pub fn cudf::Series::on<'a>(&'a self, cudf::runtime::execution_context::Exec<'a>) -> cudf::SeriesOps<'a>
 impl cudf::Series
 pub fn cudf::Series::prepare_replace_with_backrefs(&self, &str, &str) -> cudf::core::error::Result<cudf::ops::strings::SeriesPreparedReplaceWithBackrefs>
@@ -2177,6 +2182,8 @@ impl cudf::IntoSeries for cudf::frame::factorization::EncodedSeries
 pub fn cudf::frame::factorization::EncodedSeries::into_series(self) -> cudf::core::error::Result<cudf::Series>
 pub struct cudf::frame::DataFrame
 impl cudf::DataFrame
+pub const cudf::DataFrame::DEFAULT_HASH_PARTITION_SEED: u32
+impl cudf::DataFrame
 pub fn cudf::DataFrame::assign<I, S>(&self, I) -> cudf::core::error::Result<Self> where I: core::iter::traits::collect::IntoIterator<Item = (S, cudf::Series)>, S: core::convert::AsRef<str>
 pub fn cudf::DataFrame::with_column(&self, &str, impl cudf::IntoSeries) -> cudf::core::error::Result<Self>
 impl cudf::DataFrame
@@ -2266,6 +2273,8 @@ pub fn cudf::Series::concat(&[&cudf::Series], cudf::runtime::execution_context::
 impl cudf::Series
 pub fn cudf::Series::from_column(cudf::core::Column) -> cudf::core::error::Result<Self>
 pub fn cudf::Series::from_scalar(&cudf::core::scalar::Scalar, usize) -> cudf::core::error::Result<Self>
+impl cudf::Series
+pub fn cudf::Series::list_element_dtype(&self) -> cudf::core::error::Result<cudf::core::types::DataType>
 impl cudf::Series
 pub fn cudf::Series::on<'a>(&'a self, cudf::runtime::execution_context::Exec<'a>) -> cudf::SeriesOps<'a>
 impl cudf::Series
@@ -5142,6 +5151,8 @@ impl core::ops::drop::Drop for cudf::CurrentResourceRouteLease
 pub fn cudf::CurrentResourceRouteLease::drop(&mut self)
 pub struct cudf::DataFrame
 impl cudf::DataFrame
+pub const cudf::DataFrame::DEFAULT_HASH_PARTITION_SEED: u32
+impl cudf::DataFrame
 pub fn cudf::DataFrame::assign<I, S>(&self, I) -> cudf::core::error::Result<Self> where I: core::iter::traits::collect::IntoIterator<Item = (S, cudf::Series)>, S: core::convert::AsRef<str>
 pub fn cudf::DataFrame::with_column(&self, &str, impl cudf::IntoSeries) -> cudf::core::error::Result<Self>
 impl cudf::DataFrame
@@ -5674,6 +5685,7 @@ pub fn cudf::FrameOps<'_>::full_join_indices(&self, &cudf::DataFrame, cudf::Data
 pub fn cudf::FrameOps<'_>::gather(&self, &cudf::Series) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::hash_join_pre_build_reservation_size_bytes<I, S>(&self, I, cudf::DataFrameHashJoinOptions) -> cudf::core::error::Result<usize> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
 pub fn cudf::FrameOps<'_>::hash_partition_by<I, S>(&self, I, usize) -> cudf::core::error::Result<cudf::frame::dataframe::HashPartitionedDataFrame> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
+pub fn cudf::FrameOps<'_>::hash_partition_by_seeded<I, S>(&self, I, usize, u32) -> cudf::core::error::Result<cudf::frame::dataframe::HashPartitionedDataFrame> where I: core::iter::traits::collect::IntoIterator<Item = S>, S: core::convert::AsRef<str>
 pub fn cudf::FrameOps<'_>::head(&self, usize) -> cudf::core::error::Result<cudf::DataFrame>
 pub fn cudf::FrameOps<'_>::inner_join_indices(&self, &cudf::DataFrame, cudf::DataFrameJoinOptions) -> cudf::core::error::Result<cudf::DataFrameJoinPairIndices>
 pub fn cudf::FrameOps<'_>::left_anti_join(&self, &cudf::DataFrame, cudf::DataFrameJoinOptions) -> cudf::core::error::Result<cudf::DataFrame>
@@ -6029,6 +6041,8 @@ pub fn cudf::Series::concat(&[&cudf::Series], cudf::runtime::execution_context::
 impl cudf::Series
 pub fn cudf::Series::from_column(cudf::core::Column) -> cudf::core::error::Result<Self>
 pub fn cudf::Series::from_scalar(&cudf::core::scalar::Scalar, usize) -> cudf::core::error::Result<Self>
+impl cudf::Series
+pub fn cudf::Series::list_element_dtype(&self) -> cudf::core::error::Result<cudf::core::types::DataType>
 impl cudf::Series
 pub fn cudf::Series::on<'a>(&'a self, cudf::runtime::execution_context::Exec<'a>) -> cudf::SeriesOps<'a>
 impl cudf::Series

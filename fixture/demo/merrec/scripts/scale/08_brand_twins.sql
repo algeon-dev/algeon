@@ -1,25 +1,23 @@
 WITH fans AS (
-  SELECT -(e.user_id + 1) AS src, CAST(i.brand_id AS BIGINT) AS dst
-  FROM merrec_events e JOIN merrec_items i ON i.item_id = e.item_id
-  WHERE e.event_type = 'item_like' AND i.brand_id <> 0
-  GROUP BY e.user_id, i.brand_id
-), top_brands AS (
-  SELECT dst AS brand_id, COUNT(*) AS fans FROM fans GROUP BY dst ORDER BY fans DESC, dst LIMIT 2000
+  SELECT DISTINCT -(user_id + 1) AS src, CAST(brand_id AS BIGINT) AS dst
+  FROM merrec_events JOIN merrec_items USING (item_id)
+  WHERE event_type = 'item_like' AND brand_id <> 0
 ), brands AS (
-  SELECT CAST(brand_id AS BIGINT) AS brand_id, MIN(brand_name) AS brand_name
-  FROM merrec_items WHERE brand_id <> 0 GROUP BY brand_id
+  SELECT dst AS id, COUNT(*) AS fans FROM fans GROUP BY dst ORDER BY fans DESC, dst LIMIT 2000
+), names AS (
+  SELECT CAST(brand_id AS BIGINT) AS id, MIN(brand_name) AS name
+  FROM merrec_items GROUP BY brand_id
+), top_brands AS (
+  SELECT id, name, fans FROM brands JOIN names USING (id)
 )
-SELECT ba.brand_name AS brand_a, bb.brand_name AS brand_b,
+SELECT a.name AS brand_a, b.name AS brand_b,
        a.fans AS fans_a, b.fans AS fans_b, r.similarity AS jaccard
 FROM cugraph_jaccard(
   edges => (SELECT src, dst FROM fans),
-  vertex_pairs => (SELECT a.brand_id AS first, b.brand_id AS second
-                   FROM top_brands a JOIN top_brands b ON a.brand_id < b.brand_id),
-  directed => false
-) r
-JOIN top_brands a ON a.brand_id = r.first
-JOIN top_brands b ON b.brand_id = r.second
-JOIN brands ba ON ba.brand_id = r.first
-JOIN brands bb ON bb.brand_id = r.second
+  vertex_pairs => (SELECT a.id AS first, b.id AS second
+                   FROM brands a JOIN brands b ON a.id < b.id),
+  directed => false) r
+JOIN top_brands a ON a.id = r.first
+JOIN top_brands b ON b.id = r.second
 ORDER BY r.similarity DESC, brand_a
 LIMIT 30;

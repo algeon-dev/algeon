@@ -27,11 +27,11 @@ pub(super) use residual::{JoinResidualColumns, lower_join_residual_predicate, re
 /// Rejects join specs no native executor can run.
 ///
 /// Accepts inner, left, full, left semi, left anti (null-aware or not), left mark and cross
-/// joins with a non-empty output projection. A left join must build on the right side, and a
-/// cross join cannot carry a residual predicate. Errors are `UnsupportedOperator` or
-/// `InvalidPlan` with a `join_type` fact. The check looks at the spec only; which strategy
-/// executes a type is decided later, and passing it does not mean every strategy accepts the
-/// node.
+/// joins with a non-empty output projection. A left mark join may project no input column,
+/// because it also outputs its mark. A left join must build on the right side, and a cross join
+/// cannot carry a residual predicate. Errors are `UnsupportedOperator` or `InvalidPlan` with a
+/// `join_type` fact. The check looks at the spec only; which strategy executes a type is decided
+/// later, and passing it does not mean every strategy accepts the node.
 pub(super) fn validate_executable_join_subset(node: &JoinNode) -> Result<()> {
     if !matches!(
         node.spec.join_type,
@@ -50,7 +50,7 @@ pub(super) fn validate_executable_join_subset(node: &JoinNode) -> Result<()> {
         )
         .with_fact("join_type", &node.spec.join_type));
     }
-    if node.spec.output_projection.is_empty() {
+    if node.spec.output_projection.is_empty() && node.spec.join_type.mark_column().is_none() {
         return Err(QueryError::new(
             QueryErrorCode::InvalidPlan,
             "query_engine.join.execute",

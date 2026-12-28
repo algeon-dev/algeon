@@ -199,7 +199,7 @@ pub(super) fn write_residual_stream_join_parquets(a_path: &Path, b_path: &Path, 
         vec![Arc::new(Int32Array::from(vec![3, 4])), Arc::new(Int32Array::from(vec![30, 40]))],
     )
     .unwrap();
-    write_parquet_batches(a_path, Arc::clone(&a_schema), &[a_batch_0, a_batch_1]);
+    write_parquet_batches(a_path, Arc::clone(&a_schema), &[a_batch_0, a_batch_1], 2);
 
     let b_schema = Arc::new(Schema::new(vec![
         Field::new("b_id", DataType::Int32, false),
@@ -337,12 +337,43 @@ pub(super) fn write_key_value_parquet(path: &Path, keys: &[i32], values: &[i64])
 }
 
 pub(super) fn write_parquet(path: &Path, schema: Arc<Schema>, batch: &RecordBatch) {
-    write_parquet_batches(path, schema, std::slice::from_ref(batch));
+    write_parquet_batches(path, schema, std::slice::from_ref(batch), 2);
 }
 
-fn write_parquet_batches(path: &Path, schema: Arc<Schema>, batches: &[RecordBatch]) {
+/// Writes a left file of two row groups of `rows_per_row_group` rows, with `left_id` and
+/// `left_value` both the row number, and a small right file whose ids match one row of each left
+/// row group.
+pub(super) fn write_two_row_group_join_parquets(left_path: &Path, right_path: &Path, rows_per_row_group: usize) {
+    let left_schema = Arc::new(Schema::new(vec![
+        Field::new("left_id", DataType::Int32, false),
+        Field::new("left_value", DataType::Int32, false),
+    ]));
+    let ids = (0..2 * rows_per_row_group as i32).collect::<Vec<_>>();
+    let left_batch = RecordBatch::try_new(
+        Arc::clone(&left_schema),
+        vec![Arc::new(Int32Array::from(ids.clone())), Arc::new(Int32Array::from(ids))],
+    )
+    .unwrap();
+    write_parquet_batches(left_path, left_schema, std::slice::from_ref(&left_batch), rows_per_row_group);
+
+    let right_schema = Arc::new(Schema::new(vec![
+        Field::new("right_id", DataType::Int32, false),
+        Field::new("right_value", DataType::Int32, false),
+    ]));
+    let right_batch = RecordBatch::try_new(
+        Arc::clone(&right_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![1, rows_per_row_group as i32 + 1, -5])),
+            Arc::new(Int32Array::from(vec![100, 200, 300])),
+        ],
+    )
+    .unwrap();
+    write_parquet_batches(right_path, right_schema, std::slice::from_ref(&right_batch), rows_per_row_group);
+}
+
+fn write_parquet_batches(path: &Path, schema: Arc<Schema>, batches: &[RecordBatch], rows_per_row_group: usize) {
     let file = File::create(path).unwrap();
-    let props = WriterProperties::builder().set_max_row_group_row_count(Some(2)).build();
+    let props = WriterProperties::builder().set_max_row_group_row_count(Some(rows_per_row_group)).build();
     let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
     for batch in batches {
         writer.write(batch).unwrap();

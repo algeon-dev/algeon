@@ -2,7 +2,8 @@ use std::path::Path;
 
 use super::{
     CandidateOutcomeKind, DataFusionError, DataFusionResult, NativeTpchBenchmarkConfig, NativeTpchBenchmarkReport,
-    NativeTpchBenchmarkRow, NativeTpchRuntimeResources, RunProvenance, TpchQuery, artifacts,
+    NativeTpchBenchmarkRow, NativeTpchRuntimeResources, RunProvenance, TpchQuery,
+    artifacts::{self, PendingObservation},
     dataset::{self, BenchmarkTables},
     execution, plan_error, run_start_line, validation,
 };
@@ -24,7 +25,7 @@ pub(super) async fn run_native_tpch_benchmark(
         std::fs::create_dir_all(dir).map_err(|error| DataFusionError::External(Box::new(error)))?;
     }
     let mut rows = Vec::with_capacity(config.query_ids.len());
-    let mut pending_observations = Vec::<(String, execution::ObservationCapture)>::new();
+    let mut pending_observations = Vec::<PendingObservation>::new();
 
     let selected_queries = config.selected_queries();
     let query_count = selected_queries.len();
@@ -50,13 +51,8 @@ pub(super) async fn run_native_tpch_benchmark(
 
     runtime_resources.shutdown()?;
     if let Some(dir) = artifact_dir.as_deref() {
-        for (query_id, capture) in pending_observations {
-            let observation = capture
-                .lock()
-                .map_err(|_| plan_error("benchmark observation capture lock was poisoned".to_string()))?
-                .take()
-                .ok_or_else(|| plan_error(format!("{query_id} measured execution did not seal an observation")))?;
-            artifacts::write_observation(dir, &query_id, &observation)?;
+        for pending in pending_observations {
+            pending.write(dir)?;
         }
     }
 
@@ -98,7 +94,7 @@ async fn run_query(
     query: &TpchQuery,
     runtime_resources: &NativeTpchRuntimeResources,
     artifact_dir: Option<&Path>,
-    pending_observations: &mut Vec<(String, execution::ObservationCapture)>,
+    pending_observations: &mut Vec<PendingObservation>,
 ) -> DataFusionResult<NativeTpchBenchmarkRow> {
     // The measured iterations replan with these resources and must reproduce this planning row. Native
     // planning reads the backend's optimizer configuration and device budget, so a row planned without

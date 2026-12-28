@@ -9,9 +9,12 @@
 //! Retry refines the failed unit of work in place and never re-admits the
 //! attempt. A failure attributed to the probe side bisects the probe rows of
 //! that partition when the join shape permits; a failure attributed to the
-//! build side repartitions the partition pair into two by key hash. Both are
-//! bounded by the policy's attempt count, a minimum row count derived from
-//! `min_retry_chunk_row_groups`, and a fixed logical partition ceiling. Outputs
+//! build side repartitions the partition pair into two by key hash, under a
+//! seed no earlier split of those rows used. Both are bounded by the policy's
+//! attempt count, a minimum row count derived from `min_retry_chunk_row_groups`,
+//! and a fixed logical partition ceiling. A repartition that leaves the failed
+//! side's rows in one child ends the retry, since no further split can shrink
+//! it (`repartition_did_not_reduce_partition`). Outputs
 //! are appended in partition order and, within a split, left range before
 //! right range, so the concatenated result order does not depend on which
 //! partitions needed retries. Terminal retry errors carry `retry_action` and
@@ -23,10 +26,10 @@ use query_runtime::metrics::{JoinOperatorMetrics, OperatorMetrics};
 
 use super::{
     BTreeMap, BoundedExecutionAttempt, BoundedJoinSideFrame, ExecutionContext, ExecutionMetrics, GpuDataFrame,
-    JoinNode, JoinSide, JoinType, KeyedHashJoinStrategyOptions, NodeId, PartitionedJoinPartitionOutput,
-    PartitionedJoinRowRange, PartitionedJoinSide, QueryError, ResidentGpuFrame, Result, RetryFacts, cudf_query_error,
-    hash_partition_join_side, join_keys_for_side, observe_device_memory_bytes, partition_row_range,
-    partitioned_join_reusable_rejected_reason, probe_side, release_bounded_join_side_frame,
+    JOIN_PARTITION_HASH_SEED, JoinNode, JoinSide, JoinType, KeyedHashJoinStrategyOptions, NodeId,
+    PartitionedJoinPartitionOutput, PartitionedJoinRowRange, PartitionedJoinSide, QueryError, ResidentGpuFrame, Result,
+    RetryFacts, cudf_query_error, hash_partition_join_side, join_keys_for_side, observe_device_memory_bytes,
+    partition_row_range, partitioned_join_reusable_rejected_reason, probe_side, release_bounded_join_side_frame,
     release_partitioned_join_side, side_metric, slice_partition_join_side_range, sum_bounds, with_partition_side,
 };
 use crate::exec::retry::{RetryLimits, RetryWork};
@@ -223,7 +226,15 @@ fn partition_probe_range(
     };
     let bytes = observe_device_memory_bytes(&GpuDataFrame::new(frame.clone()), execution.metrics())?;
     let input = BoundedJoinSideFrame { frame, rows: range.len as u64, bytes };
-    let partitioned = hash_partition_join_side(execution, side, input, keys, plan.partition_count, overrides)?;
+    let partitioned = hash_partition_join_side(
+        execution,
+        side,
+        input,
+        keys,
+        plan.partition_count,
+        JOIN_PARTITION_HASH_SEED,
+        overrides,
+    )?;
     Ok((partitioned, range.len as u64, bytes))
 }
 
@@ -234,14 +245,17 @@ fn partition_probe_range(
 /// `root_partition` stays the original index for error facts and metrics.
 /// `logical_partition_count` is the width the tree would have if every
 /// partition had been split as deep as this one, and it bounds further
-/// repartitioning. `whole_build_partition` names the stored partition while the
-/// slice's build range is all of it: a probe split keeps it, and a repartition
-/// clears it because the children hold other rows in another order.
+/// repartitioning. `repartition_depth` counts the repartitions above this
+/// slice and selects the hash seed of the next one. `whole_build_partition`
+/// names the stored partition while the slice's build range is all of it: a
+/// probe split keeps it, and a repartition clears it because the children hold
+/// other rows in another order.
 #[derive(Clone, Copy)]
 struct PartitionedJoinWorkSlice {
     root_partition: usize,
     partition: usize,
     logical_partition_count: usize,
+    repartition_depth: u32,
     left: PartitionedJoinRowRange,
     right: PartitionedJoinRowRange,
     whole_build_partition: Option<usize>,
@@ -361,6 +375,7 @@ where
         root_partition: partition,
         partition,
         logical_partition_count: plan.partition_count,
+        repartition_depth: 0,
         left: partition_row_range(left_partitioned, partition)?,
         right: partition_row_range(right_partitioned, partition)?,
         whole_build_partition: Some(partition),
@@ -378,16 +393,32 @@ where
                 materialize_partitioned_join_work_once(execution, plan, left, right, work, materialize_partition)
                     .map(|output| PartitionedJoinStep::Output(Box::new(output)))
             },
-            PartitionedJoinUnit::Repartition { work, attempt, .. } => {
+            PartitionedJoinUnit::Repartition { work, attempt, ref cause, .. } => {
                 let repartitioned = Rc::new(repartition_partitioned_join_work(execution, plan, left, right, work)?);
-                (0..PARTITIONED_JOIN_RETRY_REPARTITION_COUNT)
+                let children = (0..PARTITIONED_JOIN_RETRY_REPARTITION_COUNT)
                     .map(|partition| {
-                        let child =
-                            repartitioned_join_child_work(work, &repartitioned.left, &repartitioned.right, partition)?;
-                        Ok(PartitionedJoinUnit::Join { work: child, attempt, sides: Some(Rc::clone(&repartitioned)) })
+                        repartitioned_join_child_work(work, &repartitioned.left, &repartitioned.right, partition)
                     })
-                    .collect::<Result<Vec<_>>>()
-                    .map(PartitionedJoinStep::Children)
+                    .collect::<Result<Vec<_>>>()?;
+                if let Some((side, rows)) = unreduced_repartition_side(work, &children, cause) {
+                    let error = attach_partitioned_join_retry_error(
+                        (**cause).clone(),
+                        plan,
+                        work,
+                        attempt,
+                        policy,
+                        "repartition_did_not_reduce_partition",
+                    )
+                    .with_fact_if_absent("unreduced_partition_side", side)
+                    .with_fact_if_absent("unreduced_partition_rows", rows)
+                    .with_fact_if_absent("device_budget_bytes", execution.context().device_budget_bytes());
+                    return Ok(PartitionedJoinStep::Unreduced(Box::new(error)));
+                }
+                let units = children
+                    .into_iter()
+                    .map(|work| PartitionedJoinUnit::Join { work, attempt, sides: Some(Rc::clone(&repartitioned)) })
+                    .collect();
+                Ok(PartitionedJoinStep::Children(units))
             },
         }
     };
@@ -408,6 +439,7 @@ where
         match step? {
             PartitionedJoinStep::Output(output) => outputs.push(*output),
             PartitionedJoinStep::Children(children) => work.push_front(children),
+            PartitionedJoinStep::Unreduced(error) => return Err(*error),
         }
     }
     Ok(outputs)
@@ -416,10 +448,20 @@ where
 /// One unit of the partition retry tree: a join of a work slice, or a two-way repartition of a
 /// failed slice. `sides` holds the repartitioned copy the slice indexes; `None` means the
 /// partitioned sides of the whole join. A repartitioned copy is released with the last unit
-/// that holds it.
+/// that holds it. `cause` is the failure the repartition answers; it is returned when the
+/// repartition cannot shrink the side that failed.
 enum PartitionedJoinUnit {
-    Join { work: PartitionedJoinWorkSlice, attempt: usize, sides: Option<Rc<PartitionedJoinSides>> },
-    Repartition { work: PartitionedJoinWorkSlice, attempt: usize, sides: Option<Rc<PartitionedJoinSides>> },
+    Join {
+        work: PartitionedJoinWorkSlice,
+        attempt: usize,
+        sides: Option<Rc<PartitionedJoinSides>>,
+    },
+    Repartition {
+        work: PartitionedJoinWorkSlice,
+        attempt: usize,
+        sides: Option<Rc<PartitionedJoinSides>>,
+        cause: Box<QueryError>,
+    },
 }
 
 impl PartitionedJoinUnit {
@@ -433,7 +475,8 @@ impl PartitionedJoinUnit {
     }
 }
 
-/// What a partition unit produced: a joined slice, or the two children of a repartition.
+/// What a partition unit produced: a joined slice, the two children of a repartition, or the
+/// terminal error of a repartition that left the failed side whole.
 ///
 /// A repartition runs as a unit of its own, after the retry wait that followed the failure,
 /// so its second resident copy is allocated once memory has been returned. Its children
@@ -442,6 +485,7 @@ impl PartitionedJoinUnit {
 enum PartitionedJoinStep {
     Output(Box<PartitionedJoinPartitionOutput>),
     Children(Vec<PartitionedJoinUnit>),
+    Unreduced(Box<QueryError>),
 }
 
 /// Chooses the refinement after `work` failed with a retryable resource error.
@@ -482,7 +526,12 @@ fn refine_partitioned_join_work(
     }
 
     if can_repartition_partitioned_join_work(work) {
-        return Ok(vec![PartitionedJoinUnit::Repartition { work, attempt: attempt + 1, sides }]);
+        return Ok(vec![PartitionedJoinUnit::Repartition {
+            work,
+            attempt: attempt + 1,
+            sides,
+            cause: Box::new(error),
+        }]);
     }
 
     let retry_action = if partitioned_join_probe_split_supported(plan.node) {
@@ -493,6 +542,40 @@ fn refine_partitioned_join_work(
     Err(attach_partitioned_join_retry_error(error, plan, work, attempt, policy, retry_action))
 }
 
+/// Hash seed of the repartition below `repartition_depth` earlier ones.
+///
+/// The rows of one partition agree on their hash modulo the count that split them. A two-way split
+/// under the same seed takes those same hashes modulo two, so when the count was even every row
+/// lands in one child. Each depth of the retry tree therefore hashes with a seed of its own, one
+/// past the seed above it, starting after the seed of the join's first split.
+const fn repartition_hash_seed(repartition_depth: u32) -> u32 {
+    JOIN_PARTITION_HASH_SEED.wrapping_add(repartition_depth).wrapping_add(1)
+}
+
+/// The side a repartition was meant to shrink and did not, with its rows: the failed side when
+/// the cause names one, otherwise the larger side when one child received every row of both. Such
+/// a partition holds rows no seed separates, in practice one key value, so the retry ends.
+fn unreduced_repartition_side(
+    parent: PartitionedJoinWorkSlice,
+    children: &[PartitionedJoinWorkSlice],
+    cause: &QueryError,
+) -> Option<(JoinSide, usize)> {
+    let rows = |work: &PartitionedJoinWorkSlice, side: JoinSide| match side {
+        JoinSide::Left => work.left.len,
+        JoinSide::Right => work.right.len,
+    };
+    let holds_all = |child: &PartitionedJoinWorkSlice, side: JoinSide| rows(child, side) >= rows(&parent, side);
+    let side = match cause.context().boundary.and_then(|boundary| boundary.side) {
+        Some(side) => children.iter().any(|child| holds_all(child, side)).then_some(side),
+        None => children
+            .iter()
+            .any(|child| holds_all(child, JoinSide::Left) && holds_all(child, JoinSide::Right))
+            .then_some(if parent.left.len >= parent.right.len { JoinSide::Left } else { JoinSide::Right }),
+    }?;
+    Some((side, rows(&parent, side)))
+}
+
+/// Splits the pair of `work` two ways by key hash, both sides under the seed of the slice's depth.
 fn repartition_partitioned_join_work(
     execution: &mut BoundedExecutionAttempt<'_>,
     plan: PartitionedJoinDriverPlan<'_>,
@@ -500,6 +583,7 @@ fn repartition_partitioned_join_work(
     right_partitioned: &PartitionedJoinSide,
     work: PartitionedJoinWorkSlice,
 ) -> Result<PartitionedJoinSides> {
+    let seed = repartition_hash_seed(work.repartition_depth);
     let left = slice_partition_join_side_range(execution, JoinSide::Left, left_partitioned, work.partition, work.left)?;
     let right = match slice_partition_join_side_range(
         execution,
@@ -524,6 +608,7 @@ fn repartition_partitioned_join_work(
         left,
         &left_keys,
         PARTITIONED_JOIN_RETRY_REPARTITION_COUNT,
+        seed,
         overrides,
     ) {
         Ok(partitioned) => partitioned,
@@ -538,6 +623,7 @@ fn repartition_partitioned_join_work(
         right,
         &right_keys,
         PARTITIONED_JOIN_RETRY_REPARTITION_COUNT,
+        seed,
         overrides,
     ) {
         Ok(partitioned) => partitioned,
@@ -678,6 +764,7 @@ fn repartitioned_join_child_work(
             .logical_partition_count
             .saturating_mul(PARTITIONED_JOIN_RETRY_REPARTITION_COUNT)
             .min(PARTITIONED_JOIN_MAX_LOGICAL_PARTITIONS),
+        repartition_depth: parent.repartition_depth.saturating_add(1),
         left: partition_row_range(left, partition)?,
         right: partition_row_range(right, partition)?,
         whole_build_partition: None,
@@ -730,17 +817,30 @@ pub(super) fn partition_join_sides(
     let right_keys = join_keys_for_side(plan.node, JoinSide::Right);
     let exec_runtime = execution.context().runtime()?;
     let overrides = exec_runtime.exec();
-    let left_partitioned =
-        hash_partition_join_side(execution, JoinSide::Left, left, &left_keys, plan.partition_count, overrides)?;
-    let right_partitioned =
-        match hash_partition_join_side(execution, JoinSide::Right, right, &right_keys, plan.partition_count, overrides)
-        {
-            Ok(partitioned) => partitioned,
-            Err(error) => {
-                release_partitioned_join_side(left_partitioned);
-                return Err(error);
-            },
-        };
+    let left_partitioned = hash_partition_join_side(
+        execution,
+        JoinSide::Left,
+        left,
+        &left_keys,
+        plan.partition_count,
+        JOIN_PARTITION_HASH_SEED,
+        overrides,
+    )?;
+    let right_partitioned = match hash_partition_join_side(
+        execution,
+        JoinSide::Right,
+        right,
+        &right_keys,
+        plan.partition_count,
+        JOIN_PARTITION_HASH_SEED,
+        overrides,
+    ) {
+        Ok(partitioned) => partitioned,
+        Err(error) => {
+            release_partitioned_join_side(left_partitioned);
+            return Err(error);
+        },
+    };
     Ok(PartitionedJoinSides { left: left_partitioned, right: right_partitioned })
 }
 
@@ -878,6 +978,7 @@ mod tests {
             root_partition: 3,
             partition: 3,
             logical_partition_count,
+            repartition_depth: 0,
             left: PartitionedJoinRowRange { offset: 0, len: left_rows },
             right: PartitionedJoinRowRange { offset: 0, len: right_rows },
             whole_build_partition: Some(3),
@@ -964,6 +1065,29 @@ mod tests {
                 .with_fact("budget_boundary", "join_partition_left_side");
             assert!(!partitioned_join_retry_failure_requires_repartition(&node, &labelled));
         }
+    }
+
+    #[test]
+    fn repartition_that_leaves_the_failed_side_whole_is_reported_unreduced() {
+        let parent = retry_work(1000, 40, 8);
+        let child = |left_rows, right_rows| retry_work(left_rows, right_rows, 16);
+        let build = partition_failure(CudfErrorFailureSource::ReservationLimit, JoinSide::Left);
+        let probe = partition_failure(CudfErrorFailureSource::ReservationLimit, JoinSide::Right);
+
+        // One key value: every build row lands in one child whatever the seed.
+        let skewed = [child(1000, 25), child(0, 15)];
+        assert_eq!(unreduced_repartition_side(parent, &skewed, &build), Some((JoinSide::Left, 1000)));
+        // The side that failed did shrink, so the children are joined.
+        assert_eq!(unreduced_repartition_side(parent, &skewed, &probe), None);
+        assert_eq!(unreduced_repartition_side(parent, &[child(520, 40), child(480, 0)], &build), None);
+
+        // A failure that names no side stops only when one child received the whole pair.
+        let unsided = QueryError::new(build.code(), build.operation(), "synthetic");
+        assert_eq!(unreduced_repartition_side(parent, &skewed, &unsided), None);
+        assert_eq!(
+            unreduced_repartition_side(parent, &[child(1000, 40), child(0, 0)], &unsided),
+            Some((JoinSide::Left, 1000))
+        );
     }
 
     #[test]

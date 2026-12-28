@@ -43,12 +43,34 @@ fn native_profile_source_chunk_planning_reaches_execution_config() {
     assert_eq!(execution.source_chunk_planning_mode(), SourceChunkPlanningMode::ParquetThroughput);
 }
 
+/// `TPCH_ENV` in `scripts/dev/relational_benchmarks_driver.py` sets these two
+/// variables for the published runs and leaves the other chunk settings unset.
+#[test]
+fn published_run_settings_resolve_to_the_product_chunk_defaults() {
+    let profile = tpch_native_profile_settings_from([
+        (ALGEON_TPCH_BENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV, "18446744073709551615"),
+        (ALGEON_TPCH_BENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV, "parquet_throughput"),
+    ])
+    .unwrap();
+    let config = NativeTpchBenchmarkConfig {
+        native_memory_policy: NativeTpchMemoryPolicy::bounded_from_profile_settings(profile),
+        ..NativeTpchBenchmarkConfig::default()
+    };
+
+    let execution = config.native_execution_config_with_resources(&NativeTpchRuntimeResources::unavailable());
+
+    let product = NativeExecutionConfig::default();
+    assert_eq!(execution.source_chunking(), product.source_chunking());
+    assert_eq!(execution.source_chunk_planning_mode(), product.source_chunk_planning_mode());
+    assert_eq!(execution.max_source_reads_in_flight(), product.max_source_reads_in_flight());
+}
+
 #[test]
 fn native_profile_exact_overrides_resolve_to_named_profile() {
     let profile = tpch_native_profile_settings_from([
         (ALGEON_TPCH_BENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES_ENV, "34359738368"),
         (ALGEON_TPCH_BENCH_NATIVE_MAX_ROW_GROUPS_PER_CHUNK_ENV, "1024"),
-        (ALGEON_TPCH_BENCH_NATIVE_MAX_RETRY_ATTEMPTS_ENV, "4"),
+        (ALGEON_TPCH_BENCH_NATIVE_MAX_RETRY_ATTEMPTS_ENV, "3"),
         (ALGEON_TPCH_BENCH_NATIVE_MIN_RETRY_CHUNK_ROW_GROUPS_ENV, "1"),
         (ALGEON_TPCH_BENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV, "parquet_throughput"),
     ])

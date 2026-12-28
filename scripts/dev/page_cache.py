@@ -1,7 +1,7 @@
 """Page-cache residency, eviction and memory counters for benchmark drivers.
 
 A benchmark that reads Parquet files from the OS page cache records how much of each file
-was resident before and after the run. `evict` drops the clean cached pages of the files of
+was resident before and after the run. `warm` reads a dataset into the cache, and `evict` drops the clean cached pages of the files of
 other datasets so that a large dataset does not compete with a previous one for memory.
 """
 import ctypes
@@ -44,6 +44,15 @@ def evict(data_dir):
             os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
         finally:
             os.close(fd)
+
+
+def warm(data_dir):
+    """Read every *.parquet file in `data_dir` once so that its pages enter the page cache."""
+    buffer = bytearray(16 << 20)
+    for f in sorted(Path(data_dir).glob('*.parquet')):
+        with open(f, 'rb', buffering=0) as raw:
+            while raw.readinto(buffer):
+                pass
 
 
 def meminfo():

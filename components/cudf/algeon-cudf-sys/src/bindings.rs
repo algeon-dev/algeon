@@ -2769,12 +2769,13 @@ unsafe extern "C" {
         out: *mut cudf_allocator_event_t,
         status: *mut cudf_allocator_event_read_status_t,
     ) -> cudf_status_t;
-    #[doc = " Hash-partition table rows by selected column indices.\n\n `column_indices` must contain `num_columns` valid input column indices.\n `partition_offsets` must have space for `num_partitions + 1` int32 values.\n `options` must be non-NULL, name an explicit valid device, provide a\n non-NULL stream, and provide a non-NULL memory resource. `options->mr` must\n outlive the returned table."]
+    #[doc = " Hash-partition table rows by selected column indices.\n\n `column_indices` must contain `num_columns` valid input column indices.\n `seed` seeds the MurmurHash3 row hash. Two calls send equal keys to the\n same partition index only when their seeds and partition counts are equal.\n `partition_offsets` must have space for `num_partitions + 1` int32 values.\n `options` must be non-NULL, name an explicit valid device, provide a\n non-NULL stream, and provide a non-NULL memory resource. `options->mr` must\n outlive the returned table."]
     pub fn cudf_hash_partition_ex(
         input: cudf_table_view_handle,
         column_indices: *const i32,
         num_columns: i32,
         num_partitions: i32,
+        seed: u32,
         out: *mut cudf_table_handle,
         partition_offsets: *mut i32,
         partition_offsets_len: usize,

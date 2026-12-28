@@ -1,0 +1,93 @@
+---
+sidebar_position: 1
+title: Guides
+description: Find and check a GPU function from SQL, or read four worked analyses with their queries and saved results.
+hide_table_of_contents: true
+---
+
+import {AudienceFigure, CitationFigure, ClassifierFigure, ReviewShiftFigure} from '@site/src/components/guides/GuideFigures';
+import styles from '@site/src/components/guides/styles.module.css';
+
+# Guides
+
+Find and check a GPU function from SQL, or start from a worked analysis and
+adapt its queries.
+
+## Call a GPU function
+
+[GPU UDTF Discovery](./gpu-udtf-discovery.mdx) goes from an installed function
+to a checked query in five steps.
+
+<div className={styles.steps}>
+
+1. [List](./gpu-udtf-discovery.mdx#1-list-installed-udtfs) `gpu_list_functions`
+2. [Describe](./gpu-udtf-discovery.mdx#2-describe-the-selected-udtf) `gpu_describe_function`
+3. [Validate](./gpu-udtf-discovery.mdx#3-validate-a-concrete-call) `gpu_validate_call`
+4. [Run](./gpu-udtf-discovery.mdx#4-execute-with-the-providers-relation-syntax) `SELECT … FROM`
+5. [Check coverage](./gpu-udtf-discovery.mdx#5-check-whole-query-gpu-coverage) `EXPLAIN GPU`
+
+</div>
+
+## Worked analyses
+
+Each [demo dataset](./datasets/index.mdx) page includes the SQL, saved results
+and the limits of the comparison.
+
+<div className={styles.guide}>
+<div>
+
+### [MerRec](./datasets/merrec.mdx) {/* #merrec */}
+
+1.27 billion marketplace events
+
+- [Which 5,000 shoppers should a Pokémon campaign reach?](./datasets/merrec.mdx#audience-funnel)
+- [Which brands grew closer to Barbie's audience?](./datasets/merrec.mdx#barbie)
+- [Which brand names refer to the same brand?](./datasets/merrec.mdx#brand-twins)
+
+</div>
+<AudienceFigure />
+</div>
+
+<div className={styles.guide}>
+<div>
+
+### [Citation Network](./datasets/citation-network.mdx) {/* #citation-network */}
+
+4.9 million papers and 45.6 million citations
+
+- [How are the papers around the Transformer connected?](./datasets/citation-network.mdx#forceatlas2)
+- [Which papers share the Transformer's references?](./datasets/citation-network.mdx#shared-background)
+- [How does BERT connect to the original LSTM paper?](./datasets/citation-network.mdx#citation-paths)
+
+</div>
+<CitationFigure />
+</div>
+
+<div className={styles.guide}>
+<div>
+
+### [Amazon Reviews](./datasets/amazon-reviews.mdx) {/* #amazon-reviews */}
+
+43.9 million reviews and 1.6 million products
+
+- [Did charging complaints increase for NanoPods?](./datasets/amazon-reviews.mdx#review-shift)
+- [Which travel headphones deserve a catalog review?](./datasets/amazon-reviews.mdx#travel-headphones)
+
+</div>
+<ReviewShiftFigure />
+</div>
+
+<div className={styles.guide}>
+<div>
+
+### [EMBER2024](./datasets/ember2024.mdx) {/* #ember2024 */}
+
+359,994 Win32 test files and 6,315 challenge files
+
+- [Which classifier made fewer errors?](./datasets/ember2024.mdx#temporal)
+- [Which features contributed to high scores?](./datasets/ember2024.mdx#forest)
+- [What does a high import overlap mean?](./datasets/ember2024.mdx#imports)
+
+</div>
+<ClassifierFigure />
+</div>

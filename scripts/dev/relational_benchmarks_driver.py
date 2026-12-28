@@ -2,7 +2,8 @@
 """Relational benchmark driver behind the website's TPC-H, TPC-DS and server-load numbers.
 
 One run directory holds one build and every measurement the benchmarks page shows:
-TPC-H at SF100 and SF500, TPC-DS SF100, and the server load matrix. Each stage writes
+TPC-H at SF100 and SF500, the same queries under several GPU memory limits, TPC-DS SF100, and
+the server load matrix. Each stage writes
 DONE on success or STOP (with reasons) and the driver then exits non-zero.
 Re-running a stage skips a stage directory that holds DONE and refuses one that exists
 without it, except `server-load`, which resumes through server_load_driver.py.
@@ -38,19 +39,26 @@ Commands (global options first, then the command)
                   algeon_server and algeon_tools; records HEAD, tree hash, cuDF revision,
                   binary sha256, the sha256 of libcudf.so and libcudf_rust.so as the bench
                   binary's RUNPATH resolves them, and a hardware probe
-  tpch ID         ID is sf100 or sf500; evicts the other
-                  datasets from the page cache, runs the 22 queries one process each with
-                  1 warm-up and 5 measured iterations, checks every row as it lands, then
-                  writes layout.json (describe_layout) and page-cache.json
+  tpch ID         ID is sf100 or sf500; evicts the other datasets from the page cache, reads
+                  this one into it, runs the 22 queries one process each with 1 warm-up and
+                  5 measured iterations, checks every row as it lands, then writes layout.json
+                  (describe_layout) and page-cache.json
+  tpch-memory ID  the GPU path of the 22 queries under each per-attempt memory limit in
+                  TPCH_MEMORY_LIMITS_GIB, the limit of the `tpch` stage included; reads the
+                  dataset into the page cache and records its residency for each limit. Needs
+                  the finished `tpch ID` stage, whose CPU-checked GPU answers it compares
+                  output fingerprints with
   tpcds           parity report, then the CPU and GPU runs of all 99 queries (1 warm-up,
                   5 measured iterations), layout.json and page-cache.json
   server-load     server_load_driver.py stage and run-all on the sf100 directory,
                   then server_load_analyze.py; stops when any run directory holds STOP
-  check           the release gate below, printed as a list of reasons; exit 1 when any
+  check           the release gate below, printed as a list of reasons; exit 1 when any;
+                  `check --only tpch` checks the build and TPC-H stages alone
   website         check, environment.json, then the three website generators; with
                   `website --only tpch` only the build and TPC-H stages are checked and only
                   the TPC-H data file is written, so TPC-DS and server load keep their data
-  run-all         build, tpch sf100, tpcds, tpch sf500, check, server-load, website
+  run-all         build, tpch and tpch-memory sf100, tpcds, tpch and tpch-memory sf500, check,
+                  server-load, website
 
 Release gate (a violated condition writes STOP and publishes no data file)
   * The worktree is not clean at the start or end of a stage, or HEAD or a binary sha256
@@ -58,6 +66,10 @@ Release gate (a violated condition writes STOP and publishes no data file)
   * A TPC-H row has planning_outcome other than selected, runtime_outcome other than
     succeeded, parity_status other than matched, or a sample count other than 5, or its
     TSV read another source than a local Parquet root (tpch_dataset_provenance).
+  * A tpch-memory query failed for another reason than its limit
+    (query_memory_limit_exceeded), failed under the limit of the `tpch` stage, where every
+    query succeeded, or returned another answer than that stage; or a limit has no
+    page-cache.json.
   * A TPC-DS parity row is not matched, or a measured timing row did not succeed.
   * describe_layout finds a manifest and footer mismatch, or the manifest is not the
     expected layout and scale factor; a TPC-H manifest must also name the tpchgen-rs
@@ -69,6 +81,7 @@ Release gate (a violated condition writes STOP and publishes no data file)
 Output layout under --out-dir
   build/                       build.json, build.log
   tpch/ID/                     qNN.tsv, artifacts/ (sidecars), logs/, layout.json, page-cache.json
+  tpch-memory/ID/LIMITgib/     qNN.tsv, logs/ and page-cache.json per limit
   tpcds/                       parity.tsv, cpu.tsv, gpu.tsv, logs/, layout.json, page-cache.json
   server-load/                 server_load_driver.py output directory
   environment.json             written by `website`: host facts plus the keys this driver owns
@@ -120,7 +133,24 @@ PARITY_TOLERANCE_ENV = {
     'ALGEON_TPCDS_PARITY_FLOAT_ABS_TOLERANCE': '0.00000001',
     'ALGEON_TPCDS_PARITY_FLOAT_REL_TOLERANCE': '0.00000001',
 }
-TPCH_ENV = {'ALGEON_TPCH_CPU_TARGET_PARTITIONS': '32', 'ALGEON_TPCH_BENCH_NATIVE_PROFILE': 'sf100_gpu_throughput'}
+# Per-attempt GPU memory limit of the `tpch` stage, about two thirds of the device. The automatic limit is
+# all free device memory: it leaves no room for the space the allocator pool loses to fragmentation, and
+# TPC-H Q9 at SF500 can then run out of physical memory.
+TPCH_MEMORY_LIMIT_GIB = 64
+# Limits of the tpch-memory stage. It repeats the `tpch` limit because that stage also runs the CPU path,
+# which displaces SF500 files from the page cache; these GPU-only runs all start with the files read into it.
+TPCH_MEMORY_LIMITS_GIB = {'sf100': (TPCH_MEMORY_LIMIT_GIB, 48, 32, 24, 16, 12, 8),
+                          'sf500': (TPCH_MEMORY_LIMIT_GIB, 48, 32, 24, 16)}
+MEMORY_LIMIT_FAILURE = 'query_memory_limit_exceeded'
+# Source chunk settings of the published TPC-H runs: the product defaults. The bench binary's own defaults
+# for these two differ (512 MiB chunks, conservative planning), so they are set here; u64::MAX leaves the
+# chunk size to the memory grant. Row groups per chunk, retry attempts and concurrent reads stay unset: the
+# bench defaults equal the product's. No bench profile is selected: sf100_gpu_throughput sets 1,024 row
+# groups per chunk, and the planner applies its 4 GiB preference for join inputs only when it raised the
+# default of one row group itself.
+TPCH_ENV = {'ALGEON_TPCH_CPU_TARGET_PARTITIONS': '32',
+            'ALGEON_TPCH_BENCH_NATIVE_MAX_SOURCE_CHUNK_BYTES': str(2**64 - 1),
+            'ALGEON_TPCH_BENCH_NATIVE_SOURCE_CHUNK_PLANNING_MODE': 'parquet_throughput'}
 DRIVER_ENVIRONMENT_KEYS = ('sourceRevision', 'cudfRevision', 'treeHash', 'measuredAtUtcDate', 'worktreeChanges',
                            'binarySha256', 'nativeLibSha256')
 RETIRED_ENVIRONMENT_KEYS = ('cpuTuning', 'warmups', 'iterations', 'sourceCachePolicy')
@@ -388,6 +418,44 @@ def check_tpch_dataset(dataset_id):
     return reasons + check_layout_file(directory / 'layout.json', tpch_manifest(dataset_id))
 
 
+def check_tpch_memory_query(path, query, limit_gib, reference_path):
+    """Reasons a tpch-memory qNN.tsv cannot be published.
+
+    Running out of a limit below the `tpch` stage's is a result."""
+    if not Path(path).exists():
+        return [f'{path} is missing']
+    meta, rows = read_tsv(path)
+    if len(rows) != 1 or rows[0].get('query_id') != query:
+        return [f'{path} holds {len(rows)} rows, expected one row for {query}']
+    row, name = rows[0], f'{limit_gib}gib {query}'
+    limit_bytes = meta.get('tpch_benchmark_native_device_budget_bytes')
+    if limit_bytes != str(limit_gib << 30):
+        return [f'{name}: ran with the limit {limit_bytes}']
+    if row.get('planning_outcome') != 'selected':
+        return [f'{name}: planning_outcome={row.get("planning_outcome")}, expected selected']
+    if row.get('runtime_outcome') != 'succeeded':
+        code = row.get('runtime_failure_code')
+        return [] if code == MEMORY_LIMIT_FAILURE and limit_gib < TPCH_MEMORY_LIMIT_GIB else [f'{name}: failed with {code}']
+    reasons = []
+    if sample_count(row.get('native_wall_ms_samples')) != ITERATIONS:
+        reasons.append(f'{name}: {sample_count(row.get("native_wall_ms_samples"))} samples, expected {ITERATIONS}')
+    _, reference = read_tsv(reference_path)
+    if row.get('native_output_fingerprint') != reference[0].get('native_output_fingerprint'):
+        reasons.append(f'{name}: the output differs from the {Path(reference_path).parent.name} run')
+    return reasons
+
+
+def check_tpch_memory(dataset_id):
+    reasons = []
+    for limit in TPCH_MEMORY_LIMITS_GIB[dataset_id]:
+        directory = stage_dir('tpch-memory', dataset_id, f'{limit}gib')
+        for query in TPCH_QUERIES:
+            reasons += check_tpch_memory_query(directory / f'{query}.tsv', query, limit, stage_dir('tpch', dataset_id, f'{query}.tsv'))
+        if not (directory / 'page-cache.json').exists():
+            reasons.append(f'{directory / "page-cache.json"} is missing')
+    return reasons
+
+
 def tpch_manifest(dataset_id):
     return {**TPCH_MANIFEST, 'scale_factor': TPCH_DATASETS[dataset_id]}
 
@@ -452,6 +520,10 @@ def check_all(only=None):
             reasons.append(f'tpch/{dataset_id} has not finished')
             continue
         reasons += check_tpch_dataset(dataset_id)
+        if stage_dir('tpch-memory', dataset_id, 'DONE').exists():
+            reasons += check_tpch_memory(dataset_id)
+        else:
+            reasons.append(f'tpch-memory/{dataset_id} has not finished')
     if only == 'tpch':
         return reasons
     if stage_dir('tpcds', 'DONE').exists():
@@ -465,8 +537,8 @@ def check_all(only=None):
     return reasons
 
 
-def cmd_check():
-    reasons = check_all()
+def cmd_check(only=None):
+    reasons = check_all(only)
     for reason in reasons:
         print(reason)
     if reasons:
@@ -490,7 +562,9 @@ def evict_others(current):
 
 
 def measure_page_cache(directory, data_dir, body):
+    """Run `body` with the dataset in the page cache; the CPU path's working set can displace it again."""
     evicted = evict_others(data_dir)
+    page_cache.warm(data_dir)
     record = {'evicted': evicted, 'meminfoBefore': page_cache.meminfo(), 'before': residency_summary(data_dir)}
     body()
     record['after'] = residency_summary(data_dir)
@@ -514,34 +588,44 @@ def bench_env(extra):
     return env
 
 
+def tpch_data(dataset_id):
+    if DATA[dataset_id] is None:
+        raise SystemExit(f'--tpch-{dataset_id} is required')
+    return DATA[dataset_id]
+
+
+def run_tpch_query(directory, dataset_id, query, limit_gib, extra_env):
+    """Run one query in its own process into directory/qNN.tsv; reasons when the process failed."""
+    scale, data = TPCH_DATASETS[dataset_id], tpch_data(dataset_id)
+    env = bench_env({
+        **TPCH_ENV,
+        'ALGEON_TPCH_SCALE_FACTOR': f'sf{scale}',
+        'ALGEON_TPCH_GENERATION_COMMAND': f'python3 fixture/tpc-h/generate.py --scale {scale} {TPCH_GENERATION_FLAGS} --out {data}',
+        'ALGEON_TPCH_BENCH_NATIVE_DEVICE_BUDGET_BYTES': str(limit_gib << 30),
+        **extra_env,
+    })
+    cmd = ['bash', 'scripts/dev/bench_one.sh', 'tpch', query, '--scale', str(scale), '--warmups', str(WARMUPS),
+           '--iterations', str(ITERATIONS), '--parquet-dir', str(data), '--out', str(directory / f'{query}.tsv'), '--no-review']
+    log(f'{directory.relative_to(OUT)} {query}')
+    log_path = directory / 'logs' / f'{query}.log'
+    rc = run_logged(cmd, log_path, env=env, timeout=QUERY_TIMEOUT_SECONDS)
+    return [f'{query}: bench_one.sh returned {rc}; see {log_path}'] if rc != 0 else []
+
+
 def cmd_tpch(dataset_id):
-    scale = TPCH_DATASETS[dataset_id]
-    data = DATA[dataset_id]
-    if data is None:
-        raise SystemExit(f'--tpch-{dataset_id} is required for tpch {dataset_id}')
+    data = tpch_data(dataset_id)
     directory = stage_dir('tpch', dataset_id)
     if not begin(directory):
         return
     guard(directory)
     (directory / 'logs').mkdir()
-    env = bench_env({
-        **TPCH_ENV,
-        'ALGEON_TPCH_BENCH_ARTIFACT_DIR': str(directory / 'artifacts'),
-        'ALGEON_TPCH_SCALE_FACTOR': f'sf{scale}',
-        'ALGEON_TPCH_GENERATION_COMMAND': f'python3 fixture/tpc-h/generate.py --scale {scale} {TPCH_GENERATION_FLAGS} --out {data}',
-    })
     (directory / 'artifacts').mkdir()
 
     def body():
         for query in TPCH_QUERIES:
-            tsv = directory / f'{query}.tsv'
-            cmd = ['bash', 'scripts/dev/bench_one.sh', 'tpch', query, '--scale', str(scale), '--warmups', str(WARMUPS),
-                   '--iterations', str(ITERATIONS), '--parquet-dir', str(data), '--out', str(tsv), '--no-review']
-            log(f'tpch {dataset_id} {query}')
-            rc = run_logged(cmd, directory / 'logs' / f'{query}.log', env=env, timeout=QUERY_TIMEOUT_SECONDS)
-            if rc != 0:
-                finish(directory, [f'{query}: bench_one.sh returned {rc}; see {directory / "logs" / f"{query}.log"}'])
-            reasons = check_tpch_query(tsv, query)
+            reasons = run_tpch_query(directory, dataset_id, query, TPCH_MEMORY_LIMIT_GIB,
+                                     {'ALGEON_TPCH_BENCH_ARTIFACT_DIR': str(directory / 'artifacts')})
+            reasons = reasons or check_tpch_query(directory / f'{query}.tsv', query)
             if reasons:
                 finish(directory, reasons)
 
@@ -550,6 +634,30 @@ def cmd_tpch(dataset_id):
     if not reasons:
         reasons = check_layout_file(directory / 'layout.json', tpch_manifest(dataset_id))
     finish(directory, reasons + build_drift(load_build(), strict=True))
+
+
+def cmd_tpch_memory(dataset_id):
+    data = tpch_data(dataset_id)
+    if not stage_dir('tpch', dataset_id, 'DONE').exists():
+        raise SystemExit(f'run `tpch {dataset_id}` first; tpch-memory compares its answers with that stage')
+    directory = stage_dir('tpch-memory', dataset_id)
+    if not begin(directory):
+        return
+    guard(directory)
+
+    for limit in TPCH_MEMORY_LIMITS_GIB[dataset_id]:
+        limit_dir = directory / f'{limit}gib'
+        (limit_dir / 'logs').mkdir(parents=True)
+
+        def body():
+            for query in TPCH_QUERIES:
+                reasons = run_tpch_query(limit_dir, dataset_id, query, limit, {'ALGEON_TPCH_BENCH_SKIP_CPU': '1'}) or check_tpch_memory_query(
+                    limit_dir / f'{query}.tsv', query, limit, stage_dir('tpch', dataset_id, f'{query}.tsv'))
+                if reasons:
+                    finish(directory, reasons)
+
+        measure_page_cache(limit_dir, data, body)
+    finish(directory, build_drift(load_build(), strict=True))
 
 
 def cmd_tpcds():
@@ -637,6 +745,7 @@ def hardware_mismatches(facts, probe):
 
 def measured_date(only=None):
     stages = [stage_dir('tpch', dataset_id) for dataset_id in TPCH_DATASETS]
+    stages += [stage_dir('tpch-memory', dataset_id) for dataset_id in TPCH_DATASETS]
     if only != 'tpch':
         stages.append(stage_dir('tpcds'))
     return min((stage / 'STARTED').read_text().strip() for stage in stages)[:10]
@@ -733,25 +842,30 @@ def main():
     for name, text in (('build', 'clean-worktree check and release build, with hashes and a hardware probe'),
                        ('tpcds', 'parity report and the CPU and GPU runs of all 99 queries'),
                        ('server-load', 'server_load_driver.py stage and run-all, then server_load_analyze.py'),
-                       ('check', 'print every release-gate reason; exit 1 when any'),
                        ('run-all', 'build, the three dataset stages, check, server-load and website')):
         sub.add_parser(name, help=text)
+    c = sub.add_parser('check', help='print every release-gate reason; exit 1 when any')
+    c.add_argument('--only', choices=['tpch'], help='check only the build and TPC-H stages')
     w = sub.add_parser('website', help='check, write environment.json and run the three website generators')
     w.add_argument('--only', choices=['tpch'], help='check and publish only the build and TPC-H stages')
-    t = sub.add_parser('tpch', help='TPC-H, one query per process')
-    t.add_argument('dataset', choices=sorted(TPCH_DATASETS))
+    for name, text in (('tpch', 'TPC-H, one query per process'),
+                       ('tpch-memory', 'TPC-H on the GPU under each memory limit')):
+        t = sub.add_parser(name, help=text)
+        t.add_argument('dataset', choices=sorted(TPCH_DATASETS))
     a = ap.parse_args()
     configure(a)
     if a.cmd == 'build':
         cmd_build()
     elif a.cmd == 'tpch':
         cmd_tpch(a.dataset)
+    elif a.cmd == 'tpch-memory':
+        cmd_tpch_memory(a.dataset)
     elif a.cmd == 'tpcds':
         cmd_tpcds()
     elif a.cmd == 'server-load':
         cmd_server_load()
     elif a.cmd == 'check':
-        cmd_check()
+        cmd_check(a.only)
     elif a.cmd == 'website':
         cmd_website(a.host_facts, a.only)
     elif a.cmd == 'run-all':
@@ -761,8 +875,10 @@ def main():
         load_host_facts(a.host_facts)
         cmd_build()
         cmd_tpch('sf100')
+        cmd_tpch_memory('sf100')
         cmd_tpcds()
         cmd_tpch('sf500')
+        cmd_tpch_memory('sf500')
         cmd_server_load()
         cmd_website(a.host_facts)
         log('ALL_DONE')

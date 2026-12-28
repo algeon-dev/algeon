@@ -2,64 +2,64 @@
  "license": "CC-BY-NC-4.0; derived from the MerRec dataset, Copyright Mercari, Inc.; see LICENSE-MERREC.md in this directory",
  "name": "08_brand_twins",
  "sql_file": "fixture/demo/merrec/scripts/scale/08_brand_twins.sql",
- "sql": "WITH fans AS (\n  SELECT -(e.user_id + 1) AS src, CAST(i.brand_id AS BIGINT) AS dst\n  FROM merrec_events e JOIN merrec_items i ON i.item_id = e.item_id\n  WHERE e.event_type = 'item_like' AND i.brand_id <> 0\n  GROUP BY e.user_id, i.brand_id\n), top_brands AS (\n  SELECT dst AS brand_id, COUNT(*) AS fans FROM fans GROUP BY dst ORDER BY fans DESC, dst LIMIT 2000\n), brands AS (\n  SELECT CAST(brand_id AS BIGINT) AS brand_id, MIN(brand_name) AS brand_name\n  FROM merrec_items WHERE brand_id <> 0 GROUP BY brand_id\n)\nSELECT ba.brand_name AS brand_a, bb.brand_name AS brand_b,\n       a.fans AS fans_a, b.fans AS fans_b, r.similarity AS jaccard\nFROM cugraph_jaccard(\n  edges => (SELECT src, dst FROM fans),\n  vertex_pairs => (SELECT a.brand_id AS first, b.brand_id AS second\n                   FROM top_brands a JOIN top_brands b ON a.brand_id < b.brand_id),\n  directed => false\n) r\nJOIN top_brands a ON a.brand_id = r.first\nJOIN top_brands b ON b.brand_id = r.second\nJOIN brands ba ON ba.brand_id = r.first\nJOIN brands bb ON bb.brand_id = r.second\nORDER BY r.similarity DESC, brand_a\nLIMIT 30;\n",
- "binary_sha256": "f11352d8a2bb6873bf466b15698bbfb67d797a55d1a1dccbfb6713ca0e422969",
+ "sql": "WITH fans AS (\n  SELECT DISTINCT -(user_id + 1) AS src, CAST(brand_id AS BIGINT) AS dst\n  FROM merrec_events JOIN merrec_items USING (item_id)\n  WHERE event_type = 'item_like' AND brand_id <> 0\n), brands AS (\n  SELECT dst AS id, COUNT(*) AS fans FROM fans GROUP BY dst ORDER BY fans DESC, dst LIMIT 2000\n), names AS (\n  SELECT CAST(brand_id AS BIGINT) AS id, MIN(brand_name) AS name\n  FROM merrec_items GROUP BY brand_id\n), top_brands AS (\n  SELECT id, name, fans FROM brands JOIN names USING (id)\n)\nSELECT a.name AS brand_a, b.name AS brand_b,\n       a.fans AS fans_a, b.fans AS fans_b, r.similarity AS jaccard\nFROM cugraph_jaccard(\n  edges => (SELECT src, dst FROM fans),\n  vertex_pairs => (SELECT a.id AS first, b.id AS second\n                   FROM brands a JOIN brands b ON a.id < b.id),\n  directed => false) r\nJOIN top_brands a ON a.id = r.first\nJOIN top_brands b ON b.id = r.second\nORDER BY r.similarity DESC, brand_a\nLIMIT 30;\n",
+ "binary_sha256": "f6d861dd3e1239c0a46d7cfff69e1fcc0e9574e9547b61fcfb32437f2b9b11b8",
  "server_config": "fixture/demo/merrec/scripts/scale/server.toml",
  "runs": [
   {
    "name": "08_brand_twins_r1",
-   "query_id": "8323ade7-91b9-45e5-b5e8-f976c1089f7f",
-   "elapsed_s": 5.801798358093947,
+   "query_id": "2a0398af-5c1c-4e19-bddd-3737cb5d78b0",
+   "elapsed_s": 2.3399106829892844,
    "native_fragments": 6,
    "host_boundaries": 0,
-   "allocator_peak_bytes": 80608312359,
+   "allocator_peak_bytes": 40620899707,
    "query_limit_bytes": 96636764160,
    "source_cache_resident": {
-    "items.parquet": 0.08,
-    "events.parquet": 0.1561
+    "items.parquet": 0.2629,
+    "events.parquet": 0.7812
    }
   },
   {
    "name": "08_brand_twins_r2",
-   "query_id": "b7a4b6a0-5e37-4ec9-be1e-3ab17d8fddd1",
-   "elapsed_s": 3.350910510867834,
+   "query_id": "4a4cce85-a0bc-4560-a6fa-fd9f042406d1",
+   "elapsed_s": 2.142549001146108,
    "native_fragments": 6,
    "host_boundaries": 0,
-   "allocator_peak_bytes": 80608312359,
+   "allocator_peak_bytes": 40620899707,
    "query_limit_bytes": 96636764160,
    "source_cache_resident": {
-    "items.parquet": 0.2526,
-    "events.parquet": 0.2977
+    "items.parquet": 0.2629,
+    "events.parquet": 0.7811
    }
   },
   {
    "name": "08_brand_twins_r3",
-   "query_id": "7314bb01-d27f-4603-af8e-746ffe98e864",
-   "elapsed_s": 3.312452474143356,
+   "query_id": "a3966af7-07e5-4c77-859b-0033828f6aa9",
+   "elapsed_s": 2.1125642240513116,
    "native_fragments": 6,
    "host_boundaries": 0,
-   "allocator_peak_bytes": 80608312359,
+   "allocator_peak_bytes": 40620899707,
    "query_limit_bytes": 96636764160,
    "source_cache_resident": {
-    "items.parquet": 0.2526,
-    "events.parquet": 0.2977
+    "items.parquet": 0.2629,
+    "events.parquet": 0.7811
    }
   },
   {
    "name": "08_brand_twins_r4",
-   "query_id": "d1dfce52-71cb-462a-acb0-9209b2b41239",
-   "elapsed_s": 3.3379725131671876,
+   "query_id": "5145a272-7f23-47dc-8416-6341a6a39341",
+   "elapsed_s": 2.134072778047994,
    "native_fragments": 6,
    "host_boundaries": 0,
-   "allocator_peak_bytes": 80608312359,
+   "allocator_peak_bytes": 40620899707,
    "query_limit_bytes": 96636764160,
    "source_cache_resident": {
-    "items.parquet": 0.2526,
-    "events.parquet": 0.2977
+    "items.parquet": 0.2629,
+    "events.parquet": 0.7811
    }
   }
  ],
- "median_elapsed_s_after_first": 3.3379725131671876,
+ "median_elapsed_s_after_first": 2.134072778047994,
  "rows": 30,
  "identical_results_across_runs": true,
  "schema": [

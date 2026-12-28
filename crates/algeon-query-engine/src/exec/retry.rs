@@ -109,6 +109,19 @@ impl<U> RetryWork<U> {
         }
     }
 
+    /// The pending unit at `index`, counted from the one that runs next.
+    pub(in crate::exec) fn get(&self, index: usize) -> Option<&U> {
+        self.pending.get(index)
+    }
+
+    /// Puts `units`, in order, in place of the pending unit at `index`. Like [`Self::push_front`]
+    /// this is not a shrink: nothing is counted and nothing waits.
+    pub(in crate::exec) fn replace(&mut self, index: usize, units: impl IntoIterator<Item = U>) {
+        let behind = self.pending.split_off(index.min(self.pending.len()));
+        self.pending.extend(units);
+        self.pending.extend(behind.into_iter().skip(1));
+    }
+
     /// Runs pending units until one produces an output, and returns it. A replacement stays
     /// pending, not yet run, until a later call asks for it. `None` means no unit is pending.
     pub(in crate::exec) fn next<T>(

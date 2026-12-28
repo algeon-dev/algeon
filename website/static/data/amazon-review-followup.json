@@ -19,9 +19,9 @@
   "binary_sha256": "2a7d00474c8f4f2409d408119fdc9cf9dbc925712557dfe0de563fff4105d3a9",
   "charging": {
     "name": "amazon-charging",
-    "captured_at_utc": "2026-10-07T05:43:43.529907+00:00",
-    "sql": "SELECT EXTRACT(YEAR FROM review_time) AS review_year,\n       COUNT(*) AS low_rating_reviews,\n       SUM(CASE WHEN LOWER(COALESCE(title, '') || ' ' || COALESCE(text, '')) LIKE '%charg%' THEN 1 ELSE 0 END) AS charging_mentions\nFROM reviews\nWHERE product_id = 1507685 AND rating <= 2\n  AND review_time >= TIMESTAMP '2021-01-01'\n  AND review_time < TIMESTAMP '2023-01-01'\nGROUP BY EXTRACT(YEAR FROM review_time)\nORDER BY review_year;",
-    "query_id": "109d4227-993a-4c50-8a56-d027f1382da6",
+    "captured_at_utc": "2026-12-28T05:12:58.560107+00:00",
+    "sql": "SELECT EXTRACT(YEAR FROM review_time) AS review_year,\n       COUNT(*) AS low_rating_reviews,\n       COUNT(*) FILTER (WHERE title ILIKE '%charg%' OR text ILIKE '%charg%') AS charging_mentions\nFROM reviews\nWHERE product_id = 1507685 AND rating <= 2\n  AND review_time >= '2021-01-01' AND review_time < '2023-01-01'\nGROUP BY review_year\nORDER BY review_year;",
+    "query_id": "e0c9f95d-30dc-4a17-ba01-02967873bd02",
     "rows": [
       {
         "review_year": 2021,
@@ -34,11 +34,15 @@
         "charging_mentions": 37
       }
     ],
-    "stats_path": "target/demo-review/amazon-charging.stats.txt",
+    "stats_path": "/mnt/algeon-nvme/algeon/work/demo-recapture-2026-12-28/misc/results/charging_r1.stats.txt.gz",
     "execution": {
       "post_native_execution_path": "native",
       "native_plan_fragment_count": "1",
       "host_datafusion_boundary_count": "0"
+    },
+    "environment": {
+      "server_sha256": "f6d861dd3e1239c0a46d7cfff69e1fcc0e9574e9547b61fcfb32437f2b9b11b8",
+      "source_config": "fixture/demo/amazon_reviews_2023/scripts/scale/server.toml"
     }
   },
   "reviews": {

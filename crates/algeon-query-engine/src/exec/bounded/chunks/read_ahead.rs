@@ -10,12 +10,17 @@
 //! a work lease context, reads run inline serially without blocking.
 //!
 //! Read-ahead is strictly optional work: admission checks device grant
-//! headroom, missing permits skip cleanly, a prefetch rejected by the query
-//! memory cap is dropped and read inline with full split-retry, any other
-//! prefetch failure is returned as the batch's error, cancellation stops
-//! promptly, and
-//! `ExecutionContext::release_read_ahead` (called on any query-cap retry) or
-//! `Drop` joins and discards any pending read.
+//! headroom beside the required read it overlaps, missing permits skip
+//! cleanly, a prefetch rejected by the query memory cap is dropped and read
+//! inline with full split-retry, one that exhausts the device is dropped, read
+//! inline and ends the read-ahead, any other prefetch failure is returned as
+//! the batch's error, and cancellation stops promptly.
+//!
+//! `ExecutionContext::release_read_ahead` (called on any query-cap retry)
+//! joins and discards the pending read and pauses the slot. The consumer
+//! resumes it once a unit of its required work has completed (`resume`), so the
+//! retries of one unit never restart the read whose memory they asked for.
+//! `release` and `Drop` discard the pending read and stop the slot for good.
 
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -27,7 +32,10 @@ use query_runtime::runtime::ReadAheadRelease;
 
 use super::{
     BoundedExecutionAttempt, ExecutionContext, ExecutionMetrics, LocalParquetSource, Result, SourceChunk,
-    SourceChunkBatch, retry::is_retryable_chunk_error, source_budget::source_read_ahead_admitted,
+    SourceChunkBatch,
+    read_sizing::SourceReadSizing,
+    retry::{is_retryable_chunk_error, read_ahead_failure_leaves_required_read},
+    source_budget::source_read_ahead_admitted,
 };
 use crate::exec::source::{ScheduledLocalParquetRead, ScheduledLocalParquetReadOutput, ScheduledSourceRead};
 
@@ -53,10 +61,21 @@ fn read_ahead_keys(chunks: &[SourceChunk]) -> Vec<ReadAheadChunkKey> {
         .collect()
 }
 
+/// Whether the slot starts reads. `Paused` and `Stopped` both start none; only `Paused` ends.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum ReadAheadMode {
+    #[default]
+    Running,
+    /// The required work was rejected by the query cap and took the slot's memory back.
+    Paused,
+    /// The owner released the slot, or the device had no room for a read.
+    Stopped,
+}
+
 #[derive(Default)]
 struct ReadAheadState {
     pending: Option<(Vec<ReadAheadChunkKey>, ScheduledLocalParquetRead)>,
-    released: bool,
+    mode: ReadAheadMode,
 }
 
 struct ReadAheadSlot {
@@ -71,10 +90,13 @@ impl ReadAheadSlot {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn release_pending(&self) -> bool {
+    /// Joins and discards the pending read and leaves the slot in `mode`, unless it has stopped.
+    fn release_pending(&self, mode: ReadAheadMode) -> bool {
         let pending = {
             let mut state = self.lock();
-            state.released = true;
+            if state.mode != ReadAheadMode::Stopped {
+                state.mode = mode;
+            }
             state.pending.take()
         };
         let Some((_, read)) = pending else {
@@ -87,14 +109,13 @@ impl ReadAheadSlot {
 
 impl ReadAheadRelease for ReadAheadSlot {
     fn release(&self) -> bool {
-        self.release_pending()
+        self.release_pending(ReadAheadMode::Paused)
     }
 }
 
 /// Optional single-slot background read-ahead for a join-leaf batch stream.
 pub(in crate::exec::bounded) struct SourceReadAhead {
     slot: Arc<ReadAheadSlot>,
-    scratch_limit_bytes: Option<u64>,
     budget_boundary: &'static str,
 }
 
@@ -103,7 +124,6 @@ impl SourceReadAhead {
     /// context is not itself an attempt work lease.
     pub(in crate::exec::bounded) fn try_new(
         execution: &BoundedExecutionAttempt<'_>,
-        scratch_limit_bytes: Option<u64>,
         budget_boundary: &'static str,
     ) -> Option<Self> {
         let context = execution.context();
@@ -118,7 +138,26 @@ impl SourceReadAhead {
         });
         let registered: Weak<dyn ReadAheadRelease> = Arc::downgrade(&slot) as Weak<dyn ReadAheadRelease>;
         context.register_read_ahead(registered);
-        Some(Self { slot, scratch_limit_bytes, budget_boundary })
+        Some(Self { slot, budget_boundary })
+    }
+
+    /// Whether the slot starts reads: neither paused by a rejected required unit nor stopped.
+    pub(in crate::exec::bounded) fn is_running(&self) -> bool {
+        self.slot.lock().mode == ReadAheadMode::Running
+    }
+
+    /// Whether the pending read covers exactly `chunks`.
+    pub(in crate::exec::bounded) fn is_reading(&self, chunks: &[SourceChunk]) -> bool {
+        self.slot.lock().pending.as_ref().is_some_and(|(keys, _)| *keys == read_ahead_keys(chunks))
+    }
+
+    /// Lets a paused slot start reads again. The consumer calls it after a unit of its required
+    /// work has completed.
+    pub(in crate::exec::bounded) fn resume(&self) {
+        let mut state = self.slot.lock();
+        if state.mode == ReadAheadMode::Paused {
+            state.mode = ReadAheadMode::Running;
+        }
     }
 
     /// Resolves `current_chunks` from any matching pending read and starts
@@ -130,6 +169,10 @@ impl SourceReadAhead {
     /// reads overlapped while holding at most two batches in memory. If no
     /// second permit is free yet, it awaits `current_chunks` (freeing its
     /// permit) and then starts `next_batch` on the freed permit.
+    ///
+    /// `sizing` gives the working set a read needs. A read of `next_batch` that starts while
+    /// `current_chunks` is still to be read, or still being read, is admitted beside the whole
+    /// working set of `current_chunks`.
     pub(in crate::exec::bounded) fn take_and_prefetch_next(
         &self,
         execution: &BoundedExecutionAttempt<'_>,
@@ -137,7 +180,12 @@ impl SourceReadAhead {
         current_chunks: &[SourceChunk],
         next_batch: Option<SourceChunkBatch>,
         reader_dynamic_filter_count: usize,
+        sizing: &SourceReadSizing,
     ) -> Result<Option<ScheduledLocalParquetReadOutput>> {
+        let current_working_set = sizing.working_set_bytes(current_chunks).unwrap_or(0);
+        let start = |next: SourceChunkBatch, outstanding_bytes: u64, record_skip: bool| {
+            self.try_start(execution, source, next, reader_dynamic_filter_count, sizing, outstanding_bytes, record_skip)
+        };
         let current_keys = read_ahead_keys(current_chunks);
         let pending = {
             let mut state = self.slot.lock();
@@ -161,7 +209,7 @@ impl SourceReadAhead {
             // neither `release` nor `Drop` can reach it any more.
             let mut current_guard = DetachedReadGuard { slot: &self.slot, read: Some(current_read) };
             let started_early = match &next_batch {
-                Some(next) => self.try_start(execution, source, next.clone(), reader_dynamic_filter_count, false)?,
+                Some(next) => start(next.clone(), current_working_set, false)?,
                 None => false,
             };
             let current_read = current_guard.take();
@@ -175,6 +223,17 @@ impl SourceReadAhead {
                 Err(error) if is_retryable_chunk_error(&error) => {
                     self.slot.metrics.record_source_read_prefetch_abandoned();
                     self.abandon_pending();
+                    // The read was admitted and still did not fit, so the units behind it are
+                    // sized as if this one needed twice its share.
+                    sizing.observe_rejection(current_chunks);
+                    return Ok(None);
+                },
+                // The device had no room for the optional read, which the headroom check
+                // against the grant cannot see. Read this batch inline and stop reading ahead,
+                // because each further failure would first synchronize the whole device.
+                Err(error) if read_ahead_failure_leaves_required_read(&error) => {
+                    self.slot.metrics.record_source_read_prefetch_abandoned();
+                    self.release();
                     return Ok(None);
                 },
                 // Any other failure (worker panic, readiness synchronize,
@@ -188,9 +247,10 @@ impl SourceReadAhead {
             };
             self.slot.metrics.record_source_read_prefetch_completed();
             if !started_early && let Some(next) = next_batch {
-                // `current_read` just released its auxiliary permit; start
-                // `next_batch` now so it overlaps stages and consumer work.
-                let _ = self.try_start(execution, source, next, reader_dynamic_filter_count, true)?;
+                // `current_read` just released its auxiliary permit and its
+                // output is allocated; start `next_batch` now so it overlaps
+                // stages and consumer work.
+                let _ = start(next, 0, true)?;
             }
             return Ok(Some(output));
         }
@@ -199,27 +259,30 @@ impl SourceReadAhead {
         // auxiliary permit right before the caller reads `current_chunks`
         // inline on the coordinator so both reads overlap.
         if let Some(next) = next_batch {
-            let _ = self.try_start(execution, source, next, reader_dynamic_filter_count, true)?;
+            let _ = start(next, current_working_set, true)?;
         }
         Ok(None)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "one optional read: its source, batch and admission inputs")]
     fn try_start(
         &self,
         execution: &BoundedExecutionAttempt<'_>,
         source: &LocalParquetSource,
         batch: SourceChunkBatch,
         reader_dynamic_filter_count: usize,
+        sizing: &SourceReadSizing,
+        outstanding_bytes: u64,
         record_skip: bool,
     ) -> Result<bool> {
         {
             let state = self.slot.lock();
-            if state.released || state.pending.is_some() {
+            if state.mode != ReadAheadMode::Running || state.pending.is_some() {
                 return Ok(false);
             }
         }
         let metrics = execution.metrics();
-        if !source_read_ahead_admitted(execution.context(), &batch, self.scratch_limit_bytes) {
+        if !source_read_ahead_admitted(execution.context(), &batch, sizing, outstanding_bytes) {
             if record_skip {
                 metrics.record_source_read_prefetch_skipped();
             }
@@ -256,7 +319,7 @@ impl SourceReadAhead {
         metrics.record_source_read_prefetch_started();
         let released_while_starting = {
             let mut state = self.slot.lock();
-            if state.released {
+            if state.mode != ReadAheadMode::Running {
                 Some(spawned)
             } else {
                 state.pending = Some((keys, spawned));
@@ -278,9 +341,9 @@ impl SourceReadAhead {
         }
     }
 
-    /// Joins and discards any pending read and stops starting further reads.
+    /// Joins and discards any pending read and stops starting further reads for good.
     pub(in crate::exec::bounded) fn release(&self) -> bool {
-        self.slot.release_pending()
+        self.slot.release_pending(ReadAheadMode::Stopped)
     }
 }
 
@@ -307,6 +370,6 @@ impl Drop for DetachedReadGuard<'_> {
 
 impl Drop for SourceReadAhead {
     fn drop(&mut self) {
-        self.slot.release_pending();
+        self.slot.release_pending(ReadAheadMode::Stopped);
     }
 }

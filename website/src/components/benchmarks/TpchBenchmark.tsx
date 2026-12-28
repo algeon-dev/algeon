@@ -1,10 +1,12 @@
+import {useWindowSize} from '@docusaurus/theme-common';
 import clsx from 'clsx';
-import React from 'react';
+import React, {useState} from 'react';
 import {
   Bar,
   BarChart,
   CartesianGrid,
-  Legend,
+  LabelList,
+  ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -12,203 +14,446 @@ import {
 } from 'recharts';
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
-import {tpchBenchmark} from '@site/src/data/tpchBenchmark';
+import {tpchBenchmark, type TpchBenchmarkRow, type TpchMemoryLimit} from '@site/src/data/tpchBenchmark';
 import {
   bytesPerGiB,
   formatGiB,
-  formatGiBShort,
   formatNumber,
   tooltipContentStyle,
   tooltipCursorStyle,
-  tooltipItemStyle,
-  tooltipLabelStyle,
 } from './benchmarkChartUtils';
 import styles from './benchmarks.module.css';
+import ui from './TpchBenchmark.module.css';
 
-// Palette values match the Tremor chart colors.
-const colorCpu = '#0071C5'; // cpu-blue
-const colorGpu = '#76B900'; // gpu-green
-const colorSpeedup = '#10b981'; // emerald
-const colorMemory = '#6366f1'; // indigo
+const colorCpu = '#0071C5';
+const colorGpu = '#76B900';
+const colorSpeedup = '#10b981';
+const colorMemory = '#6366f1';
+const colorMemoryLimited = '#f59e0b';
+
+type Dataset = (typeof tpchBenchmark)['datasets'][number];
+type ViewState<T> = [T, (value: T) => void];
+type MemoryRuns = {
+  limits: readonly TpchMemoryLimit[];
+  smallest: TpchMemoryLimit;
+};
 
 function formatMs(value: number): string {
-  if (value >= 1000) {
-    return `${(value / 1000).toFixed(1)}s`;
-  }
-  return `${value.toFixed(0)}ms`;
+  return Math.abs(value) >= 1000 ? `${(value / 1000).toFixed(2)}s` : `${value.toFixed(0)}ms`;
 }
 
-function formatSeconds(value: number): string {
-  return `${(value / 1000).toFixed(1)}s`;
+function ratio(value: number): string {
+  return `${value.toFixed(2)}×`;
 }
 
-function formatSpeedup(value: number): string {
-  return `${value.toFixed(1)}x`;
+function percent(value: number): string {
+  return `${(value * 100).toFixed(value < 0.001 ? 2 : 1)}%`;
 }
 
-function formatPercent(value: number): string {
-  return `${(value * 100).toFixed(value < 0.1 ? 1 : 0)}%`;
+function limitLabel(limit: TpchMemoryLimit): string {
+  return `${limit.limitBytes / bytesPerGiB} GiB`;
 }
 
-type TpchConfig = (typeof tpchBenchmark)['config'];
-type TpchDataset = (typeof tpchBenchmark)['datasets'][number];
-
-function TpchDatasetCharts({dataset, config}: {dataset: TpchDataset; config: TpchConfig}): React.ReactElement {
-  const {rows, summary, pageCache} = dataset;
-  const measurement =
-    `Median of ${config.iterations} measured iterations after ${config.warmups} warm-up; each time covers SQL planning and execution. ` +
-    `Parquet files ${formatPercent(pageCache.residentFractionBefore)} resident in the OS page cache before the first query ` +
-    `and ${formatPercent(pageCache.residentFractionAfter)} after the last; no GPU resident cache.`;
-  const runtimeData = rows.map((row) => ({
-    query: row.queryId,
-    CPU: row.cpuMs,
-    GPU: row.gpuMs,
-  }));
-  const speedupData = rows.map((row) => ({
-    query: row.queryId,
-    'CPU/GPU': row.speedup,
-  }));
-  const memoryData = rows.map((row) => ({
-    query: row.queryId,
-    'Task memory peak': row.peakMemoryOperatorClassBytes / bytesPerGiB,
-  }));
-
+function Toggle({label, options, state: [second, onChange]}: {
+  label: string;
+  options: [string, string];
+  state: ViewState<boolean>;
+}): React.ReactElement {
   return (
-    <div className={styles.benchmark}>
-      <section className={styles.header}>
-        <div>
-          <ul className={styles.benchmarkFacts}>
-            <li>
-              <strong>Result:</strong> CPU {formatSeconds(summary.cpuTotalMs)},
-              GPU {formatSeconds(summary.gpuTotalMs)}, CPU / GPU{' '}
-              {formatSpeedup(summary.speedup)}, planning {formatPercent(summary.cpuPlanningShare)} of CPU time
-              and {formatPercent(summary.gpuPlanningShare)} of GPU time, largest task memory peak{' '}
-              {formatGiB(summary.maxPeakMemoryOperatorClassBytes)}.
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <section className={styles.chartPanel} aria-label="Benchmark charts">
-        <div className={`${styles.chartCard} ${styles.tabChartCard}`}>
-          <Tabs className={styles.chartTabs} groupId="tpch-chart-tabs" queryString={false}>
-            <TabItem value="runtime" label="Per-query runtime" default>
-              <p className={styles.chartCaption}>{measurement}</p>
-              <div className={styles.chart}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={runtimeData} margin={{top: 8, right: 16, left: 0, bottom: 0}}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="var(--ifm-color-emphasis-200)" />
-                    <XAxis dataKey="query" tick={{fontSize: 12}} />
-                    <YAxis tick={{fontSize: 12}} width={58} tickFormatter={formatMs} />
-                    <Tooltip
-                      contentStyle={tooltipContentStyle}
-                      labelStyle={tooltipLabelStyle}
-                      itemStyle={tooltipItemStyle}
-                      cursor={tooltipCursorStyle}
-                      formatter={(value) => formatMs(Number(value))}
-                    />
-                    <Legend />
-                    <Bar dataKey="CPU" fill={colorCpu} />
-                    <Bar dataKey="GPU" fill={colorGpu} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </TabItem>
-            <TabItem value="speedup" label="Speedup">
-              <p className={styles.chartCaption}>CPU time divided by GPU time, both including planning.</p>
-              <div className={styles.chart}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={speedupData} margin={{top: 8, right: 16, left: 0, bottom: 0}}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="var(--ifm-color-emphasis-200)" />
-                    <XAxis dataKey="query" tick={{fontSize: 12}} />
-                    <YAxis tick={{fontSize: 12}} width={44} tickFormatter={formatSpeedup} />
-                    <Tooltip
-                      contentStyle={tooltipContentStyle}
-                      labelStyle={tooltipLabelStyle}
-                      itemStyle={tooltipItemStyle}
-                      cursor={tooltipCursorStyle}
-                      formatter={(value) => formatSpeedup(Number(value))}
-                    />
-                    <Bar dataKey="CPU/GPU" fill={colorSpeedup} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </TabItem>
-            <TabItem value="memory" label="Memory pressure">
-              <p className={styles.chartCaption}>
-                Largest cuDF allocator peak that one compiled task reported, per query.
-              </p>
-              <div className={styles.chart}>
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={memoryData} margin={{top: 8, right: 16, left: 0, bottom: 0}}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="var(--ifm-color-emphasis-200)" />
-                    <XAxis dataKey="query" tick={{fontSize: 12}} />
-                    <YAxis tick={{fontSize: 12}} width={58} tickFormatter={formatGiBShort} />
-                    <Tooltip
-                      contentStyle={tooltipContentStyle}
-                      labelStyle={tooltipLabelStyle}
-                      itemStyle={tooltipItemStyle}
-                      cursor={tooltipCursorStyle}
-                      formatter={(value) => formatGiBShort(Number(value))}
-                    />
-                    <Bar dataKey="Task memory peak" fill={colorMemory} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </TabItem>
-            <TabItem value="results" label="Per-query results">
-              <p className={styles.chartCaption}>
-                {summary.queryCount} TPC-H queries. Times include planning; the planning columns show the share.
-              </p>
-              <div className={clsx(styles.tablePanel, 'thin-scrollbar')}>
-                <table className={styles.resultsTable}>
-                  <thead>
-                    <tr>
-                      <th>Query</th>
-                      <th>CPU</th>
-                      <th>GPU</th>
-                      <th>Speedup</th>
-                      <th>CPU planning</th>
-                      <th>GPU planning</th>
-                      <th>Peak class</th>
-                      <th>Peak bytes</th>
-                      <th>Row groups</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map((row) => (
-                      <tr key={row.queryId}>
-                        <td className={styles.queryCell}>{row.queryId}</td>
-                        <td>{formatMs(row.cpuMs)}</td>
-                        <td>{formatMs(row.gpuMs)}</td>
-                        <td>{formatSpeedup(row.speedup)}</td>
-                        <td>{formatMs(row.cpuPlanningMs)}</td>
-                        <td>{formatMs(row.gpuPlanningMs)}</td>
-                        <td>{row.peakMemoryOperatorClass}</td>
-                        <td>{formatGiB(row.peakMemoryOperatorClassBytes)}</td>
-                        <td>{formatNumber(row.rowGroupsSelected)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </TabItem>
-          </Tabs>
-        </div>
-      </section>
+    <div className={ui.toggle} role="group" aria-label={label}>
+      {options.map((option, i) => (
+        <button key={option} type="button" aria-pressed={i === Number(second)} onClick={() => onChange(i === 1)}>
+          {option}
+        </button>
+      ))}
     </div>
   );
 }
 
+function Series({color, children}: {color: string; children: React.ReactNode}): React.ReactElement {
+  return <span className={ui.series}><i style={{backgroundColor: color}} />{children}</span>;
+}
+
+function QueryChart({label, data, tooltip, children}: {
+  label: string;
+  data: readonly {queryId: string}[];
+  tooltip: (index: number) => React.ReactNode;
+  children: React.ReactNode;
+}): React.ReactElement {
+  return (
+    <div className={ui.plot}>
+      <div className={clsx(styles.chartScroll, 'thin-scrollbar')} role="region" aria-label={label} tabIndex={0}>
+        <div className={clsx(styles.chart, styles.chartScrollTrack, ui.track)}>
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={data} margin={{top: 22, right: 14, left: 0, bottom: 0}} barGap={3}>
+              <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="var(--ifm-color-emphasis-300)" />
+              <XAxis dataKey="queryId" tick={{fontSize: 12}} interval={0} tickLine={false} tickMargin={9} />
+              <Tooltip
+                isAnimationActive={false}
+                cursor={tooltipCursorStyle}
+                content={({active, activeIndex}) => {
+                  const index = Number(activeIndex);
+                  return active && data[index] ? (
+                    <div className={ui.tooltip} style={tooltipContentStyle} role="status">
+                      <strong>{data[index].queryId}</strong>
+                      {tooltip(index)}
+                    </div>
+                  ) : null;
+                }}
+              />
+              {children}
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+      <div className={ui.scrollHint}>Scroll horizontally to see all {data.length} queries.</div>
+    </div>
+  );
+}
+
+function Times({row}: {row: TpchBenchmarkRow}): React.ReactElement {
+  return (
+    <>
+      <Series color={colorCpu}>CPU</Series><b>{formatMs(row.cpuMs)}</b>
+      <Series color={colorGpu}>GPU</Series><b>{formatMs(row.gpuMs)}</b>
+      <span>Speedup</span><b>{ratio(row.speedup)}</b>
+      <span>Time saved</span><b>{formatMs(row.cpuMs - row.gpuMs)}</b>
+    </>
+  );
+}
+
+function Runtime({dataset, scale}: {dataset: Dataset; scale: ViewState<boolean>}): React.ReactElement {
+  const [log] = scale;
+  const {rows, pageCache} = dataset;
+  const {config} = tpchBenchmark;
+  const times = rows.flatMap((row) => [row.cpuMs, row.gpuMs]);
+  const max = Math.max(...times);
+  const step = max > 10000 ? 5000 : 1000;
+  const upper = Math.ceil(max / step) * step;
+  // Log scales require a positive baseline below the shortest measured time.
+  const lower = 10 ** Math.floor(Math.log10(Math.min(...times) / 2));
+  return (
+    <>
+      <div className={ui.toolbar}>
+        <div className={ui.key}><Series color={colorCpu}>CPU</Series><Series color={colorGpu}>GPU</Series></div>
+        <Toggle label="Time scale" options={['Linear', 'Log']} state={scale} />
+      </div>
+      <QueryChart label="Median CPU and GPU time including planning" data={rows} tooltip={(i) => <Times row={rows[i]} />}>
+        <YAxis
+          width={56} tick={{fontSize: 12}} tickLine={false} axisLine={false}
+          scale={log ? 'log' : 'linear'} domain={[log ? lower : 0, upper]}
+          ticks={log ? undefined : Array.from({length: upper / step + 1}, (_, i) => i * step)}
+          tickFormatter={(ms) => ms < 1000 && ms > 0 ? `${ms}ms` : `${ms / 1000}s`}
+        />
+        <Bar dataKey="cpuMs" name="CPU" fill={colorCpu} isAnimationActive={false} />
+        <Bar dataKey="gpuMs" name="GPU" fill={colorGpu} isAnimationActive={false} />
+      </QueryChart>
+      <details className={ui.details}>
+        <summary>Measurement details</summary>
+        Median of {config.iterations} measured iterations after {config.warmups} warm-up, including SQL planning and execution.
+        The OS page cache held {percent(pageCache.residentFractionBefore)} of the Parquet bytes before the first query
+        and {percent(pageCache.residentFractionAfter)} after the last. The GPU cache was disabled.
+      </details>
+    </>
+  );
+}
+
+function Speedup({dataset, order}: {dataset: Dataset; order: ViewState<boolean>}): React.ReactElement {
+  const [ranked] = order;
+  const {rows, summary} = dataset;
+  const sorted = [...rows].sort((a, b) => b.speedup - a.speedup);
+  const data = ranked ? sorted : rows;
+  const highest = sorted[0];
+  const lowest = sorted[sorted.length - 1];
+  return (
+    <>
+      <div className={ui.toolbar}>
+        <div className={ui.key}>
+          <span className={ui.total}>Total CPU / GPU <b>{ratio(summary.speedup)}</b></span>
+          <span className={ui.parity}>Equal time <b>1×</b></span>
+        </div>
+        <Toggle label="Speedup order" options={['Query order', 'Highest speedup']} state={order} />
+      </div>
+      <QueryChart label="CPU time divided by GPU time" data={data} tooltip={(i) => <Times row={data[i]} />}>
+        <YAxis width={42} tick={{fontSize: 12}} tickLine={false} axisLine={false} tickFormatter={(n) => `${n}×`} />
+        <Bar dataKey="speedup" fill={colorSpeedup} isAnimationActive={false}>
+          <LabelList
+            dataKey={(row: TpchBenchmarkRow) =>
+              row.queryId === highest.queryId || row.queryId === lowest.queryId ? ratio(row.speedup) : ''}
+            position="top" fontSize={12} fontWeight={600} fill="var(--ifm-heading-color)"
+          />
+        </Bar>
+        <ReferenceLine y={1} stroke="var(--ifm-font-color-base)" />
+        <ReferenceLine y={summary.speedup} stroke="var(--ifm-color-primary)" strokeDasharray="6 4" strokeWidth={2} />
+      </QueryChart>
+      <div className={ui.key}>
+        <span>Highest <b>{highest.queryId} · {ratio(highest.speedup)}</b></span>
+        <span>Lowest <b>{lowest.queryId} · {ratio(lowest.speedup)}</b></span>
+        <span>GPU faster on <b>{rows.filter((row) => row.speedup > 1).length}/{rows.length}</b> queries</span>
+      </div>
+    </>
+  );
+}
+
+function MemoryPressure({limits, smallest, unit}: MemoryRuns & {unit: ViewState<boolean>}): React.ReactElement {
+  const [utilization] = unit;
+  const series = [
+    {limit: limits[0], color: colorMemory},
+    ...(smallest === limits[0] ? [] : [{limit: smallest, color: colorMemoryLimited}]),
+  ];
+  const data = limits[0].rows.map(({queryId}, i) => ({
+    queryId,
+    ...Object.fromEntries(series.map(({limit}) => {
+      // Both series include only runs that completed every query.
+      const peak = limit.rows[i].peakGpuMemoryBytes!;
+      return [limitLabel(limit), utilization ? 100 * peak / limit.limitBytes : peak / bytesPerGiB];
+    })),
+  }));
+  return (
+    <>
+      <div className={ui.toolbar}>
+        <div className={ui.key}>
+          {series.map(({limit, color}) => (
+            <Series key={limit.limitBytes} color={color}>{limitLabel(limit)} limit</Series>
+          ))}
+        </div>
+        <Toggle label="GPU memory" options={['Peak (GiB)', 'Limit used (%)']} state={unit} />
+      </div>
+      <QueryChart label="Peak GPU allocation by memory limit" data={data} tooltip={(i) =>
+        series.map(({limit, color}) => {
+          const peak = limit.rows[i].peakGpuMemoryBytes!;
+          return (
+            <React.Fragment key={limit.limitBytes}>
+              <Series color={color}>{limitLabel(limit)}</Series>
+              <b>{(peak / bytesPerGiB).toFixed(2)} GiB ({percent(peak / limit.limitBytes)})</b>
+            </React.Fragment>
+          );
+        })
+      }>
+        <YAxis
+          width={48} tick={{fontSize: 12}} tickLine={false} axisLine={false}
+          domain={utilization ? [0, 100] : [0, 'auto']}
+          tickFormatter={(n) => utilization ? `${n}%` : String(n)}
+        />
+        {series.map(({limit, color}) => (
+          <Bar key={limit.limitBytes} dataKey={limitLabel(limit)} fill={color} isAnimationActive={false} />
+        ))}
+        {utilization && <ReferenceLine y={100} stroke="var(--ifm-color-primary)" strokeDasharray="6 4" />}
+      </QueryChart>
+      <p className={styles.chartCaption}>
+        Peak GPU allocation in separate memory-limit runs. <b>{limitLabel(smallest)}</b> was the smallest tested
+        limit at which all {data.length} queries completed.
+      </p>
+    </>
+  );
+}
+
+function MemoryLimitTable({limits, smallest}: MemoryRuns): React.ReactElement {
+  // The benchmark driver only accepts over-limit failures below the baseline.
+  const baseline = limits[0];
+  const baselineMs = baseline.gpuTotalMs!;
+  return (
+    <>
+      <p className={styles.chartCaption}>
+        In separate memory-limit runs, all {baseline.rows.length} queries completed at <b>{limitLabel(smallest)}</b>,
+        the smallest tested limit with a full run. Total GPU time was <b>{ratio(smallest.gpuTotalMs! / baselineMs)}</b> the
+        time at {limitLabel(baseline)}.
+      </p>
+      <div className={ui.key}>
+        <span>GPU time vs. {limitLabel(baseline)} per query</span>
+        <span className={ui.scale}>≤0.5× <i /> 1× <i /> ≥1.5×</span>
+        <span className={ui.failure}>Over limit</span>
+      </div>
+      <div className={clsx(ui.tablePanel, 'thin-scrollbar')} role="region" aria-label="GPU times by memory limit" tabIndex={0}>
+        <table className={clsx(styles.resultsTable, ui.table)}>
+          <thead>
+            <tr>
+              <th scope="col">Limit</th>
+              {limits.map((limit) => <th key={limit.limitBytes} scope="col">{limitLabel(limit)}</th>)}
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row">Completed</th>
+              {limits.map((limit) => <td key={limit.limitBytes}>{limit.completedCount}/{baseline.rows.length}</td>)}
+            </tr>
+            <tr>
+              <th scope="row">Total</th>
+              {limits.map((limit) => (
+                <td key={limit.limitBytes}>{limit.gpuTotalMs == null ? '–' : formatMs(limit.gpuTotalMs)}</td>
+              ))}
+            </tr>
+            <tr>
+              <th scope="row">vs. {limitLabel(baseline)}</th>
+              {limits.map((limit) => (
+                <td key={limit.limitBytes}>{limit.gpuTotalMs == null ? '–' : ratio(limit.gpuTotalMs / baselineMs)}</td>
+              ))}
+            </tr>
+            {baseline.rows.map((row, i) => (
+              <tr key={row.queryId}>
+                <th scope="row">{row.queryId}</th>
+                {limits.map((limit) => {
+                  const {gpuMs} = limit.rows[i];
+                  if (gpuMs == null) {
+                    return <td key={limit.limitBytes} className={ui.failure}>Over limit</td>;
+                  }
+                  const relative = gpuMs / row.gpuMs!;
+                  const color = relative < 1 ? 'var(--faster)' : 'var(--slower)';
+                  const intensity = Math.min(1, Math.abs(relative - 1) * 2);
+                  return (
+                    <td key={limit.limitBytes} title={`${ratio(relative)} vs. ${limitLabel(baseline)}`}
+                      style={{backgroundColor: `color-mix(in srgb, ${color} ${intensity * 100}%, transparent)`}}>
+                      {formatMs(gpuMs)}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className={styles.chartCaption}>
+        Median GPU time includes planning. “Over limit” indicates <code>query_memory_limit_exceeded</code>.
+        Totals are available only for complete runs.
+      </p>
+    </>
+  );
+}
+
+const columns = [
+  ['queryId', 'Query'],
+  ['cpuMs', 'CPU'],
+  ['gpuMs', 'GPU'],
+  ['speedup', 'Speedup'],
+  ['cpuPlanningMs', 'CPU planning'],
+  ['gpuPlanningMs', 'GPU planning'],
+  ['peakGpuMemoryBytes', 'GPU peak'],
+  ['rowGroupsSelected', 'Row groups'],
+] as const;
+
+type SortKey = (typeof columns)[number][0];
+
+type Sort = {key: SortKey; ascending: boolean};
+
+function Results({rows, sorting: [sort, setSort]}: {
+  rows: readonly TpchBenchmarkRow[];
+  sorting: ViewState<Sort>;
+}): React.ReactElement {
+  const sorted = [...rows].sort((a, b) => {
+    const delta = sort.key === 'queryId' ? a.queryId.localeCompare(b.queryId) : a[sort.key] - b[sort.key];
+    return sort.ascending ? delta : -delta;
+  });
+  const maxSpeedup = Math.max(...rows.map((row) => row.speedup));
+  return (
+    <>
+      <p className={styles.chartCaption}>
+        CPU and GPU times include planning. Each planning column shows time and its share of that query’s total
+        on the same path. Select a heading to sort.
+      </p>
+      <div className={clsx(ui.tablePanel, 'thin-scrollbar')} role="region" aria-label="Per-query results" tabIndex={0}>
+        <table className={clsx(styles.resultsTable, ui.table)}>
+          <thead>
+            <tr>
+              {columns.map(([key, label]) => {
+                const active = sort.key === key;
+                return (
+                  <th key={key} scope="col" aria-sort={active ? (sort.ascending ? 'ascending' : 'descending') : undefined}>
+                    <button type="button" onClick={() => setSort({key, ascending: active ? !sort.ascending : key === 'queryId'})}>
+                      {label}<span aria-hidden="true">{active ? (sort.ascending ? '↑' : '↓') : '↕'}</span>
+                    </button>
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody>
+            {sorted.map((row) => (
+              <tr key={row.queryId}>
+                <th scope="row">{row.queryId}</th>
+                <td>{formatMs(row.cpuMs)}</td>
+                <td>{formatMs(row.gpuMs)}</td>
+                <td className={ui.speed} style={{backgroundSize: `${100 * row.speedup / maxSpeedup}% 70%`}}>
+                  {ratio(row.speedup)}
+                </td>
+                <td>{formatMs(row.cpuPlanningMs)} <span>({percent(row.cpuPlanningMs / row.cpuMs)})</span></td>
+                <td>{formatMs(row.gpuPlanningMs)} <span>({percent(row.gpuPlanningMs / row.gpuMs)})</span></td>
+                <td>{formatGiB(row.peakGpuMemoryBytes)}</td>
+                <td>{formatNumber(row.rowGroupsSelected)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+function Summary({dataset}: {dataset: Dataset}): React.ReactElement {
+  const {summary, memoryLimits} = dataset;
+  return (
+    <dl className={ui.summary}>
+      <div>
+        <dt>CPU total</dt>
+        <dd>{formatMs(summary.cpuTotalMs)}<small>{percent(summary.cpuPlanningShare)} planning</small></dd>
+      </div>
+      <div>
+        <dt>GPU total</dt>
+        <dd>{formatMs(summary.gpuTotalMs)}<small>{percent(summary.gpuPlanningShare)} planning</small></dd>
+      </div>
+      <div>
+        <dt>Overall speedup</dt>
+        <dd>{ratio(summary.speedup)}<small>CPU / GPU</small></dd>
+      </div>
+      <div>
+        <dt>Peak GPU memory</dt>
+        <dd>{formatGiB(summary.maxPeakGpuMemoryBytes)}<small>{limitLabel(memoryLimits[0])} limit</small></dd>
+      </div>
+    </dl>
+  );
+}
+
 export default function TpchBenchmark(): React.ReactElement {
-  const {config, datasets} = tpchBenchmark;
+  const compact = useWindowSize() === 'mobile';
+  // Keep the same view when comparing scale factors or revisiting a chart.
+  const scale = useState(false);
+  const order = useState(false);
+  const unit = useState(false);
+  const sorting = useState<Sort>({key: 'queryId', ascending: true});
+
   return (
     <Tabs lazy groupId="tpch-dataset-tabs" queryString={false}>
-      {datasets.map((dataset) => (
-        <TabItem key={dataset.id} value={dataset.id} label={dataset.label}>
-          <TpchDatasetCharts dataset={dataset} config={config} />
-        </TabItem>
-      ))}
+      {tpchBenchmark.datasets.map((dataset) => {
+        const {rows, memoryLimits} = dataset;
+        const smallest = memoryLimits.filter((limit) => limit.completedCount === rows.length).at(-1)!;
+        return (
+          <TabItem key={dataset.id} value={dataset.id} label={dataset.label}>
+            <div className={clsx(styles.benchmark, ui.benchmark)}>
+              <Summary dataset={dataset} />
+              <section
+                className={clsx(styles.chartCard, styles.tabChartCard, ui.card)}
+                aria-label={`TPC-H ${dataset.label} benchmarks`}>
+                <Tabs lazy className={clsx(styles.chartTabs, ui.tabs)} groupId="tpch-chart-tabs" queryString={false}>
+                  <TabItem value="runtime" label={compact ? 'Runtime' : 'Per-query runtime'} default>
+                    <Runtime dataset={dataset} scale={scale} />
+                  </TabItem>
+                  <TabItem value="speedup" label="Speedup">
+                    <Speedup dataset={dataset} order={order} />
+                  </TabItem>
+                  <TabItem value="memory" label={compact ? 'Memory' : 'Memory pressure'}>
+                    <MemoryPressure limits={memoryLimits} smallest={smallest} unit={unit} />
+                  </TabItem>
+                  <TabItem value="limits" label={compact ? 'Limits' : 'Memory limits'}>
+                    <MemoryLimitTable limits={memoryLimits} smallest={smallest} />
+                  </TabItem>
+                  <TabItem value="results" label={compact ? 'Results' : 'Per-query results'}>
+                    <Results rows={rows} sorting={sorting} />
+                  </TabItem>
+                </Tabs>
+              </section>
+            </div>
+          </TabItem>
+        );
+      })}
     </Tabs>
   );
 }

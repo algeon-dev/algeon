@@ -50,9 +50,11 @@ pub(super) const ALGEON_TPCH_BENCH_PARITY_FLOAT_REL_TOLERANCE_ENV: &str =
 pub(super) const DEFAULT_PARITY_FLOAT_TOLERANCE: ParityFloatTolerance = ParityFloatTolerance::new(1e-8, 1e-8);
 
 pub(super) const DEFAULT_NATIVE_MAX_SOURCE_CHUNK_BYTES: u64 = 512 * 1024 * 1024;
-pub(super) const DEFAULT_NATIVE_MAX_ROW_GROUPS_PER_CHUNK: usize = 1;
-pub(super) const DEFAULT_NATIVE_MAX_RETRY_ATTEMPTS: usize = 4;
-pub(super) const DEFAULT_NATIVE_MIN_RETRY_CHUNK_ROW_GROUPS: usize = 1;
+pub(super) const DEFAULT_NATIVE_MAX_ROW_GROUPS_PER_CHUNK: usize =
+    SourceChunking::DEFAULT_MAX_ROW_GROUPS_PER_CHUNK.get();
+pub(super) const DEFAULT_NATIVE_MAX_RETRY_ATTEMPTS: usize = SourceChunking::DEFAULT_MAX_RETRY_ATTEMPTS.get();
+pub(super) const DEFAULT_NATIVE_MIN_RETRY_CHUNK_ROW_GROUPS: usize =
+    SourceChunking::DEFAULT_MIN_RETRY_CHUNK_ROW_GROUPS.get();
 pub(super) const DEFAULT_NATIVE_MAX_SOURCE_READS_IN_FLIGHT: usize = 2;
 /// Queries run one after another, so the backend admits one active attempt and
 /// each query may use the whole per-query device cap.

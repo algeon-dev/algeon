@@ -272,13 +272,34 @@ impl FrameOps<'_> {
         self.df.prepare_sort_values_in_context(by, options, self.ctx)
     }
 
-    /// Hash-partition rows.
+    /// Hash-partition rows with the default seed
+    /// ([`DataFrame::DEFAULT_HASH_PARTITION_SEED`]).
     pub fn hash_partition_by<I, S>(&self, by: I, num_partitions: usize) -> Result<HashPartitionedDataFrame>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        self.df.hash_partition_by_in_context(by, num_partitions, self.ctx)
+        self.hash_partition_by_seeded(by, num_partitions, DataFrame::DEFAULT_HASH_PARTITION_SEED)
+    }
+
+    /// Hash-partition rows with `seed` as the seed of the row hash.
+    ///
+    /// Equal keys reach the same partition index in two frames only when both
+    /// calls use the same seed and partition count. Rows that one seed put in
+    /// one partition spread over the partitions of another seed, which a
+    /// second split with the first seed cannot do when the two partition
+    /// counts share a factor.
+    pub fn hash_partition_by_seeded<I, S>(
+        &self,
+        by: I,
+        num_partitions: usize,
+        seed: u32,
+    ) -> Result<HashPartitionedDataFrame>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.df.hash_partition_by_in_context(by, num_partitions, seed, self.ctx)
     }
 
     /// Filter rows using a validated fused predicate expression.

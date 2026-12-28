@@ -9,11 +9,11 @@
 use std::collections::BTreeMap;
 
 use arrow::datatypes::DataType as ArrowDataType;
-use cudf::interop::arrow_host::arrow_type_from_cudf_dtype;
+use cudf::{TypeId, interop::arrow_host::arrow_type_from_cudf_dtype, ops::col};
 
 use super::{
     BoundedExecutionAttempt, DataFrame, GpuDataFrame, JoinOutputColumn, JoinOutputColumnUpperBoundInput, JoinSide,
-    NodeId, ResidentGpuFrame, Result, cudf_query_error, execution_budget_token_for_boundary,
+    NodeId, QueryError, ResidentGpuFrame, Result, cudf_query_error, execution_budget_token_for_boundary,
     join_input_columns_with_order, join_output_upper_bound_bytes, join_side_projection_with_order,
     observe_device_memory_bytes, select_join_input,
 };
@@ -118,7 +118,8 @@ impl JoinSideOutputBound {
     /// output carries them. A string column needs its longest value, found by a device reduction
     /// over the whole column (byte counts, then a maximum) under a budget token on the attempt
     /// context; this call can allocate on the query domain, and the request does not depend on
-    /// the output row count. A list column is bounded by the whole input column per gathered row.
+    /// the output row count. A list column of fixed-width elements needs its longest list, found
+    /// the same way. Any other list column is bounded by the whole input column per gathered row.
     pub(super) fn new(
         execution: &mut BoundedExecutionAttempt<'_>,
         node_id: NodeId,
@@ -163,12 +164,20 @@ impl JoinSideOutputBound {
     }
 }
 
-/// Per-column input to the output bound. Lists have their own rule because a gathered
-/// row's child payload is bounded only by the whole input column.
+/// Per-column input to the output bound.
 #[derive(Clone)]
 enum JoinOutputColumnBound {
     Standard(JoinOutputColumnUpperBoundInput),
-    List { input_column_bytes: u64 },
+    /// A list whose elements have one width: a gathered row holds at most the longest list.
+    FixedWidthList {
+        max_elements: u64,
+        element: JoinOutputColumnUpperBoundInput,
+    },
+    /// A list of strings or of nested values. The payload of a gathered row is bounded only by
+    /// the whole input column.
+    List {
+        input_column_bytes: u64,
+    },
 }
 
 /// The summed column bounds, or `None` when one column, or the sum, has no
@@ -183,18 +192,17 @@ fn join_output_columns_upper_bound_bytes(
             JoinOutputColumnBound::Standard(column) => {
                 join_output_upper_bound_bytes(expected_output_rows, std::slice::from_ref(column))?
             },
-            // A gather output row cannot retain more child payload than the entire input list column.
-            JoinOutputColumnBound::List { input_column_bytes } => {
-                let validity = if expected_output_rows == 0 {
-                    0
-                } else {
-                    expected_output_rows.div_ceil(8).div_ceil(64).saturating_mul(64)
+            JoinOutputColumnBound::FixedWidthList { max_elements, element } => {
+                let elements = match expected_output_rows.checked_mul(*max_elements) {
+                    Some(elements) => join_output_upper_bound_bytes(elements, std::slice::from_ref(element))?,
+                    None => None,
                 };
-                expected_output_rows.checked_mul(*input_column_bytes).and_then(|gathered| {
-                    let offsets = expected_output_rows.checked_add(1)?.checked_mul(4)?;
-                    gathered.checked_add(offsets)?.checked_add(validity)
-                })
+                elements.and_then(|elements| elements.checked_add(list_rows_bytes(expected_output_rows)?))
             },
+            // A gather output row cannot retain more child payload than the entire input list column.
+            JoinOutputColumnBound::List { input_column_bytes } => expected_output_rows
+                .checked_mul(*input_column_bytes)
+                .and_then(|gathered| gathered.checked_add(list_rows_bytes(expected_output_rows)?)),
         };
         let Some(next) = column_bytes.and_then(|bytes| total.checked_add(bytes)) else {
             return Ok(None);
@@ -202,6 +210,13 @@ fn join_output_columns_upper_bound_bytes(
         total = next;
     }
     Ok(Some(total))
+}
+
+/// Bytes of the offsets and the validity mask of a list column of `rows` rows, or `None` on
+/// overflow.
+fn list_rows_bytes(rows: u64) -> Option<u64> {
+    let validity = rows.div_ceil(8).div_ceil(64).checked_mul(64)?;
+    rows.checked_add(1)?.checked_mul(4)?.checked_add(validity)
 }
 
 /// Names of the output-projected columns of `side`, one entry per projection entry.
@@ -242,7 +257,31 @@ fn join_output_upper_bound_column_for_frame_column(
         .with_fact("side", side)
         .with_fact("column", column)
     })?;
-    if cudf_dtype.id() == cudf::TypeId::List {
+    if cudf_dtype.id() == TypeId::List {
+        let element = series.list_element_dtype().map_err(|error| {
+            cudf_query_error(
+                "query_engine.bounded.join.output_upper_bound",
+                "failed to inspect list join output element dtype for closed-form sizing",
+                error,
+            )
+            .with_fact("node_id", node_id)
+            .with_fact("side", side)
+            .with_fact("column", column)
+        })?;
+        if element.id().is_fixed_width()
+            && let Ok(data_type) = arrow_type_from_cudf_dtype(element)
+        {
+            let max_elements =
+                longest_value_for_join_output_sizing(execution, node_id, frame, column, side, ValueLength::Elements)?;
+            return Ok(Some(JoinOutputColumnBound::FixedWidthList {
+                max_elements,
+                element: JoinOutputColumnUpperBoundInput {
+                    data_type,
+                    input_max_string_length_bytes: None,
+                    input_total_string_bytes: None,
+                },
+            }));
+        }
         let input_column_bytes = series.device_allocated_size_bytes().map_err(|error| {
             cudf_query_error(
                 "query_engine.bounded.join.output_upper_bound",
@@ -262,7 +301,7 @@ fn join_output_upper_bound_column_for_frame_column(
         return Ok(None);
     };
     let input_max_string_length_bytes = if join_output_dtype_needs_string_max(&data_type) {
-        Some(max_string_byte_length_for_join_output_sizing(execution, node_id, frame, column, side)?)
+        Some(longest_value_for_join_output_sizing(execution, node_id, frame, column, side, ValueLength::StringBytes)?)
     } else {
         None
     };
@@ -273,75 +312,123 @@ fn join_output_upper_bound_column_for_frame_column(
     })))
 }
 
-/// Longest value of a string column in bytes, by a device reduction under a budget token.
+/// What the length of a variable-width value counts.
+#[derive(Clone, Copy)]
+enum ValueLength {
+    StringBytes,
+    Elements,
+}
+
+impl ValueLength {
+    const fn boundary(self) -> &'static str {
+        match self {
+            Self::StringBytes => "join_output_string_length_sizing",
+            Self::Elements => "join_output_list_length_sizing",
+        }
+    }
+}
+
+/// Length of the longest value of a string or list column, by a device reduction under a budget
+/// token.
 ///
 /// An empty frame returns 0 without touching the device, and so does a column whose
 /// maximum is null.
-fn max_string_byte_length_for_join_output_sizing(
+fn longest_value_for_join_output_sizing(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
     frame: &DataFrame,
     column: &str,
     side: JoinSide,
+    length: ValueLength,
 ) -> Result<u64> {
+    const OPERATION: &str = "query_engine.bounded.join.output_value_length_sizing";
     if frame.num_rows() == 0 {
         return Ok(0);
     }
-    let token = match execution_budget_token_for_boundary(
+    let boundary = length.boundary();
+    let with_facts = |error: QueryError| {
+        error
+            .with_fact("node_id", node_id)
+            .with_fact("side", side)
+            .with_fact("column", column)
+            .with_fact("boundary", boundary)
+    };
+    let token = execution_budget_token_for_boundary(
         execution.context(),
         execution.device_budget_bytes(),
-        "join_output_string_length_sizing",
-        "query_engine.bounded.join.output_string_length_sizing.budget_token",
-        "failed to create bounded native join output string-length sizing budget token",
-    ) {
-        Ok(token) => token,
-        Err(error) => {
-            return Err(error.with_fact("node_id", node_id).with_fact("side", side).with_fact("column", column));
-        },
-    };
-
-    let series = match frame.series(column) {
-        Ok(series) => series,
-        Err(error) => {
-            return Err(cudf_query_error(
-                "query_engine.bounded.join.output_string_length_sizing",
-                "failed to access string join output source column for sizing",
-                error,
-            )
-            .with_fact("node_id", node_id)
-            .with_fact("side", side)
-            .with_fact("column", column));
-        },
-    };
-    let byte_counts = match series.on(token.exec()).str().byte_count() {
-        Ok(byte_counts) => byte_counts,
-        Err(error) => {
-            return Err(cudf_query_error(
-                "query_engine.bounded.join.output_string_length_sizing",
-                "failed to compute string byte counts for join output sizing",
-                error,
-            )
-            .with_fact("node_id", node_id)
-            .with_fact("side", side)
-            .with_fact("column", column));
-        },
-    };
-    let max_len = match byte_counts.on(token.exec()).max_value::<i32>() {
-        Ok(max_len) => max_len,
-        Err(error) => {
-            return Err(cudf_query_error(
-                "query_engine.bounded.join.output_string_length_sizing",
-                "failed to reduce string byte-count sizing column",
-                error,
-            )
-            .with_fact("node_id", node_id)
-            .with_fact("side", side)
-            .with_fact("column", column));
-        },
-    };
-    Ok(max_len.unwrap_or(0).max(0) as u64)
+        boundary,
+        OPERATION,
+        "failed to create bounded native join output value-length sizing budget token",
+    )
+    .map_err(with_facts)?;
+    let lengths = match length {
+        ValueLength::StringBytes => frame.series(column).and_then(|series| series.on(token.exec()).str().byte_count()),
+        ValueLength::Elements => col(column).list().len().eval_in(frame, token.exec()),
+    }
+    .map_err(|error| {
+        with_facts(cudf_query_error(OPERATION, "failed to compute value lengths for join output sizing", error))
+    })?;
+    let longest = lengths.on(token.exec()).max_value::<i32>().map_err(|error| {
+        with_facts(cudf_query_error(OPERATION, "failed to reduce the value lengths for join output sizing", error))
+    })?;
+    Ok(longest.unwrap_or(0).max(0) as u64)
 }
 
 fn join_output_dtype_needs_string_max(data_type: &ArrowDataType) -> bool {
     matches!(data_type, ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::{
+        array::{ArrayRef, ListArray, ListBuilder, StringBuilder},
+        datatypes::Float32Type,
+        record_batch::RecordBatch,
+    };
+    use query_planning::plan::NodeId;
+
+    use super::*;
+    use crate::exec::bounded::join::cap_fixture::{CapFixture, upload};
+
+    /// The bound sizes the slices of a join output, so a bound that grows with the rows of the
+    /// input column cuts the output of a large input into slices of a few rows.
+    #[test]
+    fn list_output_is_bounded_by_the_longest_list() {
+        const ROWS: u64 = 4096;
+        const ELEMENTS: u64 = 16;
+        let vectors = ListArray::from_iter_primitive::<Float32Type, _, _>(
+            (0..ROWS).map(|row| (row % 5 != 0).then(|| (0..row % (ELEMENTS + 1)).map(|value| Some(value as f32)))),
+        );
+        let mut names = ListBuilder::new(StringBuilder::new());
+        for row in 0..ROWS {
+            names.append_value([Some(format!("name-{row}"))]);
+        }
+        let batch = RecordBatch::try_from_iter([
+            ("vectors", Arc::new(vectors) as ArrayRef),
+            ("names", Arc::new(names.finish()) as ArrayRef),
+        ])
+        .unwrap();
+        let fixture = CapFixture::new(1 << 30, "list_output_bound");
+        let mut execution = fixture.attempt();
+        let input = upload(&execution, &batch);
+        let mut bound = |column: &str, rows| {
+            join_side_output_upper_bound_bytes(
+                &mut execution,
+                NodeId::from_index_for_test(1),
+                input.frame.frame(),
+                rows,
+                &[column.to_string()],
+                JoinSide::Left,
+            )
+            .unwrap()
+            .expect("a list column has a bound")
+        };
+
+        let payload = ROWS * ELEMENTS * 4;
+        assert!((payload..payload * 5 / 4).contains(&bound("vectors", ROWS)), "{}", bound("vectors", ROWS));
+        let names_bytes = input.frame.frame().series("names").unwrap().device_allocated_size_bytes().unwrap() as u64;
+        assert!(bound("names", 2) >= 2 * names_bytes);
+    }
 }
