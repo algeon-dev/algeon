@@ -14,7 +14,10 @@ use query_planning::{
         AggregateExpr as NativeAggregateExpr, AggregateFunction as NativeAggregateFunction,
         AggregateSpec as NativeAggregateSpec, Expr as NativeExpr, GroupingSetsSpec as NativeGroupingSetsSpec,
     },
-    plan::{NodeId as NativeNodeId, QueryPlanBuilder as NativeQueryPlanBuilder},
+    plan::{
+        NodeId as NativeNodeId, QueryPlanBuilder as NativeQueryPlanBuilder, WindowFunction as NativeWindowFunction,
+        WindowSpec as NativeWindowSpec,
+    },
     source::ZERO_COLUMN_COUNT_COLUMN as NATIVE_ZERO_COLUMN_COUNT_COLUMN,
 };
 
@@ -37,8 +40,8 @@ use crate::{
         expression_contract::{native_aggregate_function_kind, validate_physical_expr_contract},
         normalize::NormalizedNativeAggregate,
         validate::{
-            aggregate_blocked, aggregate_input_ordering, aggregate_is_count_star_only, input_aggregate_function,
-            resolve_aggregate_call, validate_aggregate_for_native_lowering, validate_schema,
+            aggregate_blocked, aggregate_input_ordering, aggregate_is_count_star_only, resolve_aggregate_call,
+            validate_aggregate_for_native_lowering, validate_schema,
         },
     },
     report::AggregateDefect,
@@ -78,7 +81,7 @@ pub(super) fn required_aggregate_input_fields(
         for (group_expr, _alias) in aggregate.group_expr().expr() {
             collect_required_field_indices(group_expr, &aggregate.input().schema(), &mut required)?;
         }
-        for sort in aggregate_input_ordering(aggregate)?.iter().flatten() {
+        for sort in aggregate_input_ordering(aggregate)?.sort().into_iter().flatten() {
             collect_required_field_indices(&sort.expr, &aggregate.input().schema(), &mut required)?;
         }
     }
@@ -87,9 +90,9 @@ pub(super) fn required_aggregate_input_fields(
 
 /// What an aggregate reads from its input: the fields its group keys,
 /// arguments and filters use, or only the row count for a `COUNT(*)` without
-/// a projection below it. The aggregate selects those fields itself. A
-/// collected list or string and a first or last value take the input's order,
-/// unless the aggregate sorts the rows for an `ORDER BY` clause.
+/// a projection below it. The aggregate selects those fields itself. It reads
+/// the input's order when a collected list or string or a first or last value
+/// has no `ORDER BY` clause.
 pub(in crate::native) fn aggregate_input_demand(
     aggregate: &NormalizedNativeAggregate<'_>,
 ) -> Result<Demand, LoweringFailure> {
@@ -99,10 +102,7 @@ pub(in crate::native) fn aggregate_input_demand(
             && aggregate_is_count_star_only(aggregate.aggregate),
         row_limit: None,
         extra_fields_allowed: true,
-        ordered: aggregate_input_ordering(aggregate.aggregate)?.is_none()
-            && aggregate.aggregate.aggr_expr().iter().any(|expr| {
-                native_aggregate_function_kind(expr.fun()).is_some_and(NativeAggregateFunction::is_order_sensitive)
-            }),
+        ordered: aggregate_input_ordering(aggregate.aggregate)?.reads_planned_order(),
     })
 }
 
@@ -134,20 +134,43 @@ pub(super) fn lower_aggregate_input(
     let (input_node, spec) = if zero_column_count {
         (input.node, lower_zero_column_count_aggregate_spec(aggregate.aggregate)?)
     } else {
-        let input = match aggregate_input_ordering(aggregate.aggregate)? {
+        let input_ordering = aggregate_input_ordering(aggregate.aggregate)?;
+        let (input, row_position) = if input_ordering.numbers_rows() {
+            let (input, row_position) = number_input_rows(builder, input)?;
+            (input, Some(row_position))
+        } else {
+            (input, None)
+        };
+        let input = match input_ordering.sort() {
             Some(ordering) => {
                 let schema = aggregate.aggregate.input().schema();
-                lower_sort_ordering_unprojected_with_input(builder, &ordering, &schema, input)?.input
+                lower_sort_ordering_unprojected_with_input(builder, ordering, &schema, input)?.input
             },
             None => input,
         };
-        let prepared = prepare_aggregate_input(builder, input, aggregate.aggregate)?;
+        let prepared = prepare_aggregate_input(builder, input, aggregate.aggregate, row_position)?;
         let spec = lower_aggregate_spec(aggregate.aggregate, &prepared)?;
         (prepared.input.node, spec)
     };
     let spec = rename_aggregate_spec_outputs(spec, &output_bindings)?;
     let node = builder.add_aggregate(input_node, spec, Arc::clone(&output_schema))?;
     project_required_output_columns(builder, node, output_schema, output_bindings, required_output_fields)
+}
+
+/// Adds a column that numbers the rows of `input` in their order, and returns
+/// its name.
+fn number_input_rows(
+    builder: &mut NativeQueryPlanBuilder,
+    input: LoweredNativeInput,
+) -> Result<(LoweredNativeInput, String), LoweringFailure> {
+    let name = unique_name_with_suffix("__algeon_native_aggregate_row_position", |name| {
+        input.schema.field_with_name(name).is_err()
+    });
+    let row_number = NativeWindowFunction::row_number_i32(name.as_str());
+    let mut fields = input.schema.fields().iter().map(|field| field.as_ref().clone()).collect::<Vec<_>>();
+    fields.push(row_number.output().clone());
+    let node = builder.add_window(input.node, NativeWindowSpec::new(Vec::new(), Vec::new(), vec![row_number]))?;
+    Ok((LoweredNativeInput::with_bindings(node, Arc::new(Schema::new(fields)), input.bindings), name))
 }
 
 fn validate_aggregate_scalar_expressions(aggregate: &AggregateExec) -> Result<(), LoweringFailure> {
@@ -257,12 +280,18 @@ pub(super) fn lower_aggregate_spec(
             let function = if expr.is_distinct() {
                 NativeAggregateFunction::NUnique
             } else {
-                input_aggregate_function(expr, call.function, input_ordering.as_ref())
+                input_ordering.input_function(expr, call.function)
             };
+            let row_position = prepared
+                .row_position
+                .as_ref()
+                .filter(|_| input_ordering.selects_by_number(expr, call.function))
+                .map(|position| NativeExpr::column(position.as_str()));
             Ok::<NativeAggregateExpr, LoweringFailure>(
                 NativeAggregateExpr::new(function, lowered_arg, expr.name())
                     .with_parameter(call.parameter)
                     .with_ignore_nulls(call.ignore_nulls)
+                    .with_row_position(row_position)
                     .with_filter(lowered_filter),
             )
         })
@@ -347,6 +376,8 @@ pub(super) struct PreparedAggregateInput {
     group_aliases: Vec<Option<String>>,
     arg_aliases: Vec<Option<String>>,
     filter_aliases: Vec<Option<String>>,
+    /// The column [`number_input_rows`] added.
+    row_position: Option<String>,
 }
 
 /// Projects the columns an aggregate reads when it must compute a group key,
@@ -359,6 +390,7 @@ pub(super) fn prepare_aggregate_input(
     builder: &mut NativeQueryPlanBuilder,
     input: LoweredNativeInput,
     aggregate: &AggregateExec,
+    row_position: Option<String>,
 ) -> Result<PreparedAggregateInput, LoweringFailure> {
     let frontend_schema = aggregate.input().schema();
     let args = aggregate
@@ -438,11 +470,17 @@ pub(super) fn prepare_aggregate_input(
     let input = if projection.computes_nothing() {
         input
     } else {
+        if let Some(row_position) = &row_position {
+            let field =
+                input.schema.field_with_name(row_position).map_err(|_error| CapabilityReason::UnsupportedExpression)?;
+            projection.expressions.push(NativeExpr::column(row_position.as_str()));
+            projection.fields.push(field.clone());
+        }
         let schema = Arc::new(Schema::new(projection.fields));
         let node = builder.add_projection(input.node, projection_outputs(projection.expressions, &schema)?)?;
         LoweredNativeInput::with_bindings(node, schema, projection.bindings)
     };
-    Ok(PreparedAggregateInput { input, group_aliases, arg_aliases, filter_aliases })
+    Ok(PreparedAggregateInput { input, group_aliases, arg_aliases, filter_aliases, row_position })
 }
 
 fn input_column<'i>(

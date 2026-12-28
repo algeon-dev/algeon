@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    expr::{ColumnRef, Expr, input_column_type},
+    expr::{AggregateExpr, ColumnRef, Expr, input_column_type},
     plan::{JoinNode, JoinOutputColumn, NodeId, PlanNode, ProjectionNode, QueryNode, QueryPlan},
     source::{LocalParquetSource, SourceColumnRef, SourceNode},
 };
@@ -246,13 +246,11 @@ pub(super) fn subplan_can_fail(plan: &QueryPlan, root: NodeId) -> bool {
             PlanNode::Filter(filter) => Box::new(std::iter::once(&filter.predicate)),
             PlanNode::Projection(projection) => Box::new(projection.expressions()),
             PlanNode::Aggregate(aggregate) => Box::new(
-                aggregate.spec.group_exprs.iter().chain(
-                    aggregate
-                        .spec
-                        .aggr_exprs
-                        .iter()
-                        .flat_map(|aggregate| std::iter::once(&aggregate.expr).chain(&aggregate.filter)),
-                ),
+                aggregate
+                    .spec
+                    .group_exprs
+                    .iter()
+                    .chain(aggregate.spec.aggr_exprs.iter().flat_map(AggregateExpr::input_exprs)),
             ),
             PlanNode::Join(join) => Box::new(join.spec.residual_predicate.iter()),
             PlanNode::Sort(sort) => Box::new(sort.spec.expressions.iter().map(|sort| &sort.expr)),

@@ -87,6 +87,15 @@ pub(crate) fn validate_aggregate_expr_capability(
             expression_family: "aggregate",
         });
     }
+    if let Some(row_position) = &aggregate_expr.row_position {
+        if !aggregate_expr.function.selects_row() {
+            return Err(ExpressionCapabilityRejection {
+                reason: "row_position_requires_first_or_last_value",
+                expression_family: "aggregate",
+            });
+        }
+        validate_column_expr_capability(row_position)?;
+    }
     if let Some(filter) = &aggregate_expr.filter {
         validate_general_expr_capability(filter).map_err(|rejection| ExpressionCapabilityRejection {
             reason: rejection.reason,

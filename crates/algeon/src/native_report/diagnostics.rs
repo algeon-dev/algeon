@@ -139,6 +139,7 @@ fn plan_blocker_category(blocker: &PlanBlocker) -> Option<String> {
         PlanBlocker::Aggregate { function, defect } => Some(match defect {
             AggregateDefect::Distinct => "aggregate_distinct".to_string(),
             AggregateDefect::OrderBy => "aggregate_order_by".to_string(),
+            AggregateDefect::MissingOrderBy => "aggregate_missing_order_by".to_string(),
             AggregateDefect::Filter => "aggregate_filter".to_string(),
             AggregateDefect::ArgumentCount(_) => "aggregate_argument_count".to_string(),
             AggregateDefect::Arguments => "aggregate_arguments".to_string(),

@@ -1,9 +1,14 @@
 //! `first_value` and `last_value`: the input of one row of each group.
 //!
-//! The frame of a whole-group aggregate holds every row of its groups in input order, so the first
-//! row of a group is the one with the smallest row position. Positions are numbered in this frame,
-//! after any partitioning, and mean nothing in another one. The groupby computes `MIN` or `MAX` of
-//! the position, and the selected rows are then gathered from the arguments.
+//! The first row of a group is the one with the smallest row position. Positions are numbered in
+//! the frame of the whole-group aggregate, after any partitioning, and mean nothing in another one.
+//! The groupby computes `MIN` or `MAX` of the position, and the selected rows are then gathered
+//! from the arguments.
+//!
+//! The frame holds the rows in the order its calls read them, except for a call whose
+//! `row_position` numbers the rows in another order. Such a call takes the `MIN` or `MAX` of an
+//! Int64 with its own number in the high half and the position in the frame in the low half, so
+//! the number selects the row and the position finds it.
 //!
 //! A position is NULL where a filter or `IGNORE NULLS` passes over the row. The argument itself is
 //! not masked, because a NULL in a selected row is a result. Calls that read the same positions
@@ -14,20 +19,30 @@ use std::collections::BTreeSet;
 use query_planning::prepared::WholeGroupStateAliases;
 
 use super::{
-    AggregateSpec, ArrowDataType, BinaryOp, CaseWhen, DataFrame, ExecutionContext, Expr, LiteralValue, Result,
-    cudf_query_error, lower_column_expr, lower_expr, unique_temp_column_name,
+    AggregateExpr, AggregateSpec, ArrowDataType, BinaryOp, CaseWhen, DataFrame, ExecutionContext, Expr,
+    LiteralValue, Result, cudf_query_error, lower_column_expr, lower_expr, unique_temp_column_name,
     whole_group::{Budget, run},
 };
 use crate::prepared::shared_row_state_index;
 
 const OPERATION: &str = "query_engine.aggregate.select_rows";
 
+/// Factor that moves a number above every Int32 row position.
+const HIGH_HALF: i64 = 1 << 32;
+
 /// The rows that the position states of one aggregate point into.
 pub(in crate::exec) struct SelectableRows {
     /// The argument columns of the row-selecting aggregates.
     arguments: DataFrame,
-    /// The column of `arguments` each aggregate of the spec reads, `None` for other functions.
-    argument_names: Vec<Option<String>>,
+    /// How each aggregate of the spec reads its row, `None` for other functions.
+    calls: Vec<Option<RowCall>>,
+}
+
+struct RowCall {
+    /// The column of the arguments that the call returns.
+    argument: String,
+    /// Whether the state holds a number of the plan above the row position.
+    numbered: bool,
 }
 
 /// Numbers the rows of `frame` for the row-selecting aggregates of `spec`, and returns the frame
@@ -39,12 +54,18 @@ pub(super) fn number_selectable_rows(
     mut spec: AggregateSpec,
     budget: Budget<'_>,
 ) -> Result<(DataFrame, AggregateSpec, Option<SelectableRows>)> {
-    let argument_names = spec
+    let calls = spec
         .aggr_exprs
         .iter()
-        .map(|expr| expr.function.selects_row().then(|| lower_column_expr(&expr.expr, OPERATION)).transpose())
+        .map(|expr| {
+            let call = || {
+                let argument = lower_column_expr(&expr.expr, OPERATION)?;
+                Ok(RowCall { argument, numbered: expr.row_position.is_some() })
+            };
+            expr.function.selects_row().then(call).transpose()
+        })
         .collect::<Result<Vec<_>>>()?;
-    let columns = argument_names.iter().flatten().map(String::as_str).collect::<BTreeSet<_>>();
+    let columns = calls.iter().flatten().map(|call| call.argument.as_str()).collect::<BTreeSet<_>>();
     if columns.is_empty() {
         return Ok((frame, spec, None));
     }
@@ -56,42 +77,70 @@ pub(super) fn number_selectable_rows(
     let frame = run(context, budget, "dataframe::with_position_column", |exec| {
         frame.on(exec).with_position_column(position.as_str())
     })?;
-    let mut masked = Vec::<(String, Expr)>::new();
-    for (expr, argument) in spec.aggr_exprs.iter_mut().zip(&argument_names) {
-        let Some(argument) = argument else { continue };
-        let not_null = expr.ignore_nulls.then(|| Expr::is_not_null(Expr::column(argument.as_str())));
-        let retained = match (expr.filter.take(), not_null) {
-            (Some(filter), Some(not_null)) => Some(Expr::binary(filter, BinaryOp::And, not_null)),
-            (filter, not_null) => filter.or(not_null),
-        };
+    let positions = positions_read(&spec, position.as_str())?;
+    let mut computed = Vec::<(String, Expr)>::new();
+    for (expr, read) in spec.aggr_exprs.iter_mut().zip(positions) {
+        let Some(read) = read else { continue };
+        expr.filter = None;
         expr.ignore_nulls = false;
-        let column = match retained {
-            None => position.clone(),
-            Some(retained) => match masked.iter().find(|(_, condition)| *condition == retained) {
-                Some((name, _)) => name.clone(),
-                None => {
-                    let name = unique_temp_column_name(&frame, &format!("{position}_{}", masked.len()));
-                    masked.push((name.clone(), retained));
-                    name
-                },
-            },
+        expr.row_position = None;
+        let column = if read == Expr::column(position.as_str()) {
+            position.clone()
+        } else if let Some((name, _)) = computed.iter().find(|(_, other)| *other == read) {
+            name.clone()
+        } else {
+            let name = unique_temp_column_name(&frame, &format!("{position}_{}", computed.len()));
+            computed.push((name.clone(), read));
+            name
         };
         expr.expr = Expr::column(column);
     }
-    let frame = if masked.is_empty() {
+    let frame = if computed.is_empty() {
         frame
     } else {
-        let masked = masked
-            .into_iter()
-            .map(|(name, retained)| {
-                let position = CaseWhen::new(retained, Expr::column(position.as_str()));
-                let null = Expr::literal(LiteralValue::Null(ArrowDataType::Int32));
-                Ok((name, lower_expr(&Expr::case(vec![position], null))?))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        run(context, budget, "dataframe::with_columns", |exec| frame.on(exec).with_columns(masked))?
+        let computed =
+            computed.into_iter().map(|(name, read)| Ok((name, lower_expr(&read)?))).collect::<Result<Vec<_>>>()?;
+        run(context, budget, "dataframe::with_columns", |exec| frame.on(exec).with_columns(computed))?
     };
-    Ok((frame, spec, Some(SelectableRows { arguments, argument_names })))
+    Ok((frame, spec, Some(SelectableRows { arguments, calls })))
+}
+
+/// The positions each row-selecting aggregate of `spec` reads, over the column `position` that
+/// numbers the rows of the frame. `None` for other functions.
+fn positions_read(spec: &AggregateSpec, position: &str) -> Result<Vec<Option<Expr>>> {
+    let read = |expr: &AggregateExpr| {
+        let row = match &expr.row_position {
+            Some(number) => numbered_position(number.clone(), position),
+            None => Expr::column(position),
+        };
+        let argument = lower_column_expr(&expr.expr, OPERATION)?;
+        let not_null = expr.ignore_nulls.then(|| Expr::is_not_null(Expr::column(argument)));
+        let retained = match (expr.filter.clone(), not_null) {
+            (Some(filter), Some(not_null)) => Expr::binary(filter, BinaryOp::And, not_null),
+            (Some(retained), None) | (None, Some(retained)) => retained,
+            (None, None) => return Ok(row),
+        };
+        let null = Expr::literal(LiteralValue::Null(position_type(expr)));
+        Ok(Expr::case(vec![CaseWhen::new(retained, row)], null))
+    };
+    spec.aggr_exprs.iter().map(|expr| expr.function.selects_row().then(|| read(expr)).transpose()).collect()
+}
+
+fn position_type(expr: &AggregateExpr) -> ArrowDataType {
+    if expr.row_position.is_some() { ArrowDataType::Int64 } else { ArrowDataType::Int32 }
+}
+
+/// `number` above the row position in `position`, as one Int64. Both are not negative.
+fn numbered_position(number: Expr, position: &str) -> Expr {
+    let int64 = |expr| Expr::cast(expr, ArrowDataType::Int64);
+    let high = Expr::binary(int64(number), BinaryOp::Multiply, Expr::literal(LiteralValue::Int64(HIGH_HALF)));
+    Expr::binary(high, BinaryOp::Add, int64(Expr::column(position)))
+}
+
+/// The row position in the low half of [`numbered_position`].
+fn position_of_number(state: &str) -> Expr {
+    let low = Expr::literal(LiteralValue::Int64(HIGH_HALF - 1));
+    Expr::cast(Expr::binary(Expr::column(state), BinaryOp::BitwiseAnd, low), ArrowDataType::Int32)
 }
 
 impl SelectableRows {
@@ -104,16 +153,24 @@ impl SelectableRows {
         spec: &AggregateSpec,
         budget: Budget<'_>,
     ) -> Result<DataFrame> {
-        for state in (0..spec.aggr_exprs.len()).filter(|index| self.argument_names[*index].is_some()) {
+        for (state, call) in self.calls.iter().enumerate() {
+            let Some(call) = call else { continue };
             if shared_row_state_index(spec, state) != state {
                 continue;
             }
-            let selected = (state..spec.aggr_exprs.len())
-                .filter(|index| self.argument_names[*index].is_some() && shared_row_state_index(spec, *index) == state)
-                .map(|index| {
-                    let argument = self.argument_names[index].as_deref().expect("filtered on an argument");
-                    (spec.aggr_exprs[index].alias.as_str(), argument)
-                })
+            let row = WholeGroupStateAliases::for_aggregate_index(state).row();
+            if call.numbered {
+                let position = lower_expr(&position_of_number(row.as_str()))?;
+                frame = run(context, budget, "dataframe::with_columns", |exec| {
+                    frame.on(exec).with_columns([(row.as_str(), position)])
+                })?;
+            }
+            let selected = self.calls[state..]
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, call)| Some((state + offset, call.as_ref()?)))
+                .filter(|(index, _)| shared_row_state_index(spec, *index) == state)
+                .map(|(index, call)| (spec.aggr_exprs[index].alias.as_str(), call.argument.as_str()))
                 .collect::<Vec<_>>();
             let columns = selected.iter().map(|(_, argument)| *argument).collect::<BTreeSet<_>>();
             let arguments = self
@@ -121,7 +178,7 @@ impl SelectableRows {
                 .select(columns.into_iter().collect::<Vec<_>>())
                 .map_err(|error| cudf_query_error(OPERATION, "failed to read the arguments of selected rows", error))?;
             let positions = frame
-                .series(WholeGroupStateAliases::for_aggregate_index(state).row().as_str())
+                .series(row.as_str())
                 .map_err(|error| cudf_query_error(OPERATION, "failed to access selected row positions", error))?;
             // A group without a retained row has no position. libcudf takes no NULL in a gather map
             // and returns NULL for a row past the end of the input.

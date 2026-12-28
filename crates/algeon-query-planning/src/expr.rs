@@ -5,7 +5,7 @@
 //! forms should be rejected during capability analysis or validation before
 //! reaching cudf execution.
 
-use std::{fmt, ops::Not};
+use std::{fmt, iter, ops::Not};
 
 use arrow::datatypes::DataType;
 
@@ -386,11 +386,11 @@ impl Expr {
             | Self::IsDistinctFrom { left, right }
             | Self::IsNotDistinctFrom { left, right } => vec![left.as_ref(), right.as_ref()],
             Self::Concat(exprs) | Self::Extremum { exprs, .. } => exprs.iter().collect(),
-            Self::InList { expr, list, .. } => std::iter::once(expr.as_ref()).chain(list).collect(),
+            Self::InList { expr, list, .. } => iter::once(expr.as_ref()).chain(list).collect(),
             Self::Case { branches, else_expr } => branches
                 .iter()
                 .flat_map(|branch| [&branch.when, &branch.then])
-                .chain(std::iter::once(else_expr.as_ref()))
+                .chain(iter::once(else_expr.as_ref()))
                 .collect(),
         };
         children.into_iter()
@@ -429,11 +429,11 @@ impl Expr {
             | Self::IsDistinctFrom { left, right }
             | Self::IsNotDistinctFrom { left, right } => vec![left.as_mut(), right.as_mut()],
             Self::Concat(exprs) | Self::Extremum { exprs, .. } => exprs.iter_mut().collect(),
-            Self::InList { expr, list, .. } => std::iter::once(expr.as_mut()).chain(list).collect(),
+            Self::InList { expr, list, .. } => iter::once(expr.as_mut()).chain(list).collect(),
             Self::Case { branches, else_expr } => branches
                 .iter_mut()
                 .flat_map(|branch| [&mut branch.when, &mut branch.then])
-                .chain(std::iter::once(else_expr.as_mut()))
+                .chain(iter::once(else_expr.as_mut()))
                 .collect(),
         };
         children.into_iter()
@@ -472,7 +472,7 @@ impl Expr {
     /// Every column this expression references, in depth-first order.
     pub fn columns(&self) -> impl Iterator<Item = &ColumnRef> {
         let mut pending = vec![self];
-        std::iter::from_fn(move || {
+        iter::from_fn(move || {
             while let Some(expr) = pending.pop() {
                 if let Self::Column(column) = expr {
                     return Some(column);
@@ -1286,6 +1286,14 @@ pub struct AggregateExpr {
     /// [`AggregateFunction::LastValue`] passes over null inputs. No other
     /// function sets it.
     pub ignore_nulls: bool,
+    /// Int32 column that numbers the input rows for
+    /// [`AggregateFunction::FirstValue`] or [`AggregateFunction::LastValue`].
+    ///
+    /// The first row of a group is then the one with the smallest number, and
+    /// the last row the one with the largest, whatever order the rows arrive
+    /// in. The numbers are not null, not negative and unique within a group.
+    /// `None` reads the input row order. No other function sets it.
+    pub row_position: Option<Expr>,
     /// Constant second argument of the function; see
     /// [`AggregateFunction::Percentile`] and [`AggregateFunction::StringAgg`].
     /// Every other function has none.
@@ -1302,6 +1310,7 @@ impl AggregateExpr {
             distinct: false,
             filter: None,
             ignore_nulls: false,
+            row_position: None,
             parameter: None,
         }
     }
@@ -1324,10 +1333,21 @@ impl AggregateExpr {
         self
     }
 
+    /// Sets the column that numbers the rows for a first or last value.
+    pub fn with_row_position(mut self, row_position: Option<Expr>) -> Self {
+        self.row_position = row_position;
+        self
+    }
+
     /// Sets the constant second argument of the function.
     pub fn with_parameter(mut self, parameter: Option<LiteralValue>) -> Self {
         self.parameter = parameter;
         self
+    }
+
+    /// The expressions the aggregate evaluates over its input.
+    pub(crate) fn input_exprs(&self) -> impl Iterator<Item = &Expr> {
+        iter::once(&self.expr).chain(&self.filter).chain(&self.row_position)
     }
 }
 

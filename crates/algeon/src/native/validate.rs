@@ -82,7 +82,7 @@ pub(super) fn validate_aggregate(aggregate: &AggregateExec, allow_partial: bool)
     if let Some(whole_group) = whole_group_with_floating_statistical(aggregate) {
         return Err(aggregate_blocked(
             CapabilityReason::UnsupportedOperator,
-            whole_group.fun().name(),
+            written_function_name(whole_group),
             AggregateDefect::WholeGroupWithStatistical,
         ));
     }
@@ -96,7 +96,7 @@ pub(super) fn validate_aggregate(aggregate: &AggregateExec, allow_partial: bool)
         {
             return Err(aggregate_blocked(
                 CapabilityReason::UnsupportedOperator,
-                aggregate_expr.fun().name(),
+                written_function_name(aggregate_expr),
                 AggregateDefect::PartialStage,
             ));
         }
@@ -159,6 +159,14 @@ fn reversed(ordering: &[PhysicalSortExpr]) -> Vec<PhysicalSortExpr> {
     ordering.iter().map(PhysicalSortExpr::reverse).collect()
 }
 
+/// The name of the function that the query wrote for `expr`.
+pub(super) fn written_function_name(expr: &AggregateFunctionExpr) -> &str {
+    match written_aggregate(expr) {
+        (Some(function), _) if function.selects_row() => function.as_str(),
+        _ => expr.fun().name(),
+    }
+}
+
 /// The function that returns the same value over rows in the reverse order.
 /// Only a first or last value has another one.
 const fn opposite_end(function: NativeAggregateFunction) -> NativeAggregateFunction {
@@ -172,7 +180,7 @@ const fn opposite_end(function: NativeAggregateFunction) -> NativeAggregateFunct
 /// Splits an aggregate call into its native parts, or names what has no
 /// native form. The argument's expression and type are checked separately.
 pub(super) fn resolve_aggregate_call(expr: &AggregateFunctionExpr) -> Result<NativeAggregateCall, LoweringRejection> {
-    let blocked = |reason, defect| aggregate_blocked(reason, expr.fun().name(), defect);
+    let blocked = |reason, defect| aggregate_blocked(reason, written_function_name(expr), defect);
     let (kind, _) = written_aggregate(expr);
     if expr.is_distinct() && kind != Some(NativeAggregateFunction::Count) {
         return Err(blocked(CapabilityReason::UnsupportedOperator, AggregateDefect::Distinct));
@@ -224,14 +232,74 @@ pub(super) fn resolve_aggregate_call(expr: &AggregateFunctionExpr) -> Result<Nat
     Ok(NativeAggregateCall { function, argument: Arc::clone(&expressions[0]), parameter, ignore_nulls: false })
 }
 
-/// The order in which the `ORDER BY` clauses of `aggregate` read its input, or
-/// `None` without such a clause.
+/// The orders in which the calls of an aggregate read its input.
+#[derive(Debug)]
+pub(super) struct AggregateInputOrdering {
+    /// The order that serves every call with an `ORDER BY` clause, if any.
+    ordering: Option<LexOrdering>,
+    planned: PlannedOrderUse,
+}
+
+/// What an aggregate does with the row order DataFusion planned for its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlannedOrderUse {
+    /// No call reads it.
+    Unread,
+    /// Every order-sensitive call reads the rows as they arrive.
+    Kept,
+    /// The rows are sorted for the clauses, and the first or last values
+    /// without one select by the position a row had before that sort.
+    Numbered,
+}
+
+impl AggregateInputOrdering {
+    /// The order to sort the input by before the aggregate reads it.
+    pub(super) fn sort(&self) -> Option<&LexOrdering> {
+        self.ordering.as_ref().filter(|_| self.planned != PlannedOrderUse::Kept)
+    }
+
+    /// Whether the rows must arrive in the order DataFusion planned.
+    pub(super) fn reads_planned_order(&self) -> bool {
+        self.planned != PlannedOrderUse::Unread
+    }
+
+    /// Whether the rows are numbered before the sort.
+    pub(super) fn numbers_rows(&self) -> bool {
+        self.planned == PlannedOrderUse::Numbered
+    }
+
+    /// Whether the call `expr` of `function` selects its row by that number.
+    pub(super) fn selects_by_number(&self, expr: &AggregateFunctionExpr, function: NativeAggregateFunction) -> bool {
+        self.numbers_rows() && function.selects_row() && expr.order_bys().is_empty()
+    }
+
+    /// The function that computes the call `expr` over the ordered rows, where
+    /// `written` is the function of the query. It is the opposite end when the
+    /// rows are in the reverse of the order the call names.
+    pub(super) fn input_function(
+        &self,
+        expr: &AggregateFunctionExpr,
+        written: NativeAggregateFunction,
+    ) -> NativeAggregateFunction {
+        let (_, ordering) = written_aggregate(expr);
+        match &self.ordering {
+            Some(input) if !input.starts_with(&ordering) => opposite_end(written),
+            _ => written,
+        }
+    }
+}
+
+/// Finds the orders in which the calls of `aggregate` read its input.
 ///
-/// One sort serves every call, so the clause of each must be a prefix of the
-/// longest one. A first or last value also reads its row from the other end
-/// of the reverse order, see [`input_aggregate_function`]. A call without a
-/// clause accepts any order.
-pub(super) fn aggregate_input_ordering(aggregate: &AggregateExec) -> Result<Option<LexOrdering>, LoweringRejection> {
+/// One sort serves every call with an `ORDER BY` clause, so each clause must
+/// be a prefix of the longest one. A first or last value also reads its row
+/// from the other end of the reverse order, see
+/// [`AggregateInputOrdering::input_function`].
+///
+/// A call without a clause reads the rows in the order DataFusion planned.
+/// DataFusion plans a sort for the clause of a collected list or string, but
+/// not for the clause of a first or last value.
+pub(super) fn aggregate_input_ordering(aggregate: &AggregateExec) -> Result<AggregateInputOrdering, LoweringRejection> {
     let calls = aggregate
         .aggr_expr()
         .iter()
@@ -240,9 +308,11 @@ pub(super) fn aggregate_input_ordering(aggregate: &AggregateExec) -> Result<Opti
             _ => None,
         })
         .collect::<Vec<_>>();
+    let without_clause = || calls.iter().filter(|(_, _, ordering)| ordering.is_empty());
     let longest = calls.iter().map(|(_, _, ordering)| ordering).max_by_key(|ordering| ordering.len());
     let Some(longest) = longest.cloned().and_then(LexOrdering::new) else {
-        return Ok(None);
+        let planned = if calls.is_empty() { PlannedOrderUse::Unread } else { PlannedOrderUse::Kept };
+        return Ok(AggregateInputOrdering { ordering: None, planned });
     };
     let unserved = |input: &LexOrdering| {
         calls
@@ -258,28 +328,45 @@ pub(super) fn aggregate_input_ordering(aggregate: &AggregateExec) -> Result<Opti
         // first or last value can follow.
         Some(expr) => {
             LexOrdering::new(reversed(&longest)).filter(|reverse| unserved(reverse).is_none()).ok_or_else(|| {
-                aggregate_blocked(CapabilityReason::UnsupportedExpression, expr.fun().name(), AggregateDefect::OrderBy)
+                aggregate_blocked(
+                    CapabilityReason::UnsupportedExpression,
+                    written_function_name(expr),
+                    AggregateDefect::OrderBy,
+                )
             })?
         },
     };
     validate_sort_ordering(&ordering, &aggregate.input().schema())?;
-    Ok(Some(ordering))
+    let planned = if without_clause().next().is_none() {
+        PlannedOrderUse::Unread
+    } else if planned_order_serves(aggregate, &ordering)? {
+        PlannedOrderUse::Kept
+    } else if let Some((expr, _, _)) = without_clause().find(|(_, function, _)| !function.selects_row()) {
+        // A list is collected in the order of the rows, so it cannot read
+        // another order than the calls beside it.
+        return Err(aggregate_blocked(
+            CapabilityReason::UnsupportedExpression,
+            written_function_name(expr),
+            AggregateDefect::MissingOrderBy,
+        ));
+    } else {
+        PlannedOrderUse::Numbered
+    };
+    Ok(AggregateInputOrdering { ordering: Some(ordering), planned })
 }
 
-/// The function that computes the call `expr` over rows in the order
-/// [`aggregate_input_ordering`] returned, where `written` is the function of
-/// the query. It is the opposite end when the rows are in the reverse of the
-/// order the call names.
-pub(super) fn input_aggregate_function(
-    expr: &AggregateFunctionExpr,
-    written: NativeAggregateFunction,
-    input_ordering: Option<&LexOrdering>,
-) -> NativeAggregateFunction {
-    let (_, ordering) = written_aggregate(expr);
-    match input_ordering {
-        Some(input) if !input.starts_with(&ordering) => opposite_end(written),
-        _ => written,
-    }
+/// Whether the rows DataFusion planned for `aggregate` are in `ordering`
+/// within each group, where the group keys are constant.
+fn planned_order_serves(aggregate: &AggregateExec, ordering: &LexOrdering) -> Result<bool, CapabilityReason> {
+    let keys = aggregate.group_expr().input_exprs();
+    let within_group = ordering.iter().filter(|sort| !keys.contains(&sort.expr)).cloned();
+    let Some(within_group) = LexOrdering::new(within_group) else { return Ok(true) };
+    let input = aggregate.input().properties();
+    Ok(input.output_partitioning().partition_count() == 1
+        && input
+            .equivalence_properties()
+            .ordering_satisfy(within_group)
+            .map_err(|_error| CapabilityReason::UnsupportedExpression)?)
 }
 
 /// The fraction counted from the smallest value for a literal percentile in
@@ -389,7 +476,7 @@ fn validate_grouping_set_aggregate(aggregate: &AggregateExec, allow_partial: boo
         return Err(CapabilityReason::UnsupportedOperator.into());
     }
     for aggregate_expr in aggregate.aggr_expr() {
-        let function = aggregate_expr.fun().name();
+        let function = written_function_name(aggregate_expr);
         if aggregate_expr.is_distinct() {
             return Err(aggregate_blocked(
                 CapabilityReason::UnsupportedExpression,

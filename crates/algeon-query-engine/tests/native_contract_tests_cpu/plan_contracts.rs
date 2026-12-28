@@ -223,6 +223,13 @@ fn aggregate_node_capability_rejects_whole_group_aggregates_it_cannot_run() {
         let expr = over_value(function).with_ignore_nulls(true);
         assert_eq!(rejected_rule(expr, &DataType::Int64).as_deref(), rejection, "{function:?} IGNORE NULLS");
     }
+    for (function, rejection) in [
+        (AggregateFunction::LastValue, None),
+        (AggregateFunction::ArrayAgg, Some("row_position_requires_first_or_last_value")),
+    ] {
+        let expr = over_value(function).with_row_position(Some(Expr::column("value")));
+        assert_eq!(rejected_rule(expr, &DataType::Int32).as_deref(), rejection, "{function:?} by row position");
+    }
 }
 
 fn aggregate_strategy_capability_keeps_libcudf_groupby_for_single_stage() {

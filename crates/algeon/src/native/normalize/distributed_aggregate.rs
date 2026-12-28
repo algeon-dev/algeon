@@ -15,7 +15,7 @@ use query_planning::expr::AggregateFunction as NativeAggregateFunction;
 use super::{NativePlanRejection, peel_repartition, reads_union_branches};
 use crate::{
     capability::CapabilityReason,
-    native::validate::{validate_aggregate_for_native_lowering, written_aggregate},
+    native::validate::{validate_aggregate_for_native_lowering, written_aggregate, written_function_name},
     report::{AggregateDefect, GpuCandidate, PlanBlocker, SinglePartitionOutcome},
 };
 
@@ -146,8 +146,9 @@ fn distributed_aggregate_pair_defect(
                 distributed_filters_conflict(final_filter, partial_filter).then_some(expr)
             });
         return Some(match filtered.or_else(|| final_aggregate.aggr_expr().first()) {
-            Some(expr) => {
-                PlanBlocker::Aggregate { function: expr.fun().name().to_string(), defect: AggregateDefect::Filter }
+            Some(expr) => PlanBlocker::Aggregate {
+                function: written_function_name(expr).to_string(),
+                defect: AggregateDefect::Filter,
             },
             None => PlanBlocker::DistributedAggregate("the stages differ in aggregate filters".to_string()),
         });
@@ -160,7 +161,8 @@ fn distributed_aggregate_pair_defect(
         // so the stages are compared as the query wrote them.
         let (kind, final_ordering) = written_aggregate(final_expr);
         let (partial_kind, partial_ordering) = written_aggregate(partial_expr);
-        let aggregate = |defect| PlanBlocker::Aggregate { function: final_expr.fun().name().to_string(), defect };
+        let aggregate =
+            |defect| PlanBlocker::Aggregate { function: written_function_name(final_expr).to_string(), defect };
         let kinds_match = matches!(
             (kind, partial_kind),
             (Some(final_kind), Some(partial_kind)) if final_kind == partial_kind

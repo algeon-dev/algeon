@@ -7,10 +7,13 @@ use datafusion::{
     logical_expr::SortExpr as LogicalSortExpr,
     prelude::col as logical_col,
 };
-use query_planning::expr::SortExpr;
+use query_planning::expr::{Expr as NativeExpr, SortExpr};
 
 use super::*;
-use crate::native::ParquetReadStrategyConfig;
+use crate::{
+    native::ParquetReadStrategyConfig,
+    report::{AggregateDefect, PlanBlocker},
+};
 
 /// The physical plan of `sql` over two files, one per partition when there is
 /// more than one partition. `sorted_by` is the order the table declares.
@@ -38,15 +41,18 @@ fn aggregates(plan: &Arc<dyn ExecutionPlan>) -> Vec<Arc<dyn ExecutionPlan>> {
     found
 }
 
-/// The order an aggregate reads its input in, and its calls.
+/// The order an aggregate reads its input in, and its calls. `BY PLANNED ROW`
+/// marks a call that selects by a number the rows got before that sort.
 fn native_shape(plan: Arc<dyn ExecutionPlan>) -> String {
     let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
     assert_eq!(result.not_selected_count(), 0, "{:?}", result.report.outcomes());
     let plan = result.selected_plan();
     let [aggregate] = native_aggregate_nodes(plan)[..] else { panic!("expected one native aggregate") };
+    let node = |id| &plan.nodes().iter().find(|node| node.id == id).unwrap().kind;
     let mut input = aggregate.input;
+    let mut row_numbers = None;
     let order = loop {
-        match &plan.nodes().iter().find(|node| node.id == input).unwrap().kind {
+        match node(input) {
             PlanNode::Projection(projection) => input = projection.input,
             PlanNode::Sort(sort) => {
                 let key = |key: &SortExpr| {
@@ -54,6 +60,10 @@ fn native_shape(plan: Arc<dyn ExecutionPlan>) -> String {
                     let nulls = if key.nulls_first { "FIRST" } else { "LAST" };
                     format!("{} {direction} NULLS {nulls}", key.expr)
                 };
+                if let PlanNode::Window(window) = node(sort.input) {
+                    assert!(window.spec.partition_by.is_empty() && window.spec.order_by.is_empty());
+                    row_numbers = Some(NativeExpr::column(window.spec.functions[0].output().name().as_str()));
+                }
                 break sort.spec.expressions.iter().map(key).collect::<Vec<_>>().join(", ");
             },
             _ => break "input order".to_string(),
@@ -62,7 +72,9 @@ fn native_shape(plan: Arc<dyn ExecutionPlan>) -> String {
     let calls = aggregate.spec.aggr_exprs.iter().map(|call| {
         let nulls = if call.ignore_nulls { " IGNORE NULLS" } else { "" };
         let filter = if call.filter.is_some() { " FILTER" } else { "" };
-        format!("{:?}({}){nulls}{filter}", call.function, call.expr)
+        assert!(call.row_position.is_none() || call.row_position == row_numbers);
+        let row = if call.row_position.is_some() { " BY PLANNED ROW" } else { "" };
+        format!("{:?}({}){row}{nulls}{filter}", call.function, call.expr)
     });
     format!("{order}: {}", calls.collect::<Vec<_>>().join(", "))
 }
@@ -86,8 +98,8 @@ async fn row_selection_keeps_its_order_over_every_input_layout() {
             "input order: FirstValue(key), FirstValue(payload), FirstValue(m01)",
         ),
         (
-            "SELECT key, last_value(payload ORDER BY m01) IGNORE NULLS, sum(m00), first_value(m00) FROM events GROUP BY key",
-            "m01 ASC NULLS LAST: LastValue(payload) IGNORE NULLS, Sum(m00), FirstValue(m00)",
+            "SELECT key, last_value(payload ORDER BY m01) IGNORE NULLS, sum(m00) FROM events GROUP BY key",
+            "m01 ASC NULLS LAST: LastValue(payload) IGNORE NULLS, Sum(m00)",
         ),
         (
             "SELECT first_value(payload ORDER BY m01), first_value(payload ORDER BY m01 DESC), \
@@ -124,6 +136,90 @@ async fn row_selection_keeps_its_order_over_every_input_layout() {
             })
             .collect::<Vec<_>>();
         assert_eq!(reversed, stages, "DataFusion no longer reverses the stage that reads the sorted input");
+    }
+}
+
+/// DataFusion sorts for the clause of a collected list, but not for the clause
+/// of a first or last value, so the sort that lowering adds for the latter
+/// must not reach a call without a clause.
+#[tokio::test]
+async fn calls_without_a_clause_read_the_order_datafusion_planned() {
+    let by_m01 = || vec![logical_col("m01").sort(true, false)];
+    for (partitions, sorted_by, sql, expected) in [
+        (
+            1,
+            vec![],
+            "SELECT key, last_value(payload ORDER BY m01) IGNORE NULLS, sum(m00), first_value(m00) FROM events GROUP BY key",
+            "m01 ASC NULLS LAST: LastValue(payload) IGNORE NULLS, Sum(m00), FirstValue(m00) BY PLANNED ROW",
+        ),
+        (
+            4,
+            vec![],
+            "SELECT key, first_value(m00 + 1), last_value(payload) FILTER (WHERE m00 > 1), \
+             first_value(payload ORDER BY m01 DESC) FROM events GROUP BY key",
+            "m01 DESC NULLS FIRST: FirstValue(__algeon_native_aggregate_arg_0) BY PLANNED ROW, \
+             LastValue(payload) BY PLANNED ROW FILTER, FirstValue(payload)",
+        ),
+        (
+            1,
+            vec![],
+            "SELECT first_value(m00), last_value(m00), first_value(m00 ORDER BY m01) FROM events",
+            "m01 ASC NULLS LAST: FirstValue(m00) BY PLANNED ROW, LastValue(m00) BY PLANNED ROW, FirstValue(m00)",
+        ),
+        // The scan already delivers the order of the clause.
+        (
+            1,
+            by_m01(),
+            "SELECT key, last_value(payload ORDER BY m01), first_value(m00), array_agg(m00) FROM events GROUP BY key",
+            "input order: LastValue(payload), FirstValue(m00), ArrayAgg(m00)",
+        ),
+        // The sort is the one DataFusion planned for the list. The group key decides nothing.
+        (
+            1,
+            vec![],
+            "SELECT key, array_agg(m00 ORDER BY key, m01), string_agg(payload, ','), first_value(m00) \
+             FROM events GROUP BY key",
+            "m01 ASC NULLS LAST: ArrayAgg(m00), StringAgg(__algeon_native_aggregate_arg_1), FirstValue(m00)",
+        ),
+        // That sort leaves rows that tie on `m01` in an order the longer clause changes.
+        (
+            1,
+            vec![],
+            "SELECT array_agg(m00 ORDER BY m01), first_value(payload ORDER BY m01, m00), first_value(m00) FROM events",
+            "m01 ASC NULLS LAST, m00 ASC NULLS LAST: \
+             ArrayAgg(m00), FirstValue(payload), FirstValue(m00) BY PLANNED ROW",
+        ),
+    ] {
+        assert_eq!(native_shape(events_plan(partitions, sorted_by, sql).await), expected, "{sql}");
+    }
+
+    for (sorted_by, sql, function, defect) in [
+        (
+            vec![],
+            "SELECT key, array_agg(m00), first_value(m00 ORDER BY m01) FROM events GROUP BY key",
+            "array_agg",
+            AggregateDefect::MissingOrderBy,
+        ),
+        (
+            vec![],
+            "SELECT string_agg(payload, ','), last_value(m00 ORDER BY m01) FROM events",
+            "string_agg",
+            AggregateDefect::MissingOrderBy,
+        ),
+        // DataFusion reverses the first call to read the sorted input, and the report names the
+        // function of the query.
+        (
+            vec![logical_col("m01").sort(false, true)],
+            "SELECT first_value(m00 ORDER BY m01), first_value(m00 ORDER BY payload, m01) FROM events",
+            "first_value",
+            AggregateDefect::OrderBy,
+        ),
+    ] {
+        let plan = events_plan(1, sorted_by, sql).await;
+        let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
+        let expected = PlanBlocker::Aggregate { function: function.to_string(), defect };
+        let outcomes = format!("{:?}", result.report.outcomes());
+        assert!(outcomes.contains(&format!("{expected:?}")), "expected {expected:?} in {outcomes}");
     }
 }
 

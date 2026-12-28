@@ -63,6 +63,9 @@ pub(crate) enum AggregateDefect {
     UnsupportedFunction,
     Distinct,
     OrderBy,
+    /// A collected list or string without an `ORDER BY` clause beside a call
+    /// whose clause needs the rows in another order.
+    MissingOrderBy,
     /// The filters of the final and partial stages differ.
     Filter,
     ArgumentCount(usize),
@@ -87,6 +90,7 @@ impl AggregateDefect {
             Self::UnsupportedFunction => "unsupported_function",
             Self::Distinct => "distinct",
             Self::OrderBy => "order_by",
+            Self::MissingOrderBy => "missing_order_by",
             Self::Filter => "filter",
             Self::ArgumentCount(_) => "argument_count",
             Self::Arguments => "arguments",
@@ -347,6 +351,9 @@ fn plan_blocking(blocker: &PlanBlocker, literals: LiteralText) -> Blocking {
                 AggregateDefect::UnsupportedFunction => format!("aggregate function {function}"),
                 AggregateDefect::Distinct => format!("aggregate function {function} with DISTINCT"),
                 AggregateDefect::OrderBy => format!("aggregate function {function} with ORDER BY"),
+                AggregateDefect::MissingOrderBy => {
+                    format!("aggregate function {function} without ORDER BY beside a call with ORDER BY")
+                },
                 AggregateDefect::Filter => {
                     format!("aggregate function {function} with FILTER clauses that differ between aggregation stages")
                 },

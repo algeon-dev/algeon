@@ -1074,8 +1074,6 @@ async fn ordered_collecting_aggregates_match_datafusion() {
     sessions.close().await;
 }
 
-/// DataFusion plans a subquery predicate that is a value, and not a filter, as
-/// a mark join. The mark can be the only column the parent reads.
 /// `id` is unique, so it decides which of the rows that tie on `o` is first.
 /// Every selected column holds NULLs, also at the selected row.
 #[tokio::test]
@@ -1141,6 +1139,49 @@ async fn first_and_last_values_match_datafusion() {
     sessions.close().await;
 }
 
+/// DataFusion does not sort for the clause of a first or last value, so a call
+/// without a clause reads the input order beside one.
+#[tokio::test]
+async fn first_and_last_values_without_a_clause_keep_the_input_order() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions
+        .assert_parity(&[
+            "SELECT k, first_value(id) AS a, first_value(id ORDER BY v DESC, id) AS b FROM {t} GROUP BY k ORDER BY k",
+            "SELECT first_value(id) AS a, last_value(id) AS b, first_value(id ORDER BY v DESC, id) AS c FROM {t}",
+            "SELECT k, last_value(id ORDER BY o, id) AS a, last_value(id) AS b, first_value(s) AS c, \
+             last_value(ts) AS d, sum(v) AS e FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, first_value(id) FILTER (WHERE b) AS a, last_value(v) IGNORE NULLS AS b, \
+             first_value(s) FILTER (WHERE o > 0) IGNORE NULLS AS c, last_value(id) FILTER (WHERE k = 1) AS d, \
+             first_value(id ORDER BY o DESC, id) FILTER (WHERE b) AS e FROM {t} GROUP BY k ORDER BY k",
+            "SELECT first_value(v) FILTER (WHERE b) IGNORE NULLS AS a, last_value(id) FILTER (WHERE id < 0) AS b, \
+             first_value(id ORDER BY o, id) AS c, last_value(id ORDER BY o DESC, id DESC) AS d FROM {t}",
+            "SELECT k % 2 AS p, first_value(id * 2 + 1) AS a, last_value(upper(s)) AS b, \
+             first_value(id ORDER BY abs(v), id) AS c FROM {t} GROUP BY k % 2 ORDER BY p",
+            "SELECT k, first_value(id) AS a, last_value(id) AS b, first_value(id ORDER BY v, id) AS c \
+             FROM (SELECT * FROM {t} ORDER BY id DESC LIMIT 60) GROUP BY k ORDER BY k",
+            // DataFusion sorts for the clause of the list, and the other calls read that order.
+            "SELECT k, array_agg(id ORDER BY id) AS a, first_value(v) AS b, string_agg(s, ',') AS c, \
+             last_value(id ORDER BY id) AS d FROM {t} GROUP BY k ORDER BY k",
+            "SELECT array_agg(id ORDER BY id DESC) AS a, first_value(v) AS b, last_value(v) AS c FROM {t}",
+        ])
+        .await;
+    // The branches differ only in the sort below the aggregate.
+    let picked = |keys: &str, order: &str| {
+        format!(
+            "SELECT k, first_value(id ORDER BY c) AS p FROM (SELECT k, id, {order} AS c FROM {{t}} WHERE {keys}) \
+             GROUP BY k"
+        )
+    };
+    let branches = format!(
+        "SELECT * FROM (SELECT 1 AS n, * FROM ({}) UNION ALL SELECT 2 AS n, * FROM ({})) ORDER BY n, k",
+        picked("k < 3", "id"),
+        picked("k < 4", "-id"),
+    );
+    sessions.assert_parity(&[branches.as_str()]).await;
+    sessions.close().await;
+}
+
 /// List columns and narrow decimals have no native kernel of their own, but the
 /// selected row is copied with them.
 #[tokio::test]
@@ -1190,6 +1231,8 @@ async fn first_and_last_values_copy_carried_columns() {
     sessions.close().await;
 }
 
+/// DataFusion plans a subquery predicate that is a value, and not a filter, as
+/// a mark join. The mark can be the only column the parent reads.
 #[tokio::test]
 async fn projected_subquery_predicates_match_datafusion() {
     let _serial = super::root_gpu_fixture::lock();
@@ -1259,6 +1302,12 @@ async fn whole_group_aggregates_keep_row_order_across_files_and_partitions() {
             "SELECT k, first_value(id ORDER BY f, id) AS a, last_value(s ORDER BY f, id) FILTER (WHERE id % 3 = 0) AS b,
                     first_value(s ORDER BY f DESC, id DESC) IGNORE NULLS AS c, first_value(id ORDER BY f, id) AS d,
                     sum(id) AS e, max(wide) AS wide FROM {t} GROUP BY k ORDER BY k",
+            "SELECT k, first_value(id) AS a, last_value(s) AS b, last_value(id) FILTER (WHERE id % 3 = 0) AS c,
+                    first_value(id ORDER BY f DESC, id) AS d, max(wide) AS wide FROM {t} GROUP BY k ORDER BY k",
+            "SELECT first_value(id) AS a, last_value(s) IGNORE NULLS AS b, last_value(id ORDER BY f, id) AS c,
+                    first_value(wide ORDER BY f, id) AS d FROM {t}",
+            "SELECT l.k, first_value(r.s ORDER BY l.f, l.id) AS a, last_value(l.wide ORDER BY l.f, l.id) AS b,
+                    max(l.wide) AS wide FROM {t} l JOIN {t} r ON r.id = l.id GROUP BY l.k ORDER BY l.k",
         ])
         .await;
     sessions.close().await;
@@ -1286,6 +1335,8 @@ async fn aggregates_without_a_native_form_are_rejected_at_planning() {
         ("array_agg(m)", "Decimal128(12, 2)"),
         ("first_value(DISTINCT v ORDER BY v)", "with DISTINCT"),
         ("first_value(v ORDER BY id), last_value(v ORDER BY o, id)", "with ORDER BY"),
+        ("first_value(v ORDER BY id), array_agg(v)", "array_agg without ORDER BY beside a call with ORDER BY"),
+        ("last_value(v ORDER BY id), string_agg(s, ',')", "string_agg without ORDER BY beside a call with ORDER BY"),
         ("bit_xor(v)", "aggregate function bit_xor"),
     ] {
         match sessions.on_gpu(&format!("SELECT {aggregate} AS r FROM t")).await {

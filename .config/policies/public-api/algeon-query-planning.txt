@@ -1186,12 +1186,14 @@ pub query_planning::expr::AggregateExpr::filter: core::option::Option<query_plan
 pub query_planning::expr::AggregateExpr::function: query_planning::expr::AggregateFunction
 pub query_planning::expr::AggregateExpr::ignore_nulls: bool
 pub query_planning::expr::AggregateExpr::parameter: core::option::Option<query_planning::expr::LiteralValue>
+pub query_planning::expr::AggregateExpr::row_position: core::option::Option<query_planning::expr::Expr>
 impl query_planning::expr::AggregateExpr
 pub fn query_planning::expr::AggregateExpr::new(query_planning::expr::AggregateFunction, query_planning::expr::Expr, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn query_planning::expr::AggregateExpr::with_distinct(self, bool) -> Self
 pub fn query_planning::expr::AggregateExpr::with_filter(self, core::option::Option<query_planning::expr::Expr>) -> Self
 pub fn query_planning::expr::AggregateExpr::with_ignore_nulls(self, bool) -> Self
 pub fn query_planning::expr::AggregateExpr::with_parameter(self, core::option::Option<query_planning::expr::LiteralValue>) -> Self
+pub fn query_planning::expr::AggregateExpr::with_row_position(self, core::option::Option<query_planning::expr::Expr>) -> Self
 pub struct query_planning::expr::AggregateSpec
 pub query_planning::expr::AggregateSpec::aggr_exprs: alloc::vec::Vec<query_planning::expr::AggregateExpr>
 pub query_planning::expr::AggregateSpec::group_exprs: alloc::vec::Vec<query_planning::expr::Expr>

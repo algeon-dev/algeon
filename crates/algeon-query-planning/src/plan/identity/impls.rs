@@ -207,7 +207,7 @@ stable_hash_fields! {
     CaseWhen { when, then }
     AggregateSpec { group_exprs, aggr_exprs, grouping_sets }
     GroupingSetsSpec { groups, grouping_id_alias }
-    AggregateExpr { function, expr, alias, distinct, filter, ignore_nulls, parameter }
+    AggregateExpr { function, expr, alias, distinct, filter, ignore_nulls, row_position, parameter }
     SortSpec { expressions }
     SortExpr { expr, descending, nulls_first }
 }
