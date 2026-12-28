@@ -174,10 +174,12 @@ impl CaseRewrite {
     }
 }
 
-/// `expr` with `case`, a node inside it, replaced by `value`. An operator that
-/// is NULL for a NULL operand is folded, because the AST has no NULL literal.
+/// `expr` with `case`, a `CASE` inside it, replaced by `value` wherever it
+/// occurs: a `power` lowers to a product that repeats its base. An operator
+/// that is NULL for a NULL operand is folded, because the AST has no NULL
+/// literal.
 fn with_operand(expr: &Expr, case: &Expr, value: &Expr) -> Expr {
-    if std::ptr::eq(expr, case) {
+    if matches!(expr, Expr::Case { .. }) && expr == case {
         return value.clone();
     }
     let operand = |operand: &Expr| with_operand(operand, case, value);

@@ -557,6 +557,9 @@ async fn case_in_join_conditions_matches_datafusion() {
         "l.d < CASE WHEN l.k > r.k THEN r.d + INTERVAL '1 day' ELSE l.d - INTERVAL '1 month' END",
         "l.d + INTERVAL '1 day' < CASE WHEN l.k > r.k THEN r.d ELSE l.d + INTERVAL '2 day' END",
         "l.tz IS NOT DISTINCT FROM CASE WHEN l.k > r.k THEN r.tz ELSE l.tz END AND l.id >= r.id",
+        // The product repeats the `CASE` in the base.
+        "POWER(CASE WHEN l.k > r.k THEN l.o ELSE r.o END + r.k, 4) > 10",
+        "POWER(CASE WHEN l.k > r.k THEN l.o ELSE r.o END - CASE WHEN l.v > r.v THEN l.k ELSE r.o END, 3) > l.v",
         // Enough branches to exhaust the AST's intermediates when evaluated in
         // the written order.
         &many_branches(30),
