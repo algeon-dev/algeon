@@ -289,7 +289,8 @@ pub(crate) fn check_node(
                 let data_type = validate_expr(&expr.expr, input.output_schema(), input_available, ctx)?;
                 if aggregate_argument_use(&aggregate.spec, expr).reads_only_top_level_validity() {
                     require_validity_count_input(&data_type, "aggregate input")?;
-                } else {
+                } else if !expr.function.selects_row() {
+                    // The value of a selected row is copied, so carry types pass.
                     require_scalar_operator_key(&data_type, "aggregate input")?;
                 }
                 if let Some(filter) = &expr.filter {

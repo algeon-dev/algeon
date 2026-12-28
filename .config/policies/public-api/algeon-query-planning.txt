@@ -875,6 +875,8 @@ pub enum query_planning::expr::AggregateFunction
 pub query_planning::expr::AggregateFunction::ArrayAgg
 pub query_planning::expr::AggregateFunction::Avg
 pub query_planning::expr::AggregateFunction::Count
+pub query_planning::expr::AggregateFunction::FirstValue
+pub query_planning::expr::AggregateFunction::LastValue
 pub query_planning::expr::AggregateFunction::Max
 pub query_planning::expr::AggregateFunction::Median
 pub query_planning::expr::AggregateFunction::Min
@@ -891,6 +893,7 @@ pub const fn query_planning::expr::AggregateFunction::as_str(self) -> &'static s
 pub const fn query_planning::expr::AggregateFunction::is_floating_statistical(self) -> bool
 pub const fn query_planning::expr::AggregateFunction::is_order_sensitive(self) -> bool
 pub const fn query_planning::expr::AggregateFunction::reads_whole_group(self) -> bool
+pub const fn query_planning::expr::AggregateFunction::selects_row(self) -> bool
 pub const fn query_planning::expr::AggregateFunction::statistical_ddof(self) -> core::option::Option<u32>
 pub enum query_planning::expr::BinaryOp
 pub query_planning::expr::BinaryOp::Add
@@ -1180,11 +1183,13 @@ pub query_planning::expr::AggregateExpr::distinct: bool
 pub query_planning::expr::AggregateExpr::expr: query_planning::expr::Expr
 pub query_planning::expr::AggregateExpr::filter: core::option::Option<query_planning::expr::Expr>
 pub query_planning::expr::AggregateExpr::function: query_planning::expr::AggregateFunction
+pub query_planning::expr::AggregateExpr::ignore_nulls: bool
 pub query_planning::expr::AggregateExpr::parameter: core::option::Option<query_planning::expr::LiteralValue>
 impl query_planning::expr::AggregateExpr
 pub fn query_planning::expr::AggregateExpr::new(query_planning::expr::AggregateFunction, query_planning::expr::Expr, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn query_planning::expr::AggregateExpr::with_distinct(self, bool) -> Self
 pub fn query_planning::expr::AggregateExpr::with_filter(self, core::option::Option<query_planning::expr::Expr>) -> Self
+pub fn query_planning::expr::AggregateExpr::with_ignore_nulls(self, bool) -> Self
 pub fn query_planning::expr::AggregateExpr::with_parameter(self, core::option::Option<query_planning::expr::LiteralValue>) -> Self
 pub struct query_planning::expr::AggregateSpec
 pub query_planning::expr::AggregateSpec::aggr_exprs: alloc::vec::Vec<query_planning::expr::AggregateExpr>

@@ -146,6 +146,7 @@ pub(in crate::optimizer::aggregate_join_pushdown) fn measure_lineage_column(
             alias: expr.alias.clone(),
             distinct: expr.distinct,
             filter: expr.filter.clone(),
+            ignore_nulls: expr.ignore_nulls,
             parameter: expr.parameter.clone(),
         },
     })

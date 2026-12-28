@@ -36,6 +36,7 @@ pub(crate) fn lower_single_stage_grouped_aggregate_spec(spec: &AggregateSpec) ->
                 aggregations.extend(lower_avg_state_aggregations(state.partial_aggregates(&expr.expr))?);
                 output_names.extend(state.output_names());
             },
+            function if function.selects_row() && shared_row_state_index(spec, index) != index => {},
             function if function.reads_whole_group() => {
                 let states = lower_whole_group_state_aggregations(index, expr)?;
                 output_names.extend(states.iter().map(|state| state.resolved_output_name()));
@@ -141,12 +142,27 @@ pub(crate) fn lower_avg_state_aggregations(state: [AggregateExpr; 2]) -> Result<
         .collect()
 }
 
+/// Index of the first aggregate of `spec` that selects its row as the row-selecting aggregate at
+/// `index` does. That aggregate computes the state for both.
+pub(crate) fn shared_row_state_index(spec: &AggregateSpec, index: usize) -> usize {
+    let expr = &spec.aggr_exprs[index];
+    spec.aggr_exprs[..index]
+        .iter()
+        .position(|other| other.function == expr.function && other.expr == expr.expr)
+        .unwrap_or(index)
+}
+
 /// cuDF aggregations for the states a whole-group aggregate computes its value from. An
-/// `array_agg` that keeps a filter collects the filter column beside the values.
+/// `array_agg` that keeps a filter collects the filter column beside the values. A first or last
+/// value reads a column of row positions here.
 fn lower_whole_group_state_aggregations(index: usize, expr: &AggregateExpr) -> Result<Vec<CudfAggSpec>> {
     const OPERATION: &str = "query_engine.aggregate.lower_whole_group_state";
     let state = WholeGroupStateAliases::for_aggregate_index(index);
     let input = lower_column_expr(&expr.expr, OPERATION)?;
+    if expr.function.selects_row() {
+        let end = if expr.function == AggregateFunction::FirstValue { GroupByAgg::Min } else { GroupByAgg::Max };
+        return Ok(vec![CudfAggSpec::new(input, end).with_alias(state.row())]);
+    }
     if let Some(quantile) = percentile_fraction(expr) {
         let element = |interpolation| GroupByAgg::Quantile { quantile, interpolation };
         return Ok(vec![
@@ -181,7 +197,9 @@ pub(crate) fn lower_aggregate_function(expr: &AggregateExpr) -> GroupByAgg {
         AggregateFunction::Median
         | AggregateFunction::Percentile
         | AggregateFunction::ArrayAgg
-        | AggregateFunction::StringAgg => unreachable!("a whole-group aggregate is lowered as explicit states"),
+        | AggregateFunction::StringAgg
+        | AggregateFunction::FirstValue
+        | AggregateFunction::LastValue => unreachable!("a whole-group aggregate is lowered as explicit states"),
         AggregateFunction::StddevSamp => GroupByAgg::Std { ddof: 1 },
         AggregateFunction::StddevPop => GroupByAgg::Std { ddof: 0 },
         AggregateFunction::VarSamp => GroupByAgg::Variance { ddof: 1 },
@@ -200,7 +218,9 @@ pub(crate) fn lower_final_aggregate_function(function: AggregateFunction) -> Gro
         AggregateFunction::Median
         | AggregateFunction::Percentile
         | AggregateFunction::ArrayAgg
-        | AggregateFunction::StringAgg => unreachable!("a whole-group aggregate does not have partial/final state"),
+        | AggregateFunction::StringAgg
+        | AggregateFunction::FirstValue
+        | AggregateFunction::LastValue => unreachable!("a whole-group aggregate does not have partial/final state"),
         AggregateFunction::StddevSamp
         | AggregateFunction::StddevPop
         | AggregateFunction::VarSamp
@@ -306,5 +326,33 @@ mod tests {
             ]
         );
         assert_eq!(lowered.aggregations.len(), 5);
+    }
+
+    #[test]
+    fn first_and_last_values_over_the_same_rows_share_one_position() {
+        let select = |function, positions, alias| AggregateExpr::new(function, Expr::column(positions), alias);
+        let spec = AggregateSpec::new(
+            vec![Expr::column("key")],
+            vec![
+                select(AggregateFunction::FirstValue, "position", "a"),
+                select(AggregateFunction::FirstValue, "position", "b"),
+                select(AggregateFunction::LastValue, "position", "c"),
+                select(AggregateFunction::FirstValue, "filtered_position", "d"),
+                select(AggregateFunction::LastValue, "position", "e"),
+            ],
+        );
+
+        let lowered = lower_single_stage_grouped_aggregate_spec(&spec).expect("row positions lower");
+
+        assert_eq!(
+            lowered.output_names,
+            vec![
+                "key",
+                "__algeon_native_whole_group_0_row",
+                "__algeon_native_whole_group_2_row",
+                "__algeon_native_whole_group_3_row",
+            ]
+        );
+        assert_eq!((0..5).map(|index| shared_row_state_index(&spec, index)).collect::<Vec<_>>(), [0, 0, 2, 3, 2]);
     }
 }

@@ -1272,6 +1272,10 @@ pub struct AggregateExpr {
     pub distinct: bool,
     /// Optional per-aggregate SQL `FILTER (WHERE ...)` predicate.
     pub filter: Option<Expr>,
+    /// Whether [`AggregateFunction::FirstValue`] or
+    /// [`AggregateFunction::LastValue`] passes over null inputs. No other
+    /// function sets it.
+    pub ignore_nulls: bool,
     /// Constant second argument of the function; see
     /// [`AggregateFunction::Percentile`] and [`AggregateFunction::StringAgg`].
     /// Every other function has none.
@@ -1281,7 +1285,15 @@ pub struct AggregateExpr {
 impl AggregateExpr {
     /// Creates a non-DISTINCT aggregate expression.
     pub fn new(function: AggregateFunction, expr: Expr, alias: impl Into<String>) -> Self {
-        Self { function, expr, alias: alias.into(), distinct: false, filter: None, parameter: None }
+        Self {
+            function,
+            expr,
+            alias: alias.into(),
+            distinct: false,
+            filter: None,
+            ignore_nulls: false,
+            parameter: None,
+        }
     }
 
     /// Sets the SQL DISTINCT flag.
@@ -1293,6 +1305,12 @@ impl AggregateExpr {
     /// Sets an optional SQL aggregate filter predicate.
     pub fn with_filter(mut self, filter: Option<Expr>) -> Self {
         self.filter = filter;
+        self
+    }
+
+    /// Sets whether a first or last value passes over null inputs.
+    pub fn with_ignore_nulls(mut self, ignore_nulls: bool) -> Self {
+        self.ignore_nulls = ignore_nulls;
         self
     }
 
@@ -1351,6 +1369,14 @@ pub enum AggregateFunction {
     /// The parameter is the delimiter as a `Utf8` literal. A group without a
     /// non-null input produces null.
     StringAgg,
+    /// The input of the first row of a group in input row order, null included.
+    ///
+    /// Calls with the same filter read the same row, unless one of them has
+    /// [`AggregateExpr::ignore_nulls`]. A group without a retained row
+    /// produces null.
+    FirstValue,
+    /// The input of the last row of a group, with the rules of `FirstValue`.
+    LastValue,
     /// SQL sample standard deviation.
     StddevSamp,
     /// SQL population standard deviation.
@@ -1375,12 +1401,17 @@ impl AggregateFunction {
     /// [`AggregateExpr::distinct`] and [`Self::NUnique`], because it runs in
     /// grouping sets and beside other functions these cannot join.
     pub const fn reads_whole_group(self) -> bool {
-        matches!(self, Self::Median | Self::Percentile | Self::ArrayAgg | Self::StringAgg)
+        matches!(self, Self::Median | Self::Percentile | Self::ArrayAgg | Self::StringAgg) || self.selects_row()
+    }
+
+    /// Returns true when the result is the input of one row of the group.
+    pub const fn selects_row(self) -> bool {
+        matches!(self, Self::FirstValue | Self::LastValue)
     }
 
     /// Returns true when the result depends on the order of the input rows.
     pub const fn is_order_sensitive(self) -> bool {
-        matches!(self, Self::ArrayAgg | Self::StringAgg)
+        matches!(self, Self::ArrayAgg | Self::StringAgg) || self.selects_row()
     }
 
     /// Degrees-of-freedom correction for floating statistical aggregates.
@@ -1405,6 +1436,8 @@ impl AggregateFunction {
             Self::Percentile => "percentile",
             Self::ArrayAgg => "array_agg",
             Self::StringAgg => "string_agg",
+            Self::FirstValue => "first_value",
+            Self::LastValue => "last_value",
             Self::StddevSamp => "stddev_samp",
             Self::StddevPop => "stddev_pop",
             Self::VarSamp => "var_samp",

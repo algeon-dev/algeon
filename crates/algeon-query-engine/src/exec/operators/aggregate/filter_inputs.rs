@@ -14,10 +14,11 @@ use super::{
 ///
 /// A `FILTER` clause masks its argument to null where the predicate is not
 /// true. `ARRAY_AGG` would collect those nulls, so its spec keeps a filter that
-/// names a Boolean column without nulls instead. A grouped aggregate also casts
-/// an AVG argument that its sum state does not accumulate as it is, such as an
-/// integer, to the state's type. A global aggregate casts it inside the
-/// reduction.
+/// names a Boolean column without nulls instead. A first or last value keeps its
+/// filter too, which `row_selection` applies to the row positions. A grouped
+/// aggregate also casts an AVG argument that its sum state does not accumulate
+/// as it is, such as an integer, to the state's type. A global aggregate casts
+/// it inside the reduction.
 pub(in crate::exec) fn prepare_aggregate_input_frame(
     context: &ExecutionContext,
     frame: DataFrame,
@@ -42,6 +43,10 @@ pub(in crate::exec) fn prepare_aggregate_input_frame(
             expressions.push((alias.clone(), lower_expr(&retained)?));
             fields.push(Field::new(alias.as_str(), ArrowDataType::Boolean, false));
             prepared_aggr_exprs.push(aggregate_expr.clone().with_filter(Some(Expr::column(alias))));
+            continue;
+        }
+        if aggregate_expr.function.selects_row() {
+            prepared_aggr_exprs.push(aggregate_expr.clone());
             continue;
         }
         let Some(argument) =

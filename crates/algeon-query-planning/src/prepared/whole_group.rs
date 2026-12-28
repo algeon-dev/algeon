@@ -14,6 +14,10 @@
 //!   position, truncated to six decimal digits, and the arithmetic runs in
 //!   Float64. libcudf's own linear interpolation keeps the full weight and
 //!   multiplies both neighbors, so its results differ.
+//!
+//! A first or last value reads the position of one row of the group. The
+//! position counts the rows of the frame that is aggregated, so it is a state
+//! of that frame alone.
 
 use super::{AggregateExpr, AggregateFunction, ArrowDataType, Expr};
 use crate::expr::{BinaryOp, CaseWhen, LiteralValue, UnaryMathOp};
@@ -100,8 +104,13 @@ impl WholeGroupStateAliases {
         format!("__algeon_native_whole_group_{}_{state}", self.index)
     }
 
+    /// Position of the row a first or last value reads.
+    pub fn row(&self) -> String {
+        self.name("row")
+    }
+
     /// Every name this aggregate can use.
-    pub(crate) fn output_names(&self) -> [String; 5] {
-        [self.lower(), self.upper(), self.count(), self.values(), self.retained()]
+    pub(crate) fn output_names(&self) -> [String; 6] {
+        [self.lower(), self.upper(), self.count(), self.values(), self.retained(), self.row()]
     }
 }
