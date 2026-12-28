@@ -372,9 +372,16 @@ async fn assert_rejection_surfaces_agree(
     let (status, at_flight_info) = rejected_status(client, sql).await;
     let stats = get_query_stats_raw(client, &query_id_from_status(&status)).await;
     let blocking_text = |key: &str| blocking[key].as_str().map(str::to_string);
+    // The reason of a refused plan is the one of the candidate it names.
+    let outcomes = coverage_string_array(&batch, &schema, "outcome");
+    let reason = match (1..batch.num_rows()).find(|row| outcomes.value(*row) == "not_supported") {
+        Some(candidate) => Some(coverage_string(&batch, &schema, "reason_code", candidate).to_string()),
+        None => blocking_text("reason"),
+    };
     let (expected_types, lossy) = (&blocking["expected_types"], &blocking["precision_loss_possible"]);
     for (key, fact, expected) in [
         (ERROR_CODE_METADATA_KEY, None, summary("reason_code")),
+        (REASON_METADATA_KEY, Some("reason"), reason),
         (BLOCKING_KIND_METADATA_KEY, Some("blocking_kind"), blocking_text("kind")),
         (BLOCKING_SUBJECT_METADATA_KEY, Some("blocking_subject"), blocking_text("text")),
         (FUNCTION_NAME_METADATA_KEY, Some("function_name"), blocking_text("function_name")),
@@ -386,6 +393,8 @@ async fn assert_rejection_surfaces_agree(
             Some("expected_types"),
             expected_types.is_array().then(|| expected_types.to_string()),
         ),
+        (EXPECTED_TYPE_METADATA_KEY, Some("expected_type"), blocking_text("expected_type")),
+        (COLUMN_METADATA_KEY, Some("column"), blocking_text("column")),
         (
             PRECISION_LOSS_POSSIBLE_METADATA_KEY,
             Some("precision_loss_possible"),
@@ -499,7 +508,9 @@ async fn a_rejected_summary_states_what_the_corrected_call_needs() {
     assert!(distance(&reference) < 1e-9, "{weighted:?} {reference:?}");
     assert!(distance(&unweighted) > 1e-3, "{weighted:?} {unweighted:?}");
 
-    // The other rejections of a call reach every surface the same way.
+    // The other rejections of a call reach every surface the same way. Two
+    // relations share a name in each of the last two, and neither is a call of
+    // a function with that name, so the function and its remedy stay out.
     for (sql, remedy) in [
         ("SELECT * FROM cugraph_pagerank(edges => (SELECT src FROM counted))", Some("provide_relation_column")),
         (
@@ -508,14 +519,26 @@ async fn a_rejected_summary_states_what_the_corrected_call_needs() {
             Some("alias_each_call"),
         ),
         ("SELECT nope FROM counted", None),
+        (r#"SELECT c."Src" FROM counted AS c"#, None),
+        (
+            "WITH cugraph_scores AS (SELECT src FROM counted)
+             SELECT * FROM cugraph_scores JOIN cugraph_scores ON true",
+            None,
+        ),
+        (
+            "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst FROM counted)) AS cuml_x
+             JOIN cugraph_pagerank(edges => (SELECT dst AS src, src AS dst FROM counted)) AS cuml_x ON true",
+            None,
+        ),
     ] {
-        let (batch, _, at_flight_info) = assert_rejection_surfaces_agree(&mut client, sql).await;
+        let (batch, blocking, at_flight_info) = assert_rejection_surfaces_agree(&mut client, sql).await;
         assert!(at_flight_info, "{sql}");
         let code = coverage_string_array(&batch, &batch.schema(), "remedy_code");
         assert_eq!(code.is_valid(0).then(|| code.value(0)), remedy, "{sql}");
+        let column = [("nope", "nope"), (r#""Src""#, r#"c."Src""#)].into_iter().find(|(name, _)| sql.contains(name));
+        assert_eq!(blocking["column"].as_str(), column.map(|(_, column)| column), "{sql}");
+        assert_eq!(blocking.is_null(), sql.contains("cugraph_scores") || sql.contains("cuml_x"), "{sql}: {blocking}");
     }
-    let (_, blocking, _) = assert_rejection_surfaces_agree(&mut client, "SELECT nope FROM counted").await;
-    assert_eq!((&blocking["kind"], &blocking["column"]), (&"column_reference".into(), &"nope".into()));
 
     // The parameter value reaches no surface, and the facts of the call do.
     let sql = RECOMMEND.replace("p.vertex <> 123", "p.vertex <> $1");
@@ -568,6 +591,17 @@ async fn a_required_native_plan_states_its_subject_and_remedy_on_every_surface()
             Some("rewrite_expression"),
             serde_json::json!({"kind": "scalar_function", "function": "random"}),
         ),
+        (
+            "SELECT bit_xor(src) AS x FROM edges",
+            Some("unsupported_operator_gap"),
+            serde_json::json!({"kind": "aggregate_function", "function": "bit_xor"}),
+        ),
+        // A call that neither side can compute alone stays in the join.
+        (
+            "SELECT l.src FROM edges AS l LEFT JOIN edges AS r ON l.src = r.src AND to_hex(l.dst + r.dst) < 'a'",
+            None,
+            serde_json::json!({"kind": "scalar_function", "function": "to_hex"}),
+        ),
     ] {
         let (batch, blocking, at_flight_info) = assert_rejection_surfaces_agree(&mut client, sql).await;
         assert!(!at_flight_info, "native lowering runs at execution: {sql}");
@@ -586,6 +620,85 @@ async fn a_required_native_plan_states_its_subject_and_remedy_on_every_surface()
             assert_eq!(detail["blocking"], blocking, "{sql}");
         }
     }
+
+    // The columns of a cuVS or cuML relation, which the binder resolves.
+    const VECTORS: &str = "(SELECT src AS id, CAST(dst AS REAL) AS d0 FROM edges)";
+    let kmeans = |input: &str| {
+        format!("SELECT * FROM cuvs_kmeans(input => ({input}), n_clusters => 1, metric => 'sqeuclidean')")
+    };
+    let regression = |training: &str| {
+        format!("SELECT * FROM cuml_logistic_regression(training => ({training}), predict => {VECTORS})")
+    };
+    for (sql, code, role, reason, field) in [
+        (kmeans("SELECT src AS id, dst AS d0 FROM edges"), "unsupported_type", "input", None, "d0"),
+        (
+            kmeans(&format!("SELECT l.id, r.id, l.d0 FROM {VECTORS} AS l JOIN {VECTORS} AS r ON l.id = r.id")),
+            "datafusion_planning",
+            "input",
+            Some("ambiguous_column"),
+            "id",
+        ),
+        (
+            kmeans("SELECT CAST(dst AS REAL) AS d0 FROM edges"),
+            "field_not_found",
+            "input",
+            Some("column_not_found"),
+            "id",
+        ),
+        (
+            regression("SELECT src AS id, dst AS d0, CAST(src AS INT) AS label FROM edges"),
+            "unsupported_type",
+            "training",
+            None,
+            "d0",
+        ),
+        (
+            regression(&format!(
+                "SELECT l.id, r.id, l.d0, CAST(1 AS INT) AS label FROM {VECTORS} AS l JOIN {VECTORS} AS r ON true"
+            )),
+            "datafusion_planning",
+            "training",
+            Some("ambiguous_column"),
+            "id",
+        ),
+        (
+            regression("SELECT src AS id, CAST(dst AS REAL) AS d0 FROM edges"),
+            "invalid_request",
+            "training",
+            Some("missing_label"),
+            "label",
+        ),
+    ] {
+        let (batch, blocking, at_flight_info) = assert_rejection_surfaces_agree(&mut client, &sql).await;
+        assert!(at_flight_info, "{sql}");
+        assert_eq!(coverage_string(&batch, &batch.schema(), "reason_code", 0), code, "{sql}");
+        for (key, value) in [("kind", "relation_field"), ("relation_role", role), ("field", field)] {
+            assert_eq!(blocking[key], value, "{sql}: {blocking}");
+        }
+        assert_eq!(blocking["reason"], reason.unwrap_or(code), "{sql}: {blocking}");
+        assert_eq!(blocking["expected_type"].is_string(), code == "unsupported_type", "{sql}: {blocking}");
+    }
+
+    // The server runs a metadata query on DataFusion in this mode too, and the
+    // report says so..
+    for sql in
+        ["SELECT * FROM gpu_list_functions()", "SELECT table_name FROM information_schema.tables ORDER BY table_name"]
+    {
+        let info = client.execute(format!("EXPLAIN GPU {sql}"), None).await.unwrap();
+        let (schema, batches) = execute_flight_info_with_stream_schema(&mut client, info).await;
+        assert_coverage_summary(&batches[0], &schema, 0, "cpu");
+        assert_eq!(batches[0].num_rows(), 1, "{sql}");
+        for column in ["blocking", "remedy_code", "remedy"] {
+            assert!(coverage_string_array(&batches[0], &schema, column).is_null(0), "{sql}: {column}");
+        }
+        let coverage: serde_json::Value =
+            serde_json::from_str(coverage_string(&batches[0], &schema, "coverage_json", 0)).unwrap();
+        assert_eq!(coverage["validated_under"]["final_plan_requirements"], serde_json::json!([]), "{coverage}");
+        let rows = execute_batches(&mut client, sql).await.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert!(rows > 0, "{sql}");
+    }
+    let mixed = "SELECT f.function_name FROM gpu_list_functions() AS f JOIN edges ON true";
+    assert_rejection_surfaces_agree(&mut client, mixed).await;
 
     // `filter_out_nulls` keeps DataFusion's result, NULL for a group without a
     // value included, also when the aggregate has a filter and an order.
