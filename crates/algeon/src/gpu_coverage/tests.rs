@@ -247,7 +247,7 @@ async fn validate_query_preflight_uses_session_sql_dialect() {
         .build();
 
     let rejection = preflight_single_query(&state, "SELECT $$algeon_explain_coverage('SELECT 1')$$ AS marker");
-    assert!(rejection.is_none(), "postgresql dollar-quoted literal should not be rejected: {rejection:?}");
+    assert!(rejection.is_ok(), "postgresql dollar-quoted literal should not be rejected: {rejection:?}");
 }
 
 #[tokio::test]
@@ -796,6 +796,44 @@ mod cugraph {
                     "precision_loss_possible": false,
                 }),
             ),
+            // Matching the other vertices would not make this one accepted.
+            (
+                "SELECT * FROM cugraph_personalized_pagerank(
+                     edges => (SELECT buyer AS src, item AS dst FROM purchases),
+                     personalization => (SELECT CAST(buyer AS DOUBLE) AS vertex, 1 AS value FROM purchases))"
+                    .to_string(),
+                "unsupported_type",
+                None,
+                json!({
+                    "kind": "relation_field",
+                    "text": "field `personalization.vertex` of cugraph_personalized_pagerank with Arrow type `Float64`",
+                    "reason": "unsupported_vertex_dtype",
+                    "function_name": "cugraph_personalized_pagerank",
+                    "relation_role": "personalization",
+                    "field": "vertex",
+                    "actual_type": "Float64",
+                    "expected_types": ["Int32", "Int64"],
+                    "precision_loss_possible": true,
+                }),
+            ),
+            // No type is accepted, so none is listed.
+            (
+                "SELECT * FROM cugraph_bfs(
+                     edges => (SELECT CAST(buyer AS VARCHAR) AS src, CAST(item AS VARCHAR) AS dst,
+                               quantity AS edge_id FROM purchases), source_vertex => 'a')"
+                    .to_string(),
+                "required_gpu_operation_unsupported",
+                None,
+                json!({
+                    "kind": "relation_field",
+                    "text": "field `edges.edge_id` of cugraph_bfs with Arrow type `Int64`",
+                    "reason": "edge_id_with_mapped_vertices",
+                    "function_name": "cugraph_bfs",
+                    "relation_role": "edges",
+                    "field": "edge_id",
+                    "actual_type": "Int64",
+                }),
+            ),
             // No cast makes text a weight in every query.
             (
                 "SELECT * FROM cugraph_pagerank(
@@ -875,6 +913,55 @@ mod cugraph {
                     "function_name": "cugraph_pagerank",
                 }),
             ),
+            // One alias for two calls, and relations that are no calls, whose
+            // name a function has or could have.
+            (
+                "SELECT * FROM cugraph_pagerank(edges => (SELECT buyer AS src, item AS dst FROM purchases)) AS p
+                 JOIN cugraph_pagerank(edges => (SELECT item AS src, buyer AS dst FROM purchases)) AS p ON true"
+                    .to_string(),
+                "datafusion_planning",
+                None,
+                Value::Null,
+            ),
+            (
+                "WITH cugraph_scores AS (SELECT buyer FROM purchases)
+                 SELECT * FROM cugraph_scores JOIN cugraph_scores ON true"
+                    .to_string(),
+                "datafusion_planning",
+                None,
+                Value::Null,
+            ),
+            (
+                "WITH cugraph_pagerank AS (SELECT buyer FROM purchases)
+                 SELECT * FROM cugraph_pagerank JOIN cugraph_pagerank ON true"
+                    .to_string(),
+                "datafusion_planning",
+                None,
+                Value::Null,
+            ),
+            // The subject is one line, and the field has the name as it is.
+            (
+                "SELECT \"No Such\nCol\" FROM purchases".to_string(),
+                "field_not_found",
+                None,
+                json!({
+                    "kind": "column_reference",
+                    "text": "column `\"No Such\\nCol\"`",
+                    "reason": "column_not_found",
+                    "column": "\"No Such\nCol\"",
+                }),
+            ),
+            (
+                "SELECT p.\"Buyer\" FROM purchases AS p".to_string(),
+                "field_not_found",
+                None,
+                json!({
+                    "kind": "column_reference",
+                    "text": "column `p.\"Buyer\"`",
+                    "reason": "column_not_found",
+                    "column": "p.\"Buyer\"",
+                }),
+            ),
         ] {
             let coverage = validate_query(&ctx, &sql).await.unwrap();
             let (batch, rejection) = rejected_summary(&coverage);
@@ -888,6 +975,20 @@ mod cugraph {
         // The summary of the first query names all that its correction needs.
         let corrected = RECOMMEND.replace("{weight}", "CAST(weight AS DOUBLE) AS weight");
         ctx.state().create_logical_plan(&format!("{COUNTED_EDGES} {corrected}")).await.unwrap();
+    }
+
+    /// Float64 keeps every `DECIMAL(10, 0)`, and Float32 rounds 16777217.
+    #[tokio::test]
+    async fn a_cast_that_only_one_accepted_type_rounds_can_lose_precision() {
+        let sql = "SELECT * FROM cugraph_pagerank(edges => (
+            SELECT buyer AS src, item AS dst, CAST(16777217 AS DECIMAL(10, 0)) AS weight FROM purchases))";
+        let coverage = validate_query(&purchases_context(), sql).await.unwrap();
+        let (_, rejection) = rejected_summary(&coverage);
+        let blocking = &rejection["blocking"];
+        assert_eq!(blocking["actual_type"], "Decimal128(10, 0)");
+        assert_eq!(blocking["expected_types"], json!(["Float32", "Float64"]));
+        assert_eq!(blocking["precision_loss_possible"], true, "{blocking}");
+        assert_eq!(rejection["remedy_code"], "cast_to_double");
     }
 
     fn cugraph_spec() -> CugraphAlgorithmSpec {

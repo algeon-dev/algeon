@@ -24,7 +24,6 @@ use datafusion::{
     common::TableReference,
     datasource::TableType,
     error::DataFusionError,
-    execution::SessionStateBuilder,
     logical_expr::{DdlStatement, LogicalPlan, Statement},
     physical_plan::{SendableRecordBatchStream, execute_stream},
     prelude::SessionContext,
@@ -55,9 +54,6 @@ use super::{
 };
 use crate::server::{
     adapter_error::{DataFusionErrorExt, Error, ErrorCode, ErrorLogDiagnostics},
-    adapter_session::{
-        ALGEON_NATIVE_COUNT_ONLY_PHYSICAL_OPTIMIZER_RULE_NAME, ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME,
-    },
     cuml_sql::forest_model_digests,
     gpu_coverage::{ExplainGpuOutputMode, coverage_batch, coverage_schema, parse_explain_gpu, validate_query},
     planner::native::{Invocation, InvocationExecution},

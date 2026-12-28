@@ -51,7 +51,12 @@ use self::{
         optimizer_config_for_validation, planning_did_io_for_physical_error, preflight_single_query, validated_under,
     },
 };
-use crate::{error::Result, final_plan_observation::observe_final_plan, planner::native::Invocation};
+#[cfg(feature = "server")]
+use crate::metadata_query::{metadata_session_state, runs_on_datafusion, verify_metadata_query};
+use crate::{
+    error::Result, final_plan_observation::observe_final_plan, gpu_functions::plan_statement,
+    planner::native::Invocation,
+};
 pub use crate::{planner::FinalPlanCoverage, report::CandidateOutcomeKind};
 
 /// Metadata UDTF that exposes query GPU coverage validation.
@@ -74,6 +79,11 @@ pub(crate) const GPU_COVERAGE_REJECTION_REASON_FACT: &str = "gpu_coverage_reject
 /// planning state. It is not a catalog or table-state fingerprint. Do not
 /// compare coverage verdicts across catalog, view, or table changes solely by
 /// this field.
+///
+/// The Flight SQL server runs a query that reads only metadata, such as
+/// `information_schema` tables or `gpu_list_functions()`, on DataFusion in every
+/// execution mode. In a query context of that server the outcome is the
+/// DataFusion plan and `validated_under.final_plan_requirements` is empty.
 pub fn validate_query<'a>(
     ctx: &'a SessionContext,
     sql: impl AsRef<str> + Send + 'a,
@@ -87,14 +97,29 @@ pub fn validate_query<'a>(
         let runtime_env = Arc::clone(planning_state.runtime_env());
         invocation.install(planning_state.config_mut(), &runtime_env);
         let config = optimizer_config_for_validation(&planning_state)?;
-        let validated_under = validated_under(&planning_state, &config);
-        if let Some(rejection) = preflight_single_query(&planning_state, sql) {
-            return Ok(QueryGpuCoverage::rejected(validated_under, rejection));
+        #[cfg_attr(not(feature = "server"), expect(unused_mut, reason = "only the server runs metadata on DataFusion"))]
+        let mut validated_under = validated_under(&planning_state, &config);
+        let statement = match preflight_single_query(&planning_state, sql) {
+            Ok(statement) => statement,
+            Err(rejection) => return Ok(QueryGpuCoverage::rejected(validated_under, *rejection)),
+        };
+        #[cfg(feature = "server")]
+        let reads_metadata = runs_on_datafusion(&planning_state, &statement);
+        #[cfg(feature = "server")]
+        if reads_metadata {
+            planning_state = metadata_session_state(planning_state);
+            validated_under.final_plan_requirements.clear();
         }
-        let planning_ctx = SessionContext::new_with_state(planning_state);
-
-        let df = match planning_ctx.sql(sql).await {
-            Ok(df) => df,
+        let planned = plan_statement(&planning_state, statement).await;
+        #[cfg(feature = "server")]
+        let planned = planned.and_then(|plan| {
+            if reads_metadata {
+                verify_metadata_query(&plan, "algeon_datafusion.gpu_coverage.metadata_proof")?
+            }
+            Ok(plan)
+        });
+        let logical_plan = match planned {
+            Ok(plan) => plan,
             Err(error) => {
                 return Ok(QueryGpuCoverage::rejected(
                     validated_under,
@@ -102,7 +127,7 @@ pub fn validate_query<'a>(
                 ));
             },
         };
-        let plan = match df.create_physical_plan().await {
+        let plan = match planning_state.create_physical_plan(&logical_plan).await {
             Ok(plan) => plan,
             Err(error) => {
                 let diagnostics = invocation.planning_diagnostics();
