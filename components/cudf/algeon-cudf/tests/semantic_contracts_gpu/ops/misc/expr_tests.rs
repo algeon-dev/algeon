@@ -1196,6 +1196,39 @@ fn list_expression_reads_elements_and_lengths() {
     assert_eq!(lengths, [Some(2), Some(0), None, Some(1)]);
 }
 
+/// The first two lists of the array are cut off by the slice, so the offsets of the others do not
+/// start at zero. The null list still spans the string "dd".
+fn list_string_bytes_counts_the_strings_of_each_list() {
+    let lists = |values: StringArray, lengths: &[usize], validity: Option<Vec<bool>>| {
+        ListArray::new(
+            Arc::new(Field::new("item", ArrowDataType::Utf8, true)),
+            OffsetBuffer::from_lengths(lengths.iter().copied()),
+            Arc::new(values),
+            validity.map(NullBuffer::from),
+        )
+    };
+    let values = StringArray::from(vec![Some("cut"), Some("off"), Some("a"), None, Some("日本"), Some("dd"), Some("")]);
+    let whole = lists(values, &[1, 1, 3, 0, 1, 1], Some(vec![true, true, true, true, false, true]));
+    let runtime = Runtime::builder().build().unwrap();
+    let string_bytes = |array: ListArray| {
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(array) as ArrayRef)]).unwrap();
+        let frame = DataFrame::from_record_batch(&runtime, &batch).unwrap();
+        frame.series("v").unwrap().on(runtime.exec()).list().string_bytes().unwrap()
+    };
+    let bytes = |array| string_bytes(array).to_vec_strict::<i64>().unwrap();
+    assert_eq!(bytes(whole.slice(2, 3)), [7, 0, 2]);
+    assert_eq!(bytes(whole), [3, 3, 7, 0, 2, 0]);
+    assert_eq!(bytes(lists(StringArray::from(Vec::<&str>::new()), &[0, 0], None)), [0, 0]);
+    let no_rows = string_bytes(lists(StringArray::from(Vec::<&str>::new()), &[], None));
+    assert_eq!((no_rows.len(), no_rows.dtype().unwrap().id()), (0, TypeId::Int64));
+
+    let numbers = ListArray::from_iter_primitive::<Int32Type, _, _>([Some([Some(1)])]);
+    let batch = RecordBatch::try_from_iter([("v", Arc::new(numbers) as ArrayRef)]).unwrap();
+    let frame = DataFrame::from_record_batch(&runtime, &batch).unwrap();
+    let error = frame.series("v").unwrap().on(runtime.exec()).list().string_bytes().unwrap_err();
+    assert_eq!(error.code(), ErrorCode::TypeMismatch);
+}
+
 fn explode_repeats_rows_and_skips_elements_under_null_lists() {
     let lists = ListArray::new(
         Arc::new(Field::new("item", ArrowDataType::Int32, true)),
@@ -1632,6 +1665,10 @@ pub(super) const CASES: &[(&str, fn())] = &[
         into_lit_and_into_expr_resolve_unambiguously_after_glob_import,
     ),
     ("expr_tests::lit_f64_broadcasts", lit_f64_broadcasts),
+    (
+        "expr_tests::list_string_bytes_counts_the_strings_of_each_list",
+        list_string_bytes_counts_the_strings_of_each_list,
+    ),
     ("expr_tests::lit_string_broadcasts", lit_string_broadcasts),
     ("expr_tests::lit_null_broadcasts_typed_nulls", lit_null_broadcasts_typed_nulls),
     (

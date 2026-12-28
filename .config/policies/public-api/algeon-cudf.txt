@@ -2046,6 +2046,7 @@ pub struct cudf::frame::series::SeriesListOps<'a>
 impl cudf::SeriesListOps<'_>
 pub fn cudf::SeriesListOps<'_>::join_strings(&self, &str) -> cudf::core::error::Result<cudf::Series>
 pub fn cudf::SeriesListOps<'_>::retain(&self, &cudf::Series) -> cudf::core::error::Result<cudf::Series>
+pub fn cudf::SeriesListOps<'_>::string_bytes(&self) -> cudf::core::error::Result<cudf::Series>
 pub struct cudf::frame::series::SeriesOps<'a>
 impl cudf::SeriesOps<'_>
 pub fn cudf::SeriesOps<'_>::abs(&self) -> cudf::core::error::Result<cudf::Series>
@@ -6092,6 +6093,7 @@ pub struct cudf::SeriesListOps<'a>
 impl cudf::SeriesListOps<'_>
 pub fn cudf::SeriesListOps<'_>::join_strings(&self, &str) -> cudf::core::error::Result<cudf::Series>
 pub fn cudf::SeriesListOps<'_>::retain(&self, &cudf::Series) -> cudf::core::error::Result<cudf::Series>
+pub fn cudf::SeriesListOps<'_>::string_bytes(&self) -> cudf::core::error::Result<cudf::Series>
 pub struct cudf::SeriesOps<'a>
 impl cudf::SeriesOps<'_>
 pub fn cudf::SeriesOps<'_>::abs(&self) -> cudf::core::error::Result<cudf::Series>

@@ -2,8 +2,18 @@
 
 use super::{context::SeriesOps, owned::Series};
 use crate::{
-    core::{error::Result, scalar::Scalar, types::DataType},
-    ops::lists,
+    core::{
+        column::Column,
+        error::{self, Error, ErrorCode, FACT_TYPE_ID, Result},
+        scalar::Scalar,
+        table::TableView,
+        types::{DataType, TypeId},
+    },
+    ops::{
+        binary::{BinaryOperator, binary_operation_vv_impl},
+        copying::gather_impl,
+        lists,
+    },
     runtime::{Exec, execution_domain::ExecutionDomain},
 };
 
@@ -40,6 +50,63 @@ pub struct SeriesListOps<'a> {
 }
 
 impl SeriesListOps<'_> {
+    /// Byte count of the strings of each list of strings.
+    ///
+    /// Returns a non-null `INT64` Series. A null list counts the strings its
+    /// offsets still span, which a gather does not copy, and an empty list
+    /// counts 0.
+    ///
+    /// Fails with [`ErrorCode::TypeMismatch`](crate::ErrorCode::TypeMismatch)
+    /// when the elements are not strings.
+    ///
+    /// # Cost
+    /// Reads one string offset per list boundary, never the elements, so the
+    /// time and the temporary allocation follow the number of lists. Allocates
+    /// a new INT64 column.
+    pub fn string_bytes(&self) -> Result<Series> {
+        let operation = "series::list::string_bytes";
+        let (output_domain, _consumer_fence) = self.series.resolve_context_output_domain(self.ctx, operation)?;
+        let lists = self.series.column.view()?;
+        // The children of a list column are its offsets and its elements. A view of a row range
+        // keeps the children whole and carries the range in its own offset.
+        let strings = lists.child(1).map_err(|error| error.reanchor(operation))?;
+        let element_type = strings.data_type()?.id();
+        if element_type != TypeId::String {
+            return Err(Error::new_with(ErrorCode::TypeMismatch, operation, "the list elements are not strings")
+                .with_fact(FACT_TYPE_ID, element_type));
+        }
+        let rows = error::usize_to_i32(self.series.len(), operation, "row_count")?;
+        let string_count = error::usize_to_i32(strings.len()?, operation, "string_count")?;
+        let int64 = DataType::new(TypeId::Int64);
+        // libcudf keeps no offsets for a column without rows.
+        if rows == 0 || string_count == 0 {
+            let zero = Scalar::from_value_in_domain(0i64, &output_domain)?;
+            return Series::from_column(Column::from_scalar(&zero, self.series.len())?);
+        }
+        let exec_options = output_domain.enter_execution()?;
+        let options = exec_options.options();
+        let list_offsets = lists.child(0)?.slice_with_exec_options(lists.offset()?, rows + 1, options, operation)?;
+        let string_offsets =
+            strings.child(0)?.slice_with_exec_options(strings.offset()?, string_count + 1, options, operation)?;
+        let string_offsets = TableView::from_borrowed_column_views_in_domain(vec![string_offsets], None, operation)?;
+        let bounds = gather_impl(
+            &string_offsets,
+            &list_offsets,
+            cudf_sys::CUDF_OUT_OF_BOUNDS_POLICY_DONT_CHECK,
+            "dont_check",
+            &output_domain,
+            options,
+            operation,
+        )?;
+        let bounds = bounds.view()?;
+        let bounds = bounds.column(0)?;
+        let starts = bounds.slice_with_exec_options(0, rows, options, operation)?;
+        let ends = bounds.slice_with_exec_options(1, rows, options, operation)?;
+        let bytes =
+            binary_operation_vv_impl(&ends, &starts, BinaryOperator::Sub, &int64, &output_domain, options, operation)?;
+        Series::from_column(bytes)
+    }
+
     /// Join the strings of each list with `separator` between neighbors.
     ///
     /// Null strings add neither text nor a separator. A null list, an empty
