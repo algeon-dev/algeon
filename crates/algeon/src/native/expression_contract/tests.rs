@@ -1234,14 +1234,35 @@ fn join_residual_checked_arithmetic_filters_matched_pairs_and_is_rejected_where_
         assert_eq!(rejection.capability(), ExpressionCapability::JoinResidualScalarFunction, "{label}");
         assert_eq!(rejection.subject(), &ExpressionRejectionSubject::ScalarFunction("power".to_string()), "{label}");
     }
-    // A literal exponent that is not negative rules the failure out, so the AST
-    // evaluates the call in every join.
-    let square = power(op(column("f"), Operator::Minus, column("g")), lit(ScalarValue::Float64(Some(2.0))));
-    let filter_by_square = filter(op(square, Operator::Gt, half()));
-    for join in [KEYED_INNER_JOIN, left_join, None] {
-        let validated = validate_join_residual(&filter_by_square, &left_schema, &right_schema, join).unwrap();
-        assert!(!validated.evaluates_after_matching(), "{join:?}");
-        assert!(validated.materializations().is_empty(), "{join:?}");
+    // The AST evaluates a small literal exponent as a product, in every join.
+    // Its `pow` is not exact, so any other call that cannot fail runs after
+    // matching or rejects the join.
+    let difference = || op(column("f"), Operator::Minus, column("g"));
+    let float = |value| lit(ScalarValue::Float64(Some(value)));
+    for exponent in [1.0, 2.0, 3.0, 4.0] {
+        let filter = filter(op(power(difference(), float(exponent)), Operator::Gt, half()));
+        for join in [KEYED_INNER_JOIN, left_join, None] {
+            let validated = validate_join_residual(&filter, &left_schema, &right_schema, join).unwrap();
+            assert!(!validated.evaluates_after_matching(), "{exponent} {join:?}");
+            assert!(validated.materializations().is_empty(), "{exponent} {join:?}");
+        }
+    }
+    for (label, call) in [
+        ("exponent 0", power(difference(), float(0.0))),
+        ("exponent 0.5", power(difference(), float(0.5))),
+        ("exponent 5", power(difference(), float(5.0))),
+        ("literal base", power(float(2.0), difference())),
+        ("nested", power(power(difference(), float(2.0)), float(2.0))),
+    ] {
+        let filter = filter(op(call, Operator::Gt, half()));
+        let validated = validate_join_residual(&filter, &left_schema, &right_schema, KEYED_INNER_JOIN).unwrap();
+        assert!(validated.evaluates_after_matching(), "{label}");
+        for join in [left_join, None] {
+            let rejection = validate_join_residual(&filter, &left_schema, &right_schema, join).unwrap_err();
+            assert_eq!(rejection.capability(), ExpressionCapability::JoinResidualScalarFunction, "{label}");
+            let power = ExpressionRejectionSubject::ScalarFunction("power".to_string());
+            assert_eq!(rejection.subject(), &power, "{label}");
+        }
     }
 
     // A floating-point `%` cannot fail, but the AST has no verified

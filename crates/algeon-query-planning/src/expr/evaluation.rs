@@ -199,7 +199,7 @@ pub fn power_can_fail(base: Option<f64>, exponent: Option<f64>) -> bool {
 }
 
 /// [`power_can_fail`] for the operands of a [`BinaryOp::Power`].
-pub(crate) fn power_operands_can_fail(base: &Expr, exponent: &Expr) -> bool {
+fn power_operands_can_fail(base: &Expr, exponent: &Expr) -> bool {
     power_can_fail(float64_literal(base), float64_literal(exponent))
 }
 

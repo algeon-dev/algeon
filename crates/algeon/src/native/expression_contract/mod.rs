@@ -24,7 +24,8 @@ pub(crate) use validation::contains_fallible_operation;
 pub(in crate::native) use validation::{
     MAX_ACTIVATION_NODES, ResolvedColumn, ValidatedPhysicalExpr, binary_operator_subject, case_expr_data_type,
     declared_decimal_divide_output_type, fallible_operand, ilike_regex_pattern, oversized_activation_rejection,
-    physical_expr_data_type, power_operands, regex_match_pattern, resolve_column, validate_physical_expr_contract,
+    physical_expr_data_type, power_operands, product_power_exponent, regex_match_pattern, resolve_column,
+    validate_physical_expr_contract,
 };
 
 #[cfg(test)]

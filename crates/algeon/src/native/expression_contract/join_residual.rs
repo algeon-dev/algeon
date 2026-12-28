@@ -26,7 +26,7 @@ use query_planning::{
 use super::{
     ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, ValidatedPhysicalExpr,
     binary_operator_subject, contains_fallible_operation, fallible_operand, physical_expr_data_type, power_operands,
-    validate_physical_expr_contract,
+    product_power_exponent, validate_physical_expr_contract,
 };
 use crate::native::literal::{NativeLiteralContext, is_interval_literal_expr, native_literal_value};
 
@@ -90,9 +90,10 @@ impl ValidatedJoinResidual<'_> {
     /// Whether lowering emits the residual for the filter over key-matched
     /// pairs instead of the cuDF join AST. It does exactly when the join filters
     /// its matched pairs ([`keyed_join_filters_matched_pairs`]) and the
-    /// residual keeps a checked operation ([`fallible_operand`]), arithmetic or
-    /// a cast that the AST does not evaluate. Query planning classifies such a
-    /// residual `KeyedEquiPostFilter`, because the AST refuses it.
+    /// residual keeps a checked operation ([`fallible_operand`]), or arithmetic,
+    /// a cast or a `power` that the AST does not evaluate. Query planning
+    /// classifies such a residual `KeyedEquiPostFilter`, because the AST refuses
+    /// it.
     pub(in crate::native) fn evaluates_after_matching(&self) -> bool {
         self.after_matching
     }
@@ -114,7 +115,8 @@ impl ValidatedJoinResidual<'_> {
 /// does not evaluate, such as a decimal `+`, is admitted only in that
 /// filter. A floating-point null-aware comparison over both inputs is admitted
 /// only for a join that has the filter, because the AST compares `NaN` as
-/// distinct from itself.
+/// distinct from itself. So is a `power` over both inputs that is no product
+/// ([`product_power_exponent`]), because the AST `pow` is not exact.
 ///
 /// A cast that coerces a `CASE` over both inputs to the type it is compared
 /// with first moves into the branches ([`push_casts_into_case`]), where most
@@ -250,10 +252,11 @@ pub(in crate::native) fn oversized_case_rejection(condition: &Arc<dyn PhysicalEx
 struct ResidualShape<'f> {
     filter: &'f JoinFilter,
     materializations: Vec<JoinResidualMaterializationSite>,
-    /// The rejection of the first arithmetic ([`is_refused_ast_arithmetic`])
-    /// or cast over both inputs that cannot fail but that the AST does not
-    /// evaluate. The filter over matched pairs evaluates it, so it is admitted
-    /// when the join has that filter.
+    /// The rejection of the first arithmetic ([`is_refused_ast_arithmetic`]),
+    /// cast, or `power` that is no product ([`product_power_exponent`]) over both
+    /// inputs that cannot fail but that the AST does not evaluate. The filter
+    /// over matched pairs evaluates it, so it is admitted when the join has that
+    /// filter.
     first_post_join_operation: Option<ExpressionRejection>,
     /// The rejection of the first null-aware comparison over both inputs that
     /// the AST does not evaluate as DataFusion does
@@ -335,7 +338,7 @@ impl ResidualShape<'_> {
 
     /// Admits an expression over both inputs that the AST does not evaluate:
     /// a checked operation, arithmetic or a cast the filter over matched pairs
-    /// evaluates, a `power` that cannot fail, which the AST does evaluate, and
+    /// evaluates, a `power`, which the AST evaluates only as a product, and
     /// `CASE`, which query planning evaluates in that filter. For a join
     /// without that filter, lowering rewrites the `CASE` for the AST. Also
     /// admits a null-aware comparison, which the AST evaluates unless its
@@ -356,8 +359,15 @@ impl ResidualShape<'_> {
         {
             return self.visit_null_aware_comparison(expr, binary);
         }
-        let is_power = expr.downcast_ref::<ScalarFunctionExpr>().is_some_and(|call| power_operands(call).is_some());
-        if is_power || expr.downcast_ref::<CaseExpr>().is_some() {
+        if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>()
+            && power_operands(function).is_some()
+        {
+            if self.first_post_join_operation.is_none() && product_power_exponent(function).is_none() {
+                self.first_post_join_operation = Some(scalar_function_rejection(function).at_expression(expr));
+            }
+            return self.visit_children(expr);
+        }
+        if expr.downcast_ref::<CaseExpr>().is_some() {
             return self.visit_children(expr);
         }
         Err(cross_input_rejection(expr, schema))

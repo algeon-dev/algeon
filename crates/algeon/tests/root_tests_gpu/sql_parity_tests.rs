@@ -318,6 +318,47 @@ fn render(batches: &[RecordBatch]) -> Vec<String> {
     if rows.is_empty() { rows } else { types.into_iter().chain(rows).collect() }
 }
 
+/// Each of these turns the neighbour of an exact result into another answer.
+/// The device `pow` gives 2047.9999999999998 for `POWER(2, 11)` and
+/// 361.00000000000006 for `POWER(19, 2)`.
+#[tokio::test]
+async fn exact_powers_match_datafusion_where_the_query_compares_them() {
+    let _serial = super::root_gpu_fixture::lock();
+    let batch = RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from_iter_values(0..=400)) as ArrayRef)]);
+    let batch = batch.unwrap();
+    let tables = [("t", vec![batch.clone()]), ("e", vec![batch.slice(0, 0)])];
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;
+    sessions
+        .assert_parity(&[
+            "SELECT n, CAST(POWER(2, n) AS BIGINT) AS p FROM {t} WHERE n < 63 ORDER BY n",
+            "SELECT n, CAST(POWER(10, n) AS BIGINT) AS p FROM {t} WHERE n < 19 ORDER BY n",
+            "SELECT n, CAST(POWER(n, 2) AS BIGINT) AS s, CAST(POWER(n, 3) AS BIGINT) AS c FROM {t} ORDER BY n",
+            "SELECT n, FLOOR(POWER(n, 0.5)) AS r, FLOOR(POWER(n * n, 0.5)) AS s FROM {t} ORDER BY n",
+            "SELECT n FROM {t} WHERE POWER(n, 2) = 361",
+            "SELECT n FROM {t} WHERE POWER(n, 2) = POWER(19, 2)",
+            "SELECT count(*) AS c FROM {t} WHERE POWER(n, 2) <> n * n OR POWER(n, 3) <> n * n * n",
+            "SELECT CAST(POWER(n, 0.5) AS INT) AS r, count(*) AS c FROM {t} GROUP BY 1 ORDER BY 1",
+            "SELECT a.n, b.n AS m FROM {t} a JOIN {t} b ON POWER(a.n, 2) = CAST(b.n AS DOUBLE) ORDER BY 1, 2",
+            // The join evaluates these while it matches rows.
+            "SELECT a.n, b.n AS m FROM {t} a LEFT JOIN {t} b ON POWER(b.n - a.n, 2) = 361 ORDER BY 1, 2",
+            "SELECT a.n, b.n AS m FROM {t} a JOIN {t} b ON a.n % 7 = b.n % 7 AND POWER(b.n - a.n, 3) = 2744 \
+             ORDER BY 1, 2",
+            // These filter the matched rows.
+            "SELECT a.n, b.n AS m FROM {t} a JOIN {t} b ON a.n % 5 = b.n % 5 AND POWER(a.n + b.n, 0.5) = 19 \
+             ORDER BY 1, 2",
+            "SELECT a.n FROM {t} a WHERE EXISTS (SELECT 1 FROM {t} b \
+             WHERE a.n % 5 = b.n % 5 AND POWER(2, b.n - a.n) = 2097152 * 512) ORDER BY 1",
+        ])
+        .await;
+    for condition in ["POWER(b.n - a.n, 5) = 32", "a.n = b.n AND POWER(2, a.n + b.n) = 64"] {
+        let sql = format!("SELECT a.n FROM t a LEFT JOIN t b ON {condition}");
+        let error = sessions.on_gpu(&sql).await.expect_err(&sql);
+        assert!(error.contains("scalar function power"), "{sql}: {error}");
+    }
+    sessions.close().await;
+}
+
 /// The patterns cover first and global matching, longer and shorter matches,
 /// and groups that are nested, repeated or absent from the match.
 #[tokio::test]

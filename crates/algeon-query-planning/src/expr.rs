@@ -13,7 +13,7 @@ mod column;
 mod evaluation;
 mod literal;
 
-pub(crate) use self::evaluation::{input_column_type, power_operands_can_fail};
+pub(crate) use self::evaluation::input_column_type;
 pub use self::{
     column::{ColumnQualifier, ColumnRef},
     evaluation::power_can_fail,
@@ -1164,9 +1164,10 @@ pub enum BinaryOp {
     /// Arithmetic remainder.
     Modulo,
     /// SQL `POWER` of a `Float64` base and a `Float64` exponent, producing
-    /// `Float64` with IEEE 754 values. Fails where both operands are valid, the
-    /// base is zero of either sign and the exponent is negative
-    /// ([`power_can_fail`]).
+    /// `Float64`. A result that `Float64` represents is exact for an exponent that
+    /// is a multiple of 0.5. Fails where both operands are valid, the base is
+    /// zero of either sign and the exponent is negative ([`power_can_fail`]).
+    /// The cuDF join AST does not evaluate it.
     Power,
     /// Integer bitwise AND.
     BitwiseAnd,

@@ -233,10 +233,10 @@ async fn residual_power_skips_a_matched_pair_its_case_does_not_select() {
     }
 }
 
-/// A `POWER` whose exponent literal is not negative cannot fail, so the cuDF
-/// AST evaluates it across both inputs in every join, a `LEFT` join and a join
-/// without a key included.
-async fn residual_power_that_cannot_fail_runs_while_matching() {
+/// The cuDF AST evaluates a `POWER` across both inputs as a product when its
+/// exponent is a literal from 1 to 4. That works in every join, a `LEFT` join
+/// and a join without a key included.
+async fn residual_power_with_a_small_exponent_runs_while_matching() {
     for (name, sql) in [
         (
             "residual-power-square-inner",
@@ -249,6 +249,33 @@ async fn residual_power_that_cannot_fail_runs_while_matching() {
         (
             "residual-power-square-keyless",
             "SELECT t.k, u.k AS uk FROM num t JOIN u_all u ON POWER(t.k - u.k, 2) < 2 ORDER BY t.k, u.k",
+        ),
+        (
+            "residual-power-cube-left",
+            "SELECT t.k, u.b FROM num t LEFT JOIN u_all u ON t.k = u.k AND POWER(t.a - u.b, 3) = -343000 ORDER BY t.k",
+        ),
+        (
+            "residual-power-fourth-anti",
+            "SELECT t.k FROM num t WHERE NOT EXISTS (SELECT 1 FROM u_all u \
+             WHERE t.k = u.k AND POWER(t.a - u.b, 4) = 40960000) ORDER BY t.k",
+        ),
+    ] {
+        assert_native_matches_cpu(name, sql).await;
+    }
+}
+
+/// The AST `pow` is not exact, so any other `POWER` across both inputs that
+/// cannot fail filters the matched pairs.
+async fn residual_power_that_is_no_product_runs_after_matching() {
+    for (name, sql) in [
+        (
+            "residual-power-literal-base",
+            "SELECT t.k FROM num t JOIN u_all u ON t.k = u.k AND POWER(2, t.a - u.b + 91) = 2048 ORDER BY t.k",
+        ),
+        (
+            "residual-power-fifth-semi",
+            "SELECT t.k FROM num t WHERE EXISTS (SELECT 1 FROM u_all u \
+             WHERE t.k = u.k AND POWER(t.a - u.b, 5) < -1e9) ORDER BY t.k",
         ),
     ] {
         assert_native_matches_cpu(name, sql).await;
@@ -309,8 +336,11 @@ fn checked_operation_rewrite_cases() {
         ("residual_power_skips_a_matched_pair_its_case_does_not_select", || {
             block_on(residual_power_skips_a_matched_pair_its_case_does_not_select())
         }),
-        ("residual_power_that_cannot_fail_runs_while_matching", || {
-            block_on(residual_power_that_cannot_fail_runs_while_matching())
+        ("residual_power_with_a_small_exponent_runs_while_matching", || {
+            block_on(residual_power_with_a_small_exponent_runs_while_matching())
+        }),
+        ("residual_power_that_is_no_product_runs_after_matching", || {
+            block_on(residual_power_that_is_no_product_runs_after_matching())
         }),
         ("residual_operations_fail_on_a_matched_pair_like_cpu", || {
             block_on(residual_operations_fail_on_a_matched_pair_like_cpu())

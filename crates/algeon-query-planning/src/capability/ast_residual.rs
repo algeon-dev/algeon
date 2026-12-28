@@ -13,10 +13,7 @@ use arrow::datatypes::{DataType, Schema};
 use super::expr::{expr_family, expr_is_interval_arithmetic};
 use crate::{
     datatypes::{is_ast_arithmetic_type, is_ast_cast, is_ast_null_aware_comparison_type},
-    expr::{
-        BinaryOp, ColumnQualifier, Expr, LiteralValue, fixed_day_date_offset, input_column_type,
-        power_operands_can_fail,
-    },
+    expr::{BinaryOp, ColumnQualifier, Expr, LiteralValue, fixed_day_date_offset, input_column_type},
     validation::{is_integral_type, is_string_type},
 };
 
@@ -114,15 +111,8 @@ pub(crate) fn ast_residual_type<'e>(
                 }
                 Ok(operand_type)
             },
-            BinaryOp::Power => {
-                if same_type_operands(expr, left, right, inputs)? != DataType::Float64 {
-                    return Err(refuse("join_residual_arithmetic_type_not_supported"));
-                }
-                if power_operands_can_fail(left, right) {
-                    return Err(refuse("join_residual_power_that_can_fail_not_supported"));
-                }
-                Ok(DataType::Float64)
-            },
+            // The AST `pow` is not exact where SQL `POWER` is.
+            BinaryOp::Power => Err(refuse("join_residual_power_not_supported")),
             BinaryOp::BitwiseAnd | BinaryOp::BitwiseOr | BinaryOp::BitwiseXor => {
                 let operand_type = same_type_operands(expr, left, right, inputs)?;
                 if is_integral_type(&operand_type) && is_ast_arithmetic_type(&operand_type) {

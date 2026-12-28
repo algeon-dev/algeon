@@ -410,6 +410,30 @@ pub(in crate::native) fn power_operands(function: &ScalarFunctionExpr) -> Option
     }
 }
 
+/// The largest literal exponent of a `power` that a join residual evaluates as a
+/// product of its base. Up to it, the product is within 2 units in the last
+/// place, the documented error of the CUDA `pow`, and exact where `Float64`
+/// represents the result.
+const MAX_PRODUCT_EXPONENT: u8 = 4;
+
+/// The exponent of a `power` that a join residual evaluates as a product of its
+/// base, which the cuDF join AST can compute and its `pow` can not exactly.
+///
+/// The product repeats the base, so a base that holds another `power` has none:
+/// nested products would grow with each level.
+pub(in crate::native) fn product_power_exponent(function: &ScalarFunctionExpr) -> Option<u8> {
+    let [base, exponent] = power_operands(function)?;
+    let ScalarValue::Float64(Some(value)) = exponent.downcast_ref::<Literal>()?.value() else {
+        return None;
+    };
+    (1..=MAX_PRODUCT_EXPONENT).find(|exponent| f64::from(*exponent) == *value).filter(|_| !contains_power(base))
+}
+
+fn contains_power(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<ScalarFunctionExpr>().is_some_and(|function| power_operands(function).is_some())
+        || expr.children().into_iter().any(contains_power)
+}
+
 /// The base of a `power` whose operands do not rule out zero raised to a
 /// negative exponent.
 fn checked_power_base(function: &ScalarFunctionExpr) -> Option<&Arc<dyn PhysicalExpr>> {

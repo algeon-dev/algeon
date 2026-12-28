@@ -184,24 +184,24 @@ fn native_query_rejects_join_residual_operations_the_ast_cannot_check() {
         assert_eq!(error.fact_value("reason"), Some(rule), "{op:?}: {error}");
     }
 
-    // The AST gives infinity for zero raised to a negative power, where SQL `POWER` fails. A literal exponent that
-    // is not negative rules that out.
+    // The AST `pow` is not exact where SQL `POWER` is, whether or not the operands rule out a failure.
     let score = |side: usize, alias: &str| Expr::input_column(side, "score", alias);
-    let power = Expr::binary(
+    let difference = Expr::binary(score(0, "left_score"), BinaryOp::Subtract, score(1, "right_score"));
+    for power in [
         Expr::binary(score(0, "left_score"), BinaryOp::Power, score(1, "right_score")),
-        BinaryOp::Gt,
-        Expr::literal(LiteralValue::Float64(1.0)),
-    );
-    let error = residual_validation_error_with_schema(
-        JoinType::Left,
-        vec![id_join_key()],
-        power,
-        Arc::clone(&schema),
-        vec!["id", "score"],
-    );
-    assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
-    assert_eq!(error.operation(), "query_engine.join.validate_residual");
-    assert_eq!(error.fact_value("reason"), Some("join_residual_power_that_can_fail_not_supported"), "{error}");
+        Expr::binary(difference, BinaryOp::Power, Expr::literal(LiteralValue::Float64(2.0))),
+    ] {
+        let error = residual_validation_error_with_schema(
+            JoinType::Left,
+            vec![id_join_key()],
+            Expr::binary(power, BinaryOp::Gt, Expr::literal(LiteralValue::Float64(1.0))),
+            Arc::clone(&schema),
+            vec!["id", "score"],
+        );
+        assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
+        assert_eq!(error.operation(), "query_engine.join.validate_residual");
+        assert_eq!(error.fact_value("reason"), Some("join_residual_power_not_supported"), "{error}");
+    }
 
     let integer_power = Expr::binary(
         Expr::binary(widened_id(0, "id", "left_id"), BinaryOp::Power, widened_id(1, "id", "right_id")),

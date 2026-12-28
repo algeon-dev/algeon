@@ -1032,7 +1032,7 @@ mod tests {
             (DataType::UInt16, arithmetic(BinaryOp::BitwiseAnd), true, arithmetic_type),
             (DataType::Int64, arithmetic(BinaryOp::Divide), true, "join_residual_integer_division_not_supported"),
             (DataType::Int64, arithmetic(BinaryOp::Modulo), true, "join_residual_operator_not_supported"),
-            (DataType::Float64, arithmetic(BinaryOp::Power), true, "join_residual_power_that_can_fail_not_supported"),
+            (DataType::Float64, arithmetic(BinaryOp::Power), true, "join_residual_power_not_supported"),
             (
                 DataType::Boolean,
                 Expr::literal(LiteralValue::Null(DataType::Boolean)),

@@ -590,7 +590,7 @@ fn join_ast_operator_is_comparison(op: BinaryOp) -> bool {
 }
 
 /// Maps a binary operator to its AST operator. AND and OR use the null-aware logical forms;
-/// shifts have no AST operator.
+/// shifts have no AST operator, and the AST power is not exact where [`BinaryOp::Power`] is.
 fn lower_join_ast_operator(op: BinaryOp) -> Result<AstOperator> {
     match op {
         BinaryOp::Add => Ok(AstOperator::Add),
@@ -598,7 +598,6 @@ fn lower_join_ast_operator(op: BinaryOp) -> Result<AstOperator> {
         BinaryOp::Multiply => Ok(AstOperator::Mul),
         BinaryOp::Divide => Ok(AstOperator::Div),
         BinaryOp::Modulo => Ok(AstOperator::Mod),
-        BinaryOp::Power => Ok(AstOperator::Pow),
         BinaryOp::BitwiseAnd => Ok(AstOperator::BitwiseAnd),
         BinaryOp::BitwiseOr => Ok(AstOperator::BitwiseOr),
         BinaryOp::BitwiseXor => Ok(AstOperator::BitwiseXor),
@@ -610,10 +609,10 @@ fn lower_join_ast_operator(op: BinaryOp) -> Result<AstOperator> {
         BinaryOp::GtEq => Ok(AstOperator::GreaterEqual),
         BinaryOp::And => Ok(AstOperator::NullLogicalAnd),
         BinaryOp::Or => Ok(AstOperator::NullLogicalOr),
-        BinaryOp::ShiftLeft | BinaryOp::ShiftRight => Err(QueryError::new(
+        BinaryOp::Power | BinaryOp::ShiftLeft | BinaryOp::ShiftRight => Err(QueryError::new(
             QueryErrorCode::UnsupportedExpression,
             "query_engine.join.residual",
-            "native join residual AST does not support bit-shift operators",
+            "native join residual AST does not support POWER or bit-shift operators",
         )
         .with_fact("operator", op.to_string())),
     }

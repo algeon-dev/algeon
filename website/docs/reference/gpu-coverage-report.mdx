@@ -203,7 +203,7 @@ be wrong.
   with `x IS NOT NULL` in its `FILTER` clause returns the same lists.
 - An expression in a condition that a join evaluates while it matches rows has no
   remedy, whether the expression contract or the join contract refuses it.
-  Examples are `IS NOT DISTINCT FROM` over floats, a `POWER` that can fail and
+  Examples are `IS NOT DISTINCT FROM` over floats, a `POWER` by an exponent of 5 and
   `to_hex` over both inputs. `blocking` names the expression.
 - Any other `unsupported_expression` or `unsupported_type` candidate has the
   code `rewrite_expression` or `cast_or_exclude_type`.

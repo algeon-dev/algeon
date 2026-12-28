@@ -35,7 +35,10 @@ use crate::{
     capability::CapabilityReason,
     native::{
         LoweringFailure,
-        expression_contract::{ValidatedJoinResidual, case_expr_data_type, oversized_case_rejection, power_operands},
+        expression_contract::{
+            ValidatedJoinResidual, case_expr_data_type, oversized_case_rejection, power_operands,
+            product_power_exponent,
+        },
     },
 };
 
@@ -250,8 +253,12 @@ fn lower_join_filter_expr(
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
         return Ok(NativeExpr::cast(lower(cast.expr())?, cast.cast_type().clone()));
     }
-    if let Some([base, exponent]) = expr.downcast_ref::<ScalarFunctionExpr>().and_then(power_operands) {
-        return Ok(NativeExpr::binary(lower(base)?, NativeBinaryOp::Power, lower(exponent)?));
+    if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>()
+        && let Some([base, _]) = power_operands(function)
+    {
+        // The filter over matched pairs lowers every other `power`.
+        let exponent = product_power_exponent(function).expect("a join residual power is a product");
+        return Ok(product_of(lower(base)?, exponent));
     }
     if let Some(in_list) = expr.downcast_ref::<InListExpr>() {
         debug_assert!(!in_list.is_empty(), "empty IN list cannot carry a join-residual validation proof");
@@ -278,6 +285,16 @@ fn lower_join_filter_expr(
         return lower_join_filter_case_expr(case, context, &mut lower);
     }
     unreachable!("validated join residual must have a lowering branch")
+}
+
+/// `base` to the `exponent`, by repeated squaring.
+fn product_of(base: NativeExpr, exponent: u8) -> NativeExpr {
+    if exponent == 1 {
+        return base;
+    }
+    let square = NativeExpr::binary(base.clone(), NativeBinaryOp::Multiply, base.clone());
+    let squares = product_of(square, exponent / 2);
+    if exponent.is_multiple_of(2) { squares } else { NativeExpr::binary(squares, NativeBinaryOp::Multiply, base) }
 }
 
 fn lower_join_filter_case_expr(
