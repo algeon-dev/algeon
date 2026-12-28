@@ -1,7 +1,7 @@
 use arrow::datatypes::{DataType, SchemaRef};
 use serde_json::{Value, json};
 
-use crate::cugraph_sql::{CugraphAlgorithm, stable_result_schema};
+use crate::cugraph_sql::{CugraphAlgorithm, CugraphVertexIdDomain, stable_result_schema};
 
 pub(super) fn result_schemas_json(algorithm: CugraphAlgorithm) -> String {
     let (default_schema, schemas) = if algorithm == CugraphAlgorithm::Bfs {
@@ -18,7 +18,7 @@ pub(super) fn result_schemas_json(algorithm: CugraphAlgorithm) -> String {
         if let Some(fields) = schema.get_mut("fields").and_then(Value::as_array_mut) {
             for field in fields {
                 if output_columns.iter().any(|column| field["name"] == column.name) {
-                    field["data_type"] = json!("Int64|Utf8");
+                    field["data_type"] = json!(vertex_types());
                 }
             }
         }
@@ -51,9 +51,9 @@ fn schema_json_value(schema: &SchemaRef) -> Value {
 
 fn bfs_vertices_mode_schema() -> Value {
     let fields = vec![
-        metadata_field("vertex", "Int32|Int64|Utf8", false),
+        metadata_field("vertex", &vertex_types(), false),
         metadata_field("distance", "Int64", true),
-        metadata_field("predecessor", "Int32|Int64|Utf8", true),
+        metadata_field("predecessor", &vertex_types(), true),
         metadata_field("reachable", "Boolean", false),
     ];
     json!({"fields": fields})
@@ -63,12 +63,17 @@ fn bfs_path_mode_schema() -> Value {
     json!({
         "fields": [
             metadata_field("path_index", "Int64", false),
-            metadata_field("source", "Int32|Int64|Utf8", false),
-            metadata_field("target", "Int32|Int64|Utf8", false),
-            metadata_field("vertex", "Int32|Int64|Utf8", false),
+            metadata_field("source", &vertex_types(), false),
+            metadata_field("target", &vertex_types(), false),
+            metadata_field("vertex", &vertex_types(), false),
             metadata_field("distance", "Int64", false)
         ]
     })
+}
+
+/// The types a vertex output can have: one per vertex domain of the edges.
+fn vertex_types() -> String {
+    CugraphVertexIdDomain::ALL.map(|domain| domain.output_data_type().to_string()).join("|")
 }
 
 fn metadata_field(name: &str, data_type: &str, nullable: bool) -> Value {

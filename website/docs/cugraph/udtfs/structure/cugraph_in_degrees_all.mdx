@@ -34,7 +34,7 @@ Select these columns in `edges`. See [vertex ID limits](../../graph-inputs.mdx#v
 | --- | --- | --- | --- |
 | `src` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | source vertex identifier |
 | `dst` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | destination vertex identifier |
-| `weight` | no | `Float32`, `Float64` | edge weight, accepted and ignored by this algorithm |
+| `weight` | no | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `Float32`, `Float64` | edge weight, accepted and ignored by this algorithm; an Int64 or UInt64 column is accepted only when it is an integer literal in the query that Float64 represents exactly |
 | `edge_id` | no | `Int32`, `Int64` | optional edge identifier |
 
 Use one integer type for all vertex and edge IDs. For string vertices, mix the listed string types as needed and omit edge IDs.
@@ -55,7 +55,7 @@ Defaults to `directed=true`. [Graph Inputs](../../graph-inputs.mdx)
 
 | Column | Type | Nullable | Description |
 | --- | --- | --- | --- |
-| `vertex` | `Int64\|Utf8` | no | Vertex whose in-degree count is reported. |
+| `vertex` | `Int32\|Int64\|Utf8` | no | Vertex whose in-degree count is reported. |
 | `in_degree` | `Int64` | no | Number of incoming edges for the vertex. |
 
 ## Examples

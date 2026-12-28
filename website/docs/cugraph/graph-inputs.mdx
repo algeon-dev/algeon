@@ -36,18 +36,45 @@ also map `Int64` IDs. Both require at most 2,147,483,647 distinct vertices.
 
 ## Vertex id width
 
-If the vertex columns of a call mix `Int32` and `Int64`, Algeon casts the
-`Int32` columns to `Int64`, and the result has `Int64` vertices. This includes
-the columns of side inputs such as `sources` or `vertex_pairs`.
+If the vertex and `edge_id` columns of a call mix `Int32` and `Int64`, Algeon
+casts the `Int32` columns to `Int64`, and the result has `Int64` vertices. This
+includes the columns of side inputs such as `sources` or `vertex_pairs`. A call
+with only `Int32` IDs returns `Int32` vertices.
 
-`edge_id` must have the vertex type. `Int32` edge IDs are cast together with
-the vertices. `Int64` edge IDs with only `Int32` vertices fail, so cast `src`
-and `dst` to `BIGINT`.
+`edge_id` needs integer vertices. For the two functions that map `Int64`
+vertices, all of `src`, `dst` and `edge_id` must be `Int32`.
 
 Algeon can use `Int32` internally when the graph and all supplied IDs fit.
 The SQL result keeps the declared vertex type. See
 [reproducibility](../design/gpu-table-functions.mdx#reproducibility) for
 results that can vary between runs.
+
+## Weight and value types {/* #weight-types */}
+
+`weight` and the `value` of `personalization` can be `FLOAT`, `DOUBLE` or an
+integer of at most 32 bits. Algeon casts the integers to `DOUBLE`, which
+represents each of them exactly.
+
+`DOUBLE` cannot represent every `BIGINT`, so a `BIGINT` column fails, and so
+does `COUNT(*)`. If rounding above 2<sup>53</sup> is acceptable, cast it:
+
+```sql
+SELECT *
+FROM cugraph_pagerank(
+  edges => (
+    SELECT buyer AS src, seller AS dst, CAST(COUNT(*) AS DOUBLE) AS weight
+    FROM purchases
+    GROUP BY buyer, seller
+  )
+);
+```
+
+An integer literal such as `1 AS value` is a `BIGINT` too. It needs no cast when
+`DOUBLE` represents it exactly. This applies to literals in the query, not to
+those in a view's definition. Cast `DECIMAL` columns yourself.
+
+The other numeric side-input columns, such as `mass` in
+[ForceAtlas2](./udtfs/layout/cugraph_force_atlas2.mdx), must be `FLOAT`.
 
 ## Construction options
 
@@ -148,8 +175,8 @@ Check `construction_policy` and `duplicate_edges` first. With `raw_libcugraph`,
 `edge_normalize_inserted=false` means the input already meets the rules.
 `distinct_edge_pairs=true` means each `(src, dst)` occurs at most once. The
 planner can prove this when the endpoints contain all keys of a completed
-`GROUP BY` or cover a declared non-null unique key. A fixed integer offset or
-signed integer negation preserves such a key. An aggregated weight such as
+`GROUP BY` or cover a declared non-null unique key. A fixed integer offset,
+signed integer negation or a cast from `INT` to `BIGINT` preserves such a key. An aggregated weight such as
 `MIN(weight) AS weight` leaves endpoint uniqueness intact. Weighted inputs still
 use normalization to drop rows with missing weights, and undirected inputs
 need separate evidence that reverse edges are already present.

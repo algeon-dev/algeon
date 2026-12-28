@@ -78,7 +78,9 @@ tables or views resolve, and each one must already expose the role's canonical
 columns (`src`/`dst` for cuGraph edges, `id` plus feature columns for cuVS
 relations). A call whose relation aliases, filters, joins, or reads a CTE is
 not represented by this envelope. Run `EXPLAIN GPU` on the final SQL instead,
-or register that derived relation as a view and validate the view.
+or register that derived relation as a view and validate the view. A view is
+checked by its schema, so `1 AS weight` in its definition counts as `BIGINT` and
+fails for cuGraph, although the same literal in the final SQL is accepted.
 
 A rejected call also returns one row:
 

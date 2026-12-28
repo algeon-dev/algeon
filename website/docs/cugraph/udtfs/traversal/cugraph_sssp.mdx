@@ -35,7 +35,7 @@ Select these columns in `edges`. See [vertex ID limits](../../graph-inputs.mdx#v
 | --- | --- | --- | --- |
 | `src` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | source vertex identifier |
 | `dst` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | destination vertex identifier |
-| `weight` | no | `Float32`, `Float64` | optional edge weight |
+| `weight` | no | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `Float32`, `Float64` | optional edge weight; an Int64 or UInt64 column is accepted only when it is an integer literal in the query that Float64 represents exactly |
 | `edge_id` | no | `Int32`, `Int64` | optional edge identifier |
 
 Use one integer type for all vertex and edge IDs. For string vertices, mix the listed string types as needed and omit edge IDs.
@@ -58,9 +58,9 @@ Defaults to `directed=true`. [Graph Inputs](../../graph-inputs.mdx)
 
 | Column | Type | Nullable | Description |
 | --- | --- | --- | --- |
-| `vertex` | `Int64\|Utf8` | no | Vertex reached by the shortest-path traversal. |
+| `vertex` | `Int32\|Int64\|Utf8` | no | Vertex reached by the shortest-path traversal. |
 | `distance` | `Float64` | no | Shortest weighted-path distance from the source vertex. |
-| `predecessor` | `Int64\|Utf8` | yes | Previous vertex on the shortest-path tree, null for the source or unreachable vertices. |
+| `predecessor` | `Int32\|Int64\|Utf8` | yes | Previous vertex on the shortest-path tree, null for the source or unreachable vertices. |
 
 ## Examples
 

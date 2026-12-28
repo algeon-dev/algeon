@@ -212,7 +212,7 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
     ) {
         limitations.extend([
             "the native graph type indexes Int32 vertices only; Int64 and string vertex columns run through a per-call codebook that fails when the distinct vertex count exceeds Int32::MAX",
-            "edge_id columns are rejected when Int64 vertices are mapped to Int32 ids",
+            "edge_id columns are rejected beside Int64 or string vertices, and an Int64 edge_id is rejected beside Int32 vertices",
         ]);
     }
     if algorithm.native_algorithm().definition().required_graph_directedness() == Some(false) {

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion::{
-    common::{DFSchema, DFSchemaRef, Result as DataFusionResult},
+    common::{DFSchema, DFSchemaRef, Result as DataFusionResult, TableReference},
     logical_expr::{
         LogicalPlan, UserDefinedLogicalNode,
         planner::{RelationPlanner, RelationPlannerContext, RelationPlanning},
@@ -15,7 +15,8 @@ use super::{
     CugraphAlgorithm, CugraphDuplicateEdges, CugraphLogicalNode, CugraphRelationRole, CugraphSqlConfig,
     definitions::{CugraphArgumentKind, CugraphArgumentType, arguments_for_algorithm},
     error::invalid_argument,
-    logical::{unbound_call_schema, widen_vertex_ids},
+    input_types::convert_inputs,
+    logical::unbound_call_schema,
     options::{SOURCE_OPTIONS, declared_value_definition, exactly_one_source},
     plan,
 };
@@ -121,7 +122,15 @@ impl RelationPlanner for CugraphRelationPlanner {
         }
         let mut input_orderings = vec![Vec::new(); inputs.len()];
         input_orderings[0] = edge_ordering;
-        let inputs = widen_vertex_ids(algorithm, inputs, &roles)?;
+        // DataFusion plans a view reference as the view's own plan under an
+        // alias of the view name.
+        let is_view = |name: &TableReference, input: &LogicalPlan| {
+            context
+                .context_provider()
+                .get_table_source(name.clone())
+                .is_ok_and(|source| source.get_logical_plan().is_some_and(|definition| definition.as_ref() == input))
+        };
+        let inputs = convert_inputs(algorithm, inputs, &roles, &is_view)?;
         let site = Arc::new(CugraphCallSite {
             algorithm,
             roles,

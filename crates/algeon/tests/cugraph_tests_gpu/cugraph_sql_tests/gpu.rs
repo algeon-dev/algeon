@@ -1448,6 +1448,20 @@ fn gpu_cases_1() {
                 .expect("case runtime")
                 .block_on(cugraph_sql_gpu_mixed_integer_vertex_ids_match_explicit_casts())
         }),
+        ("cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores())
+        }),
+        ("cugraph_sql_gpu_vertex_type_agrees_with_the_catalog", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_vertex_type_agrees_with_the_catalog())
+        }),
     ]);
 }
 
@@ -2223,10 +2237,23 @@ async fn cugraph_sql_gpu_mixed_integer_vertex_ids_match_explicit_casts() {
          vertex_pairs => (SELECT {a} AS first, b AS second FROM mixed WHERE b < 4)) ORDER BY first, second",
         "SELECT * FROM cugraph_minimum_spanning_tree(edges => (SELECT {a} AS src, b AS dst, w AS weight FROM mixed), \
          directed => false, duplicate_edges => 'sum') ORDER BY src, dst",
+        // Only the edge ID is BIGINT.
+        "SELECT * FROM cugraph_bfs(edges => (SELECT {a} AS src, {a} + CAST(1 AS INT) AS dst, b AS edge_id FROM mixed), \
+         source_vertex => 0) ORDER BY vertex",
+        // Integer weights and values, whose order still selects the last edge.
+        "SELECT * FROM cugraph_sssp(edges => (SELECT {a} AS src, b AS dst, {w} AS weight FROM mixed ORDER BY src, weight), \
+         source_vertex => 0, duplicate_edges => 'last') ORDER BY vertex",
+        "SELECT * FROM cugraph_sssp(edges => (SELECT {a} AS src, b AS dst, {w} AS weight FROM mixed ORDER BY 1, 3 DESC), \
+         source_vertex => 0, duplicate_edges => 'last') ORDER BY vertex",
+        "SELECT * FROM cugraph_personalized_pagerank(edges => (SELECT {a} AS src, b AS dst, {w} AS weight FROM mixed), \
+         personalization => (SELECT CAST(1 AS INT) AS vertex, {one} AS value), duplicate_edges => 'sum') ORDER BY vertex",
     ] {
         let mut results = Vec::new();
-        for (a, id) in [("a", "id"), ("CAST(a AS BIGINT)", "CAST(id AS BIGINT)")] {
-            let sql = template.replace("{a}", a).replace("{id}", id);
+        for (a, id, w, one) in [
+            ("a", "id", "id", "1"),
+            ("CAST(a AS BIGINT)", "CAST(id AS BIGINT)", "CAST(id AS DOUBLE)", "CAST(1 AS DOUBLE)"),
+        ] {
+            let sql = template.replace("{a}", a).replace("{id}", id).replace("{w}", w).replace("{one}", one);
             let physical = ctx.sql(&sql).await.expect(&sql).create_physical_plan().await.expect(&sql);
             let graph = find_cugraph_algo_exec(physical.as_ref()).expect("expected a cuGraph operator");
             assert!(
@@ -2240,6 +2267,107 @@ async fn cugraph_sql_gpu_mixed_integer_vertex_ids_match_explicit_casts() {
         assert_eq!(results[0].column(0).data_type(), &DataType::Int64, "{template}");
         assert!(results[0].num_rows() > 0, "{template}");
         assert_eq!(results[0], results[1], "{template}");
+    }
+}
+
+/// Widening the endpoints of distinct or symmetric edges leaves the same
+/// normalization steps in the plan as edges of one width, and the same scores.
+async fn cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("narrow.parquet");
+    let batch = RecordBatch::try_from_iter([
+        ("a", Arc::new(Int32Array::from(vec![0, 1, 1, 2, 3])) as ArrayRef),
+        ("b", Arc::new(Int32Array::from(vec![1, 2, 2, 3, 0])) as ArrayRef),
+    ])
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    ctx.register_parquet("narrow", path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+
+    let distinct = "SELECT DISTINCT a AS src, b AS dst FROM narrow";
+    let symmetric = "SELECT a AS src, b AS dst FROM (SELECT a, b FROM narrow UNION ALL SELECT b, a FROM narrow) AS e \
+                     GROUP BY a, b";
+    for (edges, directed, normalizes) in [
+        (distinct, true, false),
+        (distinct, false, true),
+        (symmetric, false, false),
+        ("SELECT a AS src, b AS dst FROM narrow", true, true),
+    ] {
+        let widened = format!("SELECT CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst FROM ({edges}) AS w");
+        let mut scores = Vec::new();
+        for (edges, vertex, output) in [
+            (edges, "INT", DataType::Int32),
+            (edges, "BIGINT", DataType::Int64),
+            (widened.as_str(), "BIGINT", DataType::Int64),
+        ] {
+            let sql = format!(
+                "SELECT * FROM cugraph_personalized_pagerank(edges => ({edges}), \
+                 personalization => (SELECT CAST(1 AS {vertex}) AS vertex, 1 AS value), directed => {directed}) \
+                 ORDER BY vertex"
+            );
+            let physical = ctx.sql(&sql).await.expect(&sql).create_physical_plan().await.expect(&sql);
+            let display = displayable(physical.as_ref()).indent(false).to_string();
+            assert!(display.contains(&format!("edge_normalize_inserted={normalizes}")), "{sql}: {display}");
+            let batches = collect(physical, ctx.task_ctx()).await.expect(&sql);
+            let batch = single_batch(&batches);
+            assert_eq!(batch.column(0).data_type(), &output, "{sql}");
+            scores.push(batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap().clone());
+        }
+        assert_eq!(scores[0].len(), 4);
+        for other in &scores[1..] {
+            for (left, right) in scores[0].iter().zip(other.iter()) {
+                assert!((left.unwrap() - right.unwrap()).abs() < 1e-9, "{edges}: {scores:?}");
+            }
+        }
+    }
+}
+
+/// The vertex type of the catalog, of `gpu_validate_call`, of the planned SQL
+/// and of the Arrow result agree for all-`Int32` edges and for edges whose edge
+/// ID alone is `Int64`.
+async fn cugraph_sql_gpu_vertex_type_agrees_with_the_catalog() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    for (table, wide_id, expected) in [("narrow", false, DataType::Int32), ("wide_id", true, DataType::Int64)] {
+        let ids: ArrayRef = if wide_id {
+            Arc::new(Int64Array::from(vec![10, 11, 5_000_000_000]))
+        } else {
+            Arc::new(Int32Array::from(vec![10, 11, 12]))
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("src", Arc::new(Int32Array::from(vec![0, 1, 2])) as ArrayRef),
+            ("dst", Arc::new(Int32Array::from(vec![1, 2, 0])) as ArrayRef),
+            ("edge_id", ids),
+        ])
+        .unwrap();
+        ctx.register_table(table, Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap())).unwrap();
+
+        for (function, options) in [
+            ("cugraph_pagerank", serde_json::json!({})),
+            ("cugraph_bfs", serde_json::json!({"source_vertex": 0})),
+            ("cugraph_sssp", serde_json::json!({"source_vertex": 0})),
+        ] {
+            let described = format!("SELECT result_schemas_json FROM gpu_describe_function('{function}')");
+            let batches = ctx.sql(&described).await.unwrap().collect().await.unwrap();
+            let schemas = json_value(string_value(single_batch(&batches), 0, 0));
+            let default_schema = schemas["default_schema"].as_str().unwrap();
+            let advertised = schemas["schemas"][default_schema]["fields"][0]["data_type"].as_str().unwrap();
+            assert!(advertised.split('|').any(|name| name == expected.to_string()), "{function}: {advertised}");
+
+            let validated = validate(&ctx, function, table, options.clone()).await;
+            assert!(bool_value(&validated, 0, 0), "{function}: {}", string_value(&validated, 2, 0));
+            let output = json_value(string_value(&validated, 6, 0));
+            assert_eq!(output["fields"][0]["data_type"], expected.to_string(), "{function} on {table}");
+
+            let source = if options.get("source_vertex").is_some() { ", source_vertex => 0" } else { "" };
+            let sql = format!("SELECT * FROM {function}(edges => (SELECT * FROM {table}){source})");
+            let call = ctx.sql(&sql).await.unwrap();
+            assert_eq!(call.schema().field(0).data_type(), &expected, "{sql}");
+            let batches = call.collect().await.expect(&sql);
+            assert_eq!(single_batch(&batches).column(0).data_type(), &expected, "{sql}");
+            assert_eq!(single_batch(&batches).num_rows(), 3, "{sql}");
+        }
     }
 }
 

@@ -25,24 +25,19 @@ async fn cugraph_sql_planning_preserves_structured_logical_edge_id_capability_er
     register_string_bfs_edges_with_edge_id(&ctx, "string_edges");
     register_string_vertex_memtable(&ctx, "edge_ids", "edge_id", &["e0"]);
 
-    for (sql, expected_include_edge_ids) in [
-        (
-            "SELECT * FROM cugraph_bfs(edges => (SELECT src, dst, edge_id FROM string_edges), source_vertex => 'a')",
-            "false",
-        ),
-        (
-            "SELECT * FROM cugraph_bfs(\
-                edges => (SELECT src, dst, edge_id FROM string_edges), source_vertex => 'a',\
-                include_edge_ids => (SELECT edge_id FROM edge_ids))",
-            "true",
-        ),
+    for sql in [
+        "SELECT * FROM cugraph_bfs(edges => (SELECT src, dst, edge_id FROM string_edges), source_vertex => 'a')",
+        "SELECT * FROM cugraph_bfs(\
+            edges => (SELECT src, dst, edge_id FROM string_edges), source_vertex => 'a',\
+            include_edge_ids => (SELECT edge_id FROM edge_ids))",
     ] {
         let error = ctx.sql(sql).await.expect_err("logical edge-id BFS must fail during logical capability preflight");
         let algeon = typed_algeon_error(&error);
 
         assert_eq!(algeon.code(), ErrorCode::RequiredGpuOperationUnsupported);
-        assert_eq!(algeon.fact_value("edge_id_col"), Some("true"));
-        assert_eq!(algeon.fact_value("include_edge_ids"), Some(expected_include_edge_ids));
+        assert_eq!(algeon.fact_value("reason"), Some("edge_id_with_mapped_vertices"));
+        assert_eq!(algeon.fact_value("relation_role"), Some("edges"));
+        assert!(algeon.message().contains("edges column 'edge_id' when the edges relation has string vertices"));
     }
 }
 
@@ -245,8 +240,8 @@ async fn cugraph_similarity_sql_resolves_the_pair_relation_as_an_explicit_second
         for (pairs, first, second, expected) in [
             ("missing_pairs", "first", "second", "missing_pairs' not found"),
             ("candidate_pairs", "missing", "second", "No field named missing"),
-            ("mismatched_pairs", "first", "second", "must have the same dtype"),
-            ("utf8_pairs", "first", "second", "must have dtype Int32"),
+            ("mismatched_pairs", "first", "second", "vertex_pairs column 'second' must have type"),
+            ("utf8_pairs", "first", "second", "vertex_pairs column 'first' must have type Int32 or Int64"),
         ] {
             let sql = format!(
                 "SELECT * FROM {function}(\
@@ -526,7 +521,7 @@ async fn cugraph_bfs_table_function_scan_rejects_mixed_logical_vertex_domains() 
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("string vertex selector requires a string source column"),
+        error.contains("edges column 'src' must have type Utf8, LargeUtf8 or Utf8View because the call selects"),
         "unexpected planning error: {error}"
     );
 }

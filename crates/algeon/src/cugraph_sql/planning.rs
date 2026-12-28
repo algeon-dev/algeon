@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 #[cfg(feature = "cugraph")]
 use arrow::{
     array::{ArrayRef, Int32Array, Int64Array},
-    datatypes::Field,
     record_batch::RecordBatch,
 };
 #[cfg(feature = "cugraph")]
@@ -26,15 +25,18 @@ use datafusion::{
 #[cfg(not(feature = "cugraph"))]
 use futures::stream;
 
-#[cfg(not(feature = "cugraph"))]
-use super::CugraphAlgorithm;
 use super::{
     CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_ID_COLUMN, CUGRAPH_EDGE_SOURCE_COLUMN, CUGRAPH_EDGE_WEIGHT_COLUMN,
-    CugraphAlgorithmParams, CugraphAlgorithmSpec, CugraphVertexIdDomain, PredicateSourceColumnRole, plan,
-    validate_similarity_pair_table_schema, vertex_id_domain_for_call,
+    CugraphAlgorithmSpec, CugraphRelationRole, CugraphVertexIdDomain, PredicateSourceColumnRole,
+    error::{VERTEX_DTYPE_MISMATCH, unsupported_column_type},
+    input_types::{FLOAT_VALUE_DTYPES, accepted_value_dtypes},
+    types::NUMERIC_VERTEX_DTYPES,
+    vertex_id_domain_for_call,
 };
+#[cfg(not(feature = "cugraph"))]
+use super::{CugraphAlgorithm, plan};
 #[cfg(feature = "cugraph")]
-use super::{CugraphBfsSource, CugraphBfsSourceVertex, error::invalid_argument};
+use super::{CugraphAlgorithmParams, CugraphBfsSource, CugraphBfsSourceVertex, error::invalid_argument, plan};
 use crate::error::{Error, ErrorCode, Result};
 
 #[cfg(not(feature = "cugraph"))]
@@ -223,20 +225,13 @@ pub(super) fn validate_edge_source_schema(
         )
     })?;
     let domain = vertex_id_domain_for_call(spec.algorithm, &spec.params, src.data_type(), dst.data_type())?;
+    let role = CugraphRelationRole::Edges.as_str();
     // Graph admission rejects any other weight dtype; checking here keeps
     // `gpu_validate_call` in agreement with execution.
     if let Ok(weight) = schema.field_with_name(CUGRAPH_EDGE_WEIGHT_COLUMN)
-        && !matches!(weight.data_type(), DataType::Float32 | DataType::Float64)
+        && !FLOAT_VALUE_DTYPES.contains(weight.data_type())
     {
-        return Err(Error::new(
-            ErrorCode::UnsupportedType,
-            "algeon_datafusion.cugraph_sql.edge_source_schema",
-            format!(
-                "cuGraph edge weight column 'weight' must have dtype Float32 or Float64, found {:?}",
-                weight.data_type()
-            ),
-        )
-        .with_fact("reason", "unsupported_weight_dtype"));
+        return Err(unsupported_value_type(spec, role, weight, "unsupported_weight_dtype"));
     }
     if spec.has_edge_id {
         let edge_id = schema.field_with_name(CUGRAPH_EDGE_ID_COLUMN).map_err(|_| {
@@ -246,59 +241,49 @@ pub(super) fn validate_edge_source_schema(
                 "cuGraph edge child is missing canonical edge-id column 'edge_id'",
             )
         })?;
-        if !domain.accepts(edge_id.data_type()) {
-            return Err(plan(format!("cuGraph edge-id column 'edge_id' must have dtype {}", domain.label())));
-        }
+        validate_edge_id_type(spec, role, edge_id, &domain)?;
     }
-    spec.validate_logical_edge_id_capability(domain.requires_mapping(spec.algorithm))?;
     Ok(domain)
 }
 
 pub(super) fn validate_predicate_source_schema(
     spec: &CugraphAlgorithmSpec,
+    relation_role: &'static str,
     source: &[PredicateSourceColumnRole],
     schema: &SchemaRef,
     vertex_domain: &CugraphVertexIdDomain,
 ) -> Result<()> {
-    if let CugraphAlgorithmParams::Similarity(params) = &spec.params {
-        return validate_similarity_pair_table_schema(&params.vertex_pairs, schema, vertex_domain);
-    }
     for role in source {
         let name = role.canonical_name();
-        let field = schema
-            .field_with_name(name)
-            .map_err(|_| plan(format!("cuGraph side-input child is missing canonical column '{name}'")))?;
+        let field = schema.field_with_name(name).map_err(|_| {
+            Error::new(
+                ErrorCode::FieldNotFound,
+                "algeon_datafusion.cugraph_sql.side_input_schema",
+                format!("cuGraph side-input child is missing canonical column '{name}'"),
+            )
+        })?;
         match role {
             PredicateSourceColumnRole::Vertex
             | PredicateSourceColumnRole::Source
-            | PredicateSourceColumnRole::Destination => {
+            | PredicateSourceColumnRole::Destination
+            | PredicateSourceColumnRole::FirstVertex
+            | PredicateSourceColumnRole::SecondVertex => {
                 if !vertex_domain.accepts(field.data_type()) {
-                    return Err(plan(format!(
-                        "cuGraph side-input vertex column '{name}' must have dtype {}",
-                        vertex_domain.label()
-                    )));
+                    return Err(unsupported_column_type(
+                        spec.algorithm,
+                        relation_role,
+                        name,
+                        field.data_type(),
+                        vertex_domain.compatible_dtypes(),
+                        VERTEX_DTYPE_MISMATCH,
+                        " to match the vertices of the edges relation",
+                    ));
                 }
             },
-            PredicateSourceColumnRole::EdgeId => {
-                if vertex_domain.requires_mapping(spec.algorithm) || !vertex_domain.accepts(field.data_type()) {
-                    return Err(plan(format!(
-                        "cuGraph side-input edge-id column '{name}' requires the numeric edge-id domain"
-                    )));
-                }
-            },
+            PredicateSourceColumnRole::EdgeId => validate_edge_id_type(spec, relation_role, field, vertex_domain)?,
             PredicateSourceColumnRole::FloatValue => {
-                if !matches!(field.data_type(), DataType::Float32 | DataType::Float64) {
-                    return Err(plan(format!(
-                        "cuGraph side-input value column '{name}' must have dtype Float32 or Float64"
-                    )));
-                }
-            },
-            PredicateSourceColumnRole::FirstVertex | PredicateSourceColumnRole::SecondVertex => {
-                if !vertex_domain.accepts(field.data_type()) {
-                    return Err(plan(format!(
-                        "cuGraph side-input vertex column '{name}' must have dtype {}",
-                        vertex_domain.label()
-                    )));
+                if !FLOAT_VALUE_DTYPES.contains(field.data_type()) {
+                    return Err(unsupported_value_type(spec, relation_role, field, "unsupported_value_dtype"));
                 }
             },
             PredicateSourceColumnRole::Radius
@@ -307,10 +292,79 @@ pub(super) fn validate_predicate_source_schema(
             | PredicateSourceColumnRole::X
             | PredicateSourceColumnRole::Y => {
                 if field.data_type() != &DataType::Float32 {
-                    return Err(plan(format!("cuGraph side-input value column '{name}' must have dtype Float32")));
+                    return Err(unsupported_column_type(
+                        spec.algorithm,
+                        relation_role,
+                        name,
+                        field.data_type(),
+                        &[DataType::Float32],
+                        "unsupported_value_dtype",
+                        "",
+                    ));
                 }
             },
         }
     }
     Ok(())
+}
+
+/// Rejection of a weight or value column that [`super::input_types`] could not
+/// convert. The accepted types include those it converts.
+fn unsupported_value_type(
+    spec: &CugraphAlgorithmSpec,
+    relation_role: &'static str,
+    field: &Field,
+    reason: &'static str,
+) -> Error {
+    unsupported_column_type(
+        spec.algorithm,
+        relation_role,
+        field.name(),
+        field.data_type(),
+        &accepted_value_dtypes(),
+        reason,
+        "",
+    )
+}
+
+/// Checks an edge ID against the vertices, whose type cuGraph stores it in. A
+/// call that maps its vertices through a codebook has no edge IDs.
+fn validate_edge_id_type(
+    spec: &CugraphAlgorithmSpec,
+    relation_role: &'static str,
+    edge_id: &Field,
+    vertex_domain: &CugraphVertexIdDomain,
+) -> Result<()> {
+    let actual = edge_id.data_type();
+    if vertex_domain.requires_mapping(spec.algorithm) {
+        let vertices = if vertex_domain.is_string_logical() { "string" } else { "Int64" };
+        return Err(unsupported_column_type(
+            spec.algorithm,
+            relation_role,
+            CUGRAPH_EDGE_ID_COLUMN,
+            actual,
+            &[],
+            "edge_id_with_mapped_vertices",
+            &format!(" when the edges relation has {vertices} vertices"),
+        ));
+    }
+    if vertex_domain.accepts(actual) {
+        return Ok(());
+    }
+    // An Int64 edge ID widens Int32 vertices, unless the algorithm would then
+    // map them.
+    let accepted: &[DataType] = if CugraphVertexIdDomain::Int64.requires_mapping(spec.algorithm) {
+        &[DataType::Int32]
+    } else {
+        &NUMERIC_VERTEX_DTYPES
+    };
+    Err(unsupported_column_type(
+        spec.algorithm,
+        relation_role,
+        CUGRAPH_EDGE_ID_COLUMN,
+        actual,
+        accepted,
+        "unsupported_edge_id_dtype",
+        "",
+    ))
 }

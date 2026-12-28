@@ -34,7 +34,7 @@ Select these columns in `edges`. See [vertex ID limits](../../graph-inputs.mdx#v
 | --- | --- | --- | --- |
 | `src` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | source vertex identifier |
 | `dst` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | destination vertex identifier |
-| `weight` | no | `Float32`, `Float64` | optional edge weight |
+| `weight` | no | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `Float32`, `Float64` | optional edge weight; an Int64 or UInt64 column is accepted only when it is an integer literal in the query that Float64 represents exactly |
 | `edge_id` | no | `Int32`, `Int64` | optional edge identifier |
 
 | Input | Required | Columns | Description |
@@ -74,7 +74,7 @@ Requires an undirected graph (`directed=false`). [Graph Inputs](../../graph-inpu
 
 | Column | Type | Nullable | Description |
 | --- | --- | --- | --- |
-| `vertex` | `Int64\|Utf8` | no | Vertex receiving ForceAtlas2 layout coordinates. |
+| `vertex` | `Int32\|Int64\|Utf8` | no | Vertex receiving ForceAtlas2 layout coordinates. |
 | `x` | `Float32` | no | X coordinate assigned by ForceAtlas2. |
 | `y` | `Float32` | no | Y coordinate assigned by ForceAtlas2. |
 

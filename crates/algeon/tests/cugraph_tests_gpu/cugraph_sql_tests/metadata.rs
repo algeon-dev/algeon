@@ -4,28 +4,6 @@ use algeon::cugraph_sql::GpuIslandHostBoundaryConfig;
 
 use super::{support::*, *};
 
-fn gpu_call(edges: &str, options: serde_json::Value) -> String {
-    gpu_call_with_relations(edges, serde_json::json!({}), options)
-}
-
-fn gpu_call_with_relations(edges: &str, side_relations: serde_json::Value, options: serde_json::Value) -> String {
-    let mut relations = serde_json::Map::new();
-    relations.insert("edges".to_string(), serde_json::json!({ "table": edges }));
-    if let Some(side_relations) = side_relations.as_object() {
-        relations.extend(side_relations.clone());
-    }
-    serde_json::json!({
-        "relations": relations,
-        "options": options,
-    })
-    .to_string()
-}
-
-async fn validate(ctx: &SessionContext, function: &str, edges: &str, options: serde_json::Value) -> RecordBatch {
-    let call = gpu_call(edges, options).replace('\'', "''");
-    validate_call(ctx, function, call).await
-}
-
 async fn validate_with_relations(
     ctx: &SessionContext,
     function: &str,
@@ -35,15 +13,6 @@ async fn validate_with_relations(
 ) -> RecordBatch {
     let call = gpu_call_with_relations(edges, side_relations, options).replace('\'', "''");
     validate_call(ctx, function, call).await
-}
-
-async fn validate_call(ctx: &SessionContext, function: &str, call: String) -> RecordBatch {
-    let sql = format!(
-        "SELECT valid, error_code, message, function_name, relations_resolved, normalized_call_json, \
-         output_schema_json, would_execute_gpu, details_json \
-         FROM gpu_validate_call('{function}', '{call}')"
-    );
-    single_batch(&ctx.sql(&sql).await.unwrap().collect().await.unwrap()).clone()
 }
 
 fn assert_validation_schema_matches(batch: &RecordBatch, actual: &Schema) {
@@ -687,11 +656,7 @@ async fn cugraph_vertex_id_descriptors_match_registry_string_contracts() {
             .unwrap()
             .values()
             .flat_map(|schema| schema["fields"].as_array().unwrap())
-            .any(|field| {
-                field["data_type"]
-                    .as_str()
-                    .is_some_and(|data_type| data_type.split('|').any(|data_type| data_type == "Utf8"))
-            });
+            .any(|field| field["data_type"] == "Int32|Int64|Utf8");
         assert!(has_logical_output, "{}", definition.sql_function_name);
     }
 }

@@ -116,6 +116,13 @@ such as a required option that failed its own check, runs once that option is
 valid. `details_json` locates the first problem with `path` and, when present,
 `argument`, `relation_role` and `field`.
 
+When a cuGraph column has the wrong type, `details_json` also has `actual_type`,
+`expected_types` and `precision_loss_possible`. The last is `true` if a cast to
+an accepted type can change a value, and null if the column is not numeric.
+`data_types` in `relation_roles_json` lists the types a column is accepted by,
+whatever its values. A field's `description` states an exception that depends on
+the value.
+
 A table function whose name starts with `cugraph_`, `cuvs_`, `cuml_` or
 `gpu_` but names no installed function fails planning with `object_not_found`.
 The message names the closest registered name when one is near enough and

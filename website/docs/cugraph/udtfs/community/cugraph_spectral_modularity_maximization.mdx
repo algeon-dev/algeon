@@ -34,7 +34,7 @@ Select these columns in `edges`. See [vertex ID limits](../../graph-inputs.mdx#v
 | --- | --- | --- | --- |
 | `src` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | source vertex identifier |
 | `dst` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | destination vertex identifier |
-| `weight` | no | `Float32`, `Float64` | edge weight, accepted and ignored by this algorithm |
+| `weight` | no | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `Float32`, `Float64` | edge weight, accepted and ignored by this algorithm; an Int64 or UInt64 column is accepted only when it is an integer literal in the query that Float64 represents exactly |
 | `edge_id` | no | `Int32`, `Int64` | optional edge identifier |
 
 Use one integer type for all vertex and edge IDs. For string vertices, mix the listed string types as needed and omit edge IDs.
@@ -59,7 +59,7 @@ Requires an undirected graph (`directed=false`). [Graph Inputs](../../graph-inpu
 
 | Column | Type | Nullable | Description |
 | --- | --- | --- | --- |
-| `vertex` | `Int64\|Utf8` | no | Vertex assigned to a spectral clustering partition. |
+| `vertex` | `Int32\|Int64\|Utf8` | no | Vertex assigned to a spectral clustering partition. |
 | `community` | `Int64` | no | Cluster identifier assigned by spectral modularity maximization. |
 
 ## Examples
@@ -72,5 +72,5 @@ import Examples from '../../_examples/cugraph_spectral_modularity_maximization.m
 
 - seed sets the Lanczos start vector and the k-means initialization; the same seed can still yield a different partition because k-means centroid sums use floating-point atomics
 - the native graph type indexes Int32 vertices only; Int64 and string vertex columns run through a per-call codebook that fails when the distinct vertex count exceeds Int32::MAX
-- edge_id columns are rejected when Int64 vertices are mapped to Int32 ids
+- edge_id columns are rejected beside Int64 or string vertices, and an Int64 edge_id is rejected beside Int32 vertices
 - cuGraph requires directed=false so the graph is constructed as an undirected/symmetric view

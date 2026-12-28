@@ -1,5 +1,7 @@
-use super::CugraphAlgorithm;
-use crate::error::{Error, ErrorCode};
+use arrow::datatypes::DataType;
+
+use super::{CugraphAlgorithm, input_types::cast_can_change_values};
+use crate::error::{ClientDetail, Error, ErrorCode};
 #[cfg(not(feature = "cugraph"))]
 use crate::gpu_functions::REQUIRED_FEATURE_DISABLED;
 
@@ -65,4 +67,59 @@ fn option_error(reason: &'static str, message: impl Into<String>) -> Error {
 pub(super) fn unsupported_option(message: impl Into<String>) -> Error {
     Error::new(ErrorCode::UnsupportedOperator, "algeon_datafusion.cugraph_sql.option", message)
         .with_fact("reason", "unsupported_option")
+}
+
+/// `reason` of a vertex column whose type cuGraph reads, but which does not
+/// match the other vertices of the call.
+pub(super) const VERTEX_DTYPE_MISMATCH: &str = "vertex_dtype_mismatch";
+
+/// Rejection of a relation column by its Arrow type. An empty `expected_types`
+/// says that the call cannot read the column with any type.
+///
+/// `requirement` completes the sentence that names the accepted types, for a
+/// type the rest of the call decides. The type of the caller's column travels
+/// as client detail, so the message and the logs do not contain it.
+pub(super) fn unsupported_column_type(
+    algorithm: CugraphAlgorithm,
+    relation_role: &'static str,
+    field: &str,
+    actual_type: &DataType,
+    expected_types: &[DataType],
+    reason: &'static str,
+    requirement: &str,
+) -> Error {
+    let code =
+        if expected_types.is_empty() { ErrorCode::RequiredGpuOperationUnsupported } else { ErrorCode::UnsupportedType };
+    let function_name = algorithm.function_name();
+    let precision_loss_possible = cast_can_change_values(actual_type, expected_types);
+    let mut message = if expected_types.is_empty() {
+        format!("{function_name} does not accept {relation_role} column '{field}'{requirement}")
+    } else {
+        let expected = type_alternatives(expected_types);
+        format!("{function_name} {relation_role} column '{field}' must have type {expected}{requirement}")
+    };
+    if precision_loss_possible == Some(true) {
+        message.push_str("; a cast to an accepted type can change its values");
+    }
+    Error::new(code, "algeon_datafusion.cugraph_sql.relation_column_type", message)
+        .with_log_safe_fact("cugraph_operation", function_name)
+        .with_log_safe_fact("reason", reason)
+        .with_log_safe_fact("relation_role", relation_role)
+        .with_client_detail(ClientDetail::RelationField {
+            function_name,
+            relation_role,
+            field: field.to_string(),
+            actual_type: actual_type.clone(),
+            expected_types: expected_types.to_vec(),
+            precision_loss_possible,
+        })
+}
+
+fn type_alternatives(types: &[DataType]) -> String {
+    match types {
+        [init @ .., last] if !init.is_empty() => {
+            format!("{} or {last}", init.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))
+        },
+        types => types.iter().map(ToString::to_string).collect(),
+    }
 }
