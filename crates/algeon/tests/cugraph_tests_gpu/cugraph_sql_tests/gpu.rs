@@ -2489,6 +2489,8 @@ async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
         ("zero", double(vec![0.0; 5])),
         ("large", double(vec![1e308; 5])),
         ("large_float", float(vec![3e38; 5])),
+        ("large_square", double(vec![1e200; 5])),
+        ("large_square_float", float(vec![1e20; 5])),
     ] {
         let batch = RecordBatch::try_from_iter([
             ("src", Arc::new(Int32Array::from(vec![0, 0, 1, 2, 3])) as ArrayRef),
@@ -2510,6 +2512,7 @@ async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
     const FILTER_SIGN: &str = "filter out or transform the edges whose weight is negative or NaN";
     const FILTER_INFINITE: &str = "filter out or transform the edges whose weight is infinite";
     const TO_DOUBLE: &str = "cast the weight column to DOUBLE";
+    const SCALE: &str = "divide every weight by the same number";
     let pairs = ", vertex_pairs => (SELECT src AS first, dst AS second FROM zero), directed => false";
     for (function, options) in [
         ("sssp", ", source_vertex => 0"),
@@ -2521,6 +2524,15 @@ async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
         ("overlap", pairs),
         ("cosine", pairs),
     ] {
+        // Cosine is the only function that squares the weights.
+        let (double_rule, float_rule) = if function == "cosine" {
+            (
+                "weights whose sum of squares is too large for DOUBLE",
+                "weights whose sum of squares is too large for FLOAT",
+            )
+        } else {
+            ("weights whose sum is too large for DOUBLE", "weights whose sum is too large for FLOAT")
+        };
         for (edges, reason, rule, remedy) in [
             ("SELECT * FROM negative", OUT_OF_RANGE, "a negative or NaN weight", FILTER_SIGN),
             ("SELECT * FROM negative_float", OUT_OF_RANGE, "a negative or NaN weight", FILTER_SIGN),
@@ -2528,13 +2540,8 @@ async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
             ("SELECT src, dst, -1 AS weight FROM zero", OUT_OF_RANGE, "a negative or NaN weight", FILTER_SIGN),
             ("SELECT * FROM infinite", OUT_OF_RANGE, "an infinite weight", FILTER_INFINITE),
             ("SELECT * FROM infinite_float", OUT_OF_RANGE, "an infinite weight", FILTER_INFINITE),
-            (
-                "SELECT * FROM large",
-                "weight_sum_overflow",
-                "weights whose sum is too large for DOUBLE",
-                "divide every weight by the same number",
-            ),
-            ("SELECT * FROM large_float", "weight_sum_overflow", "weights whose sum is too large for FLOAT", TO_DOUBLE),
+            ("SELECT * FROM large", "weight_sum_overflow", double_rule, SCALE),
+            ("SELECT * FROM large_float", "weight_sum_overflow", float_rule, TO_DOUBLE),
         ] {
             let outcome = run(function, edges, options).await;
             if function == "sssp" && remedy != FILTER_SIGN {
@@ -2548,6 +2555,27 @@ async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
                 assert!(run(function, edges, options).await.is_ok_and(|rows| rows > 0), "{function} on {edges}");
             }
         }
+    }
+
+    // The square of a weight overflows although the sum is finite.
+    for (edges, rule, remedy) in [
+        ("SELECT * FROM large_square", "weights whose sum of squares is too large for DOUBLE", SCALE),
+        ("SELECT * FROM large_square_float", "weights whose sum of squares is too large for FLOAT", TO_DOUBLE),
+    ] {
+        assert_weights_rejected(run("cosine", edges, pairs).await, "cosine", "weight_sum_overflow", rule, remedy);
+    }
+    for (function, edges) in [
+        ("jaccard", "SELECT * FROM large_square_float"),
+        ("sorensen", "SELECT * FROM large_square_float"),
+        ("overlap", "SELECT * FROM large_square_float"),
+        ("cosine", "SELECT src, dst, CAST(weight AS DOUBLE) AS weight FROM large_square_float"),
+        ("cosine", "SELECT src, dst, weight / 1e200 AS weight FROM large_square"),
+    ] {
+        let sql = format!(
+            "SELECT count(*) FROM cugraph_{function}(edges => ({edges}){pairs}) WHERE similarity > 0 AND similarity < 1.1"
+        );
+        let batches = ctx.sql(&sql).await.unwrap().collect().await.expect(&sql);
+        assert_eq!(identity_value(single_batch(&batches).column(0), 0), 5, "{sql}");
     }
 
     // Duplicate edges are resolved before the check. A minimum spanning tree

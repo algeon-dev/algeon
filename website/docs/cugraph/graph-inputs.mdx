@@ -91,7 +91,8 @@ edges.
 
 | Function | Rejected weights |
 | --- | --- |
-| PageRank, personalized PageRank, ForceAtlas2, Jaccard, Sorensen, overlap, cosine | Negative, NaN or infinite, or a sum too large for the type of the column |
+| PageRank, personalized PageRank, ForceAtlas2, Jaccard, Sorensen, overlap | Negative, NaN or infinite, or a sum too large for the type of the column |
+| Cosine | Negative, NaN or infinite, or a sum of squares too large for the type of the column, such as `FLOAT` weights of `1e20` |
 | SSSP | Negative or NaN, all zero, or [too far apart](#sssp-weights) |
 
 `cugraph_minimum_spanning_tree` accepts every weight. ForceAtlas2 with

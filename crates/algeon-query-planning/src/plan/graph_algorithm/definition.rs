@@ -272,6 +272,9 @@ pub enum GraphWeightDomain {
     /// Zero or greater, with a sum that is finite in the type of the column.
     /// NaN and infinity are outside the domain.
     NonNegativeFiniteSum,
+    /// Zero or greater, with a sum of squares that is finite in the type of the
+    /// column. NaN and infinity are outside the domain.
+    NonNegativeFiniteSumOfSquares,
 }
 
 /// Native output-schema descriptor for a graph algorithm.
@@ -473,8 +476,10 @@ impl GraphOperationDefinition {
     ///
     /// - libcugraph's PageRank, SSSP and similarity implementations define
     ///   their results for non-negative weights only.
-    /// - PageRank and the similarity functions divide by sums of weights, so
-    ///   an infinite sum makes their scores NaN.
+    /// - PageRank, Jaccard, Sorensen and overlap divide by sums of weights, so
+    ///   an infinite sum makes their scores NaN. Cosine divides by the square
+    ///   roots of sums of squared weights, so an infinite sum of squares makes
+    ///   its scores NaN.
     /// - ForceAtlas2 multiplies an attraction by the weight raised to
     ///   `edge_weight_influence`. A negative weight turns the attraction into a
     ///   repulsion that grows without bound, and an infinite one gives NaN
@@ -497,10 +502,10 @@ impl GraphOperationDefinition {
                 | GraphAlgorithm::ForceAtlas2
                 | GraphAlgorithm::Jaccard
                 | GraphAlgorithm::Sorensen
-                | GraphAlgorithm::Overlap
-                | GraphAlgorithm::Cosine,
+                | GraphAlgorithm::Overlap,
                 _,
             ) => GraphWeightDomain::NonNegativeFiniteSum,
+            (GraphAlgorithm::Cosine, _) => GraphWeightDomain::NonNegativeFiniteSumOfSquares,
             _ => GraphWeightDomain::Any,
         }
     }

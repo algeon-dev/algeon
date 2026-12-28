@@ -218,6 +218,9 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
         GraphWeightDomain::NonNegativeFiniteSum => Some(
             "edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight fails the call",
         ),
+        GraphWeightDomain::NonNegativeFiniteSumOfSquares => Some(
+            "edges.weight must be zero or greater with a finite sum of squares; a negative, NaN or infinite weight fails the call",
+        ),
     });
     limitations.extend(reproducibility_limitation(algorithm));
     if matches!(

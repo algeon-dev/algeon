@@ -139,6 +139,23 @@ fn sum_weights(context: &ExecutionContext, edges: &DataFrame, weight: &str, weig
     })
 }
 
+/// The sum of the squared weights, or a value that is not finite when it
+/// overflows `weight_type`.
+///
+/// The variance and the mean, which cudf reduces in `f64`, give it without a
+/// column of squares.
+fn sum_squared_weights(
+    context: &ExecutionContext,
+    edges: &DataFrame,
+    weight: &str,
+    weight_type: WeightType,
+) -> Result<f64> {
+    let (variance, mean) =
+        reduce_weights(context, edges, weight, |weights| Ok((weights.var_value(0)?, weights.mean_value()?)))?;
+    let (variance, mean) = (variance.unwrap_or(0.0), mean.unwrap_or(0.0));
+    Ok(weight_type.round((variance + mean * mean) * edges.num_rows() as f64))
+}
+
 fn rejected_weights(
     spec: &GraphAlgorithmSpec,
     weight: &str,
@@ -161,9 +178,10 @@ fn rejected_weights(
 
 /// Checks the weights of `edges` against the values the call accepts.
 ///
-/// Two reductions decide it without an allocation per edge. The sum is NaN when
-/// a weight is NaN, which the minimum alone can miss, and infinite when a weight
-/// is infinite or the finite weights overflow their type.
+/// Reductions decide it without an allocation per edge. The sum is NaN when a
+/// weight is NaN, which the minimum alone can miss. The sum, like the sum of
+/// squares, is not finite when a weight is infinite or the finite weights
+/// overflow their type.
 pub(super) fn validate_edge_weights(
     context: &ExecutionContext,
     spec: &GraphAlgorithmSpec,
@@ -193,7 +211,14 @@ pub(super) fn validate_edge_weights(
             "filter out or transform the edges whose weight is negative or NaN",
         ));
     }
-    if domain != GraphWeightDomain::NonNegativeFiniteSum || sum.is_finite() {
+    let (total_name, total) = match domain {
+        GraphWeightDomain::Any | GraphWeightDomain::NonNegative => return Ok(()),
+        GraphWeightDomain::NonNegativeFiniteSum => ("sum", sum),
+        GraphWeightDomain::NonNegativeFiniteSumOfSquares => {
+            ("sum of squares", sum_squared_weights(context, edges, weight, weight_type)?)
+        },
+    };
+    if total.is_finite() {
         return Ok(());
     }
     if max_weight(context, edges, weight, weight_type)?.is_infinite() {
@@ -209,7 +234,7 @@ pub(super) fn validate_edge_weights(
         spec,
         weight,
         "weight_sum_overflow",
-        format_args!("weights whose sum is too large for {}", weight_type.sql_name()),
+        format_args!("weights whose {total_name} is too large for {}", weight_type.sql_name()),
         match weight_type {
             WeightType::Float => CAST_WEIGHT_TO_DOUBLE,
             WeightType::Double => "divide every weight by the same number",

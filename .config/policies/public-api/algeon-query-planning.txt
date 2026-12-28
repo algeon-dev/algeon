@@ -2373,6 +2373,7 @@ pub enum query_planning::plan::GraphWeightDomain
 pub query_planning::plan::GraphWeightDomain::Any
 pub query_planning::plan::GraphWeightDomain::NonNegative
 pub query_planning::plan::GraphWeightDomain::NonNegativeFiniteSum
+pub query_planning::plan::GraphWeightDomain::NonNegativeFiniteSumOfSquares
 pub enum query_planning::plan::GraphWeightPolicy
 pub query_planning::plan::GraphWeightPolicy::Ignored
 pub query_planning::plan::GraphWeightPolicy::Optional
