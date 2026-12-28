@@ -159,8 +159,9 @@ The evaluator that runs while matching keeps each result that waits for another
 operand in a small memory area of the GPU. A condition can need 24 such results
 in a join with equality keys and 21 in a join without. `FULL` joins with
 equality keys have no such limit. A chain of `AND` or `OR` needs two, whatever
-its length. Only deep nesting such as `a * b - (c * d - (e * f - ...))` reaches the
-limit, and the join then stays on DataFusion.
+its length. Only deep nesting such as `a * b - (c * d - (e * f - ...))` reaches
+the limit. Above it, an inner or semi join that can check pairs after matching
+does so, and any other join stays on DataFusion.
 
 <details>
 <summary>Expressions that can move before a join</summary>
