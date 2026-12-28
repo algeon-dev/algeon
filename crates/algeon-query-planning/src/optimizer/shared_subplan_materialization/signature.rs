@@ -168,10 +168,13 @@ pub(super) fn aggregate_materialization_signature(
         // factors. Over projections and sorts of one source, the canonical
         // expressions already name source columns; any other input must match
         // operator for operator.
-        let input_shape = if aggregate_alias_canonicalization_input_is_rowset_preserving(plan, input) {
+        let read = aggregate_read_columns(spec);
+        let input_shape = if matches!(read, ReadColumns::Named(_))
+            && aggregate_alias_canonicalization_input_is_rowset_preserving(plan, input)
+        {
             "source_columns".to_string()
         } else {
-            grouped_input_shape(plan, input, &aggregate_read_columns(spec))?
+            grouped_input_shape(plan, input, &read)?
         };
         let canonical_group_exprs =
             spec.group_exprs.iter().map(|expr| aggregate_input_expr_signature(plan, input, expr)).collect::<Vec<_>>();
@@ -215,7 +218,9 @@ enum ReadColumns {
 /// its functions depends on input order. Floating statistical aggregates
 /// replay DataFusion's input order to stay bit-exact.
 fn aggregate_read_columns(spec: &AggregateSpec) -> ReadColumns {
-    if spec.aggr_exprs.iter().any(|aggregate| aggregate.function.is_floating_statistical()) {
+    let reads_row_order =
+        |function: AggregateFunction| function.is_floating_statistical() || function.is_order_sensitive();
+    if spec.aggr_exprs.iter().any(|aggregate| reads_row_order(aggregate.function)) {
         return ReadColumns::All;
     }
     let exprs = spec

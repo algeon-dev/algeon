@@ -744,6 +744,10 @@ fn t_shared_subplan_rejects_cases() {
             native_optimizer_does_not_combine_grouped_branches_over_differently_ordered_limits,
         ),
         (
+            "optimizer_contracts::shared_subplan_materialization::native_optimizer_does_not_combine_grouped_order_sensitive_branches_over_different_sorts",
+            native_optimizer_does_not_combine_grouped_order_sensitive_branches_over_different_sorts,
+        ),
+        (
             "optimizer_contracts::shared_subplan_materialization::native_optimizer_does_not_combine_grouped_branches_reading_different_join_sides",
             native_optimizer_does_not_combine_grouped_branches_reading_different_join_sides,
         ),
@@ -852,6 +856,14 @@ fn native_optimizer_does_not_combine_grouped_branches_over_differently_ordered_l
 /// from the right; grouping by `x` groups different values.
 fn native_optimizer_does_not_combine_grouped_branches_reading_different_join_sides() {
     assert_grouped_branches_stay_apart(repeated_grouped_count_over_join_sides_plan());
+}
+
+/// A sort directly below an aggregate decides the result of a function that
+/// reads the row order.
+fn native_optimizer_does_not_combine_grouped_order_sensitive_branches_over_different_sorts() {
+    for function in [AggregateFunction::FirstValue, AggregateFunction::ArrayAgg] {
+        assert_grouped_branches_stay_apart(repeated_grouped_aggregate_over_sorts_plan(function));
+    }
 }
 
 fn assert_grouped_branches_stay_apart(plan: QueryPlan) {
@@ -1743,6 +1755,35 @@ fn repeated_grouped_count_with_and_without_local_filter_plan() -> QueryPlan {
             )
             .unwrap();
         aggregates.push(aggregate);
+    }
+    let union = builder.add_union(aggregates, aggregate_schema).unwrap();
+    builder.finish_gpu_resident(union).unwrap()
+}
+
+fn repeated_grouped_aggregate_over_sorts_plan(function: AggregateFunction) -> QueryPlan {
+    let mut builder = QueryPlanBuilder::new();
+    let output_type = match function {
+        AggregateFunction::ArrayAgg => DataType::new_list(DataType::Int32, true),
+        _ => DataType::Int32,
+    };
+    let aggregate_schema =
+        Arc::new(Schema::new(vec![Field::new("g", DataType::Int32, false), Field::new("picked", output_type, true)]));
+    let mut aggregates = Vec::new();
+    for descending in [false, true] {
+        let source = builder.add_source(estimated_local_source_with_stable_id(
+            "ranked",
+            "ranked",
+            &["g", "a"],
+            512 * 1024 * 1024,
+            10_000_000,
+        ));
+        let sorted =
+            builder.add_sort(source, SortSpec::new(vec![SortExpr::new(Expr::column("a"), descending, false)])).unwrap();
+        let spec = AggregateSpec::new(
+            vec![Expr::column("g")],
+            vec![AggregateExpr::new(function, Expr::column("a"), "picked")],
+        );
+        aggregates.push(builder.add_aggregate(sorted, spec, Arc::clone(&aggregate_schema)).unwrap());
     }
     let union = builder.add_union(aggregates, aggregate_schema).unwrap();
     builder.finish_gpu_resident(union).unwrap()
