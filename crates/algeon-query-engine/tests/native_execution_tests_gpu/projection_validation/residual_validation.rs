@@ -108,7 +108,7 @@ fn native_query_rejects_post_join_residual_cast_without_native_support_before_so
 }
 
 #[test]
-fn native_query_rejects_join_residual_casts_and_integer_division_the_ast_cannot_check() {
+fn native_query_rejects_join_residual_operations_the_ast_cannot_check() {
     // An inner join runs a residual that can fail as the checked filter over
     // its matched pairs. A left join keeps its unmatched rows, so that filter
     // would change them and the residual must be one the AST evaluates.
@@ -180,6 +180,41 @@ fn native_query_rejects_join_residual_casts_and_integer_division_the_ast_cannot_
         assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression, "{op:?}");
         assert_eq!(error.operation(), "query_engine.join.validate_residual", "{op:?}");
         assert!(error.message().contains("integer division or remainder"), "{op:?}: {error}");
+    }
+
+    // The AST gives infinity for zero raised to a negative power, where SQL `POWER` fails. A literal exponent that
+    // is not negative rules that out.
+    let score = |side: usize, alias: &str| Expr::input_column(side, "score", alias);
+    let power = Expr::binary(
+        Expr::binary(score(0, "left_score"), BinaryOp::Power, score(1, "right_score")),
+        BinaryOp::Gt,
+        Expr::literal(LiteralValue::Float64(1.0)),
+    );
+    let error = residual_validation_error_with_schema(
+        JoinType::Left,
+        vec![id_join_key()],
+        power,
+        Arc::clone(&schema),
+        vec!["id", "score"],
+    );
+    assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
+    assert_eq!(error.operation(), "query_engine.join.validate_residual");
+    assert!(error.message().contains("POWER that can fail"), "{error}");
+
+    let integer_power = Expr::binary(
+        Expr::binary(widened_id(0, "id", "left_id"), BinaryOp::Power, widened_id(1, "id", "right_id")),
+        BinaryOp::Gt,
+        Expr::literal(LiteralValue::Float64(1.0)),
+    );
+    for join_type in [JoinType::Left, JoinType::Inner] {
+        let error = residual_validation_error_with_schema(
+            join_type,
+            vec![id_join_key()],
+            integer_power.clone(),
+            Arc::clone(&schema),
+            vec!["id", "score"],
+        );
+        assert_eq!(error.code(), QueryErrorCode::UnsupportedType, "{error}");
     }
 }
 

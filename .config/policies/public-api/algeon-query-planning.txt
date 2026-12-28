@@ -911,6 +911,7 @@ pub query_planning::expr::BinaryOp::Modulo
 pub query_planning::expr::BinaryOp::Multiply
 pub query_planning::expr::BinaryOp::NotEq
 pub query_planning::expr::BinaryOp::Or
+pub query_planning::expr::BinaryOp::Power
 pub query_planning::expr::BinaryOp::ShiftLeft
 pub query_planning::expr::BinaryOp::ShiftRight
 pub query_planning::expr::BinaryOp::Subtract
@@ -1235,6 +1236,7 @@ pub struct query_planning::expr::SortSpec
 pub query_planning::expr::SortSpec::expressions: alloc::vec::Vec<query_planning::expr::SortExpr>
 impl query_planning::expr::SortSpec
 pub fn query_planning::expr::SortSpec::new(alloc::vec::Vec<query_planning::expr::SortExpr>) -> Self
+pub fn query_planning::expr::power_can_fail(core::option::Option<f64>, core::option::Option<f64>) -> bool
 pub mod query_planning::mode
 pub enum query_planning::mode::CapabilityEnvelopeStatus
 pub query_planning::mode::CapabilityEnvelopeStatus::Admitted

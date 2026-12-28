@@ -597,10 +597,10 @@ fn lower_source_reader_ast_operator(op: BinaryOp) -> Result<AstOperator> {
         // The null-aware variants follow SQL three-valued logic (`NULL AND FALSE` is false).
         BinaryOp::And => Ok(AstOperator::NullLogicalAnd),
         BinaryOp::Or => Ok(AstOperator::NullLogicalOr),
-        BinaryOp::ShiftLeft | BinaryOp::ShiftRight => Err(QueryError::new(
+        BinaryOp::Power | BinaryOp::ShiftLeft | BinaryOp::ShiftRight => Err(QueryError::new(
             QueryErrorCode::UnsupportedExpression,
             "query_engine.local_parquet_source.reader_predicate",
-            "reader predicate does not support bit-shift operators",
+            "reader predicate does not support POWER or bit-shift operators",
         )
         .with_fact("operator", op.to_string())),
     }

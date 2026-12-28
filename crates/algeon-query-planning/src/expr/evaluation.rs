@@ -91,6 +91,7 @@ impl Expr {
                     _ => true,
                 }
             },
+            Self::Binary { left, op: BinaryOp::Power, right, .. } => power_operands_can_fail(left, right),
             Self::Binary { left, op: op @ (BinaryOp::Add | BinaryOp::Subtract), right, .. } => {
                 match (left.data_type(column_type), right.data_type(column_type)) {
                     (Some(left_type), Some(right_type)) => {
@@ -188,6 +189,27 @@ fn is_infallible_integral_divisor(divisor: &Expr) -> bool {
     value != 0 && value != -1
 }
 
+/// Whether a [`BinaryOp::Power`] can fail on a row, given each operand that is a
+/// non-null literal.
+///
+/// Zero raised to a negative exponent is the only failure. A literal base other
+/// than zero rules it out, and so does a literal exponent that is not negative.
+pub fn power_can_fail(base: Option<f64>, exponent: Option<f64>) -> bool {
+    base.is_none_or(|base| base == 0.0) && exponent.is_none_or(|exponent| exponent < 0.0)
+}
+
+/// [`power_can_fail`] for the operands of a [`BinaryOp::Power`].
+pub(crate) fn power_operands_can_fail(base: &Expr, exponent: &Expr) -> bool {
+    power_can_fail(float64_literal(base), float64_literal(exponent))
+}
+
+fn float64_literal(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Literal(LiteralValue::Float64(value)) => Some(*value),
+        _ => None,
+    }
+}
+
 /// Whether a decimal `/` declared as `Decimal128(result_precision, _)` can
 /// fail on a row.
 ///
@@ -227,6 +249,17 @@ mod tests {
         assert!(!can_fail(&divide(Expr::literal(LiteralValue::Int32(2)))));
         assert!(can_fail(&divide(Expr::literal(LiteralValue::Int32(-1)))));
         assert!(!can_fail(&Expr::binary(Expr::column("f"), BinaryOp::Divide, Expr::column("f"))));
+
+        // Only a zero base with a negative exponent fails, and one literal can
+        // rule that pair out.
+        let power = |base: Expr, exponent: Expr| Expr::binary(base, BinaryOp::Power, exponent);
+        let float = |value: f64| Expr::literal(LiteralValue::Float64(value));
+        assert!(can_fail(&power(Expr::column("f"), Expr::column("f"))));
+        assert!(can_fail(&power(Expr::column("f"), float(-0.5))));
+        assert!(can_fail(&power(float(-0.0), Expr::column("f"))));
+        assert!(!can_fail(&power(Expr::column("f"), float(-0.0))));
+        assert!(!can_fail(&power(Expr::column("f"), float(f64::NAN))));
+        assert!(!can_fail(&power(float(2.0), Expr::column("f"))));
 
         // A guard limits the rows DataFusion evaluates the division on, and a
         // rewrite that adds rows can add rows where the guard holds.

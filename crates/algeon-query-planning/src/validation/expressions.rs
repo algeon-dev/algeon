@@ -20,7 +20,7 @@ use super::{
     types::{
         is_decimal_type, is_integral_type, require_arithmetic_type, require_boolean, require_comparable_types,
         require_compatible_types, require_date_or_timestamp, require_integral_type, require_list_element_type,
-        require_remainder_type, require_scalar_operator_value, require_string, require_timestamp,
+        require_power_type, require_remainder_type, require_scalar_operator_value, require_string, require_timestamp,
         require_timestamp_preserving_output, temporal_duration_binary_output_type,
     },
 };
@@ -495,6 +495,11 @@ fn validate_binary_expr_with_expected_type(
             require_remainder_type(&right_type, "modulo right operand")?;
             require_compatible_types(&left_type, &right_type, "modulo operands", ctx)?;
             Ok(left_type)
+        },
+        BinaryOp::Power => {
+            require_power_type(&left_type, "POWER base")?;
+            require_power_type(&right_type, "POWER exponent")?;
+            Ok(ArrowDataType::Float64)
         },
         BinaryOp::BitwiseAnd
         | BinaryOp::BitwiseOr

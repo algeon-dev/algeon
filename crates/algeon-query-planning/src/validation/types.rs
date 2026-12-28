@@ -137,6 +137,16 @@ pub(crate) fn require_remainder_type(data_type: &ArrowDataType, context: &'stati
     }
 }
 
+/// `POWER` runs on `Float64` operands only. DataFusion casts the arguments, so
+/// another type means a frontend dropped that cast.
+pub(crate) fn require_power_type(data_type: &ArrowDataType, context: &'static str) -> Result<()> {
+    if matches!(data_type, ArrowDataType::Float64) {
+        Ok(())
+    } else {
+        unsupported_type(context, data_type, "expected Float64")
+    }
+}
+
 pub(crate) fn require_arithmetic_type(data_type: &ArrowDataType, context: &'static str) -> Result<()> {
     if is_numeric_type(data_type) || is_decimal_type(data_type) {
         Ok(())

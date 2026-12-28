@@ -13,9 +13,10 @@ mod column;
 mod evaluation;
 mod literal;
 
-pub(crate) use self::evaluation::input_column_type;
+pub(crate) use self::evaluation::{input_column_type, power_operands_can_fail};
 pub use self::{
     column::{ColumnQualifier, ColumnRef},
+    evaluation::power_can_fail,
     literal::LiteralValue,
 };
 
@@ -788,6 +789,9 @@ impl fmt::Display for Expr {
             Self::IsNotNull(expr) => write!(f, "{expr} IS NOT NULL"),
             Self::Cast { expr, target_type } => write!(f, "CAST({expr} AS {target_type})"),
             Self::TryCast { expr, target_type } => write!(f, "TRY_CAST({expr} AS {target_type})"),
+            Self::Binary { left, op: BinaryOp::Power, right, output_type: None } => {
+                write!(f, "POWER({left}, {right})")
+            },
             Self::Binary { left, op, right, output_type } => {
                 write!(f, "({left} {op} {right})")?;
                 if let Some(output_type) = output_type {
@@ -1136,6 +1140,11 @@ pub enum BinaryOp {
     Divide,
     /// Arithmetic remainder.
     Modulo,
+    /// SQL `POWER` of a `Float64` base and a `Float64` exponent, producing
+    /// `Float64` with IEEE 754 values. Fails where both operands are valid, the
+    /// base is zero of either sign and the exponent is negative
+    /// ([`power_can_fail`]).
+    Power,
     /// Integer bitwise AND.
     BitwiseAnd,
     /// Integer bitwise OR.
@@ -1172,6 +1181,7 @@ impl fmt::Display for BinaryOp {
             Self::Multiply => "*",
             Self::Divide => "/",
             Self::Modulo => "%",
+            Self::Power => "POWER",
             Self::BitwiseAnd => "&",
             Self::BitwiseOr => "|",
             Self::BitwiseXor => "^",

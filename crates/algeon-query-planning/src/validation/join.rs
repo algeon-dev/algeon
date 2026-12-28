@@ -26,15 +26,16 @@ use super::{
     },
     types::{
         is_integral_type, require_arithmetic_type, require_boolean, require_comparable_types, require_compatible_types,
-        require_date_or_timestamp, require_integral_type, require_remainder_type, require_scalar_operator_key,
-        require_scalar_operator_value, require_string, temporal_duration_binary_output_type,
+        require_date_or_timestamp, require_integral_type, require_power_type, require_remainder_type,
+        require_scalar_operator_key, require_scalar_operator_value, require_string,
+        temporal_duration_binary_output_type,
     },
 };
 use crate::{
     backend::AnalysisContext,
     capability::{JoinForm, classify_join, expr_family},
     datatypes::{is_ast_null_aware_comparison_type, is_supported_arrow_cast, is_supported_ast_cast},
-    expr::{BinaryOp, ColumnQualifier, ColumnRef, DatePart, LiteralValue, UnaryMathOp},
+    expr::{BinaryOp, ColumnQualifier, ColumnRef, DatePart, LiteralValue, UnaryMathOp, power_operands_can_fail},
     plan::{JoinNode, JoinOutputColumn, JoinSide, JoinType, NodeId},
 };
 
@@ -576,6 +577,12 @@ fn validate_join_residual_expr(
                     require_no_ast_integer_division(&left_type)?;
                     Ok(left_type)
                 },
+                BinaryOp::Power => {
+                    require_power_type(&left_type, "join residual POWER base")?;
+                    require_power_type(&right_type, "join residual POWER exponent")?;
+                    require_no_ast_checked_power(left, right)?;
+                    Ok(ArrowDataType::Float64)
+                },
                 BinaryOp::BitwiseAnd | BinaryOp::BitwiseOr | BinaryOp::BitwiseXor => {
                     require_integral_type(&left_type, "join residual bitwise left operand")?;
                     require_integral_type(&right_type, "join residual bitwise right operand")?;
@@ -975,6 +982,11 @@ fn validate_post_join_residual_expr(
                     require_compatible_types(&left_type, &right_type, "post-join residual modulo operands", ctx)?;
                     Ok(left_type)
                 },
+                BinaryOp::Power => {
+                    require_power_type(&left_type, "post-join residual POWER base")?;
+                    require_power_type(&right_type, "post-join residual POWER exponent")?;
+                    Ok(ArrowDataType::Float64)
+                },
                 BinaryOp::BitwiseAnd
                 | BinaryOp::BitwiseOr
                 | BinaryOp::BitwiseXor
@@ -1268,6 +1280,21 @@ fn require_no_ast_integer_division(operand_type: &ArrowDataType) -> Result<()> {
             "native join residual AST does not evaluate integer division or remainder",
         )
         .with_fact("operand_type", format!("{operand_type:?}")));
+    }
+    Ok(())
+}
+
+/// The cudf AST raises zero to a negative power without failing, as IEEE 754
+/// does, so it takes only a power whose literal operand rules that out.
+fn require_no_ast_checked_power(base: &Expr, exponent: &Expr) -> Result<()> {
+    if power_operands_can_fail(base, exponent) {
+        return Err(QueryError::new(
+            QueryErrorCode::UnsupportedExpression,
+            "query_engine.join.validate_residual",
+            "native join residual AST does not evaluate a POWER that can fail",
+        )
+        .with_fact("base", base.to_string())
+        .with_fact("exponent", exponent.to_string()));
     }
     Ok(())
 }

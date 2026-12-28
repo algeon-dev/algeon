@@ -701,6 +701,7 @@ fn lower_join_ast_operator(op: BinaryOp) -> Result<AstOperator> {
         BinaryOp::Multiply => Ok(AstOperator::Mul),
         BinaryOp::Divide => Ok(AstOperator::Div),
         BinaryOp::Modulo => Ok(AstOperator::Mod),
+        BinaryOp::Power => Ok(AstOperator::Pow),
         BinaryOp::BitwiseAnd => Ok(AstOperator::BitwiseAnd),
         BinaryOp::BitwiseOr => Ok(AstOperator::BitwiseOr),
         BinaryOp::BitwiseXor => Ok(AstOperator::BitwiseXor),
