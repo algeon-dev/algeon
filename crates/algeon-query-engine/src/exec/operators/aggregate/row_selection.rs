@@ -13,13 +13,17 @@
 //! A position is NULL where a filter or `IGNORE NULLS` passes over the row. The argument itself is
 //! not masked, because a NULL in a selected row is a result. Calls that read the same positions
 //! from the same end share one state, so their outputs come from one row also when rows tie.
+//!
+//! The position columns are allocated in the domain of the frame. A join or a union can leave its
+//! output in another domain than the attempt's, and a frame that takes a column of a third domain
+//! copies all its other columns there.
 
 use std::collections::BTreeSet;
 
 use query_planning::prepared::WholeGroupStateAliases;
 
 use super::{
-    AggregateExpr, AggregateSpec, ArrowDataType, BinaryOp, CaseWhen, DataFrame, ExecutionContext, Expr,
+    AggregateExpr, AggregateSpec, ArrowDataType, BinaryOp, CaseWhen, DataFrame, Exec, ExecutionContext, Expr,
     LiteralValue, Result, cudf_query_error, lower_column_expr, lower_expr, unique_temp_column_name,
     whole_group::{Budget, run},
 };
@@ -74,8 +78,8 @@ pub(super) fn number_selectable_rows(
         .map_err(|error| cudf_query_error(OPERATION, "failed to read the arguments of selected rows", error))?;
 
     let position = unique_temp_column_name(&frame, "__algeon_native_row_position");
-    let frame = run(context, budget, "dataframe::with_position_column", |exec| {
-        frame.on(exec).with_position_column(position.as_str())
+    let frame = run(context, budget, "dataframe::with_position_column", |_| {
+        frame.on(Exec::RETAINED).with_position_column(position.as_str())
     })?;
     let positions = positions_read(&spec, position.as_str())?;
     let mut computed = Vec::<(String, Expr)>::new();
@@ -100,7 +104,7 @@ pub(super) fn number_selectable_rows(
     } else {
         let computed =
             computed.into_iter().map(|(name, read)| Ok((name, lower_expr(&read)?))).collect::<Result<Vec<_>>>()?;
-        run(context, budget, "dataframe::with_columns", |exec| frame.on(exec).with_columns(computed))?
+        run(context, budget, "dataframe::with_columns", |_| frame.on(Exec::RETAINED).with_columns(computed))?
     };
     Ok((frame, spec, Some(SelectableRows { arguments, calls })))
 }

@@ -107,8 +107,9 @@ pub(in crate::exec) fn execute_global_whole_group_aggregates(
     // A groupby over no rows has no group, while a global aggregate has one output row.
     let input = if frame.num_rows() == 0 { null_input_row(context, &frame, &mut exprs, budget)? } else { frame };
     let key = unique_temp_column_name(&input, "__algeon_native_global_group");
-    let input = run(context, budget, "dataframe::with_columns", |exec| {
-        input.on(exec).with_columns([(key.as_str(), lit(0_i8))])
+    // In the domain of the frame, see `row_selection.rs`.
+    let input = run(context, budget, "dataframe::with_columns", |_| {
+        input.on(Exec::RETAINED).with_columns([(key.as_str(), lit(0_i8))])
     })?;
     let grouped = AggregateSpec::new(vec![Expr::column(key)], exprs);
     let aggregate = lower_single_stage_grouped_aggregate_spec(&grouped)?;
