@@ -10,6 +10,7 @@ use std::{
 
 use arrow::{
     array::{ArrayRef, Float64Array, Int64Array, StringArray},
+    compute::cast,
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
@@ -32,6 +33,7 @@ use datafusion::{
         PhysicalExpr,
         expressions::{binary, col, lit},
     },
+    physical_optimizer::optimizer::PhysicalOptimizer,
     physical_plan::{StatisticsArgs, StatisticsContext, collect, displayable, empty::EmptyExec, filter::FilterExec},
     prelude::{ParquetReadOptions, SessionConfig, SessionContext},
 };
@@ -2385,6 +2387,49 @@ async fn distinct_edge_subquery_marks_undirected_edge_normalization_with_distinc
             })
             .expect("an undirected Python-compatible call normalizes its edges");
         assert_eq!(normalize.distinct_edge_pairs, distinct_edge_pairs, "{sql}");
+    }
+}
+
+/// Widening both endpoints keeps the reverse of every edge, so symmetric edges
+/// still need no normalization in an undirected call.
+#[tokio::test]
+async fn widening_cast_of_symmetric_edges_needs_no_normalization() {
+    // The analysis reads the endpoint swap from a projection above the scan, so
+    // the rule that moves the projection into the scan is left out.
+    let mut rules = PhysicalOptimizer::new().rules;
+    rules.retain(|rule| rule.name() != "ProjectionPushdown");
+    let state = SessionStateBuilder::new_with_default_features().with_physical_optimizer_rules(rules).build();
+    let ctx = SessionContext::new_with_state(state);
+    let dir = tempfile::tempdir().unwrap();
+    for (table, data_type) in [("narrow", DataType::Int32), ("wide", DataType::Int64)] {
+        let endpoint = |values| cast(&(Arc::new(Int64Array::from(values)) as ArrayRef), &data_type).unwrap();
+        let batch =
+            RecordBatch::try_from_iter([("src", endpoint(vec![0, 1, 2])), ("dst", endpoint(vec![1, 2, 0]))]).unwrap();
+        let path = dir.path().join(format!("{table}.parquet"));
+        let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        ctx.register_parquet(table, path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+    }
+    let mut spec = pagerank_spec();
+    spec.has_weight = false;
+    spec.graph_options.directed = false;
+    spec.graph_options.construction_policy = CugraphGraphConstructionPolicy::PythonCugraph;
+
+    for (table, endpoints, normalizes) in [
+        ("narrow", "src, dst", false),
+        ("narrow", "CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst", false),
+        ("wide", "CAST(src AS INT) AS src, CAST(dst AS INT) AS dst", true),
+    ] {
+        let sql = format!(
+            "SELECT {endpoints} FROM (SELECT src, dst FROM (SELECT src, dst FROM {table} UNION ALL \
+             SELECT dst AS src, src AS dst FROM {table}) AS e GROUP BY src, dst) AS symmetric"
+        );
+        let edge_source = ctx.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
+        let exec =
+            CugraphAlgoExec::try_new(spec.clone(), edge_source, vec![], None, None, NativeExecutionConfig::default())
+                .expect("undirected edge source should plan");
+        assert_eq!(exec.edge_normalize_inserted(), normalizes, "{sql}");
     }
 }
 

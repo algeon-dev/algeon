@@ -2277,8 +2277,8 @@ async fn cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("narrow.parquet");
     let batch = RecordBatch::try_from_iter([
-        ("a", Arc::new(Int32Array::from(vec![0, 1, 1, 2, 3])) as ArrayRef),
-        ("b", Arc::new(Int32Array::from(vec![1, 2, 2, 3, 0])) as ArrayRef),
+        ("src", Arc::new(Int32Array::from(vec![0, 1, 1, 2, 3])) as ArrayRef),
+        ("dst", Arc::new(Int32Array::from(vec![1, 2, 2, 3, 0])) as ArrayRef),
     ])
     .unwrap();
     let mut writer = ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
@@ -2286,14 +2286,14 @@ async fn cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores() {
     writer.close().unwrap();
     ctx.register_parquet("narrow", path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
 
-    let distinct = "SELECT DISTINCT a AS src, b AS dst FROM narrow";
-    let symmetric = "SELECT a AS src, b AS dst FROM (SELECT a, b FROM narrow UNION ALL SELECT b, a FROM narrow) AS e \
-                     GROUP BY a, b";
-    for (edges, directed, normalizes) in [
-        (distinct, true, false),
-        (distinct, false, true),
-        (symmetric, false, false),
-        ("SELECT a AS src, b AS dst FROM narrow", true, true),
+    let distinct = "SELECT DISTINCT src, dst FROM narrow";
+    let symmetric = "SELECT src, dst FROM (SELECT src, dst FROM narrow UNION ALL \
+                     SELECT dst AS src, src AS dst FROM narrow) AS e GROUP BY src, dst";
+    for (edges, directed, normalizes, distinct_pairs) in [
+        (distinct, true, false, true),
+        (distinct, false, true, true),
+        (symmetric, false, true, true),
+        ("SELECT src, dst FROM narrow", true, true, false),
     ] {
         let widened = format!("SELECT CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst FROM ({edges}) AS w");
         let mut scores = Vec::new();
@@ -2309,7 +2309,8 @@ async fn cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores() {
             );
             let physical = ctx.sql(&sql).await.expect(&sql).create_physical_plan().await.expect(&sql);
             let display = displayable(physical.as_ref()).indent(false).to_string();
-            assert!(display.contains(&format!("edge_normalize_inserted={normalizes}")), "{sql}: {display}");
+            let facts = format!("edge_normalize_inserted={normalizes}, distinct_edge_pairs={distinct_pairs},");
+            assert!(display.contains(&facts), "{sql}: {display}");
             let batches = collect(physical, ctx.task_ctx()).await.expect(&sql);
             let batch = single_batch(&batches);
             assert_eq!(batch.column(0).data_type(), &output, "{sql}");
