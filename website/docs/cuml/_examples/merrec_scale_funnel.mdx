@@ -62,7 +62,7 @@ Pokémon items in July or August. They form the seed group. The other
 <summary>SQL: compare audiences with PageRank, kNN and XGBoost</summary>
 
 <CodeBlock language="sql" className="no-collapse" folds={[
-  {to: '), affinity AS (', label: 'the Pokemon seed, the eligible shoppers and the like graph'},
+  {to: '), graph_audience AS (', label: 'the Pokemon seed buyers and the eligible shoppers'},
   {from: '), shoppers AS (', label: 'membership flags, per-audience ranks and the evaluation'},
 ]}>{capture.sql}</CodeBlock>
 
@@ -72,7 +72,7 @@ aggregation with this query. The recorded timings exclude this variant.
 ```sql
 SELECT id AS user_id, rank_pool AS priority
 FROM ranked
-WHERE in_pool = 1
+WHERE in_pool
   AND rank_pool <= 5000
 ORDER BY rank_pool;
 ```

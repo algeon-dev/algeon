@@ -250,9 +250,8 @@ and checked timestamp arithmetic, union inputs that read one producer twice,
 and rejection and memory-failure diagnostics), the configuration above, and
 cached source files. Single-run statements report that run's latency.
 
-Statements `08`, `09`, `12`, `27`, `30` and `31` were recaptured on
-2026-10-15 with a release server built from commit `d4b48c569` and the
-configuration above. After `--register` and a `CREATE EXTERNAL TABLE` for
+Statements `12` and `31` were recaptured on 2026-10-15 with a release server
+built from commit `d4b48c569` and the configuration above. After `--register` and a `CREATE EXTERNAL TABLE` for
 `mr_taste64` over the existing `14_taste64` output, one server ran `08`,
 `09`, `10`, `12`, `13`, `27`, `30` and `31` with `--repeats 4`, in that
 order. The table reports the median of runs 2 to 4. The guide capture for
@@ -268,17 +267,23 @@ read by both graph calls, and the fragment count includes those two
 producers. The result rows of `10`, `32` and `33` are identical to the
 2026-10-07 captures.
 
-Each run record of the nine 2026-10-15 captures carries
+Each run record of the 2026-10-15 and 2026-12-28 captures carries
 `source_cache_resident`, the resident fraction of each source file measured
 with `mincore` before the run; for each statement it did not change across
 runs 2 to 4.
 
-Statements `11`, `13`, `15` to `21`, `23`, `24`, `28`, `29` and `30` were
+Statements `11`, `13`, `15` to `21`, `23`, `24`, `28` and `29` were
 recaptured on 2026-12-22 with a release server built from commit `acae774e5`
 plus the change that renamed the function options, the configuration above and
-cached source files. `30` ran four times and the others three times, except
-`19` to `21`, which ran once. `mr_taste64` was created from `14_taste64.sql`
-on the same server.
+cached source files. They ran three times, except `19` to `21`, which ran
+once. `mr_taste64` was created from `14_taste64.sql` on the same server.
+
+Statements `08`, `09`, `27` and `30` were rewritten and recaptured on
+2026-12-28 with a release server built from commit `a48c96c02` and the
+configuration above. One server created `mr_taste64` from `14_taste64.sql`,
+then ran each statement four times back to back. The result rows of `08` and
+`27` are identical to the earlier captures, and `09` returned the same groups
+under other numbers.
 
 `22` was not recaptured. On that server it stops with
 `query_memory_limit_exceeded` under the 90 GiB query limit, as does
@@ -287,8 +292,8 @@ on the same server.
 | File | Runs | Median after first (s) | Native fragments | Host boundaries | Allocator peak (GiB) |
 |---|---:|---:|---:|---:|---:|
 | `07_brand_overlap.sql` | 3 | 6.12 | 3 | 0 | 17.20 |
-| `08_brand_twins.sql` | 4 | 3.34 | 6 | 0 | 75.07 |
-| `09_shopping_worlds.sql` | 4 | 5.85 | 7 | 0 | 54.79 |
+| `08_brand_twins.sql` | 4 | 2.13 | 6 | 0 | 37.83 |
+| `09_shopping_worlds.sql` | 4 | 4.06 | 7 | 0 | 27.76 |
 | `10_barbie_tie_ins.sql` | 4 | 3.05 | 11 | 0 | 29.70 |
 | `11_brand_map.sql` | 3 | 5.27 | 12 | 0 | 44.53 |
 | `12_session_audit.sql` | 4 | 1.58 | 2 | 0 | 33.83 |
@@ -304,10 +309,10 @@ on the same server.
 | `23_propensity_logreg.sql` | 3 | 8.52 | 4 | 0 | 75.18 |
 | `24_propensity_forest.sql` | 3 | 11.11 | 4 | 0 | 75.18 |
 | `25_gmv_forecast.sql` | 3 | 30.06 | 4 | 0 | 21.79 |
-| `27_propensity_xgboost.sql` | 4 | 6.54 | 3 | 0 | 44.94 |
+| `27_propensity_xgboost.sql` | 4 | 2.54 | 3 | 0 | 26.32 |
 | `28_ann_exact_10k.sql` | 3 | 0.30 | 4 | 0 | 1.56 |
 | `29_ann_cagra_10k.sql` | 3 | 8.32 | 4 | 0 | 2.04 |
-| `30_audience_funnel.sql` | 4 | 4.87 | 12 | 0 | 55.03 |
+| `30_audience_funnel.sql` | 4 | 3.64 | 12 | 0 | 24.99 |
 | `31_world_bridges.sql` | 4 | 8.15 | 15 | 0 | 54.46 |
 | `32_barbie_control_hot_wheels.sql` | 4 | 3.03 | 11 | 0 | 29.70 |
 | `33_barbie_control_nike.sql` | 4 | 3.02 | 11 | 0 | 29.68 |
@@ -317,6 +322,6 @@ produced it.
 
 Results that vary between runs: ForceAtlas2 coordinates, Leiden community
 numbers (the grouping itself repeated, in `31` as well), KMeans persona sizes, the lookalike
-count (19,124 to 19,126 across the four `30` runs, from distance ties that also move the `13`
+count (19,123 to 19,125 across the four `30` runs, from distance ties that also move the `13`
 count by a few shoppers), logistic regression buyer counts (by up to 28), and ANN mean
 distances. The other statements returned identical rows in every run.

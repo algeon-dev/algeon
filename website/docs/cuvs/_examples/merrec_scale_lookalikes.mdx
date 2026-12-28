@@ -7,20 +7,19 @@ import ResultTable from '@site/src/components/datasets/ResultTable';
 a Pokémon listing in the observation window. Among lookalikes without prior
 views, the purchase rate was 0.034%, close to the eligible baseline of 0.033%.
 
-The first CTEs count views before September 1, 2023 in the 64 busiest categories.
-Shoppers need at least 20 views across those categories to qualify. Each
-feature is the square root of the share of a shopper's views in one category.
-The 1,302 eligible shoppers who bought Pokémon items in July or August form
-the seed group. `candidates` excludes them.
+The prepared table `mr_taste64` describes each shopper with at least 20 views
+before September 1, 2023 in the 64 busiest categories. Each of its 64 features
+is the square root of the share of a shopper's views in one category. The
+[approximate search example](../udtfs/cuvs_cagra.mdx?dataset=merrec#examples)
+includes the SQL that builds it.
 
-The query finds 20 neighbors per seed buyer, removes duplicates, groups
-shoppers by whether they previously viewed Pokémon listings and joins their
-September and October purchases.
+`pokemon` flags who viewed a Pokémon listing before September, who bought in
+July or August and who bought later. The 1,302 July and August buyers with a
+taste vector form the seed group, and `candidates` excludes them. The query
+finds 20 neighbors per seed buyer and counts the later buyers in each audience.
 
 <QueryDetails title="find lookalikes and check previous views">
-<CodeBlock language="sql" className="no-collapse" folds={[
-  {to: '), lookalikes AS (', label: 'the 64 category-share features, eligibility and the seed buyers'},
-]}>{capture.sql}</CodeBlock>
+<CodeBlock language="sql" className="no-collapse">{capture.sql}</CodeBlock>
 </QueryDetails>
 
 <ResultTable columns={['Audience', 'Shoppers', 'Later buyers', 'Purchase rate']}

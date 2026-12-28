@@ -2,64 +2,64 @@
  "license": "CC-BY-NC-4.0; derived from the MerRec dataset, Copyright Mercari, Inc.; see LICENSE-MERREC.md in this directory",
  "name": "27_propensity_xgboost",
  "sql_file": "fixture/demo/merrec/scripts/scale/27_propensity_xgboost.sql",
- "sql": "WITH test AS (\n  SELECT e.user_id AS id,\n    CAST(SUM(CASE WHEN e.event_time < TIMESTAMP '2023-09-01 00:00:00' AND e.event_type = 'item_view' THEN 1 ELSE 0 END) AS REAL) AS views,\n    CAST(SUM(CASE WHEN e.event_time < TIMESTAMP '2023-09-01 00:00:00' AND e.event_type = 'item_like' THEN 1 ELSE 0 END) AS REAL) AS likes,\n    CAST(SUM(CASE WHEN e.event_time < TIMESTAMP '2023-09-01 00:00:00' AND e.event_type IN ('item_add_to_cart_tap', 'offer_make', 'buy_start') THEN 1 ELSE 0 END) AS REAL) AS intents,\n    CAST(SUM(CASE WHEN e.event_time < TIMESTAMP '2023-09-01 00:00:00' AND e.event_type = 'buy_comp' THEN 1 ELSE 0 END) AS REAL) AS buys,\n    CAST(SUM(CASE WHEN e.event_time < TIMESTAMP '2023-09-01 00:00:00' AND e.event_type = 'buy_comp' THEN i.price ELSE 0 END) AS REAL) AS gmv,\n    CAST(SUM(CASE WHEN e.event_time >= TIMESTAMP '2023-08-02 00:00:00' AND e.event_time < TIMESTAMP '2023-09-01 00:00:00' AND e.event_type = 'item_view' THEN 1 ELSE 0 END) AS REAL) AS views_30d,\n    CAST(SUM(CASE WHEN e.event_time >= TIMESTAMP '2023-08-02 00:00:00' AND e.event_time < TIMESTAMP '2023-09-01 00:00:00' AND e.event_type = 'item_like' THEN 1 ELSE 0 END) AS REAL) AS likes_30d,\n    CAST(SUM(CASE WHEN e.event_time >= TIMESTAMP '2023-08-02 00:00:00' AND e.event_time < TIMESTAMP '2023-09-01 00:00:00' AND e.event_type IN ('item_add_to_cart_tap', 'offer_make', 'buy_start') THEN 1 ELSE 0 END) AS REAL) AS intents_30d,\n    CAST(SUM(CASE WHEN e.event_time >= TIMESTAMP '2023-08-02 00:00:00' AND e.event_time < TIMESTAMP '2023-09-01 00:00:00' AND e.event_type = 'buy_comp' THEN 1 ELSE 0 END) AS REAL) AS buys_30d,\n    CAST(SUM(CASE WHEN e.event_time < TIMESTAMP '2023-09-01 00:00:00' THEN i.price ELSE 0 END) / SUM(CASE WHEN e.event_time < TIMESTAMP '2023-09-01 00:00:00' THEN 1 ELSE 0 END) AS REAL) AS mean_price,\n    CAST(MAX(CASE WHEN e.event_time >= TIMESTAMP '2023-09-01 00:00:00' AND e.event_type = 'buy_comp' THEN 1 ELSE 0 END) AS INT) AS label\n  FROM merrec_events e JOIN merrec_items i ON i.item_id = e.item_id\n  WHERE e.event_time >= TIMESTAMP '2023-06-01 00:00:00' AND e.event_time < TIMESTAMP '2023-10-01 00:00:00'\n  GROUP BY e.user_id\n  HAVING SUM(CASE WHEN e.event_time < TIMESTAMP '2023-09-01 00:00:00' AND e.event_type = 'item_view' THEN 1 ELSE 0 END) >= 20\n),\nscores AS (\n  SELECT id, prediction AS score FROM cuml_forest_predict(\n    input => (SELECT id, LN(1 + views) AS views, LN(1 + likes) AS likes, LN(1 + intents) AS intents, LN(1 + buys) AS buys, LN(1 + gmv) AS gmv, LN(1 + views_30d) AS views_30d, LN(1 + likes_30d) AS likes_30d, LN(1 + intents_30d) AS intents_30d, LN(1 + buys_30d) AS buys_30d, LN(1 + mean_price) AS mean_price FROM test ORDER BY id),\n    model => 'propensity_xgb.json', model_format => 'xgboost_json')\n), ranked AS (\n  SELECT t.label, t.buys_30d,\n         ROW_NUMBER() OVER (ORDER BY s.score DESC, t.id) AS rk,\n         COUNT(*) OVER () AS shoppers,\n         SUM(CASE WHEN t.buys_30d > 0 THEN 1 ELSE 0 END) OVER () AS rule_size\n  FROM scores s JOIN test t ON t.id = s.id\n)\nSELECT MAX(shoppers) AS shoppers, MAX(shoppers) / 100 AS top_1pct, MAX(rule_size) AS rule_size,\n       SUM(label) AS buyers,\n       SUM(CASE WHEN rk <= shoppers / 100 THEN label ELSE 0 END) AS model_top_1pct_buyers,\n       SUM(CASE WHEN rk <= rule_size THEN label ELSE 0 END) AS model_rule_size_buyers,\n       SUM(CASE WHEN buys_30d > 0 THEN label ELSE 0 END) AS rule_buyers\nFROM ranked;\n",
- "binary_sha256": "f11352d8a2bb6873bf466b15698bbfb67d797a55d1a1dccbfb6713ca0e422969",
+ "sql": "WITH events AS (\n  SELECT user_id, event_type, price,\n         event_time < '2023-09-01' AS history,\n         event_time >= '2023-08-02' AND event_time < '2023-09-01' AS last_30d\n  FROM merrec_events JOIN merrec_items USING (item_id)\n  WHERE event_time >= '2023-06-01' AND event_time < '2023-10-01'\n), shoppers AS (\n  SELECT user_id AS id,\n    LN(1 + CAST(COUNT(*) FILTER (WHERE history AND event_type = 'item_view') AS REAL)) AS views,\n    LN(1 + CAST(COUNT(*) FILTER (WHERE history AND event_type = 'item_like') AS REAL)) AS likes,\n    LN(1 + CAST(COUNT(*) FILTER (WHERE history AND event_type IN ('item_add_to_cart_tap', 'offer_make', 'buy_start')) AS REAL)) AS intents,\n    LN(1 + CAST(COUNT(*) FILTER (WHERE history AND event_type = 'buy_comp') AS REAL)) AS buys,\n    LN(1 + CAST(COALESCE(SUM(price) FILTER (WHERE history AND event_type = 'buy_comp'), 0) AS REAL)) AS gmv,\n    LN(1 + CAST(COUNT(*) FILTER (WHERE last_30d AND event_type = 'item_view') AS REAL)) AS views_30d,\n    LN(1 + CAST(COUNT(*) FILTER (WHERE last_30d AND event_type = 'item_like') AS REAL)) AS likes_30d,\n    LN(1 + CAST(COUNT(*) FILTER (WHERE last_30d AND event_type IN ('item_add_to_cart_tap', 'offer_make', 'buy_start')) AS REAL)) AS intents_30d,\n    LN(1 + CAST(COUNT(*) FILTER (WHERE last_30d AND event_type = 'buy_comp') AS REAL)) AS buys_30d,\n    LN(1 + CAST(AVG(price) FILTER (WHERE history) AS REAL)) AS mean_price,\n    COUNT(*) FILTER (WHERE last_30d AND event_type = 'buy_comp') > 0 AS recent_buyer,\n    COALESCE(BOOL_OR(event_type = 'buy_comp') FILTER (WHERE NOT history), false) AS later_buyer\n  FROM events\n  GROUP BY user_id\n  HAVING COUNT(*) FILTER (WHERE history AND event_type = 'item_view') >= 20\n), ranked AS (\n  SELECT recent_buyer, later_buyer,\n         ROW_NUMBER() OVER (ORDER BY prediction DESC, id) AS rk,\n         COUNT(*) OVER () AS shoppers,\n         SUM(CAST(recent_buyer AS INT)) OVER () AS rule_size\n  FROM cuml_forest_predict(\n    input => (SELECT * FROM shoppers),\n    input_columns => ['recent_buyer', 'later_buyer'],\n    model => 'propensity_xgb.json', model_format => 'xgboost_json')\n)\nSELECT MAX(shoppers) AS shoppers, MAX(shoppers) / 100 AS top_1pct,\n       MAX(rule_size) AS rule_size,\n       COUNT(*) FILTER (WHERE later_buyer) AS buyers,\n       COUNT(*) FILTER (WHERE later_buyer AND rk <= shoppers / 100) AS model_top_1pct_buyers,\n       COUNT(*) FILTER (WHERE later_buyer AND rk <= rule_size) AS model_rule_size_buyers,\n       COUNT(*) FILTER (WHERE later_buyer AND recent_buyer) AS rule_buyers\nFROM ranked;\n",
+ "binary_sha256": "f6d861dd3e1239c0a46d7cfff69e1fcc0e9574e9547b61fcfb32437f2b9b11b8",
  "server_config": "fixture/demo/merrec/scripts/scale/server.toml",
  "runs": [
   {
    "name": "27_propensity_xgboost_r1",
-   "query_id": "379cc1a5-48bd-4932-87e5-c531ec4fb910",
-   "elapsed_s": 6.837735884124413,
+   "query_id": "d3f1eaec-f398-4c8b-a2e4-79d9ea06f0bd",
+   "elapsed_s": 2.586967477109283,
    "native_fragments": 3,
    "host_boundaries": 0,
-   "allocator_peak_bytes": 48251310663,
+   "allocator_peak_bytes": 28264492659,
    "query_limit_bytes": 96636764160,
    "source_cache_resident": {
-    "items.parquet": 0.2425,
-    "events.parquet": 0.3038
+    "items.parquet": 0.2629,
+    "events.parquet": 0.7811
    }
   },
   {
    "name": "27_propensity_xgboost_r2",
-   "query_id": "db235d1a-940c-4c0f-bd4a-22b414d16aff",
-   "elapsed_s": 6.535526184132323,
+   "query_id": "ca8ff66e-f801-4acd-bdb8-022bb232f859",
+   "elapsed_s": 2.5404916419647634,
    "native_fragments": 3,
    "host_boundaries": 0,
-   "allocator_peak_bytes": 48251310663,
+   "allocator_peak_bytes": 28264492659,
    "query_limit_bytes": 96636764160,
    "source_cache_resident": {
-    "items.parquet": 0.2813,
-    "events.parquet": 0.3038
+    "items.parquet": 0.2629,
+    "events.parquet": 0.7811
    }
   },
   {
    "name": "27_propensity_xgboost_r3",
-   "query_id": "7437251a-1df1-4b9b-af13-9b96740040d2",
-   "elapsed_s": 6.549479904118925,
+   "query_id": "b96223f4-3f52-4189-a605-f0b3b5049824",
+   "elapsed_s": 2.542571821017191,
    "native_fragments": 3,
    "host_boundaries": 0,
-   "allocator_peak_bytes": 48251310663,
+   "allocator_peak_bytes": 28264492659,
    "query_limit_bytes": 96636764160,
    "source_cache_resident": {
-    "items.parquet": 0.2813,
-    "events.parquet": 0.3038
+    "items.parquet": 0.2629,
+    "events.parquet": 0.7811
    }
   },
   {
    "name": "27_propensity_xgboost_r4",
-   "query_id": "0d8d0660-10a0-48c1-8369-44887fea183d",
-   "elapsed_s": 6.537845919840038,
+   "query_id": "b81bb346-ccf6-4929-b4f5-f0a2b3adf245",
+   "elapsed_s": 2.5395125939976424,
    "native_fragments": 3,
    "host_boundaries": 0,
-   "allocator_peak_bytes": 48251310663,
+   "allocator_peak_bytes": 28264492659,
    "query_limit_bytes": 96636764160,
    "source_cache_resident": {
-    "items.parquet": 0.2813,
-    "events.parquet": 0.3038
+    "items.parquet": 0.2629,
+    "events.parquet": 0.7811
    }
   }
  ],
- "median_elapsed_s_after_first": 6.537845919840038,
+ "median_elapsed_s_after_first": 2.5404916419647634,
  "rows": 1,
  "identical_results_across_runs": true,
  "schema": [

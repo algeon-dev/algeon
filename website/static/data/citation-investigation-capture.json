@@ -26,8 +26,7 @@
   "binary_sha256": "2a7d00474c8f4f2409d408119fdc9cf9dbc925712557dfe0de563fff4105d3a9",
   "notes": [
     "BFS path mode returns one shortest path; the relational path check enumerates all 10 two-hop chains for these seed records.",
-    "The reach SQL was migrated to vertices after capture. Captured rows and measurements come from the equivalent normalized BFS call.",
-    "Bibliography SQL uses native_preferred. native_required rejects distributed aggregate lowering in this query. The saved observation records CPU/GPU boundaries; no SQL workaround was used."
+    "The reach SQL was migrated to vertices after capture. Captured rows and measurements come from the equivalent normalized BFS call."
   ],
   "reach": {
     "name": "citation-reach",
@@ -164,9 +163,9 @@
   },
   "bibliography": {
     "name": "citation-bibliography",
-    "captured_at_utc": "2026-10-07T05:44:39.803128+00:00",
-    "sql": "CREATE OR REPLACE VIEW similarity_seed AS\nSELECT paper_id, title, n_references\nFROM papers\nWHERE title = 'Attention is all you need' AND year = 2017;\n\nCREATE OR REPLACE VIEW similarity_candidates AS\nSELECT p.paper_id, p.title, p.n_references, p.year\nFROM papers p\nWHERE p.year BETWEEN 2017 AND 2020\n  AND p.n_references >= 10\n  AND p.primary_fos IN (\n    'Natural language processing', 'Language model',\n    'Machine translation', 'Question answering');\n\nCREATE OR REPLACE VIEW bibliography_edges AS\nSELECT e.src, -e.dst AS dst\nFROM citation_edges e\nJOIN (\n  SELECT paper_id FROM similarity_seed\n  UNION\n  SELECT paper_id FROM similarity_candidates\n) selected ON selected.paper_id = e.src;\n\nSELECT p.year, p.title, p.n_references,\n       ROUND(r.similarity, 3) AS jaccard\nFROM cugraph_jaccard(\n  edges => (SELECT src, dst FROM bibliography_edges),\n  vertex_pairs => (\n    SELECT s.paper_id AS first, c.paper_id AS second\n    FROM similarity_seed s\n    CROSS JOIN similarity_candidates c\n    WHERE LOWER(c.title) <> LOWER(s.title)),\n  directed => false) r\nJOIN papers p ON p.paper_id = r.second\nORDER BY r.similarity DESC, p.paper_id\nLIMIT 5;",
-    "query_id": "8ec2c7b0-eda2-4f77-ba72-7159c7b14797",
+    "captured_at_utc": "2026-12-28T05:13:03.524783+00:00",
+    "sql": "WITH seed AS (\n  SELECT paper_id, title FROM papers\n  WHERE title = 'Attention is all you need' AND year = 2017\n), candidates AS (\n  SELECT p.paper_id FROM papers p, seed\n  WHERE p.year BETWEEN 2017 AND 2020 AND p.n_references >= 10\n    AND p.primary_fos IN ('Natural language processing', 'Language model',\n                          'Machine translation', 'Question answering')\n    AND LOWER(p.title) <> LOWER(seed.title)\n)\nSELECT p.year, p.title, p.n_references, ROUND(r.similarity, 3) AS jaccard\nFROM cugraph_jaccard(\n  edges => (SELECT src, -dst AS dst FROM citation_edges\n            WHERE src IN (SELECT paper_id FROM seed\n                          UNION ALL SELECT paper_id FROM candidates)),\n  vertex_pairs => (SELECT s.paper_id AS first, c.paper_id AS second\n                   FROM seed s CROSS JOIN candidates c),\n  directed => false) r\nJOIN papers p ON p.paper_id = r.second\nORDER BY r.similarity DESC, p.paper_id\nLIMIT 5;",
+    "query_id": "61da5742-4a72-44af-bd03-f4f4b75e1d6c",
     "rows": [
       {
         "year": 2018,
@@ -199,13 +198,17 @@
         "jaccard": 0.231
       }
     ],
-    "stats_path": "target/demo-review/citation-bibliography.stats.txt",
+    "stats_path": "/mnt/algeon-nvme/algeon/work/demo-recapture-2026-12-28/misc/results/bibliography_r1.stats.txt.gz",
     "execution": {
-      "post_native_execution_path": "mixed",
-      "native_plan_fragment_count": "2",
-      "host_datafusion_boundary_count": "1"
+      "post_native_execution_path": "native",
+      "native_plan_fragment_count": "3",
+      "host_datafusion_boundary_count": "0"
     },
-    "execution_mode": "native_preferred"
+    "execution_mode": "native_required",
+    "environment": {
+      "server_sha256": "f6d861dd3e1239c0a46d7cfff69e1fcc0e9574e9547b61fcfb32437f2b9b11b8",
+      "source_config": "fixture/demo/citation_network/scripts/scale/server.toml"
+    }
   },
   "shared_references": {
     "name": "citation-shared-references",
@@ -264,9 +267,9 @@
   },
   "communities": {
     "name": "citation-communities",
-    "captured_at_utc": "2026-10-07T05:42:41.593059+00:00",
-    "sql": "CREATE OR REPLACE VIEW ai_nodes AS\nSELECT paper_id FROM papers\nWHERE year >= 2010 AND primary_fos IN (\n  'Deep learning', 'Artificial neural network', 'Convolutional neural network',\n  'Recurrent neural network', 'Natural language processing',\n  'Reinforcement learning', 'Image segmentation', 'Feature extraction',\n  'Object detection', 'Speech recognition');\n\nCREATE OR REPLACE VIEW ai_edges AS\nSELECT e.src, e.dst\nFROM citation_edges e\nJOIN ai_nodes a ON a.paper_id = e.src\nJOIN ai_nodes b ON b.paper_id = e.dst;\n\nWITH community_fos AS (\n  SELECT c.community, p.primary_fos, COUNT(*) AS n\n  FROM cugraph_louvain(edges => (SELECT src, dst FROM ai_edges)) c\n  JOIN papers p ON p.paper_id = c.vertex\n  GROUP BY c.community, p.primary_fos),\nranked AS (\n  SELECT SUM(n) OVER (PARTITION BY community) AS members,\n         ROW_NUMBER() OVER (PARTITION BY community ORDER BY n DESC) AS rn,\n         primary_fos,\n         n\n  FROM community_fos)\nSELECT members, rn, primary_fos, n\nFROM ranked\nWHERE members > 2500 AND rn <= 3\nORDER BY members DESC, rn;",
-    "query_id": "467067d6-4250-474c-aef5-96c66b38560f",
+    "captured_at_utc": "2026-12-28T05:13:02.628183+00:00",
+    "sql": "WITH ai_papers AS (\n  SELECT paper_id, primary_fos FROM papers\n  WHERE year >= 2010 AND primary_fos IN (\n    'Deep learning', 'Artificial neural network', 'Convolutional neural network',\n    'Recurrent neural network', 'Natural language processing',\n    'Reinforcement learning', 'Image segmentation', 'Feature extraction',\n    'Object detection', 'Speech recognition')\n)\nSELECT SUM(COUNT(*)) OVER (PARTITION BY community) AS members,\n       ROW_NUMBER() OVER (PARTITION BY community ORDER BY COUNT(*) DESC, primary_fos) AS rn,\n       primary_fos, COUNT(*) AS n\nFROM cugraph_louvain(\n  edges => (SELECT src, dst FROM citation_edges\n            WHERE src IN (SELECT paper_id FROM ai_papers)\n              AND dst IN (SELECT paper_id FROM ai_papers))) c\nJOIN ai_papers p ON p.paper_id = c.vertex\nGROUP BY community, primary_fos\nQUALIFY members > 2500 AND rn <= 3\nORDER BY members DESC, rn;",
+    "query_id": "05d0a94f-6841-4cbc-9bf0-3301fc53b52b",
     "rows": [
       {
         "members": 7172,
@@ -359,13 +362,17 @@
         "n": 342
       }
     ],
-    "stats_path": "target/demo-review/citation-communities.stats.txt",
+    "stats_path": "/mnt/algeon-nvme/algeon/work/demo-recapture-2026-12-28/misc/results/communities_r1.stats.txt.gz",
     "execution": {
       "post_native_execution_path": "native",
       "native_plan_fragment_count": "2",
       "host_datafusion_boundary_count": "0"
     },
-    "execution_mode": "native_required"
+    "execution_mode": "native_required",
+    "environment": {
+      "server_sha256": "f6d861dd3e1239c0a46d7cfff69e1fcc0e9574e9547b61fcfb32437f2b9b11b8",
+      "source_config": "fixture/demo/citation_network/scripts/scale/server.toml"
+    }
   },
   "independent_validation": {
     "citation-path-check": "Native results match independent DuckDB query, all fields and row order.",

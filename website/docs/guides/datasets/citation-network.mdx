@@ -68,13 +68,11 @@ CREATE OR REPLACE EXTERNAL TABLE paper_fos
 STORED AS PARQUET LOCATION 'fixture/demo/citation_network/v1/parquet/paper_fos.parquet';
 ```
 
-The bibliography query combines CPU and GPU work. Allow a mixed plan
-and run the [initialization file](../../reference/server-configuration.mdx#startup-sql)
+Run the [initialization file](../../reference/server-configuration.mdx#startup-sql)
 on each start.
 
 ```bash
-ALGEON_SERVER_INIT_SQL="$PWD/citation-init.sql" \
-  ALGEON_SERVER_NATIVE_EXECUTION_MODE=native_preferred target/release/algeon_server
+ALGEON_SERVER_INIT_SQL="$PWD/citation-init.sql" target/release/algeon_server
 ```
 
 [Connect with ADBC](../../integration/flight-sql-server.mdx#connect-with-adbc)
@@ -137,9 +135,8 @@ record.
 The [investigation capture](/data/citation-investigation-capture.json) contains
 the SQL, returned rows, query IDs and source counts. A separate SQL check
 enumerates the ten BERT-to-LSTM intermediates and another returns the eight
-shared references. Independent relational checks matched both results. The
-bibliography query used mixed execution; the other captured queries ran
-natively. Execution details are recorded with each query.
+shared references. Independent relational checks matched both results. All
+captured queries ran natively. Execution details are recorded with each query.
 
 The [query timings](/data/demo-query-timings.json) include planning, execution
 and result receipt.
