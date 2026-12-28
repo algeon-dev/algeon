@@ -30,7 +30,6 @@ use super::{
     CugraphAlgorithmSpec, CugraphRelationRole, CugraphVertexIdDomain, PredicateSourceColumnRole,
     error::{VERTEX_DTYPE_MISMATCH, missing_column, unsupported_column_type},
     input_types::{FLOAT_VALUE_DTYPES, accepted_edge_id_dtypes},
-    types::NUMERIC_VERTEX_DTYPES,
     vertex_id_domain_for_call,
 };
 #[cfg(not(feature = "cugraph"))]
