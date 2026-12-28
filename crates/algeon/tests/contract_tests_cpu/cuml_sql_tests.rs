@@ -1237,8 +1237,8 @@ async fn forest_predict_binds_wide_columns_by_the_stored_feature_names() {
             let error = error.find_algeon_error().unwrap();
             assert_eq!(error.fact_value("reason"), Some("forest_feature_names_mismatch"), "{model}: {columns}");
             let detail = error.client_detail().unwrap();
-            assert_eq!(detail.value("missing_features"), missing, "{model}: {columns}");
-            assert_eq!(detail.value("extra_features"), extra, "{model}: {columns}");
+            assert_eq!(detail.value("missing_features").as_deref(), missing, "{model}: {columns}");
+            assert_eq!(detail.value("extra_features").as_deref(), extra, "{model}: {columns}");
             assert_eq!(error.message().contains("case-sensitive"), missing == Some("'Country'"), "{}", error.message());
         }
     }

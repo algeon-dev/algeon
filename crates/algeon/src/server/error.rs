@@ -599,7 +599,7 @@ fn status_with_error_metadata(mut status: Status, error: &Error) -> Status {
         (BLOCKING_SUBJECT_METADATA_KEY, "blocking_subject"),
     ] {
         let value = error.client_detail().and_then(|detail| detail.value(detail_key));
-        insert_metadata_value(status.metadata_mut(), metadata_key, detail_key, value, &mut omitted);
+        insert_metadata_value(status.metadata_mut(), metadata_key, detail_key, value.as_deref(), &mut omitted);
     }
     insert_fact_metadata(status.metadata_mut(), PREDICATE_ROLE_METADATA_KEY, error, "predicate_role", &mut omitted);
     insert_fact_metadata(status.metadata_mut(), REASON_METADATA_KEY, error, "reason", &mut omitted);
@@ -2249,7 +2249,10 @@ mod tests {
             native::final_plan_requirement_error(plan.as_ref(), FinalPlanDisposition::DataFusion, Some(&report));
 
         assert!(!error.message().contains(COLUMN), "{}", error.message());
-        assert_eq!(error.client_detail().and_then(|detail| detail.value("unsupported_column")), Some(COLUMN));
+        assert_eq!(
+            error.client_detail().and_then(|detail| detail.value("unsupported_column")).as_deref(),
+            Some(COLUMN)
+        );
         assert!(!error.facts().log_safe_projection().rendered().unwrap_or_default().contains(COLUMN));
 
         let (status, logs) = with_captured_logs(|| adapter_error_to_status(&error));
@@ -2425,7 +2428,6 @@ mod tests {
     #[test]
     fn caller_identifier_rejections_keep_identifiers_out_of_message_and_logs() {
         const FIELD: &str = "sentinel_feature_column";
-        const ACTUAL_TYPE: &str = "List(Field { name: \"sentinel_item\" })";
         let context = DenseRelationErrorContext {
             family: "cuML",
             operation_fact: "cuml_operation",
@@ -2442,8 +2444,10 @@ mod tests {
         )
         .with_fact("reason", "missing_feature_column")
         .with_fact("column", FIELD);
+        let actual_type =
+            DataType::new_list(DataType::Struct(vec![Field::new("sentinel_item", DataType::Int64, true)].into()), true);
         let cases = [
-            (context.unsupported_type("cuml_tsvd", "input", FIELD, ACTUAL_TYPE, "Float32"), Code::Unimplemented),
+            (context.unsupported_type("cuml_tsvd", "input", FIELD, &actual_type, "Float32"), Code::Unimplemented),
             (context.field_not_found("cuml_tsvd", "input", FIELD), Code::InvalidArgument),
             (context.input_ordering_key_not_projected("cuml_tsvd", "input", FIELD.to_string()), Code::InvalidArgument),
             (

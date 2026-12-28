@@ -427,8 +427,8 @@ fn client_schema_detail_message(detail: &ClientDetail, client_message: &str) -> 
         ClientDetail::UnsupportedColumn { name, data_type, role } => {
             format!("GPU execution does not support {role} column `{name}` with Arrow type `{data_type}`")
         },
-        ClientDetail::RelationField { field, data_type } => {
-            format!("{client_message} (field '{field}' has Arrow type `{data_type}`)")
+        ClientDetail::RelationField { field, actual_type, .. } => {
+            format!("{client_message} (field '{field}' has Arrow type `{actual_type}`)")
         },
         ClientDetail::Field { name } => format!("{client_message} (field '{name}')"),
         ClientDetail::Column { name } => format!("{client_message} (column '{name}')"),

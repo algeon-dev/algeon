@@ -28,13 +28,14 @@
 //!   it is neither a client response nor log text.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     error::Error as StdError,
     fmt,
     sync::Arc,
 };
 
-use arrow::error::ArrowError;
+use arrow::{datatypes::DataType, error::ArrowError};
 use datafusion::{
     common::{DataFusionError, SchemaError},
     logical_expr::{DdlStatement, LogicalPlan},
@@ -112,10 +113,21 @@ pub enum ClientDetail {
     },
     /// A relation field whose Arrow type a GPU function rejects.
     RelationField {
+        /// SQL name of the GPU function.
+        function_name: &'static str,
+        /// Relation argument that supplies the field.
+        relation_role: &'static str,
         /// Caller relation-field identifier rejected by a GPU function.
         field: String,
-        /// Display form of the field's Arrow type.
-        data_type: String,
+        /// Arrow type of the field in the caller's relation.
+        actual_type: DataType,
+        /// Arrow types the function accepts for the field in this call. Empty
+        /// when no type fits or when the accepted shapes are not a list of
+        /// types; the message describes them.
+        expected_types: Vec<DataType>,
+        /// Whether a cast to every accepted type can change a value. `None`
+        /// when the function does not say.
+        precision_loss_possible: Option<bool>,
     },
     /// A field a rejection names: absent from its relation or named by
     /// native validation.
@@ -180,36 +192,35 @@ impl ClientDetail {
 
     /// The detail as wire facts, under the keys query stats and Flight
     /// metadata carry.
-    pub fn entries(&self) -> Vec<(&'static str, &str)> {
+    pub fn entries(&self) -> Vec<(&'static str, Cow<'_, str>)> {
         match self {
             Self::UnsupportedColumn { name, data_type, role } => vec![
-                ("unsupported_column", name.as_str()),
-                ("unsupported_column_type", data_type.as_str()),
-                ("unsupported_column_role", role),
+                ("unsupported_column", name.into()),
+                ("unsupported_column_type", data_type.into()),
+                ("unsupported_column_role", (*role).into()),
             ],
-            Self::RelationField { field, data_type } => {
-                vec![("field", field.as_str()), ("actual_type", data_type.as_str())]
+            Self::RelationField { field, actual_type, .. } => {
+                vec![("field", field.into()), ("actual_type", actual_type.to_string().into())]
             },
-            Self::Field { name } => vec![("field", name.as_str())],
-            Self::Column { name } => vec![("column", name.as_str())],
-            Self::FeatureNames { missing, extra } => {
-                [("missing_features", missing.as_str()), ("extra_features", extra.as_str())]
-                    .into_iter()
-                    .filter(|(_, names)| !names.is_empty())
-                    .collect()
-            },
+            Self::Field { name } => vec![("field", name.into())],
+            Self::Column { name } => vec![("column", name.into())],
+            Self::FeatureNames { missing, extra } => [("missing_features", missing), ("extra_features", extra)]
+                .into_iter()
+                .filter(|(_, names)| !names.is_empty())
+                .map(|(key, names)| (key, names.into()))
+                .collect(),
             Self::ResultColumns { first, second } => {
-                vec![("first_column", first.as_str()), ("second_column", second.as_str())]
+                vec![("first_column", first.into()), ("second_column", second.into())]
             },
-            Self::OrderingKey { name } => vec![("key", name.as_str())],
-            Self::BlockingSubject { text } => vec![("blocking_subject", text.as_str())],
+            Self::OrderingKey { name } => vec![("key", name.into())],
+            Self::BlockingSubject { text } => vec![("blocking_subject", text.into())],
             // The status message is the only wire surface of this text.
             Self::DataFusionText { .. } => Vec::new(),
         }
     }
 
     /// The wire fact `key` of this detail.
-    pub fn value(&self, key: &str) -> Option<&str> {
+    pub fn value(&self, key: &str) -> Option<Cow<'_, str>> {
         self.entries().into_iter().find_map(|(entry, value)| (entry == key).then_some(value))
     }
 }
@@ -220,7 +231,11 @@ impl fmt::Debug for ClientDetail {
             Self::UnsupportedColumn { role, .. } => {
                 f.debug_struct("UnsupportedColumn").field("role", role).finish_non_exhaustive()
             },
-            Self::RelationField { .. } => f.debug_struct("RelationField").finish_non_exhaustive(),
+            Self::RelationField { function_name, relation_role, .. } => f
+                .debug_struct("RelationField")
+                .field("function_name", function_name)
+                .field("relation_role", relation_role)
+                .finish_non_exhaustive(),
             Self::Field { .. } => f.debug_struct("Field").finish_non_exhaustive(),
             Self::Column { .. } => f.debug_struct("Column").finish_non_exhaustive(),
             Self::FeatureNames { .. } => f.debug_struct("FeatureNames").finish_non_exhaustive(),
@@ -494,7 +509,8 @@ impl Facts {
         let mut entries =
             safe.entries.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect::<Vec<_>>();
         for (key, raw) in client_detail.map(ClientDetail::entries).unwrap_or_default() {
-            let (value, value_truncated) = truncate_with_marker(&sanitize_log_text(raw), MAX_LOG_SAFE_FACT_VALUE_BYTES);
+            let (value, value_truncated) =
+                truncate_with_marker(&sanitize_log_text(&raw), MAX_LOG_SAFE_FACT_VALUE_BYTES);
             truncated |= value_truncated;
             entries.push((key.to_string(), value));
         }
@@ -1319,14 +1335,14 @@ impl Error {
     }
 }
 
-fn push_quoted_entries<'k, 'v>(line: &mut String, entries: impl IntoIterator<Item = (&'k str, &'v str)>) {
+fn push_quoted_entries<'k>(line: &mut String, entries: impl IntoIterator<Item = (&'k str, impl AsRef<str>)>) {
     for (index, (key, value)) in entries.into_iter().enumerate() {
         if index > 0 {
             line.push_str(", ");
         }
         line.push_str(key);
         line.push('=');
-        line.push_str(&quote(value));
+        line.push_str(&quote(value.as_ref()));
     }
 }
 

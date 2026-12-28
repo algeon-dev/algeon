@@ -1,3 +1,5 @@
+use arrow::datatypes::DataType;
+
 use super::CumlOperation;
 use crate::{error::Error, gpu_functions::dense_relation_errors::DenseRelationErrorContext};
 
@@ -32,7 +34,7 @@ pub(super) fn unsupported_type(
     operation: CumlOperation,
     relation_role: &'static str,
     field: &str,
-    actual: impl ToString,
+    actual: &DataType,
     expected: impl ToString,
 ) -> Error {
     ERRORS.unsupported_type(operation.descriptor().sql_function_name, relation_role, field, actual, expected)

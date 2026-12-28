@@ -1,5 +1,7 @@
 //! Structured validation errors shared by dense-relation SQL families.
 
+use arrow::datatypes::DataType;
+
 use super::REQUIRED_FEATURE_DISABLED;
 use crate::error::{ClientDetail, Error, ErrorCode};
 
@@ -73,7 +75,7 @@ impl DenseRelationErrorContext {
         operation: &'static str,
         relation_role: &'static str,
         field: &str,
-        actual: impl ToString,
+        actual: &DataType,
         expected: impl ToString,
     ) -> Error {
         let expected = expected.to_string();
@@ -87,7 +89,14 @@ impl DenseRelationErrorContext {
         )
         .with_log_safe_fact(self.operation_fact, operation)
         .with_log_safe_fact("relation_role", relation_role)
-        .with_client_detail(ClientDetail::RelationField { field: field.to_string(), data_type: actual.to_string() })
+        .with_client_detail(ClientDetail::RelationField {
+            function_name: operation,
+            relation_role,
+            field: field.to_string(),
+            actual_type: actual.clone(),
+            expected_types: Vec::new(),
+            precision_loss_possible: None,
+        })
         .with_log_safe_fact("expected_type", expected)
     }
 

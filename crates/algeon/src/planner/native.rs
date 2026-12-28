@@ -893,6 +893,8 @@ fn lowered_native_plan(plan: &dyn ExecutionPlan) -> Option<&QueryPlan> {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
     #[cfg(feature = "cugraph")]
     use datafusion::physical_plan::coop::CooperativeExec;
@@ -1159,7 +1161,7 @@ mod tests {
                 .expect("typed adapter error")
                 .client_detail()
                 .and_then(|detail| detail.value("unsupported_column"))
-                .map(str::to_string)
+                .map(Cow::into_owned)
         };
         let invocation_a = Invocation::detached();
         let mut options_a = ConfigOptions::default();

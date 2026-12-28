@@ -1,6 +1,6 @@
 //! DataFusion contracts shared by dense-relation SQL families.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use arrow::datatypes::{DataType, Schema, SchemaRef};
 use cudf::interop::arrow_host::is_supported_arrow_type;
@@ -812,7 +812,8 @@ pub(crate) fn adapter_validation_error(
     let facts = error.facts();
     // The validation result goes to the caller, so it carries the caller's
     // field detail along with the facts.
-    let detail = |key| facts.get(key).or_else(|| error.client_detail().and_then(|detail| detail.value(key)));
+    let detail =
+        |key| facts.get(key).map(Cow::from).or_else(|| error.client_detail().and_then(|detail| detail.value(key)));
     let path = match (facts.get("argument"), facts.get("relation_role"), detail("field")) {
         (Some(argument), _, _) => format!("options.{argument}"),
         (None, Some(role), Some(field)) => format!("relations.{role}.fields.{field}"),

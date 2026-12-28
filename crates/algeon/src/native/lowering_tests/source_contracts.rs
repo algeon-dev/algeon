@@ -1135,7 +1135,7 @@ fn native_required_error_names_the_missing_remote_footer() {
     assert_eq!(error.fact_value("reason"), Some("native_source_remote_footer_unavailable"));
     assert_eq!(error.fact_value("blocking_kind"), Some("source"));
     assert_eq!(
-        error.client_detail().and_then(|detail| detail.value("blocking_subject")),
+        error.client_detail().and_then(|detail| detail.value("blocking_subject")).as_deref(),
         Some("Parquet scan of 2 objects in `s3://bucket/`")
     );
 

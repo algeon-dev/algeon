@@ -1401,7 +1401,7 @@ async fn passthrough_columns_follow_the_function_columns_and_are_no_features() {
             } else {
                 ("title of dataset", "title of queries")
             };
-            assert_eq!(columns, (Some(expected.0), Some(expected.1)));
+            assert_eq!((columns.0.as_deref(), columns.1.as_deref()), (Some(expected.0), Some(expected.1)));
         }
     }
 
@@ -1987,7 +1987,7 @@ async fn list_vector_fields_bind_by_type_under_any_name() {
         typed.message(),
         "cuVS input relation has a list field beside other feature fields; project either the list field alone or only scalar feature fields, or name the other fields in input_columns to add them to the result"
     );
-    assert_eq!(typed.client_detail().and_then(|detail| detail.value("field")), Some("embedding"));
+    assert_eq!(typed.client_detail().and_then(|detail| detail.value("field")).as_deref(), Some("embedding"));
 }
 
 fn register_table(ctx: &SessionContext, name: &str, schema: Arc<Schema>) {

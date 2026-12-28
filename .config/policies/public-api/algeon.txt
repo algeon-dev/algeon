@@ -734,8 +734,12 @@ pub algeon::error::ClientDetail::Field::name: alloc::string::String
 pub algeon::error::ClientDetail::OrderingKey
 pub algeon::error::ClientDetail::OrderingKey::name: alloc::string::String
 pub algeon::error::ClientDetail::RelationField
-pub algeon::error::ClientDetail::RelationField::data_type: alloc::string::String
+pub algeon::error::ClientDetail::RelationField::actual_type: arrow_schema::datatype::DataType
+pub algeon::error::ClientDetail::RelationField::expected_types: alloc::vec::Vec<arrow_schema::datatype::DataType>
 pub algeon::error::ClientDetail::RelationField::field: alloc::string::String
+pub algeon::error::ClientDetail::RelationField::function_name: &'static str
+pub algeon::error::ClientDetail::RelationField::precision_loss_possible: core::option::Option<bool>
+pub algeon::error::ClientDetail::RelationField::relation_role: &'static str
 pub algeon::error::ClientDetail::ResultColumns
 pub algeon::error::ClientDetail::ResultColumns::first: alloc::string::String
 pub algeon::error::ClientDetail::ResultColumns::second: alloc::string::String
@@ -744,8 +748,8 @@ pub algeon::error::ClientDetail::UnsupportedColumn::data_type: alloc::string::St
 pub algeon::error::ClientDetail::UnsupportedColumn::name: alloc::string::String
 pub algeon::error::ClientDetail::UnsupportedColumn::role: &'static str
 impl algeon::error::ClientDetail
-pub fn algeon::error::ClientDetail::entries(&self) -> alloc::vec::Vec<(&'static str, &str)>
-pub fn algeon::error::ClientDetail::value(&self, &str) -> core::option::Option<&str>
+pub fn algeon::error::ClientDetail::entries(&self) -> alloc::vec::Vec<(&'static str, alloc::borrow::Cow<'_, str>)>
+pub fn algeon::error::ClientDetail::value(&self, &str) -> core::option::Option<alloc::borrow::Cow<'_, str>>
 impl core::fmt::Debug for algeon::error::ClientDetail
 pub fn algeon::error::ClientDetail::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 #[non_exhaustive] pub enum algeon::error::ErrorCode

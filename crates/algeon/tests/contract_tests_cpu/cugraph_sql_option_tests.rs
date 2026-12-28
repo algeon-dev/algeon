@@ -392,7 +392,7 @@ async fn cugraph_rejects_edge_columns_it_does_not_recognize() {
         let error = error.find_algeon_error().unwrap();
         assert_eq!(error.code(), ErrorCode::InvalidRequest, "{call}");
         assert_eq!(error.fact_value("reason"), Some("unrecognized_relation_column"), "{call}");
-        assert_eq!(error.client_detail().and_then(|detail| detail.value("column")), Some("usd"), "{call}");
+        assert_eq!(error.client_detail().and_then(|detail| detail.value("column")).as_deref(), Some("usd"), "{call}");
         assert!(error.message().contains("src, dst, weight"), "{call}: {}", error.message());
     }
     let renamed = "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, usd AS weight FROM usd_edges))";
