@@ -18,7 +18,7 @@ for GPU availability.
 | Integer `/`, `%` | The divisor is zero, or the dividend is the minimum signed value and the divisor is `-1` for `/`. | `x % -1` is `0`. |
 | Floating-point `%` | Never. | IEEE `fmod`: the sign of the dividend, and `NaN` for a zero divisor or an infinite dividend. |
 | Decimal `/` | The divisor is zero, or the quotient leaves the `i128` range. | DataFusion computes `dividend * 10^k / divisor`, truncated toward zero, where the result scale is the dividend scale plus 4, capped at 38, and the result precision is the digit count of `dividend * 10^k`, capped at 38. A scaled dividend beyond `i128` is not an error while the quotient fits, and neither is a quotient with more digits than the result precision. Decimal `%` is not native. |
-| `power`, `pow` | The base is zero, `-0.0` included, and the exponent is negative. | IEEE 754 otherwise: a negative base with a fractional exponent gives `NaN`, and `power(x, 0)` and `power(1, y)` give 1 even for `NaN`. |
+| `power`, `pow` | The base is zero, `-0.0` included, and the exponent is negative. | When the exponent is a multiple of 0.5 and `Float64` can represent the result, the result is exact: `power(2, 11)` is 2048. Any other finite result is within 6 units in the last place, given NVIDIA's documented error for the CUDA `pow`. DataFusion can return another last digit there. A negative base with a fractional exponent gives `NaN`, and `power(x, 0)` and `power(1, y)` give 1 even for `NaN`. |
 | `CAST` to an integer type | A valid value is outside the target range, or a float is `NaN` or infinite. | Floats and decimals truncate toward zero first. |
 | `CAST` of `Decimal128` to `Float32` or `Float64` | Never. | Rounds once to the nearest value, with ties to even, as DataFusion does. In a join condition that cuDF evaluates while matching, a `Float64` from a precision above 27 or a scale above 10 can differ in the last bit. |
 | `CAST` to `Decimal128(p, s)` | A valid value does not fit precision `p` after rescaling, or a float is `NaN` or infinite. | Rounds half away from zero where it drops digits. A float is rounded as `round(10^s * value)` in `Float64`. |
@@ -47,10 +47,17 @@ WHERE n >= 0 AND total / n > 1          -- fails on a row with n = 0, as on Data
 | `left AND right` | Check `right` when `left` is true or null. |
 | `left OR right` | Check `right` when `left` is false or null. |
 | `SUM(total / n) FILTER (WHERE n <> 0)` | Only rows where the filter is true. |
+| `first_value(x ORDER BY total / n) FILTER (WHERE n <> 0)` | Only rows where the filter is true. When several calls sort by the key, rows where the filter of any of them is true. This also applies to `last_value`, `array_agg` and `string_agg`. |
 
 DataFusion can evaluate the right side of `AND` or `OR` on additional rows
-in some batches. That can raise an error the GPU avoids. Long chains of
-checked conditions can also keep an expression on DataFusion.
+in some batches, and the `ORDER BY` of a filtered `array_agg` or `string_agg`
+on every row. That can raise an error the GPU avoids. Long chains of checked
+conditions can also keep an expression on DataFusion.
+
+The GPU evaluates a projection on every row the plan reads. For
+`SELECT id, power(x, -1) FROM t ORDER BY id DESC LIMIT 5`, DataFusion can skip a
+file that cannot hold one of the five rows. A zero in that file then fails the
+query only on the GPU.
 
 ## Null-aware comparisons
 
@@ -61,7 +68,13 @@ joins keep the rows they leave unmatched.
 
 ## Floating-point comparisons
 
-`-0.0` equals `0.0`, as on DataFusion. `NaN` does not compare as it does there.
+`-0.0` equals `0.0`, as on DataFusion except in two expressions. `NULLIF(x, 0)`
+and `CASE x WHEN 0 THEN ...` match `-0.0` on the GPU but not on DataFusion
+([apache/datafusion#26138](https://github.com/apache/datafusion/issues/26138)).
+For `x = -0.0`, `power(NULLIF(x, 0), -1)` is therefore `NULL` on the GPU and
+fails on DataFusion.
+
+`NaN` does not compare as it does on DataFusion.
 
 | Evaluated in | `NaN` on the GPU | `NaN` on DataFusion |
 | --- | --- | --- |
@@ -147,8 +160,12 @@ that is not negative.
 When they read both inputs, these operations run after matching, and so do
 decimal arithmetic, arithmetic on integers narrower than 32 bits, a `NULL`
 literal and most casts. One such part moves the whole condition there. Joins
-that cannot check pairs after matching stay on DataFusion. A `power` that
-cannot fail is the exception: any native join evaluates it while matching.
+that cannot check pairs after matching stay on DataFusion.
+
+A `power` that reads both inputs is different. With a literal exponent of 1, 2,
+3 or 4, any native join evaluates it while matching, as a product. Any other
+`power` always runs after matching, so it keeps an outer, anti or keyless join
+on DataFusion. So does a `power` of another `power`.
 
 </details>
 
