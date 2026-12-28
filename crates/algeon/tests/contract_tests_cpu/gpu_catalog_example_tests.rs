@@ -4,6 +4,7 @@
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 use algeon::{
+    QueryFailure,
     cugraph_sql::CugraphSqlConfig,
     cuml_sql::{CUML_RANDOM_FOREST_REGRESSOR_FUNCTION, CumlModelStoreConfig, CumlSqlConfig},
     session::AlgeonSessionStateBuilderExt,
@@ -149,4 +150,25 @@ async fn function_name_qualifies_the_columns_of_a_call_without_an_alias() {
             plan(&sql).await.expect_err(&sql);
         }
     }
+}
+
+/// Two calls of one function without aliases have the same qualifier. The
+/// client text says how to tell them apart; a table joined to itself keeps
+/// DataFusion's message.
+#[tokio::test]
+async fn repeated_call_without_aliases_asks_for_an_alias_per_call() {
+    let models = tempfile::tempdir().unwrap();
+    let ctx = example_context("", models.path());
+    let call = "cugraph_pagerank(edges => (SELECT src, dst FROM target_edges))";
+    let message = async |sql: &str| {
+        let error = ctx.state().create_logical_plan(sql).await.expect_err(sql);
+        QueryFailure::from(error).client_message()
+    };
+    let repeated = message(&format!("SELECT * FROM {call} CROSS JOIN {call}")).await;
+    assert!(repeated.contains("give each call its own alias, such as cugraph_pagerank(...) AS a"), "{repeated}");
+    let table = message("SELECT * FROM targets CROSS JOIN targets").await;
+    assert!(!table.contains("alias"), "{table}");
+
+    let aliased = format!("SELECT a.vertex, b.vertex FROM {call} AS a CROSS JOIN {call} AS b");
+    ctx.state().create_logical_plan(&aliased).await.unwrap();
 }

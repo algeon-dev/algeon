@@ -8,13 +8,14 @@
 //! schema identifiers and native diagnostic text join only the caller text,
 //! never the logged one. Embedded callers receive no Flight-specific pointers.
 
-use datafusion::common::DataFusionError;
+use datafusion::common::{DataFusionError, SchemaError};
 use query_planning::error::bytes_with_gib;
 
 use super::{
     ClientDetail, DataFusionErrorExt, Error, ErrorCode, ErrorKind, FailedStatement, classify,
     datafusion_error_human_message, truncate_with_marker,
 };
+use crate::gpu_functions::has_gpu_function_prefix;
 
 /// Operation of the temporary error that projects a foreign DataFusion error
 /// without an Algeon identity.
@@ -471,12 +472,28 @@ pub(crate) fn client_datafusion_error_message(error: &DataFusionError) -> String
     let human_message = datafusion_error_human_message(effective);
     let message = match effective {
         DataFusionError::SQL(_, _) => format!("invalid SQL statement: {human_message}"),
+        DataFusionError::SchemaError(schema, _) => match repeated_gpu_function(schema) {
+            Some(function) => format!(
+                "{human_message}. The statement calls {function} more than once without an alias; give each call its own \
+                 alias, such as {function}(...) AS a"
+            ),
+            None => human_message,
+        },
         _ => human_message,
     };
     // Foreign upstream text enters the client message here; cap what one
     // extreme `Display` can emit onto the wire. The in-process error keeps its
     // full text for trusted diagnosis.
     truncate_with_marker(message.as_str(), MAX_CLIENT_DATAFUSION_MESSAGE_BYTES).0
+}
+
+/// The GPU function whose name qualifies the columns of two calls in one
+/// relation, when that is why `error` found a duplicate column.
+fn repeated_gpu_function(error: &SchemaError) -> Option<&str> {
+    let SchemaError::DuplicateQualifiedField { qualifier, .. } = error else {
+        return None;
+    };
+    Some(qualifier.table()).filter(|name| has_gpu_function_prefix(name))
 }
 
 /// Resolves the effective DataFusion error following the same wrapper

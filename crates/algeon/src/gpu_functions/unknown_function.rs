@@ -26,6 +26,11 @@ const GPU_FUNCTION_PREFIXES: [&str; 4] = ["cugraph_", "cuml_", "cuvs_", "gpu_"];
 const METADATA_FUNCTIONS: [&str; 3] =
     [GPU_LIST_FUNCTIONS_FUNCTION, GPU_DESCRIBE_FUNCTION_FUNCTION, GPU_VALIDATE_CALL_FUNCTION];
 
+/// Whether `name` has the form of a GPU function name.
+pub(crate) fn has_gpu_function_prefix(name: &str) -> bool {
+    GPU_FUNCTION_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+}
+
 /// The last relation planner of a session with GPU families: it rejects a
 /// prefixed call that no family planner recognized.
 ///
@@ -51,7 +56,7 @@ impl RelationPlanner for UnknownGpuFunctionPlanner {
     ) -> DataFusionResult<RelationPlanning> {
         match table_function_name(&relation, context) {
             Some(name)
-                if GPU_FUNCTION_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+                if has_gpu_function_prefix(&name)
                     && self.catalog.get(&name).is_none()
                     && !METADATA_FUNCTIONS.contains(&name.as_str()) =>
             {

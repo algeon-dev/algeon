@@ -55,7 +55,8 @@ JOIN papers p ON p.paper_id = cugraph_pagerank.vertex;
 ```
 
 An alias replaces the function name. In a join, qualify a column that both sides
-have, or join on it with `USING`.
+have, or join on it with `USING`. If a statement calls the same function twice,
+give each call its own alias.
 
 ## Which data gets copied? {/* #from-cudf-columns-to-a-cugraph-result */}
 
