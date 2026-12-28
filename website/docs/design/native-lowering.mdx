@@ -37,6 +37,11 @@ null treatment and filter. DataFusion can reverse the order of the first stage
 to read a sorted file. Lowering reads the reversed function and order back
 together before it compares the stages.
 
+DataFusion does not sort the input for the `ORDER BY` of a `first_value` or
+`last_value`, but lowering does. Calls without an `ORDER BY` must not see that
+sort. When there are any, lowering numbers the rows first, and those calls
+select by that number instead of the sorted position.
+
 <PlanTranslation />
 
 ## Plan selection and rejection {/* #selection-fallback-and-mixed-execution */}

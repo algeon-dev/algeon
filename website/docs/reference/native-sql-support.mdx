@@ -127,10 +127,13 @@ These calls stay on DataFusion:
 
 Carry types from [Data Type Support](./data-type-support.md) can be selected
 and returned but are not valid expression values, keys, sort or partition
-values, or aggregate and window inputs. A global `COUNT(column)` without
-`DISTINCT`, `FILTER` or `GROUP BY` over a `List`, `LargeList` or
-`FixedSizeList` column is accepted and counts the non-null rows without
-reading the list values.
+values, or aggregate and window inputs, with two exceptions:
+
+- `first_value`, `last_value` and `SELECT DISTINCT ON` return them, because
+  they copy the value of one row.
+- A global `COUNT(column)` without `DISTINCT`, `FILTER` or `GROUP BY` over a
+  `List`, `LargeList` or `FixedSizeList` column counts the non-null rows
+  without reading the list values.
 
 ## Unnest {/* #unnest */}
 
@@ -184,6 +187,12 @@ DataFusion rewrites some queries with a single `DISTINCT` argument, such as
   or `last_value` can also be the exact reverse, so
   `first_value(x ORDER BY t), first_value(x ORDER BY t DESC)` runs with one
   sort.
+- Beside a `first_value` or `last_value` with `ORDER BY`, a `first_value` or
+  `last_value` without it reads the input order, as in DataFusion. An
+  `array_agg` or `string_agg` without `ORDER BY` is rejected there, unless the
+  input already has the requested order. Beside an `array_agg` or `string_agg`
+  with `ORDER BY`, DataFusion sorts the input, and calls without `ORDER BY` read
+  the sorted rows.
 - `first_value` and `last_value` take any native column type, including
   [carry types](./data-type-support.md), and accept `FILTER` and
   `IGNORE NULLS`.
@@ -197,6 +206,18 @@ DataFusion rewrites some queries with a single `DISTINCT` argument, such as
   statistical aggregate. All except `first_value` and `last_value` are also
   rejected over partitioned input. Only `median` and `approx_median` have a
   window form.
+- Planning does not know whether that input fits. A `first_value`, `last_value`
+  or `SELECT DISTINCT ON` over an input that exceeds the grant fails with
+  [`query_memory_limit_exceeded`](../integration/handling-errors.mdx#memory-failures)
+  while it runs, also in `native_preferred`. The query is not repeated on
+  DataFusion.
+- An aggregate with `FILTER` whose input and filtered columns are estimated
+  above half the grant is computed in row chunks. The functions above that run
+  in one stage, `COUNT(DISTINCT expression)`, `stddev` and `var` cannot be
+  merged across chunks. A query that needs chunks and has one of them fails
+  while it runs with `unsupported_operator`. A filtered `first_value` or
+  `last_value` counts only a row number for each distinct filter, however wide
+  its argument is.
 - `SELECT DISTINCT` and a distinct `UNION` are grouped aggregates over every
   output column. The final stage may read the partial stage through a
   repartition, a coalesce, or a merge of sorted partitions without a fetch.
