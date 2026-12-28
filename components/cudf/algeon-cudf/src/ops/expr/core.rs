@@ -25,6 +25,12 @@ pub enum Expr {
         rhs: Box<Expr>,
         output_type: DataType,
     },
+    /// SQL `POWER` over `Float64` operands. Construct via
+    /// [`Expr::pow_checked`].
+    PowChecked {
+        base: Box<Expr>,
+        exponent: Box<Expr>,
+    },
     /// Element-wise unary operation.
     UnaryOp {
         op: UnaryOperator,
@@ -238,6 +244,17 @@ impl Expr {
         Expr::BinaryOp { lhs: Box::new(self), op: BinaryOperator::Pow, rhs: Box::new(rhs.into_expr()) }
     }
 
+    /// Exponentiation of `Float64` operands with the row semantics of SQL
+    /// `POWER`.
+    ///
+    /// Values follow IEEE 754 like [`Expr::pow`], and a null operand gives
+    /// null. A zero base, `-0.0` included, with a negative exponent fails with
+    /// [`crate::ErrorCode::DivisionByZero`] instead of giving an infinity.
+    /// Operands of any other type fail with [`crate::ErrorCode::TypeMismatch`].
+    pub fn pow_checked(self, exponent: impl IntoExpr) -> Expr {
+        Expr::PowChecked { base: Box::new(self), exponent: Box::new(exponent.into_expr()) }
+    }
+
     /// Integer floor division.
     pub fn floor_div(self, rhs: impl IntoExpr) -> Expr {
         Expr::BinaryOp { lhs: Box::new(self), op: BinaryOperator::FloorDiv, rhs: Box::new(rhs.into_expr()) }
@@ -380,7 +397,11 @@ impl Expr {
             | Expr::DateTimeOffset { input, .. } => input.output_name(),
             Expr::Reduce { .. } | Expr::StringConcat(_) => None,
             // Multi-input or no-source nodes.
-            Expr::BinaryOp { .. } | Expr::BinaryOpWithType { .. } | Expr::Literal(_) | Expr::IfElse { .. } => None,
+            Expr::BinaryOp { .. }
+            | Expr::BinaryOpWithType { .. }
+            | Expr::PowChecked { .. }
+            | Expr::Literal(_)
+            | Expr::IfElse { .. } => None,
             Expr::InList { input, .. } => input.output_name(),
         }
     }
@@ -427,6 +448,8 @@ impl Expr {
             Expr::BinaryOpWithType { lhs, op, rhs, output_type } => {
                 eval_binary_op_with_context(lhs, *op, rhs, Some(output_type), ctx)
             },
+
+            Expr::PowChecked { base, exponent } => eval_pow_checked(base, exponent, ctx),
 
             Expr::UnaryOp { op, input } => {
                 let series = input.eval_with_context(ctx)?;
@@ -888,6 +911,20 @@ fn eval_binary_op_with_context(
         ctx.required_exec_options(),
         ctx.operation,
     )?;
+    ctx.wrap_column(col)
+}
+
+fn eval_pow_checked(base: &Expr, exponent: &Expr, ctx: &ExprEvalContext<'_>) -> Result<Series> {
+    let base = base.eval_with_context(ctx)?;
+    let base_view = base.view()?;
+    let (domain, options) = (&ctx.output_domain, ctx.required_exec_options());
+    let col = if let Some(value) = binary_rhs_scalar_value(exponent) {
+        let exponent = Scalar::from_scalar_value_in_domain(value, domain)?;
+        binary::pow_checked_vs_impl(&base_view, &exponent, domain, options, ctx.operation)?
+    } else {
+        let exponent = exponent.eval_with_context(ctx)?;
+        binary::pow_checked_vv_impl(&base_view, &exponent.view()?, domain, options, ctx.operation)?
+    };
     ctx.wrap_column(col)
 }
 

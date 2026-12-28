@@ -721,6 +721,43 @@ fn pow_builder_scalar_without_lit() {
     assert_eq!(eval_f64(col("x").pow(2.0f64).alias("sq"), &df), vec![4.0, 9.0, 16.0]);
 }
 
+fn pow_checked_fails_only_for_a_valid_zero_base_with_a_negative_exponent() {
+    let pair = |bases: &[f64], exponents: &[f64], valid: &[bool]| {
+        DataFrame::from_series([
+            ("x", nullable_series::<f64>("x", bases, valid).unwrap()),
+            ("e", series::<f64>("e", exponents).unwrap()),
+        ])
+        .unwrap()
+    };
+    let power = || col("x").pow_checked(col("e"));
+
+    for zero in [0.0, -0.0] {
+        let df = pair(&[2.0, zero], &[-1.0, -2.0], &[true, true]);
+        // `pow` keeps the IEEE infinity that `pow_checked` rejects.
+        assert_eq!(eval_f64(col("x").pow(col("e")), &df), vec![0.5, f64::INFINITY]);
+        for expr in [power(), col("x").pow_checked(lit(-1.0f64)), lit(zero).pow_checked(col("e"))] {
+            let error = expr.eval(&df).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::DivisionByZero);
+            assert_eq!(error.detail_value("reason"), Some("zero_to_negative_power"));
+        }
+    }
+
+    // A zero base and a negative exponent on different rows, or under a null, do not fail.
+    let apart = pair(&[0.0, 2.0, 0.0, 0.0], &[3.0, -1.0, f64::NAN, -1.0], &[true, true, true, false]);
+    let values = eval(power(), &apart).to_optional_vec::<f64>().unwrap();
+    assert_eq!(values[..2], [Some(0.0), Some(0.5)]);
+    assert!(values[2].unwrap().is_nan());
+    assert_eq!(values[3], None);
+    assert_eq!(
+        eval(col("x").pow_checked(lit(2.0f64)), &apart).to_optional_vec::<f64>().unwrap(),
+        vec![Some(0.0), Some(4.0), Some(0.0), None]
+    );
+    assert_eq!(eval(col("x").pow_checked(lit(-1.0f64)), &f64_df("x", &[])).len(), 0);
+
+    let error = col("x").pow_checked(lit(2.0f64)).eval(&i32_df("x", &[2])).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::TypeMismatch);
+}
+
 fn floor_div_builder() {
     let df = xy_df(); // x = [10, 20, 30]
     assert_eq!(eval_i32(col("x").floor_div(lit(3i32)).alias("fd"), &df), vec![3, 6, 10]);
@@ -1674,6 +1711,10 @@ pub(super) const CASES: &[(&str, fn())] = &[
     ("expr_tests::bitor_bool", bitor_bool),
     ("expr_tests::pow_builder", pow_builder),
     ("expr_tests::pow_builder_scalar_without_lit", pow_builder_scalar_without_lit),
+    (
+        "expr_tests::pow_checked_fails_only_for_a_valid_zero_base_with_a_negative_exponent",
+        pow_checked_fails_only_for_a_valid_zero_base_with_a_negative_exponent,
+    ),
     ("expr_tests::floor_div_builder", floor_div_builder),
     ("expr_tests::abs_builder", abs_builder),
     ("expr_tests::sqrt_builder", sqrt_builder),

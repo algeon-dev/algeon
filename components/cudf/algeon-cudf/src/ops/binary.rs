@@ -906,6 +906,101 @@ pub(crate) fn binary_operation_vs_impl(
     unsafe { Column::from_raw_with_domain(out, Arc::clone(output_domain)) }
 }
 
+/// Raises a `Float64` column to a `Float64` column with the row semantics of SQL
+/// `POWER`.
+///
+/// `POWER` fails where both operands are valid, the base is zero and the
+/// exponent is negative. [`BinaryOperator::Pow`] gives the IEEE infinity there,
+/// so the check runs before it.
+pub(crate) fn pow_checked_vv_impl(
+    base: &ColumnView<'_>,
+    exponent: &ColumnView<'_>,
+    domain: &Arc<ExecutionDomain>,
+    exec_options: &cudf_sys::cudf_exec_options_t,
+    operation: &'static str,
+) -> Result<Column> {
+    require_float64_power_operands(base.data_type()?, exponent.data_type()?, operation)?;
+    if let Some(zero_base) = zero_rows(base, domain, exec_options, operation)? {
+        let bool8 = DataType::new(TypeId::Bool8);
+        let zero = Scalar::from_scalar_value_in_domain(&ScalarValue::Float64(0.0), domain)?;
+        let negative =
+            binary_operation_vs_impl(exponent, &zero, BinaryOperator::Less, &bool8, domain, exec_options, operation)?;
+        // Null where either operand is null, so a null row never fails.
+        let undefined = binary_operation_vv_impl(
+            &zero_base.view()?,
+            &negative.view()?,
+            BinaryOperator::LogicalAnd,
+            &bool8,
+            domain,
+            exec_options,
+            operation,
+        )?;
+        if any_valid_row_true(&undefined.view()?, domain, exec_options, operation)? {
+            return Err(zero_to_negative_power(operation));
+        }
+    }
+    let float64 = DataType::new(TypeId::Float64);
+    binary_operation_vv_impl(base, exponent, BinaryOperator::Pow, &float64, domain, exec_options, operation)
+}
+
+/// [`pow_checked_vv_impl`] with one exponent for every row. An exponent that is
+/// null or not negative needs no row check.
+pub(crate) fn pow_checked_vs_impl(
+    base: &ColumnView<'_>,
+    exponent: &Scalar,
+    domain: &Arc<ExecutionDomain>,
+    exec_options: &cudf_sys::cudf_exec_options_t,
+    operation: &'static str,
+) -> Result<Column> {
+    require_float64_power_operands(base.data_type()?, exponent.data_type()?, operation)?;
+    if exponent.is_valid()?
+        && exponent.value::<f64>()? < 0.0
+        && zero_rows(base, domain, exec_options, operation)?.is_some()
+    {
+        return Err(zero_to_negative_power(operation));
+    }
+    let float64 = DataType::new(TypeId::Float64);
+    binary_operation_vs_impl(base, exponent, BinaryOperator::Pow, &float64, domain, exec_options, operation)
+}
+
+fn require_float64_power_operands(base: DataType, exponent: DataType, operation: &'static str) -> Result<()> {
+    if base.id() == TypeId::Float64 && exponent.id() == TypeId::Float64 {
+        return Ok(());
+    }
+    Err(Error::new_with(ErrorCode::TypeMismatch, operation, "checked power requires Float64 operands")
+        .with_fact(FACT_LEFT_TYPE_ID, base.id())
+        .with_fact(FACT_RIGHT_TYPE_ID, exponent.id())
+        .with_detail("operator", BinaryOperator::Pow.name()))
+}
+
+/// The mask of rows where a `Float64` column is zero of either sign, null where
+/// the column is null, or `None` when no valid row is.
+fn zero_rows(
+    column: &ColumnView<'_>,
+    domain: &Arc<ExecutionDomain>,
+    exec_options: &cudf_sys::cudf_exec_options_t,
+    operation: &'static str,
+) -> Result<Option<Column>> {
+    if column.len()? == 0 {
+        return Ok(None);
+    }
+    let zero = Scalar::from_scalar_value_in_domain(&ScalarValue::Float64(0.0), domain)?;
+    let bool8 = DataType::new(TypeId::Bool8);
+    let mask = binary_operation_vs_impl(column, &zero, BinaryOperator::Equal, &bool8, domain, exec_options, operation)?;
+    let found = any_valid_row_true(&mask.view()?, domain, exec_options, operation)?;
+    Ok(found.then_some(mask))
+}
+
+fn zero_to_negative_power(operation: &'static str) -> Error {
+    Error::new_with(
+        ErrorCode::DivisionByZero,
+        operation,
+        "zero raised to a negative power in a row where both operands are valid",
+    )
+    .with_detail("reason", "zero_to_negative_power")
+    .with_detail("operator", BinaryOperator::Pow.name())
+}
+
 /// Integer `/` and `%`, and decimal `/`, with the row semantics of
 /// arrow-arith, which DataFusion uses.
 ///

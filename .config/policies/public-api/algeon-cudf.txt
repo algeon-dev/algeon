@@ -2975,6 +2975,9 @@ pub cudf::ops::expr::Expr::ListOp
 pub cudf::ops::expr::Expr::ListOp::input: alloc::boxed::Box<cudf::Expr>
 pub cudf::ops::expr::Expr::ListOp::op: cudf::ops::expr::ListOperator
 pub cudf::ops::expr::Expr::Literal(cudf::core::scalar::ScalarValue)
+pub cudf::ops::expr::Expr::PowChecked
+pub cudf::ops::expr::Expr::PowChecked::base: alloc::boxed::Box<cudf::Expr>
+pub cudf::ops::expr::Expr::PowChecked::exponent: alloc::boxed::Box<cudf::Expr>
 pub cudf::ops::expr::Expr::Reduce
 pub cudf::ops::expr::Expr::Reduce::agg: cudf::ops::reduction::ReduceAgg
 pub cudf::ops::expr::Expr::Reduce::input: alloc::boxed::Box<cudf::Expr>
@@ -3030,6 +3033,7 @@ pub fn cudf::Expr::lt(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::ne(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::output_name(&self) -> core::option::Option<&str>
 pub fn cudf::Expr::pow(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
+pub fn cudf::Expr::pow_checked(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::round(self, i32) -> cudf::Expr
 pub fn cudf::Expr::sqrt(self) -> cudf::Expr
 pub fn cudf::Expr::str(self) -> cudf::ops::expr::ExprStringNamespace
@@ -3677,6 +3681,9 @@ pub cudf::ops::Expr::ListOp
 pub cudf::ops::Expr::ListOp::input: alloc::boxed::Box<cudf::Expr>
 pub cudf::ops::Expr::ListOp::op: cudf::ops::expr::ListOperator
 pub cudf::ops::Expr::Literal(cudf::core::scalar::ScalarValue)
+pub cudf::ops::Expr::PowChecked
+pub cudf::ops::Expr::PowChecked::base: alloc::boxed::Box<cudf::Expr>
+pub cudf::ops::Expr::PowChecked::exponent: alloc::boxed::Box<cudf::Expr>
 pub cudf::ops::Expr::Reduce
 pub cudf::ops::Expr::Reduce::agg: cudf::ops::reduction::ReduceAgg
 pub cudf::ops::Expr::Reduce::input: alloc::boxed::Box<cudf::Expr>
@@ -3732,6 +3739,7 @@ pub fn cudf::Expr::lt(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::ne(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::output_name(&self) -> core::option::Option<&str>
 pub fn cudf::Expr::pow(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
+pub fn cudf::Expr::pow_checked(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::round(self, i32) -> cudf::Expr
 pub fn cudf::Expr::sqrt(self) -> cudf::Expr
 pub fn cudf::Expr::str(self) -> cudf::ops::expr::ExprStringNamespace
@@ -4601,6 +4609,9 @@ pub cudf::Expr::ListOp
 pub cudf::Expr::ListOp::input: alloc::boxed::Box<cudf::Expr>
 pub cudf::Expr::ListOp::op: cudf::ops::expr::ListOperator
 pub cudf::Expr::Literal(cudf::core::scalar::ScalarValue)
+pub cudf::Expr::PowChecked
+pub cudf::Expr::PowChecked::base: alloc::boxed::Box<cudf::Expr>
+pub cudf::Expr::PowChecked::exponent: alloc::boxed::Box<cudf::Expr>
 pub cudf::Expr::Reduce
 pub cudf::Expr::Reduce::agg: cudf::ops::reduction::ReduceAgg
 pub cudf::Expr::Reduce::input: alloc::boxed::Box<cudf::Expr>
@@ -4656,6 +4667,7 @@ pub fn cudf::Expr::lt(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::ne(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::output_name(&self) -> core::option::Option<&str>
 pub fn cudf::Expr::pow(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
+pub fn cudf::Expr::pow_checked(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::round(self, i32) -> cudf::Expr
 pub fn cudf::Expr::sqrt(self) -> cudf::Expr
 pub fn cudf::Expr::str(self) -> cudf::ops::expr::ExprStringNamespace
