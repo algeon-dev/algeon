@@ -71,7 +71,7 @@ For `IS [NOT] DISTINCT FROM` between floating-point values of both inputs,
 outer, anti and keyless joins stay on DataFusion, because a `NaN` would change
 which rows they match or leave unmatched.
 
-## Percentiles and collected values
+## Percentiles, collected and selected values {/* #percentiles-and-collected-values */}
 
 | Aggregate | Result |
 | --- | --- |
@@ -79,9 +79,12 @@ which rows they match or leave unmatched.
 | `approx_distinct` | The number of distinct non-null values. |
 | `array_agg` | One element per row, `NULL` elements included. |
 | `string_agg` | The non-null strings with the delimiter between them. A `NULL` delimiter is empty. |
+| `first_value`, `last_value` | The value of one row, also when it is `NULL`. `IGNORE NULLS` skips rows where the argument is `NULL`, so two columns can then come from different rows. |
 
-`array_agg` and `string_agg` follow the order of the input rows, which for a
-Parquet scan is the file and row order. All of these except `approx_distinct`
+Without an `ORDER BY` clause, `array_agg`, `string_agg`, `first_value` and
+`last_value` follow the order of the input rows, which for a Parquet scan is
+the file and row order. Calls of `first_value` with the same order and
+`FILTER` read the same row when rows tie. The same holds for `last_value`. All of these except `approx_distinct`
 return `NULL` for a group in which the `FILTER` keeps no row, and for empty
 input without `GROUP BY`. `approx_distinct` returns 0. DataFusion rewrites
 `percentile_cont` at 0 and 1 to `min` and `max`.

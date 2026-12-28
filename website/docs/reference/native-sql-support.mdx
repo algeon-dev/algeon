@@ -158,12 +158,12 @@ their repeated columns, must fit.
 
 Native aggregate functions are `sum`, `min`, `max`, `count`, `avg`, `bool_and`,
 `bool_or`, `approx_distinct`, `median`, `approx_median`, `percentile_cont`,
-`approx_percentile_cont`, `array_agg`, `string_agg`, `stddev`/`stddev_samp`,
-`stddev_pop`, `var`/`var_samp`/`var_sample` and
-`var_pop`/`var_population`. `COUNT(DISTINCT expression)` is supported; other
-distinct aggregates are not. DataFusion rewrites some queries with a single
-`DISTINCT` argument, such as `SELECT array_agg(DISTINCT x)`, to a `GROUP BY`
-first, and those run natively.
+`approx_percentile_cont`, `array_agg`, `string_agg`, `first_value`,
+`last_value`, `stddev`/`stddev_samp`, `stddev_pop`,
+`var`/`var_samp`/`var_sample` and `var_pop`/`var_population`.
+`COUNT(DISTINCT expression)` is supported; other distinct aggregates are not.
+DataFusion rewrites some queries with a single `DISTINCT` argument, such as
+`SELECT array_agg(DISTINCT x)`, to a `GROUP BY` first, and those run natively.
 
 - `avg` keeps sum and count state for partial/final execution and divides as
   DataFusion does: a `Decimal128` average truncates toward zero at its output
@@ -178,15 +178,25 @@ first, and those run natively.
   as DataFusion does. `approx_percentile_cont_with_weight` is not native.
 - `array_agg` collects Booleans, integers, `Float32`, `Float64` and strings.
   `IGNORE NULLS` is rejected.
-- `array_agg` and `string_agg` accept `ORDER BY`. The rows are sorted once per
-  query level, so each list must be a prefix of the longest one. Rows that tie
-  have no defined order.
+- `array_agg`, `string_agg`, `first_value` and `last_value` accept `ORDER BY`.
+  The rows are sorted once per query level, so each list must be a prefix of
+  the longest one. Rows that tie have no defined order. A list of `first_value`
+  or `last_value` can also be the exact reverse, so
+  `first_value(x ORDER BY t), first_value(x ORDER BY t DESC)` runs with one
+  sort.
+- `first_value` and `last_value` take any native column type, including
+  [carry types](./data-type-support.md), and accept `FILTER` and
+  `IGNORE NULLS`.
+- `SELECT DISTINCT ON` is a `first_value` for each output column. All columns
+  come from the same row, also when rows tie or without an `ORDER BY`.
 - `string_agg` needs a literal delimiter. A joined string longer than 2 GiB
   fails the query.
-- The percentile functions, `array_agg` and `string_agg` run in one stage over
-  their whole input, which must fit the memory grant. They are rejected over
-  partitioned input, in grouping sets, and beside a floating statistical
-  aggregate. Only `median` and `approx_median` have a window form.
+- The percentile functions, `array_agg`, `string_agg`, `first_value` and
+  `last_value` run in one stage over their whole input, which must fit the
+  memory grant. They are rejected in grouping sets and beside a floating
+  statistical aggregate. All except `first_value` and `last_value` are also
+  rejected over partitioned input. Only `median` and `approx_median` have a
+  window form.
 - `SELECT DISTINCT` and a distinct `UNION` are grouped aggregates over every
   output column. The final stage may read the partial stage through a
   repartition, a coalesce, or a merge of sorted partitions without a fetch.

@@ -76,7 +76,7 @@ contains `kind`, `text` and the fields below.
 | `operator` | A physical operator with no native counterpart, such as `ScalarSubqueryExec`. | `operator` |
 | `parent_operator` | A DataFusion operator that keeps a contract the native fragment below it would change. | `operator` |
 | `aggregate_function` | An aggregate function and the unsupported part of its use (listed below the table). | `function`, `defect` |
-| `distributed_aggregate` | Partial and final aggregate stages that differ in group keys, state fields or output type. | `difference` |
+| `distributed_aggregate` | Partial and final aggregate stages that differ in group keys, arguments, state fields or output type. | `difference` |
 | `window_function` | A window function and the unsupported part of its use (listed below the table). | `function`, `defect`, `frame` |
 | `unnest` | The part of an `unnest` with no native form (listed below the table). | `defect` |
 | `scalar_function` | A scalar function with no native kernel. | `function`, `expression` |

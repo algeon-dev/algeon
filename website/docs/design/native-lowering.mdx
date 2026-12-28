@@ -28,6 +28,12 @@ With several input partitions, DataFusion can sum each partition separately,
 then combine the totals for each customer. Algeon translates both stages into
 one grouped sum. The GPU can still process the input in chunks.
 
+A `first_value` or `last_value` also collapses to one aggregate, which reads
+all rows of a group at once. Both stages must have the same argument, order,
+null treatment and filter. DataFusion can reverse the order of the first stage
+to read a sorted file. Lowering reads the reversed function and order back
+together before it compares the stages.
+
 <PlanTranslation />
 
 ## Select an execution path {/* #selection-fallback-and-mixed-execution */}

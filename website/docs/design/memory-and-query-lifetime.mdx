@@ -89,6 +89,12 @@ merge. Together, the charges for retained tables and aggregate batches can
 use up to a quarter of the grant. All live GPU allocations still count toward
 the full limit.
 
+A `first_value` or `last_value` aggregate numbers its input rows, finds one row
+number per group and then copies those rows. It holds the argument columns
+until the copy ends. The row numbers and the copy count toward the grant. When
+the input is larger than one aggregate partition, each partition is numbered
+and copied on its own.
+
 A join that streams its second input charges its kept tables once the first
 input is partitioned. It builds them when the first chunk of the second input
 arrives. Until then the attempt counts their bytes as about to be allocated,

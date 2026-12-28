@@ -21,7 +21,7 @@ The table uses two levels of support.
 
 A candidate that uses a Carry column as an expression value, a key, a sort or
 partition value, a literal, or an aggregate or window input keeps the
-DataFusion baseline, with two exceptions:
+DataFusion baseline, with three exceptions:
 
 - A [list function](./native-sql-support.mdx#scalar-functions) and
   [`unnest`](./native-sql-support.mdx#unnest) read a `List` or `LargeList` and
@@ -29,6 +29,8 @@ DataFusion baseline, with two exceptions:
 - A global `COUNT(column)` without `DISTINCT`, `FILTER` or `GROUP BY` over a
   `List`, `LargeList` or `FixedSizeList` column reads only the top-level
   validity of the column.
+- `first_value`, `last_value` and `SELECT DISTINCT ON` return the column of the
+  selected row unchanged.
 
 ## Relational columns
 
