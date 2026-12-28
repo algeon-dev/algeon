@@ -32,7 +32,7 @@ pub use definition::{
     EmptyGraphEdgeInputAction, EmptyGraphInputPolicy, EmptyGraphSideInputPolicy, GRAPH_OPERATION_REGISTRY,
     GraphAlgorithm, GraphConstructionOptions, GraphConstructionPolicy, GraphEdgeColumnBindings,
     GraphOperationDefinition, GraphOutputSchemaKind, GraphSourceVertexRequirement, GraphVertexIdTypeSupport,
-    GraphWeightPolicy, graph_unreachable_vertex_sentinel,
+    GraphWeightDomain, GraphWeightPolicy, graph_unreachable_vertex_sentinel,
 };
 pub use layout::{
     GraphForceAtlas2InitialPositionsInput, GraphForceAtlas2Params, GraphForceAtlas2VertexAttributesInput,

@@ -34,8 +34,8 @@ Select these columns in `edges`. See [vertex ID limits](../../graph-inputs.mdx#v
 | --- | --- | --- | --- |
 | `src` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | source vertex identifier |
 | `dst` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | destination vertex identifier |
-| `weight` | no | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `Float32`, `Float64` | edge weight, accepted and ignored by this algorithm; an Int64 or UInt64 column is accepted only when it is an integer literal in the query that Float64 represents exactly |
-| `edge_id` | no | `Int32`, `Int64` | optional edge identifier |
+| `weight` | no | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `Float32`, `Float64` | edge weight, accepted and ignored by this algorithm; an Int64 or UInt64 column is accepted only when every value is an integer literal that Float64 represents exactly, written in a select list, in VALUES or in each branch of a UNION; the literals may pass through a subquery, a CTE, WHERE, DISTINCT, ORDER BY or LIMIT, but not through a view, a join, UNNEST or GROUP BY |
+| `edge_id` | no | `Int32` | optional edge identifier |
 
 Use one integer type for all vertex and edge IDs. For string vertices, mix the listed string types as needed and omit edge IDs.
 

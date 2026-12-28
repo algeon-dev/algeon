@@ -1455,6 +1455,13 @@ fn gpu_cases_1() {
                 .expect("case runtime")
                 .block_on(cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores())
         }),
+        ("cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm())
+        }),
         ("cugraph_sql_gpu_vertex_type_agrees_with_the_catalog", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
@@ -2322,6 +2329,88 @@ async fn cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores() {
                 assert!((left.unwrap() - right.unwrap()).abs() < 1e-9, "{edges}: {scores:?}");
             }
         }
+    }
+}
+
+/// A weight below zero or NaN fails the call before the algorithm starts, for
+/// each function whose algorithm needs weights of zero or greater. SSSP does
+/// not end on a graph whose weights are all zero, so it also needs a positive
+/// one.
+async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    for (table, weights) in [
+        ("negative", vec![1.0, 0.25, 0.5, -1.0, 2.0]),
+        ("nan", vec![1.0, 0.25, 0.5, f64::NAN, 2.0]),
+        ("zero", vec![0.0; 5]),
+        ("infinite", vec![1.0, 0.25, 0.5, f64::INFINITY, 2.0]),
+    ] {
+        let batch = RecordBatch::try_from_iter([
+            ("src", Arc::new(Int32Array::from(vec![0, 0, 1, 2, 3])) as ArrayRef),
+            ("dst", Arc::new(Int32Array::from(vec![1, 2, 2, 3, 0])) as ArrayRef),
+            ("weight", Arc::new(Float64Array::from(weights)) as ArrayRef),
+        ])
+        .unwrap();
+        ctx.register_table(table, Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap())).unwrap();
+    }
+    let run = async |function: &str, edges: &str, options: &str| {
+        let sql = format!("SELECT * FROM cugraph_{function}(edges => ({edges}){options})");
+        match ctx.sql(&sql).await.expect(&sql).collect().await {
+            Ok(batches) => Ok(batches.iter().map(RecordBatch::num_rows).sum::<usize>()),
+            Err(error) => Err(QueryFailure::from(error)),
+        }
+    };
+    let assert_rejected = |outcome: Result<usize, QueryFailure>, function: &str, reason: &str, rule: &str| {
+        let failure = outcome.expect_err(function);
+        let typed = failure.algeon_error().expect("typed rejection");
+        assert_eq!(typed.code(), ErrorCode::GraphInputInvalid, "{function}: {typed:?}");
+        assert_eq!(typed.fact_value("reason"), Some(reason), "{function}");
+        assert_eq!(typed.fact_value("relation_role"), Some("edges"), "{function}");
+        let client = failure.client_message();
+        for part in [format!("cugraph_{function}: the edges relation has {rule}"), "(field 'weight')".to_owned()] {
+            assert!(client.contains(&part), "{client}");
+        }
+    };
+
+    let pairs = ", vertex_pairs => (SELECT src AS first, dst AS second FROM zero), directed => false";
+    for (function, options) in [
+        ("sssp", ", source_vertex => 0"),
+        ("pagerank", ""),
+        ("personalized_pagerank", ", personalization => (SELECT CAST(0 AS INT) AS vertex, 1 AS value)"),
+        ("force_atlas2", ", directed => false"),
+        ("jaccard", pairs),
+        ("sorensen", pairs),
+        ("overlap", pairs),
+        ("cosine", pairs),
+    ] {
+        for edges in [
+            "SELECT * FROM negative",
+            "SELECT * FROM nan",
+            "SELECT src, dst, CAST(weight AS FLOAT) AS weight FROM negative",
+            // Planning rejects only weights that are all below zero.
+            "SELECT CAST(0 AS INT) AS src, CAST(n AS INT) AS dst, w AS weight FROM (VALUES (1, 1), (2, -1)) AS v (n, w)",
+        ] {
+            assert_rejected(
+                run(function, edges, options).await,
+                function,
+                "weight_out_of_range",
+                "a negative or NaN weight",
+            );
+        }
+        let zero = run(function, "SELECT * FROM zero", options).await;
+        if function == "sssp" {
+            assert_rejected(zero, function, "weights_all_zero", "no weight above zero");
+        } else {
+            assert!(zero.is_ok_and(|rows| rows > 0), "{function}");
+        }
+    }
+    // Duplicate edges are resolved before the check.
+    let summed = "SELECT * FROM negative UNION ALL SELECT src, dst, CAST(3 AS DOUBLE) FROM negative";
+    for (function, edges, options) in [
+        ("sssp", summed, ", source_vertex => 0, duplicate_edges => 'sum'"),
+        ("sssp", "SELECT * FROM infinite", ", source_vertex => 0"),
+        ("minimum_spanning_tree", "SELECT * FROM negative", ", directed => false"),
+    ] {
+        assert!(run(function, edges, options).await.is_ok_and(|rows| rows > 0), "{function} on {edges}");
     }
 }
 

@@ -55,7 +55,7 @@ use structure::{
     execute_weakly_connected_components, rename_result_columns,
 };
 use traversal::{execute_bfs, execute_sssp};
-use validation::{EdgeColumnRole, validate_edge_column};
+use validation::{EdgeColumnRole, validate_edge_column, validate_edge_weights};
 #[cfg(test)]
 pub(in crate::exec) use vertex_width::narrow_id_columns;
 use vertex_width::{narrow_graph_vertex_ids, restore_declared_vertex_type};
@@ -103,6 +103,7 @@ pub(in crate::exec) fn execute_graph_algorithm_sanitized(
         };
         let spec = runtime_spec.spec_or(&node.spec);
         let executor = graph_algorithm_executor(spec.algorithm)?;
+        validate_edge_weights(context, spec, input.frame())?;
         let inputs = GraphAlgorithmExecutionInputs { edge_list: input, side_inputs };
         let (narrowed_spec, inputs) = narrow_graph_vertex_ids(context, spec, inputs)?;
         // This is the first call that can enter the native graph algorithm.

@@ -2,6 +2,7 @@
 mod closing_backend;
 
 use algeon::{
+    QueryFailure,
     backend::{GpuBackend, GpuDeviceConfig, GpuMemoryOwnership},
     cugraph_sql::{
         CUGRAPH_OPERATION_REGISTRY, CugraphAlgorithm, CugraphGraphOptions, CugraphSqlConfig, stable_result_schema,

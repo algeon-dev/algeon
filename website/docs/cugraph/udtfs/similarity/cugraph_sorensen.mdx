@@ -35,7 +35,7 @@ Select these columns in `edges`. See [vertex ID limits](../../graph-inputs.mdx#v
 | --- | --- | --- | --- |
 | `src` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | source vertex identifier |
 | `dst` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | destination vertex identifier |
-| `weight` | no | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `Float32`, `Float64` | optional edge weight; an Int64 or UInt64 column is accepted only when it is an integer literal in the query that Float64 represents exactly |
+| `weight` | no | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `Float32`, `Float64` | optional edge weight; an Int64 or UInt64 column is accepted only when every value is an integer literal that Float64 represents exactly, written in a select list, in VALUES or in each branch of a UNION; the literals may pass through a subquery, a CTE, WHERE, DISTINCT, ORDER BY or LIMIT, but not through a view, a join, UNNEST or GROUP BY |
 | `edge_id` | no | `Int32`, `Int64` | optional edge identifier |
 
 | Input | Required | Columns | Description |
@@ -79,4 +79,5 @@ import Examples from '../../_examples/cugraph_sorensen.mdx';
 - candidate pairs are a multiset: duplicate, reversed, and self pairs remain distinct output rows
 - result rows have no global ordering; use ORDER BY when order is required
 - providing edges.weight selects weighted similarity; omitting it selects unit-weight similarity
+- edges.weight must be zero or greater; a negative or NaN weight fails the call
 - cuGraph requires directed=false so the graph is constructed as an undirected/symmetric view

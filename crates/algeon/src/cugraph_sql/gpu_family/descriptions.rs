@@ -1,4 +1,4 @@
-use query_planning::plan::GraphVertexIdTypeSupport;
+use query_planning::plan::{GraphVertexIdTypeSupport, GraphWeightDomain};
 use serde_json::{Value, json};
 
 use crate::cugraph_sql::{CugraphAlgorithm, stable_result_schema};
@@ -205,6 +205,15 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
     if algorithm == CugraphAlgorithm::Sssp {
         limitations.push("omitting edges.weight assigns unit cost 1 to every edge");
     }
+    limitations.extend(match algorithm.native_algorithm().definition().weight_domain() {
+        GraphWeightDomain::Any => None,
+        GraphWeightDomain::NonNegative => {
+            Some("edges.weight must be zero or greater; a negative or NaN weight fails the call")
+        },
+        GraphWeightDomain::NonNegativeWithPositive => Some(
+            "edges.weight must be zero or greater, and at least one weight must be above zero; a negative or NaN weight fails the call",
+        ),
+    });
     limitations.extend(reproducibility_limitation(algorithm));
     if matches!(
         algorithm.native_algorithm().vertex_id_type_support(),

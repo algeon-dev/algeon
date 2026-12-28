@@ -1,4 +1,8 @@
-use super::{DataFrame, QueryError, QueryErrorCode, Result, cudf_query_error};
+use query_planning::plan::{GraphAlgorithmSpec, GraphWeightDomain};
+
+use super::{DataFrame, ExecutionContext, QueryError, QueryErrorCode, Result, cudf_query_error};
+
+const EDGE_WEIGHTS_OPERATION: &str = "query_engine.graph_algorithm.edge_weights";
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum EdgeColumnRole {
@@ -57,4 +61,66 @@ pub(super) fn validate_edge_column(frame: &DataFrame, column: &str, role: EdgeCo
         },
     )
     .with_fact("cudf_dtype", format!("{dtype:?}")))
+}
+
+/// Checks the weights of `edges` against the values `spec`'s algorithm accepts.
+///
+/// Two reductions decide it without an allocation per edge. The sum is NaN when
+/// a weight is NaN, which the minimum alone can miss, and zero when no weight
+/// is above zero.
+pub(super) fn validate_edge_weights(
+    context: &ExecutionContext,
+    spec: &GraphAlgorithmSpec,
+    edges: &DataFrame,
+) -> Result<()> {
+    let definition = spec.algorithm.definition();
+    let Some(weight) = spec.edge_columns.weight.as_deref() else {
+        return Ok(());
+    };
+    let domain = definition.weight_domain();
+    if domain == GraphWeightDomain::Any || edges.num_rows() == 0 {
+        return Ok(());
+    }
+    let dtype = validate_edge_column(edges, weight, EdgeColumnRole::Weight)?;
+    let runtime = context.runtime()?;
+    let (min, sum) = edges
+        .series(weight)
+        .and_then(|series| {
+            let weights = series.on(runtime.exec());
+            Ok(if dtype.id() == cudf::TypeId::Float32 {
+                (weights.min_value::<f32>()?.map(f64::from), f64::from(weights.sum_value::<f32>()?))
+            } else {
+                (weights.min_value::<f64>()?, weights.sum_value::<f64>()?)
+            })
+        })
+        .map_err(|error| {
+            cudf_query_error(EDGE_WEIGHTS_OPERATION, "failed to check the graph edge weights", error)
+                .with_fact("column", weight)
+        })?;
+    let (reason, problem, remedy) = if sum.is_nan() || min.is_some_and(|min| min < 0.0) {
+        (
+            "weight_out_of_range",
+            "a negative or NaN weight, and the function accepts only weights of zero or greater",
+            "filter out or transform the edges whose weight is negative or NaN",
+        )
+    } else if domain == GraphWeightDomain::NonNegativeWithPositive && sum == 0.0 {
+        (
+            "weights_all_zero",
+            "no weight above zero, and the function needs at least one",
+            "use cugraph_bfs, which ignores weights, to find the reachable vertices",
+        )
+    } else {
+        return Ok(());
+    };
+    let function_name = format!("cugraph_{}", definition.name);
+    Err(QueryError::new(
+        QueryErrorCode::GraphInputInvalid,
+        EDGE_WEIGHTS_OPERATION,
+        format!("{function_name}: the edges relation has {problem}"),
+    )
+    .with_fact("function_name", function_name)
+    .with_fact("relation_role", "edges")
+    .with_fact("field", weight)
+    .with_fact("reason", reason)
+    .with_fact("remedy", remedy))
 }

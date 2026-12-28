@@ -1046,6 +1046,8 @@ async fn cugraph_reads_a_wide_integer_literal_only_when_double_represents_it() {
         ("CAST(1 AS DECIMAL(10, 2))", "", false),
     ] {
         for (column, call) in VALUE_COLUMN_CALLS {
+            // This function accepts no negative weight.
+            let accepted = accepted && !(expression.starts_with('-') && call.starts_with("cugraph_sssp"));
             let call = value_column_call(column, call, expression, from);
             let planned = ctx.state().create_logical_plan(&format!("SELECT * FROM {call}")).await;
             assert_eq!(planned.is_ok(), accepted, "{call}: {:?}", planned.err());
@@ -1062,6 +1064,65 @@ async fn cugraph_reads_a_wide_integer_literal_only_when_double_represents_it() {
     let bound = plan.clone().with_param_values(vec![ScalarValue::from(0.5)]).unwrap();
     assert_eq!(plan.schema(), bound.schema());
     ctx.state().create_physical_plan(&bound).await.unwrap();
+}
+
+/// Planning rejects weights that are all negative or NaN constants, for every
+/// function whose algorithm needs weights of zero or greater. It leaves other
+/// weights to the check at execution.
+#[tokio::test]
+async fn cugraph_rejects_constant_weights_below_zero_during_planning() {
+    let ctx = integer_vertex_context();
+    register_table(&ctx, "numbers", &[("n", DataType::Float64)]);
+    let restricted = [
+        "cugraph_pagerank(edges => ({}))",
+        "cugraph_personalized_pagerank(edges => ({}), personalization => (SELECT vertex, value FROM vertices_i32))",
+        "cugraph_sssp(edges => ({}), source_vertex => 1)",
+        "cugraph_force_atlas2(edges => ({}))",
+        "cugraph_jaccard(edges => ({}), vertex_pairs => (SELECT src AS first, dst AS second FROM edges_i32))",
+        "cugraph_sorensen(edges => ({}), vertex_pairs => (SELECT src AS first, dst AS second FROM edges_i32))",
+        "cugraph_overlap(edges => ({}), vertex_pairs => (SELECT src AS first, dst AS second FROM edges_i32))",
+        "cugraph_cosine(edges => ({}), vertex_pairs => (SELECT src AS first, dst AS second FROM edges_i32))",
+    ];
+    // This function orders the weights, so their sign does not matter.
+    let unrestricted = ["cugraph_minimum_spanning_tree(edges => ({}))"];
+    for (expression, from, below_zero) in [
+        ("-1", "", true),
+        ("-1.5", "", true),
+        ("CAST(-1 AS DOUBLE)", "", true),
+        ("CAST('NaN' AS DOUBLE)", "", true),
+        ("n", " FROM (VALUES (-1), (-2)) AS v (n)", true),
+        ("n", " FROM (SELECT -1 AS n UNION ALL SELECT -2) AS u", true),
+        ("0", "", false),
+        ("-0.0", "", false),
+        ("n", " FROM (VALUES (-1), (1)) AS v (n)", false),
+        ("n", " FROM numbers", false),
+    ] {
+        for (template, restricted) in
+            restricted.iter().map(|call| (call, true)).chain(unrestricted.iter().map(|call| (call, false)))
+        {
+            let call = value_column_call("weight", template, expression, from);
+            let planned = ctx.state().create_logical_plan(&format!("SELECT * FROM {call}")).await;
+            if !(below_zero && restricted) {
+                planned.expect(&call);
+                continue;
+            }
+            let failure = QueryFailure::from(planned.expect_err(&call));
+            let function = call.split('(').next().unwrap();
+            assert_eq!(
+                failure.client_message(),
+                format!(
+                    "{function}: the edges relation has a negative or NaN weight, and the function accepts only \
+                     weights of zero or greater (field 'weight')"
+                )
+            );
+            let typed = failure.algeon_error().expect("typed rejection");
+            assert_eq!(typed.code(), ErrorCode::GraphInputInvalid, "{call}");
+            for (fact, value) in [("reason", "weight_out_of_range"), ("relation_role", "edges")] {
+                assert_eq!(typed.fact_value(fact), Some(value), "{call}");
+            }
+            assert_eq!(typed.client_detail(), Some(&ClientDetail::Field { name: "weight".into() }), "{call}");
+        }
+    }
 }
 
 /// The catalog lists an edge ID type exactly when SQL planning and

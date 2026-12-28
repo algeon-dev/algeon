@@ -83,6 +83,17 @@ integers above 2<sup>24</sup> can be rounded.
 The other numeric side-input columns, such as `mass` in
 [ForceAtlas2](./udtfs/layout/cugraph_force_atlas2.mdx), must be `FLOAT`.
 
+### Weight range {/* #weight-range */}
+
+PageRank, personalized PageRank, SSSP, ForceAtlas2 and the similarity functions
+(Jaccard, Sorensen, overlap, cosine) accept only weights of zero or greater. A
+negative or NaN weight fails the call with `graph_input_invalid`. SSSP also needs
+at least one weight above zero. Algeon checks the weights after it resolves
+duplicate edges.
+
+`cugraph_minimum_spanning_tree` accepts negative weights. The other functions
+ignore the column.
+
 ## Construction options
 
 | Option | Type | Default | Allowed values | Description |

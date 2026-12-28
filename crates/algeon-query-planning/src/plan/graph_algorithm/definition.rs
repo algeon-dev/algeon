@@ -259,6 +259,20 @@ impl GraphWeightPolicy {
     }
 }
 
+/// Edge weights an algorithm accepts in a bound weight column.
+///
+/// The executor checks the column once before it builds the graph, because
+/// libcugraph checks it only in some calls and never rejects NaN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GraphWeightDomain {
+    /// Every value, including negative ones.
+    Any,
+    /// Zero or greater. NaN is outside the domain.
+    NonNegative,
+    /// Zero or greater, with at least one weight above zero.
+    NonNegativeWithPositive,
+}
+
 /// Native output-schema descriptor for a graph algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GraphOutputSchemaKind {
@@ -451,6 +465,29 @@ impl GraphOperationDefinition {
             | GraphAlgorithm::Overlap
             | GraphAlgorithm::Cosine => GraphWeightPolicy::Optional,
             _ => GraphWeightPolicy::Ignored,
+        }
+    }
+
+    /// Edge weights this algorithm accepts.
+    ///
+    /// - libcugraph's PageRank, SSSP and similarity implementations define
+    ///   their results for non-negative weights only.
+    /// - ForceAtlas2 raises a weight to a power, and a negative weight turns an
+    ///   attraction into a repulsion that grows without bound.
+    /// - SSSP advances its distance threshold by a step proportional to the
+    ///   mean weight, so it does not return when every weight is zero.
+    /// - A minimum spanning tree only compares and adds weights.
+    pub const fn weight_domain(&self) -> GraphWeightDomain {
+        match self.algorithm {
+            GraphAlgorithm::Sssp => GraphWeightDomain::NonNegativeWithPositive,
+            GraphAlgorithm::PageRank
+            | GraphAlgorithm::PersonalizedPageRank
+            | GraphAlgorithm::ForceAtlas2
+            | GraphAlgorithm::Jaccard
+            | GraphAlgorithm::Sorensen
+            | GraphAlgorithm::Overlap
+            | GraphAlgorithm::Cosine => GraphWeightDomain::NonNegative,
+            _ => GraphWeightDomain::Any,
         }
     }
 
