@@ -20,7 +20,7 @@ each boundary, Algeon keeps the cause and adds context for the next caller.
 | --- | --- |
 | Planning, runtime and execution | A shared [`QueryError`](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-planning/src/error.rs) with the native cause. |
 | DataFusion adapter | An [`Error`](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/error.rs) wrapped once in `DataFusionError::External`. |
-| Embedded Rust | A `QueryFailure` with the original DataFusion error and a report if the attempt started. |
+| Embedded | A `QueryFailure` with the original DataFusion error and a report if the attempt started. |
 | Flight SQL | A gRPC status, a caller-facing message and selected metadata. |
 
 ### Wrapping errors {/* #creating-and-wrapping-errors */}

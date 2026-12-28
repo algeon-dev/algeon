@@ -11,7 +11,7 @@ in the final (sealed) attempt report. **If you have no report, stop automatic
 retries.** A temporary error alone cannot tell you whether it is safe to
 repeat the statement.
 
-| Task | [Rust](#embedded-failures) | [Flight SQL](#flight-sql-boundary) |
+| Task | [Embedded](#embedded-failures) | [Flight SQL](#flight-sql-boundary) |
 | --- | --- | --- |
 | Identify the failure | `failure.code()` and `failure.kind()` | `x-algeon-error-code` and `x-algeon-error-kind` |
 | Decide what to do next | `failure.retry_advice()` | Call `GetQueryStatsSummary` with `x-algeon-query-id`. |
@@ -31,7 +31,7 @@ Read `recovery()` and `prerequisite()` from Rust's `retry_advice()`, or
 `attempt_retry_recovery` and `attempt_retry_prerequisite` from Flight SQL's
 `GetQueryStatsSummary`.
 
-| Rust recovery | Prerequisite in Flight SQL | What to do |
+| Embedded recovery | Prerequisite in Flight SQL | What to do |
 | --- | --- | --- |
 | `RecoverBackend` | `backend_recovered` | Recover the backend before the next request, even after success. Keep successful results. If no GPU can recover, only a new process helps, so `algeon_server` [exits](./server-deployment.mdx#gpu-faults). |
 | `Backoff` | `capacity_available` | Wait for capacity. |
