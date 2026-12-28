@@ -267,10 +267,11 @@ impl GraphWeightPolicy {
 pub enum GraphWeightDomain {
     /// Every value, including negative ones.
     Any,
-    /// Zero or greater. NaN is outside the domain.
+    /// Zero or greater, including infinity. NaN is outside the domain.
     NonNegative,
-    /// Zero or greater, with at least one weight above zero.
-    NonNegativeWithPositive,
+    /// Zero or greater, with a sum that is finite in the type of the column.
+    /// NaN and infinity are outside the domain.
+    NonNegativeFiniteSum,
 }
 
 /// Native output-schema descriptor for a graph algorithm.
@@ -468,25 +469,38 @@ impl GraphOperationDefinition {
         }
     }
 
-    /// Edge weights this algorithm accepts.
+    /// Edge weights a call of this algorithm with `params` accepts.
     ///
     /// - libcugraph's PageRank, SSSP and similarity implementations define
     ///   their results for non-negative weights only.
-    /// - ForceAtlas2 raises a weight to a power, and a negative weight turns an
-    ///   attraction into a repulsion that grows without bound.
-    /// - SSSP advances its distance threshold by a step proportional to the
-    ///   mean weight, so it does not return when every weight is zero.
+    /// - PageRank and the similarity functions divide by sums of weights, so
+    ///   an infinite sum makes their scores NaN.
+    /// - ForceAtlas2 multiplies an attraction by the weight raised to
+    ///   `edge_weight_influence`. A negative weight turns the attraction into a
+    ///   repulsion that grows without bound, and an infinite one gives NaN
+    ///   coordinates. An influence of zero makes the factor 1 for every weight.
+    /// - An infinite weight leaves an SSSP distance infinite, which SSSP
+    ///   reports as unreachable. The executor also rejects weights with which
+    ///   the search cannot end, which depends on the size of the graph.
     /// - A minimum spanning tree only compares and adds weights.
-    pub const fn weight_domain(&self) -> GraphWeightDomain {
-        match self.algorithm {
-            GraphAlgorithm::Sssp => GraphWeightDomain::NonNegativeWithPositive,
-            GraphAlgorithm::PageRank
-            | GraphAlgorithm::PersonalizedPageRank
-            | GraphAlgorithm::ForceAtlas2
-            | GraphAlgorithm::Jaccard
-            | GraphAlgorithm::Sorensen
-            | GraphAlgorithm::Overlap
-            | GraphAlgorithm::Cosine => GraphWeightDomain::NonNegative,
+    pub fn weight_domain(&self, params: &GraphAlgorithmParams) -> GraphWeightDomain {
+        match (self.algorithm, params) {
+            (GraphAlgorithm::ForceAtlas2, GraphAlgorithmParams::ForceAtlas2(params))
+                if params.edge_weight_influence == 0.0 =>
+            {
+                GraphWeightDomain::Any
+            },
+            (GraphAlgorithm::Sssp, _) => GraphWeightDomain::NonNegative,
+            (
+                GraphAlgorithm::PageRank
+                | GraphAlgorithm::PersonalizedPageRank
+                | GraphAlgorithm::ForceAtlas2
+                | GraphAlgorithm::Jaccard
+                | GraphAlgorithm::Sorensen
+                | GraphAlgorithm::Overlap
+                | GraphAlgorithm::Cosine,
+                _,
+            ) => GraphWeightDomain::NonNegativeFiniteSum,
             _ => GraphWeightDomain::Any,
         }
     }

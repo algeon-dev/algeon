@@ -2372,7 +2372,7 @@ pub fn query_planning::plan::GraphVertexIdTypeSupport::fmt(&self, &mut core::fmt
 pub enum query_planning::plan::GraphWeightDomain
 pub query_planning::plan::GraphWeightDomain::Any
 pub query_planning::plan::GraphWeightDomain::NonNegative
-pub query_planning::plan::GraphWeightDomain::NonNegativeWithPositive
+pub query_planning::plan::GraphWeightDomain::NonNegativeFiniteSum
 pub enum query_planning::plan::GraphWeightPolicy
 pub query_planning::plan::GraphWeightPolicy::Ignored
 pub query_planning::plan::GraphWeightPolicy::Optional
@@ -2970,7 +2970,7 @@ pub const fn query_planning::plan::GraphOperationDefinition::required_graph_dire
 pub fn query_planning::plan::GraphOperationDefinition::result_schema_for_params(&self, &query_planning::plan::GraphAlgorithmParams) -> arrow_schema::schema::SchemaRef
 pub const fn query_planning::plan::GraphOperationDefinition::source_vertex_requirement(&self) -> query_planning::plan::GraphSourceVertexRequirement
 pub fn query_planning::plan::GraphOperationDefinition::unreachable_sentinel_columns(&self, &query_planning::plan::GraphAlgorithmParams) -> &'static [&'static str]
-pub const fn query_planning::plan::GraphOperationDefinition::weight_domain(&self) -> query_planning::plan::GraphWeightDomain
+pub fn query_planning::plan::GraphOperationDefinition::weight_domain(&self, &query_planning::plan::GraphAlgorithmParams) -> query_planning::plan::GraphWeightDomain
 pub const fn query_planning::plan::GraphOperationDefinition::weight_policy(&self) -> query_planning::plan::GraphWeightPolicy
 pub struct query_planning::plan::GraphOutDegreesAllParams
 pub struct query_planning::plan::GraphPageRankParams

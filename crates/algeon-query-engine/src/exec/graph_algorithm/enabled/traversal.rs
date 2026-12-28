@@ -20,7 +20,7 @@ use super::{
     DataFrame, ExecutionContext, GpuDataFrame, GraphAlgorithmExecutionInputs, GraphAlgorithmExecutionResult,
     QueryError, QueryErrorCode, Result, bfs_params, col, cudf_query_error, empty_graph_result_frame, map_cugraph_error,
     normalize_graph_result_schema, project_edge_list, run_with_accounted_resident_cugraph_graph,
-    run_with_cugraph_graph, sssp_params, table_graph_options,
+    run_with_cugraph_graph, sssp_params, table_graph_options, validation::SsspWeights,
 };
 
 pub(super) fn execute_bfs(
@@ -1394,6 +1394,7 @@ pub(super) fn execute_sssp(
     let source_vertex = sssp_source_vertex(&params.source_vertex, &inputs.side_inputs, vertex_type)?;
     let options = table_graph_options(spec);
     let sssp_p = sssp_params(params)?;
+    let weights = SsspWeights::read(context, spec, &edges)?;
 
     run_with_cugraph_graph::<cugraph::Forward, _>(
         context,
@@ -1401,6 +1402,13 @@ pub(super) fn execute_sssp(
         options,
         "algeon_datafusion_cugraph_sssp",
         |runtime, entered, graph| {
+            if let Some(weights) = weights {
+                let vertices = graph.vertex_count().map_err(map_cugraph_error(
+                    "query_engine.graph_algorithm.sssp",
+                    "failed to count the cuGraph SSSP vertices",
+                ))?;
+                weights.ensure_search_ends(spec, vertices, params.cutoff)?;
+            }
             let frame = match vertex_type {
                 TypeId::Int32 => {
                     let source = i32::try_from(source_vertex).map_err(|_| {

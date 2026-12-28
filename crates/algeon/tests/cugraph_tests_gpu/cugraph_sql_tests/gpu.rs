@@ -1469,6 +1469,13 @@ fn gpu_cases_1() {
                 .expect("case runtime")
                 .block_on(cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm())
         }),
+        ("cugraph_sql_gpu_sssp_rejects_weights_with_which_it_cannot_end", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_sssp_rejects_weights_with_which_it_cannot_end())
+        }),
         ("cugraph_sql_gpu_vertex_type_agrees_with_the_catalog", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
@@ -2466,22 +2473,27 @@ fn assert_same_scores(actual: &[PageRankRow], expected: &[PageRankRow], edges: &
     }
 }
 
-/// A weight below zero or NaN fails the call before the algorithm starts, for
-/// each function whose algorithm needs weights of zero or greater. SSSP does
-/// not end on a graph whose weights are all zero, so it also needs a positive
-/// one.
+/// A weight that the function gives no result for fails the call before the
+/// algorithm starts. A literal weight fails like a column, and only when the
+/// relation has a row.
 async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
     let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let double = |values: Vec<f64>| Arc::new(Float64Array::from(values)) as ArrayRef;
+    let float = |values: Vec<f32>| Arc::new(Float32Array::from(values)) as ArrayRef;
     for (table, weights) in [
-        ("negative", vec![1.0, 0.25, 0.5, -1.0, 2.0]),
-        ("nan", vec![1.0, 0.25, 0.5, f64::NAN, 2.0]),
-        ("zero", vec![0.0; 5]),
-        ("infinite", vec![1.0, 0.25, 0.5, f64::INFINITY, 2.0]),
+        ("negative", double(vec![1.0, 0.25, 0.5, -1.0, 2.0])),
+        ("negative_float", float(vec![1.0, 0.25, 0.5, -1.0, 2.0])),
+        ("nan", double(vec![1.0, 0.25, 0.5, f64::NAN, 2.0])),
+        ("infinite", double(vec![1.0, 0.25, 0.5, f64::INFINITY, 2.0])),
+        ("infinite_float", float(vec![1.0, 0.25, 0.5, f32::INFINITY, 2.0])),
+        ("zero", double(vec![0.0; 5])),
+        ("large", double(vec![1e308; 5])),
+        ("large_float", float(vec![3e38; 5])),
     ] {
         let batch = RecordBatch::try_from_iter([
             ("src", Arc::new(Int32Array::from(vec![0, 0, 1, 2, 3])) as ArrayRef),
             ("dst", Arc::new(Int32Array::from(vec![1, 2, 2, 3, 0])) as ArrayRef),
-            ("weight", Arc::new(Float64Array::from(weights)) as ArrayRef),
+            ("weight", weights),
         ])
         .unwrap();
         ctx.register_table(table, Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap())).unwrap();
@@ -2493,18 +2505,11 @@ async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
             Err(error) => Err(QueryFailure::from(error)),
         }
     };
-    let assert_rejected = |outcome: Result<usize, QueryFailure>, function: &str, reason: &str, rule: &str| {
-        let failure = outcome.expect_err(function);
-        let typed = failure.algeon_error().expect("typed rejection");
-        assert_eq!(typed.code(), ErrorCode::GraphInputInvalid, "{function}: {typed:?}");
-        assert_eq!(typed.fact_value("reason"), Some(reason), "{function}");
-        assert_eq!(typed.fact_value("relation_role"), Some("edges"), "{function}");
-        let client = failure.client_message();
-        for part in [format!("cugraph_{function}: the edges relation has {rule}"), "(field 'weight')".to_owned()] {
-            assert!(client.contains(&part), "{client}");
-        }
-    };
 
+    const OUT_OF_RANGE: &str = "weight_out_of_range";
+    const FILTER_SIGN: &str = "filter out or transform the edges whose weight is negative or NaN";
+    const FILTER_INFINITE: &str = "filter out or transform the edges whose weight is infinite";
+    const TO_DOUBLE: &str = "cast the weight column to DOUBLE";
     let pairs = ", vertex_pairs => (SELECT src AS first, dst AS second FROM zero), directed => false";
     for (function, options) in [
         ("sssp", ", source_vertex => 0"),
@@ -2516,35 +2521,126 @@ async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
         ("overlap", pairs),
         ("cosine", pairs),
     ] {
-        for edges in [
-            "SELECT * FROM negative",
-            "SELECT * FROM nan",
-            "SELECT src, dst, CAST(weight AS FLOAT) AS weight FROM negative",
-            // Planning rejects only weights that are all below zero.
-            "SELECT CAST(0 AS INT) AS src, CAST(n AS INT) AS dst, w AS weight FROM (VALUES (1, 1), (2, -1)) AS v (n, w)",
+        for (edges, reason, rule, remedy) in [
+            ("SELECT * FROM negative", OUT_OF_RANGE, "a negative or NaN weight", FILTER_SIGN),
+            ("SELECT * FROM negative_float", OUT_OF_RANGE, "a negative or NaN weight", FILTER_SIGN),
+            ("SELECT * FROM nan", OUT_OF_RANGE, "a negative or NaN weight", FILTER_SIGN),
+            ("SELECT src, dst, -1 AS weight FROM zero", OUT_OF_RANGE, "a negative or NaN weight", FILTER_SIGN),
+            ("SELECT * FROM infinite", OUT_OF_RANGE, "an infinite weight", FILTER_INFINITE),
+            ("SELECT * FROM infinite_float", OUT_OF_RANGE, "an infinite weight", FILTER_INFINITE),
+            (
+                "SELECT * FROM large",
+                "weight_sum_overflow",
+                "weights whose sum is too large for DOUBLE",
+                "divide every weight by the same number",
+            ),
+            ("SELECT * FROM large_float", "weight_sum_overflow", "weights whose sum is too large for FLOAT", TO_DOUBLE),
         ] {
-            assert_rejected(
-                run(function, edges, options).await,
-                function,
-                "weight_out_of_range",
-                "a negative or NaN weight",
-            );
+            let outcome = run(function, edges, options).await;
+            if function == "sssp" && remedy != FILTER_SIGN {
+                assert!(outcome.is_ok_and(|rows| rows > 0), "{function} on {edges}");
+                continue;
+            }
+            assert_weights_rejected(outcome, function, reason, rule, remedy);
         }
-        let zero = run(function, "SELECT * FROM zero", options).await;
-        if function == "sssp" {
-            assert_rejected(zero, function, "weights_all_zero", "no weight above zero");
-        } else {
-            assert!(zero.is_ok_and(|rows| rows > 0), "{function}");
+        if function != "sssp" {
+            for edges in ["SELECT * FROM zero", "SELECT src, dst, CAST(weight AS DOUBLE) AS weight FROM large_float"] {
+                assert!(run(function, edges, options).await.is_ok_and(|rows| rows > 0), "{function} on {edges}");
+            }
         }
     }
-    // Duplicate edges are resolved before the check.
+
+    // Duplicate edges are resolved before the check. A minimum spanning tree
+    // orders the weights, and an influence of zero ignores them.
     let summed = "SELECT * FROM negative UNION ALL SELECT src, dst, CAST(3 AS DOUBLE) FROM negative";
+    let ignores_weight = ", directed => false, edge_weight_influence => 0.0";
     for (function, edges, options) in [
         ("sssp", summed, ", source_vertex => 0, duplicate_edges => 'sum'"),
-        ("sssp", "SELECT * FROM infinite", ", source_vertex => 0"),
         ("minimum_spanning_tree", "SELECT * FROM negative", ", directed => false"),
+        ("force_atlas2", "SELECT * FROM negative", ignores_weight),
+        ("force_atlas2", "SELECT * FROM nan", ignores_weight),
+        ("force_atlas2", "SELECT * FROM infinite", ignores_weight),
     ] {
         assert!(run(function, edges, options).await.is_ok_and(|rows| rows > 0), "{function} on {edges}");
+    }
+    for weight in ["-1", "weight"] {
+        let edges = format!("SELECT src, dst, {weight} AS weight FROM negative WHERE src > 100");
+        assert_eq!(run("pagerank", &edges, "").await.unwrap(), 0, "{edges}");
+    }
+}
+
+/// SSSP raises a distance threshold by a multiple of the mean weight until the
+/// threshold passes every distance. Weights with which it stops below the
+/// largest weight fail the call, which would otherwise not return.
+async fn cugraph_sql_gpu_sssp_rejects_weights_with_which_it_cannot_end() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    ctx.sql("CREATE TABLE n AS SELECT CAST(value AS INT) AS n FROM generate_series(0, 999) AS s (value)")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    // Every pair of 1000 vertices has the weight 0, and vertex 1000 is reached
+    // over one edge with the weight 1.
+    let dense = |data_type: &str| {
+        format!(
+            "SELECT a.n AS src, b.n AS dst, CAST(0 AS {data_type}) AS weight FROM n AS a CROSS JOIN n AS b \
+             UNION ALL SELECT CAST(0 AS INT), CAST(1000 AS INT), CAST(1 AS {data_type})"
+        )
+    };
+    let cycle = |weight: &str, data_type: &str| {
+        format!(
+            "SELECT CAST(s AS INT) AS src, CAST(d AS INT) AS dst, CAST(w AS {data_type}) AS weight \
+             FROM (VALUES (0, 1, '0'), (1, 2, '0'), (2, 3, '{weight}'), (3, 0, '0')) AS v (s, d, w)"
+        )
+    };
+    let run = async |edges: &str, options: &str| {
+        let sql = format!("SELECT vertex, distance FROM cugraph_sssp(edges => ({edges}), source_vertex => 0{options})");
+        match ctx.sql(&sql).await.expect(&sql).collect().await {
+            Ok(batches) => Ok(batches.iter().map(RecordBatch::num_rows).sum::<usize>()),
+            Err(error) => Err(QueryFailure::from(error)),
+        }
+    };
+    let bfs = "use cugraph_bfs, which ignores weights, to find the reachable vertices";
+    let scale = "multiply every weight by the same number, so that their mean is not rounded to zero";
+    let to_double = "cast the weight column to DOUBLE";
+    for (edges, rule, remedy) in [
+        (cycle("0", "FLOAT"), "a mean weight of zero in FLOAT", bfs),
+        (cycle("0", "DOUBLE"), "a mean weight of zero in DOUBLE", bfs),
+        (cycle("1.4e-45", "FLOAT"), "a mean weight of zero in FLOAT", to_double),
+        // cuGraph adds subnormal FLOAT weights as zeros.
+        (cycle("1.1e-38", "FLOAT"), "a mean weight of zero in FLOAT", to_double),
+        (cycle("5e-324", "DOUBLE"), "a mean weight of zero in DOUBLE", scale),
+        (dense("FLOAT"), "weights too far apart for FLOAT", to_double),
+    ] {
+        assert_weights_rejected(run(&edges, "").await, "sssp", "distance_step_too_small", rule, remedy);
+    }
+    for (edges, options, vertices) in [
+        (cycle("1.2e-38", "FLOAT"), "", 4),
+        (cycle("1.4e-45", "DOUBLE"), "", 4),
+        // The threshold passes every distance below the cutoff.
+        (dense("FLOAT"), ", cutoff => 0.001", 1001),
+    ] {
+        assert_eq!(run(&edges, options).await.expect(&edges), vertices, "{edges}{options}");
+    }
+}
+
+fn assert_weights_rejected(
+    outcome: Result<usize, QueryFailure>,
+    function: &str,
+    reason: &str,
+    rule: &str,
+    remedy: &str,
+) {
+    let failure = outcome.expect_err(function);
+    let typed = failure.algeon_error().expect("typed rejection");
+    assert_eq!(typed.code(), ErrorCode::GraphInputInvalid, "{function}: {typed:?}");
+    assert_eq!(typed.fact_value("reason"), Some(reason), "{function}");
+    assert_eq!(typed.fact_value("relation_role"), Some("edges"), "{function}");
+    assert_eq!(typed.fact_value("remedy"), Some(remedy), "{function}: {typed:?}");
+    let client = failure.client_message();
+    for part in [format!("cugraph_{function}: the edges relation has {rule}"), "(field 'weight')".to_owned()] {
+        assert!(client.contains(&part), "{client}");
     }
 }
 

@@ -71,4 +71,5 @@ import Examples from '../../_examples/cugraph_sssp.mdx';
 ## Limits
 
 - omitting edges.weight assigns unit cost 1 to every edge
-- edges.weight must be zero or greater, and at least one weight must be above zero; a negative or NaN weight fails the call
+- a call fails when its edges.weight values are all zero, or too far apart for the search to end in their type
+- edges.weight must be zero or greater; a negative or NaN weight fails the call

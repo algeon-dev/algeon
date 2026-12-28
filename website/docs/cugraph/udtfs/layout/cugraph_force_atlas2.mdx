@@ -90,5 +90,6 @@ import Examples from '../../_examples/cugraph_force_atlas2.mdx';
 - duplicate, missing, and extra ForceAtlas2 side-input vertices are rejected at execution
 - radius, mobility, mass, x, and y side-input columns must be Float32
 - prevent_overlapping=true requires a radius binding
-- edges.weight must be zero or greater; a negative or NaN weight fails the call
+- edge_weight_influence=0 ignores edges.weight, so the call accepts every weight
+- edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight fails the call
 - seed sets only the initial positions; coordinates differ between runs because force accumulation uses floating-point atomics

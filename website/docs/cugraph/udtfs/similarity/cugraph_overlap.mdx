@@ -79,5 +79,5 @@ import Examples from '../../_examples/cugraph_overlap.mdx';
 - candidate pairs are a multiset: duplicate, reversed, and self pairs remain distinct output rows
 - result rows have no global ordering; use ORDER BY when order is required
 - providing edges.weight selects weighted similarity; omitting it selects unit-weight similarity
-- edges.weight must be zero or greater; a negative or NaN weight fails the call
+- edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight fails the call
 - cuGraph requires directed=false so the graph is constructed as an undirected/symmetric view

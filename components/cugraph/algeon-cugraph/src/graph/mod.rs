@@ -508,7 +508,7 @@ impl<T> Graph<T> {
     /// of every per-vertex input and result.
     ///
     /// Reads host-side graph metadata and enqueues no device work.
-    pub(crate) fn vertex_count(&self) -> Result<usize> {
+    pub fn vertex_count(&self) -> Result<usize> {
         let mut count = 0usize;
         let mut error: *mut cugraph_error_t = ptr::null_mut();
 

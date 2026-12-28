@@ -85,14 +85,29 @@ The other numeric side-input columns, such as `mass` in
 
 ### Weight range {/* #weight-range */}
 
-PageRank, personalized PageRank, SSSP, ForceAtlas2 and the similarity functions
-(Jaccard, Sorensen, overlap, cosine) accept only weights of zero or greater. A
-negative or NaN weight fails the call with `graph_input_invalid`. SSSP also needs
-at least one weight above zero. Algeon checks the weights after it resolves
-duplicate edges.
+Some functions reject a weight that they give no result for. The call fails with
+`graph_input_invalid`. Algeon checks the weights after it resolves duplicate
+edges.
 
-`cugraph_minimum_spanning_tree` accepts negative weights. The other functions
-ignore the column.
+| Function | Rejected weights |
+| --- | --- |
+| PageRank, personalized PageRank, ForceAtlas2, Jaccard, Sorensen, overlap, cosine | Negative, NaN or infinite, or a sum too large for the type of the column |
+| SSSP | Negative or NaN, all zero, or [too far apart](#sssp-weights) |
+
+`cugraph_minimum_spanning_tree` accepts every weight. ForceAtlas2 with
+`edge_weight_influence => 0` and the other functions ignore the column.
+
+### SSSP run time {/* #sssp-weights */}
+
+SSSP visits vertices in order of distance, in steps of 32 times the mean weight
+divided by the mean number of edges per vertex. Its run time grows with the
+largest weight divided by the mean weight. If an edge has a very large weight
+such as `1e9` to mean "no road", leave the edge out, lower the weight, or set
+`cutoff`.
+
+If a step is too small to change a distance as large as the largest weight, the
+search cannot end, and the call fails. Cast `FLOAT` weights to `DOUBLE` if they
+differ by many orders of magnitude.
 
 ## Construction options
 
@@ -210,9 +225,11 @@ UNION
 SELECT dst, src FROM likes
 ```
 
-Both branches must read the same Parquet or in-memory table with the same
-`WHERE` and no `LIMIT`. An `edge_id` column prevents the proof, because the two
-directions can have different IDs.
+Both branches must read the same Parquet or in-memory table without a `LIMIT`. In
+the execution modes `native_required` and `native_preferred`, both can have the
+same `WHERE`. In `functions_only`, a `WHERE` can prevent the proof, and the query
+then does the extra normalization. An `edge_id` column prevents the proof,
+because the two directions can have different IDs.
 
 ## Reuse algorithm results
 

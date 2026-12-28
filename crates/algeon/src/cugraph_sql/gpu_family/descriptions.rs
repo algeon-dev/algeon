@@ -189,6 +189,7 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
             "duplicate, missing, and extra ForceAtlas2 side-input vertices are rejected at execution",
             "radius, mobility, mass, x, and y side-input columns must be Float32",
             "prevent_overlapping=true requires a radius binding",
+            "edge_weight_influence=0 ignores edges.weight, so the call accepts every weight",
         ]);
     }
     if is_similarity(algorithm) {
@@ -203,15 +204,19 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
         ]);
     }
     if algorithm == CugraphAlgorithm::Sssp {
-        limitations.push("omitting edges.weight assigns unit cost 1 to every edge");
+        limitations.extend([
+            "omitting edges.weight assigns unit cost 1 to every edge",
+            "a call fails when its edges.weight values are all zero, or too far apart for the search to end in their type",
+        ]);
     }
-    limitations.extend(match algorithm.native_algorithm().definition().weight_domain() {
+    let definition = algorithm.native_algorithm().definition();
+    limitations.extend(match definition.weight_domain(&definition.default_params()) {
         GraphWeightDomain::Any => None,
         GraphWeightDomain::NonNegative => {
             Some("edges.weight must be zero or greater; a negative or NaN weight fails the call")
         },
-        GraphWeightDomain::NonNegativeWithPositive => Some(
-            "edges.weight must be zero or greater, and at least one weight must be above zero; a negative or NaN weight fails the call",
+        GraphWeightDomain::NonNegativeFiniteSum => Some(
+            "edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight fails the call",
         ),
     });
     limitations.extend(reproducibility_limitation(algorithm));

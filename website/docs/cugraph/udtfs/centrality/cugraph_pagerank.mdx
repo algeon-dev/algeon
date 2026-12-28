@@ -70,5 +70,5 @@ import Examples from '../../_examples/cugraph_pagerank.mdx';
 
 ## Limits
 
-- edges.weight must be zero or greater; a negative or NaN weight fails the call
+- edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight fails the call
 - calls without an edge weight column repeat between runs; with one, scores can differ in the last digits because out-weight sums accumulate with floating-point atomics
