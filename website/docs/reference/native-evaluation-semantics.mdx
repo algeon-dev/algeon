@@ -143,7 +143,7 @@ missing `ELSE`. It does not keep a guard, because each pair evaluates every
 part. A branch with an operation that can fail therefore keeps such a join on
 DataFusion.
 
-An operation on the `CASE` moves into its branches. In
+An operation on the `CASE` that cannot fail moves into its branches. In
 `upper(CASE WHEN a.k > b.k THEN a.s ELSE b.s END) = 'X'`, each input computes
 its own `upper` before the join.
 
