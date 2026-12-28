@@ -51,6 +51,13 @@ every query with a reason, the three remedy columns are null and `blocking`
 still names the subject. The summary of a query that plans has null in all four
 columns, whatever its candidate rows say.
 
+The Flight SQL server runs a query that reads only `information_schema` tables,
+`gpu_list_functions`, `gpu_describe_function`, `gpu_validate_call` or
+`algeon_version` on DataFusion in every execution mode. Its summary there has
+`gpu_path=cpu`, no candidate rows and an empty `final_plan_requirements`. An
+embedded session under `native_required` rejects the same query, and so does its
+coverage report.
+
 For example, `SELECT BIT_XOR(x) FROM t` under `native_required` returns this
 message.
 
@@ -129,16 +136,24 @@ The summary row of a query that fails before native planning uses these kinds.
 
 | `kind` | Names | Fields |
 | --- | --- | --- |
-| `relation_field` | A column of a GPU function's input relation: of the wrong type, missing, or not recognized. | `reason`, `function_name`, `relation_role`, `field`; for a wrong type also `actual_type`, `expected_types` and `precision_loss_possible` |
-| `column_reference` | A column name that no relation has (`column_not_found`) or that several have (`ambiguous_column`). | `reason`, `column` |
-| `repeated_function_call` | A GPU function that one `FROM` clause calls twice without an alias. | `reason`, `function_name` |
+| `relation_field` | A column of a GPU function's input relation: of the wrong type, missing (`column_not_found`, or `missing_label` for the `label` of a cuML training relation), there more than once (`ambiguous_column`), or not recognized. | `reason`, `function_name`, `relation_role`, `field`; for a wrong type also `actual_type`, `expected_types` and `precision_loss_possible` |
+| `column_reference` | A column name in the statement that no relation has (`column_not_found`) or that several have (`ambiguous_column`). | `reason`, `column` |
+| `repeated_function_call` | An installed GPU function that the statement calls more than once without an alias, so that two relations have its name. | `reason`, `function_name` |
 
 - `expected_types` lists the types to cast the column to. cuVS and cuML describe
   the shapes they accept in the text field `expected_type` instead.
 - `precision_loss_possible` is `true` if a cast to at least one expected type can
   change a value and `false` if all of them keep every value. It is absent if no
   type is accepted or the column is not numeric.
-- A field that the rejecting check does not know is absent.
+- `column` has its qualifier and the quotes that SQL needs to keep the name, such
+  as `edges."Src"`. DataFusion folds a name without quotes to lowercase first.
+- A CTE, table or alias with the name of a GPU function is not a repeated call.
+  Its rejection has no `blocking`.
+- A field that the rejecting check does not know is absent. `expected_types` is
+  absent if no type is accepted.
+
+In every kind, `text` is one line: a line break or another control character in a quoted
+name appears as an escape such as `\n`. The other fields keep the name as it is.
 
 The text and the type names can quote the query's own SQL and identifiers.
 `EXPLAIN GPU` returns them to the session that ran the statement, and the
@@ -173,20 +188,23 @@ These remedies appear on the rejected summary row. All have the kind
 | `unsupported_weight_dtype`, `unsupported_value_dtype` of a numeric column | `cast_to_double` | Cast the input column to DOUBLE if precision loss is acceptable. |
 | `column_not_found` in a cuGraph relation | `provide_relation_column` | Give the relation a column with the required name. |
 | `unrecognized_relation_column` | `rename_or_remove_column` | Rename the column to a name that the relation accepts, or remove it from the relation. |
-| `vertex_dtype_mismatch` | `match_vertex_types` | Give every vertex column and vertex option of the call the same type. |
+| `vertex_dtype_mismatch`, for a type that other calls accept | `match_vertex_types` | Give every vertex column and vertex option of the call the same type. |
 | `function_alias_required` | `alias_each_call` | Give each call of the GPU function its own alias. |
 
-The other reasons have no remedy. A ForceAtlas2 column must be `Float32`, so
-`cast_to_double` does not apply to it. The name of a missing cuVS or cuML column
-can come from an option, so either the relation or the option can be wrong.
+The other reasons have no remedy. A vertex column that no call accepts, such as
+a `DOUBLE`, has the reason `unsupported_vertex_dtype`. A ForceAtlas2 column must
+be `Float32`, so `cast_to_double` does not apply to it. The name of a missing cuVS
+or cuML column can come from an option, so either the relation or the option can
+be wrong.
 
 ### Remedies for expressions {/* #remedies-for-expressions */}
 
 - `array_agg(x) IGNORE NULLS` has the code `filter_out_nulls`. The same call
   with `x IS NOT NULL` in its `FILTER` clause returns the same lists.
-- An expression in a join condition that the join evaluates while it matches
-  rows has no remedy, such as `IS NOT DISTINCT FROM` over floats or a `POWER`
-  that can fail. `blocking` names the expression and its types.
+- An expression in a condition that a join evaluates while it matches rows has no
+  remedy, whether the expression contract or the join contract refuses it.
+  Examples are `IS NOT DISTINCT FROM` over floats, a `POWER` that can fail and
+  `to_hex` over both inputs. `blocking` names the expression.
 - Any other `unsupported_expression` or `unsupported_type` candidate has the
   code `rewrite_expression` or `cast_or_exclude_type`.
 
@@ -201,7 +219,7 @@ can come from an option, so either the relation or the option can be wrong.
 | `native_sort_preserving_merge_unsupported` | `unsupported_operator_gap` (`engine_gap`) | The merge remains at one partition over union branches, or a sort key fails native validation. |
 | `native_exact_statistical_input_partitioned` | `use_tolerant_statistical_mode` (`config_action`) | The remedy names the [`statistical_aggregate_execution_mode`](./server-configuration.mdx#native-settings) setting. |
 | `native_partition_preserving_sort_unsupported`, `native_fragment_parent_contract_unsupported`, `native_ordered_output_unsupported` | `partition_sort_gap`, `fragment_parent_contract_gap`, `ordered_output_gap` (`engine_gap`) | The remedy names the DataFusion operator shape native lowering cannot reproduce. |
-| `native_bounded_join_unsupported`, `native_compiled_pipeline_unsupported` | `compiled_contract_gap` (`engine_gap`) | The remedy points at the blocking subject and the capability decision rows. |
+| `native_bounded_join_unsupported`, `native_compiled_pipeline_unsupported` | `compiled_contract_gap` (`engine_gap`) | The blocking subject names the missing contract. A join condition has [no remedy](#remedies-for-expressions). |
 
 In an embedded session, try `SET datafusion.execution.target_partitions = 1`
 for `set_target_partitions_one`. [Flight SQL rejects SET](../integration/execution-modes.mdx).

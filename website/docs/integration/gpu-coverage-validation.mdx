@@ -191,6 +191,10 @@ The `edges` argument therefore needs `CAST(weight AS DOUBLE) AS weight`. The
 remedy columns are null when [no fixed sentence is right](../reference/gpu-coverage-report.mdx#rejected-summary-row)
 for every query with the reason.
 
+`EXPLAIN GPU` over a [metadata query](../reference/gpu-coverage-report.mdx#rejected-summary-row),
+such as `SELECT * FROM gpu_list_functions()`, reports `cpu` on the server also
+under `native_required`, because the server runs it on DataFusion.
+
 See [rejection fields](./handling-errors.mdx#rejections-in-explain-gpu)
 to match an execution error. Validation accepts a single query and rejects
 empty input, multiple statements, non-query statements and recursive calls,

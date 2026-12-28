@@ -47,7 +47,9 @@ and source text for trusted in-process use.
 A query rejected during planning states in metadata what the rejected
 [`EXPLAIN GPU` summary](./gpu-coverage-report.mdx#rejected-summary-row) states in
 its columns. The keys are the same whether `GetFlightInfo` or `DoGet` returned
-the status. A key without a value is absent.
+the status. A key without a value is absent. `x-algeon-omitted-facts` lists the
+facts whose value is absent because it is not ASCII or cut because it is longer
+than 256 bytes. A remedy sentence always fits.
 
 | Metadata key | Example value |
 | --- | --- |
@@ -59,13 +61,17 @@ the status. A key without a value is absent.
 | `x-algeon-field` | `weight` |
 | `x-algeon-actual-type` | `Int64` |
 | `x-algeon-expected-types` | `["Float32","Float64"]` |
+| `x-algeon-expected-type` | `Float32` (cuVS and cuML, in place of the list) |
 | `x-algeon-precision-loss-possible` | `true` |
+| `x-algeon-column` | `edges."Src"` (a column name that does not resolve) |
 | `x-algeon-remedy-code` | `cast_to_double` |
 | `x-algeon-remedy-kind` | `user_action` |
 | `x-algeon-remedy` | `Cast the input column to DOUBLE if precision loss is acceptable.` |
 
 `GetQueryStats` has the same values as `fact.field`, `fact.remedy_code` and so
-on. A remedy is advice for changing the query. For a query that started, follow
+on, and `fact.error_facts_truncated=true` when a value there was cut.
+
+A remedy is advice for changing the query. For a query that started, follow
 the [sealed retry advice](../integration/handling-errors.mdx#retry-and-recovery-are-evidence-based).
 
 ## Flight SQL status and metadata reference {/* #flight-sql-reference */}

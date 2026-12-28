@@ -100,12 +100,16 @@ A rejection carries its subject and its remedy as typed values. The rejected
 `EXPLAIN GPU` summary, `gpu_validate_call`, the metadata and the query
 statistics read them from the error. The subject can name the caller's columns,
 so it stays out of logs. The remedy is one of a fixed set of sentences, and its
-code can be logged. An error of a masked kind discloses neither.
+code can be logged. An error of the kind `execution`, `dependency_failure`,
+`invariant_violation`, `internal` or `resource_exhausted` discloses neither. The
+accessors of the error return nothing for these kinds, so a new surface cannot
+skip the rule.
 
 Each fact uses an `x-algeon-` key with hyphens in place of underscores.
-Values must be ASCII and are capped at 256 bytes. For example, a non-ASCII
-column name can appear in the status message while its key appears in
-`x-algeon-omitted-facts`. Check `GetQueryStats` for the full detail.
+Values must be ASCII and are capped at 256 bytes. `x-algeon-omitted-facts` lists
+each fact that is missing or cut for these reasons. For example, a non-ASCII
+column name can appear in the status message while its key appears there. The
+query statistics cap values too and then set `error_facts_truncated`.
 
 ### Which memory number matters? {/* #memory-failure-facts */}
 
@@ -121,6 +125,10 @@ distinguishes the query cap from physical GPU exhaustion.
 2. Update the [adapter mappings](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/error/code.rs)
    and preserve the original classification and cause.
 3. Attach a remedy only if its sentence is right for every query that reaches
-   the error. Put what differs between those queries into the subject.
+   the error, on every surface that shows it and in every execution mode. The
+   candidate row, the rejected summary, the status and the statistics share one
+   sentence. It cannot suggest that DataFusion runs the plan, which
+   `native_required` forbids, or refer to a column that only one surface has, and
+   it fits in 256 bytes. Put what differs between those queries into the subject.
 4. Choose which facts each audience can see. Test the mapping and the
    disclosure rules at each affected boundary.

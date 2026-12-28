@@ -121,8 +121,9 @@ valid. `details_json` locates the first problem with `path` and, when present,
 When a cuGraph column has the wrong type, `details_json` also has `actual_type`,
 `expected_types` and `precision_loss_possible`. `expected_types` lists the types
 to cast the column to. `precision_loss_possible` is `true` if a cast to at least
-one of them can change a value and `false` if all of them keep every value. It is
-absent if no type is accepted or the column is not numeric.
+one of them can change a value and `false` if all of them keep every value. Both
+are absent if no type is accepted, and the second also if the column is not
+numeric.
 
 A problem that one fixed change solves in every call has `remedy_code`,
 `remedy_kind` and `remedy`, with the codes of the
