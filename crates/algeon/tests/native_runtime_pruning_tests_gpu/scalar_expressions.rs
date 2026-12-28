@@ -1344,6 +1344,20 @@ fn scalar_expressions_cases_4() {
                 .expect("case runtime")
                 .block_on(native_runtime_power_matches_cpu_ieee_results())
         }),
+        ("native_runtime_power_is_exact_where_float64_represents_the_result", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(native_runtime_power_is_exact_where_float64_represents_the_result())
+        }),
+        ("native_runtime_rounded_power_stays_within_its_error_bound", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(native_runtime_rounded_power_stays_within_its_error_bound())
+        }),
         ("native_runtime_power_of_zero_to_a_negative_exponent_fails_like_cpu", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
@@ -2213,25 +2227,28 @@ fn write_power_input_parquet(path: &std::path::Path) {
     writer.close().unwrap();
 }
 
-/// NULL, NaN and signed infinity must match exactly. A finite value may differ from DataFusion's by one part in
-/// 10^14, about 45 units in the last place, or by 10^-300 near zero. DataFusion calls the host libm and cuDF the
-/// CUDA device library, and neither rounds correctly in every case.
-fn power_values_match(expected: Option<f64>, actual: Option<f64>) -> bool {
-    const RELATIVE_TOLERANCE: f64 = 1e-14;
-    const ABSOLUTE_TOLERANCE: f64 = 1e-300;
+/// How far a native `POWER` may be from DataFusion's where `Float64` does not represent the result: 6 units in the
+/// last place from the exact result, and 1 for the `pow` of the host's C library.
+const POWER_ULPS: u64 = 7;
+
+/// NULL, NaN, zeros and infinities must match exactly, and other values to `max_ulps` units in the last place.
+fn power_values_match(expected: Option<f64>, actual: Option<f64>, max_ulps: u64) -> bool {
     match (expected, actual) {
-        (None, None) => true,
-        (Some(expected), Some(actual)) if expected.is_finite() && actual.is_finite() => {
-            (expected - actual).abs() <= (expected.abs() * RELATIVE_TOLERANCE).max(ABSOLUTE_TOLERANCE)
+        (Some(expected), Some(actual)) => {
+            expected.to_bits() == actual.to_bits()
+                || (expected.is_nan() && actual.is_nan())
+                || (expected.is_finite()
+                    && actual.is_finite()
+                    && expected.is_sign_positive() == actual.is_sign_positive()
+                    && expected.to_bits().abs_diff(actual.to_bits()) <= max_ulps)
         },
-        (Some(expected), Some(actual)) => expected == actual || (expected.is_nan() && actual.is_nan()),
-        _ => false,
+        (expected, actual) => expected.is_none() && actual.is_none(),
     }
 }
 
 /// Runs `sql` on both engines and compares its columns, `Float64` ones with [`power_values_match`]. Returns
 /// DataFusion's result.
-async fn assert_native_power_matches_cpu(path: &std::path::Path, name: &str, sql: &str) -> RecordBatch {
+async fn assert_native_power_matches_cpu(path: &std::path::Path, name: &str, sql: &str, max_ulps: u64) -> RecordBatch {
     let cpu_batches = cpu_sql_output(path, sql).await;
     let optimization = optimize_with_pruning_template(sql_plan(path, SessionConfig::new(), sql).await);
     assert_eq!(optimization.report.selected_count(), 1, "{name} outcomes={:?}", optimization.report.outcomes());
@@ -2254,7 +2271,10 @@ async fn assert_native_power_matches_cpu(path: &std::path::Path, name: &str, sql
         let expected = float_values(cpu.column(column).as_ref());
         let actual = float_values(native.column(column).as_ref());
         for (row, (expected, actual)) in expected.into_iter().zip(actual).enumerate() {
-            assert!(power_values_match(expected, actual), "{label} row {row}: cpu={expected:?} native={actual:?}");
+            assert!(
+                power_values_match(expected, actual, max_ulps),
+                "{label} row {row}: cpu={expected:?} native={actual:?}"
+            );
         }
     }
     cpu
@@ -2269,6 +2289,7 @@ async fn native_runtime_power_matches_cpu_ieee_results() {
         &path,
         "column-operands",
         "SELECT row_id, base, exponent, POWER(base, exponent) AS value FROM bench ORDER BY row_id",
+        POWER_ULPS,
     )
     .await;
     // The edges DataFusion 56.1 defines, so a change in its results shows up here rather than on both sides.
@@ -2317,7 +2338,155 @@ async fn native_runtime_power_matches_cpu_ieee_results() {
             "SELECT wide, SUM(POWER(small, 2)) AS s, MAX(POW(small, 3)) AS m FROM bench GROUP BY wide ORDER BY wide",
         ),
     ] {
-        assert_native_power_matches_cpu(&path, name, sql).await;
+        assert_native_power_matches_cpu(&path, name, sql, POWER_ULPS).await;
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn write_power_pairs(path: &std::path::Path, pairs: &[(f64, f64)]) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("row_id", DataType::Int32, false),
+        Field::new("base", DataType::Float64, false),
+        Field::new("exponent", DataType::Float64, false),
+    ]));
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Int32Array::from_iter_values(0..i32::try_from(pairs.len()).unwrap())),
+        Arc::new(Float64Array::from_iter_values(pairs.iter().map(|(base, _)| *base))),
+        Arc::new(Float64Array::from_iter_values(pairs.iter().map(|(_, exponent)| *exponent))),
+    ];
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+/// The operands and results of powers that `Float64` represents and that are not 0, 1 or -1. `base^(steps / 2)` is
+/// formed as `t^steps` for the root `t` of the base.
+fn representable_powers() -> Vec<(f64, f64, f64)> {
+    let two_to = |exponent: i32| {
+        // `powi` would round twice among the subnormals.
+        if exponent >= -1022 {
+            f64::from_bits(u64::try_from(exponent + 1023).unwrap() << 52)
+        } else {
+            f64::from_bits(1 << (exponent + 1074))
+        }
+    };
+    let representable = -1074..=1023;
+    let mut powers = Vec::new();
+    // Every power of two as the base, with every integral and half-integral exponent.
+    for binary in representable.clone().filter(|binary| *binary != 0) {
+        for steps in -2148..=2148 {
+            let doubled = binary * steps;
+            if steps == 0 || doubled % 2 != 0 || !representable.contains(&(doubled / 2)) {
+                continue;
+            }
+            let (base, exponent, power) = (two_to(binary), f64::from(steps) / 2.0, two_to(doubled / 2));
+            powers.push((base, exponent, power));
+            if steps % 2 == 0 {
+                powers.push((-base, exponent, if steps % 4 == 0 { power } else { -power }));
+            }
+        }
+    }
+    // Every other integral base up to 300000, and its square, with every exponent whose power is below 2^128.
+    for integer in (3..=300_000_u64).filter(|integer| !integer.is_power_of_two()) {
+        let mut power = u128::from(integer);
+        for steps in 1_u32.. {
+            if power >> power.trailing_zeros() >= 1 << 53 {
+                break;
+            }
+            powers.push(((integer * integer) as f64, f64::from(steps) / 2.0, power as f64));
+            if steps > 1 {
+                powers.push((integer as f64, f64::from(steps), power as f64));
+            }
+            let Some(next) = power.checked_mul(u128::from(integer)) else {
+                break;
+            };
+            power = next;
+        }
+    }
+    powers
+}
+
+/// A cast to an integer, `FLOOR`, `=` or a group key tells a result from its neighbour, so these results must have the
+/// same bits as DataFusion's, with an exponent per row and with a literal one.
+async fn native_runtime_power_is_exact_where_float64_represents_the_result() {
+    let dir = unique_temp_dir("algeon-datafusion-native-runtime-exact-power");
+    let path = dir.join("input.parquet");
+    let powers = representable_powers();
+    write_power_pairs(&path, &powers.iter().map(|(base, exponent, _)| (*base, *exponent)).collect::<Vec<_>>());
+
+    let all = "SELECT row_id, POWER(base, exponent) AS value FROM bench ORDER BY row_id";
+    let cpu = assert_native_power_matches_cpu(&path, "column-exponent", all, 0).await;
+    let expected = Float64Array::from_iter_values(powers.iter().map(|(_, _, power)| *power));
+    assert_eq!(cpu.column(1).as_ref(), &expected as &dyn Array, "DataFusion's results are exact");
+
+    for exponent in ["1", "2", "3", "4", "5", "7", "11", "-1", "-2", "-3", "-8", "0.5", "1.5", "2.5", "-0.5", "-1.5"] {
+        let sql = format!(
+            "SELECT row_id, POWER(base, {exponent}) AS value FROM bench WHERE exponent = {exponent} ORDER BY row_id"
+        );
+        assert_native_power_matches_cpu(&path, exponent, &sql, 0).await;
+    }
+    for base in ["2", "10"] {
+        let sql =
+            format!("SELECT row_id, POWER({base}, exponent) AS value FROM bench WHERE base = {base} ORDER BY row_id");
+        assert_native_power_matches_cpu(&path, base, &sql, 0).await;
+    }
+
+    // `Float64` represents the squares and the cubes up to 208063. The larger cubes are rounded once.
+    let integers = (0..=300_000).map(|integer| (f64::from(integer), 2.0)).collect::<Vec<_>>();
+    write_power_pairs(&path, &integers);
+    let squares = "SELECT row_id, POWER(row_id, 2) AS literal, POWER(base, exponent) AS value, \
+                   CAST(POWER(row_id, 2) AS BIGINT) AS whole FROM bench ORDER BY row_id";
+    assert_native_power_matches_cpu(&path, "squares", squares, 0).await;
+    let cubes = "SELECT row_id, POWER(row_id, 3) AS literal, POWER(base, exponent + 1) AS value FROM bench";
+    let exact = format!("{cubes} WHERE row_id <= 208063 ORDER BY row_id");
+    assert_native_power_matches_cpu(&path, "cubes", &exact, 0).await;
+    let rounded = format!("{cubes} WHERE row_id > 208063 ORDER BY row_id");
+    assert_native_power_matches_cpu(&path, "rounded-cubes", &rounded, 1).await;
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A product of many factors drifts from the result by far more than the bound, most of all for a base near one.
+async fn native_runtime_rounded_power_stays_within_its_error_bound() {
+    let dir = unique_temp_dir("algeon-datafusion-native-runtime-rounded-power");
+    let path = dir.join("input.parquet");
+    let pairs = (0..400_000_u64)
+        .map(|row| {
+            // SplitMix64, so that every run reads the same operands.
+            let mut bits = row.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            bits = (bits ^ (bits >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            bits ^= bits >> 31;
+            let fraction = f64::from_bits((1023 << 52) | (bits >> 12));
+            let steps = f64::from((bits & 0xFFF) as i32 - 2048);
+            match row % 4 {
+                // Within one part in 256 of one, with exponents up to 1024.
+                0 => (1.0 + (fraction - 1.5) / 128.0, steps / 2.0),
+                // Results over the whole range, zeros, subnormal values and infinities included.
+                1 => (fraction * f64::from(1 << (bits & 7)), steps / 2.0),
+                2 => (if bits & 1 == 0 { fraction } else { -fraction }, (steps / 64.0).trunc()),
+                // Exponents that no product serves.
+                _ => (fraction * 3.0, steps / 100.0),
+            }
+        })
+        .collect::<Vec<_>>();
+    write_power_pairs(&path, &pairs);
+
+    let all = "SELECT row_id, POWER(base, exponent) AS value FROM bench ORDER BY row_id";
+    let cpu = assert_native_power_matches_cpu(&path, "column-exponent", all, POWER_ULPS).await;
+    let values = float_values(cpu.column(1).as_ref());
+    for (range, holds) in [
+        ("infinite", (|value| value == f64::INFINITY) as fn(f64) -> bool),
+        ("zero", |value| value == 0.0),
+        ("subnormal", f64::is_subnormal),
+    ] {
+        assert!(values.iter().flatten().any(|value| holds(*value)), "no result is {range}");
+    }
+    for exponent in ["2", "3", "4", "5", "17", "63.5", "-1", "-2", "-3", "-33", "0.5", "-0.5", "1.5", "0.3"] {
+        let sql = format!("SELECT row_id, POWER(base, {exponent}) AS value FROM bench ORDER BY row_id");
+        assert_native_power_matches_cpu(&path, exponent, &sql, POWER_ULPS).await;
     }
 
     fs::remove_dir_all(dir).unwrap();
@@ -2377,18 +2546,18 @@ async fn native_runtime_guarded_power_matches_cpu() {
             "SELECT row_id, CASE WHEN small <> 0 THEN POWER(POWER(small, -1), -2) END AS v FROM bench ORDER BY row_id",
         ),
         ("both-zeros", "SELECT row_id, CASE WHEN base <> 0 THEN POWER(base, -1) END AS v FROM bench ORDER BY row_id"),
-        ("aggregate-filter", "SELECT SUM(POW(small, -1)) FILTER (WHERE small <> 0) AS s FROM bench"),
+        ("aggregate-filter", "SELECT MIN(POW(small, -1)) FILTER (WHERE small <> 0) AS s FROM bench"),
         (
             "grouped-aggregate-filter",
-            "SELECT wide, SUM(POW(small, -2)) FILTER (WHERE small <> 0) AS s, COUNT(*) AS n FROM bench \
+            "SELECT wide, MIN(POW(small, -2)) FILTER (WHERE small <> 0) AS s, COUNT(*) AS n FROM bench \
              GROUP BY wide ORDER BY wide",
         ),
         (
             "case-in-an-aggregate-filter",
-            "SELECT SUM(CASE WHEN wide > 1 THEN POW(small, -2) ELSE 1 END) FILTER (WHERE small <> 0) AS s FROM bench",
+            "SELECT MIN(CASE WHEN wide > 1 THEN POW(small, -2) ELSE 1 END) FILTER (WHERE small <> 0) AS s FROM bench",
         ),
     ] {
-        assert_native_power_matches_cpu(&path, name, sql).await;
+        assert_native_power_matches_cpu(&path, name, sql, POWER_ULPS).await;
     }
 
     fs::remove_dir_all(dir).unwrap();

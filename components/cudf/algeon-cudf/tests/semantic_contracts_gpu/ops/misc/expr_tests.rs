@@ -758,6 +758,57 @@ fn pow_checked_fails_only_for_a_valid_zero_base_with_a_negative_exponent() {
     assert_eq!(error.code(), ErrorCode::TypeMismatch);
 }
 
+/// The device `pow` returns a neighbour of several of these results, such as
+/// 2047.9999999999998 for `2^11`. The last rows keep its zeros, infinities and
+/// `NaN`, which a product or a root alone does not give.
+fn pow_checked_is_exact_where_float64_represents_the_result() {
+    let smallest = f64::from_bits(1);
+    let inverse_root = f64::from_bits((1023 + 537) << 52);
+    let cases = [
+        (2.0, 11.0, 2048.0),
+        (2.0, 31.0, 2_147_483_648.0),
+        (10.0, 17.0, 1e17),
+        (10.0, 22.0, 1e22),
+        (-19.0, 3.0, -6859.0),
+        (19.0, 2.0, 361.0),
+        (3.0, 33.0, 5_559_060_566_555_523.0),
+        (9.0, 0.5, 3.0),
+        (361.0, 1.5, 6859.0),
+        (4.0, -0.5, 0.5),
+        (0.25, -1.5, 8.0),
+        (2.0, -1074.0, smallest),
+        (0.5, 1074.0, smallest),
+        (0.25, 537.0, smallest),
+        (smallest, -0.5, inverse_root),
+        (smallest, 0.5, 1.0 / inverse_root),
+        (-1.0, 4097.0, -1.0),
+        (-0.0, 3.0, -0.0),
+        (-0.0, 0.5, 0.0),
+        (f64::NEG_INFINITY, 0.5, f64::INFINITY),
+        (f64::NEG_INFINITY, -3.0, -0.0),
+        (f64::NEG_INFINITY, -1.5, 0.0),
+        (1e200, 2.0, f64::INFINITY),
+        (-1e-200, 3.0, -0.0),
+        (-4.0, 0.5, f64::NAN),
+        (f64::NAN, 0.0, 1.0),
+    ];
+    let same =
+        |actual: f64, expected: f64| actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan());
+    let bases = cases.map(|(base, _, _)| base);
+    let exponents = cases.map(|(_, exponent, _)| exponent);
+    let df = DataFrame::from_series([
+        ("x", series::<f64>("x", &bases).unwrap()),
+        ("e", series::<f64>("e", &exponents).unwrap()),
+    ])
+    .unwrap();
+    let by_row = eval_f64(col("x").pow_checked(col("e")), &df);
+    for ((base, exponent, expected), by_row) in cases.into_iter().zip(by_row) {
+        assert!(same(by_row, expected), "{base:e}^{exponent} by row: {by_row:e}");
+        let by_literal = eval_f64(col("x").pow_checked(lit(exponent)), &f64_df("x", &[base]))[0];
+        assert!(same(by_literal, expected), "{base:e}^{exponent} by a literal exponent: {by_literal:e}");
+    }
+}
+
 fn floor_div_builder() {
     let df = xy_df(); // x = [10, 20, 30]
     assert_eq!(eval_i32(col("x").floor_div(lit(3i32)).alias("fd"), &df), vec![3, 6, 10]);
@@ -1751,6 +1802,10 @@ pub(super) const CASES: &[(&str, fn())] = &[
     (
         "expr_tests::pow_checked_fails_only_for_a_valid_zero_base_with_a_negative_exponent",
         pow_checked_fails_only_for_a_valid_zero_base_with_a_negative_exponent,
+    ),
+    (
+        "expr_tests::pow_checked_is_exact_where_float64_represents_the_result",
+        pow_checked_is_exact_where_float64_represents_the_result,
     ),
     ("expr_tests::floor_div_builder", floor_div_builder),
     ("expr_tests::abs_builder", abs_builder),

@@ -247,10 +247,14 @@ impl Expr {
     /// Exponentiation of `Float64` operands with the row semantics of SQL
     /// `POWER`.
     ///
-    /// Values follow IEEE 754 like [`Expr::pow`], and a null operand gives
-    /// null. A zero base, `-0.0` included, with a negative exponent fails with
-    /// [`crate::ErrorCode::DivisionByZero`] instead of giving an infinity.
-    /// Operands of any other type fail with [`crate::ErrorCode::TypeMismatch`].
+    /// Zeros, infinities and `NaN` follow IEEE 754 like [`Expr::pow`], and a
+    /// null operand gives null. For an exponent that is a multiple of 0.5, a
+    /// result that `Float64` represents is exact, such as 2048 for `2^11`.
+    /// Other finite results are within 6 units in the last place, given the
+    /// documented error of the CUDA `pow`. A zero base, `-0.0` included, with a
+    /// negative exponent fails with [`crate::ErrorCode::DivisionByZero`]
+    /// instead of giving an infinity. Operands of any other type fail with
+    /// [`crate::ErrorCode::TypeMismatch`].
     pub fn pow_checked(self, exponent: impl IntoExpr) -> Expr {
         Expr::PowChecked { base: Box::new(self), exponent: Box::new(exponent.into_expr()) }
     }
@@ -920,10 +924,10 @@ fn eval_pow_checked(base: &Expr, exponent: &Expr, ctx: &ExprEvalContext<'_>) -> 
     let (domain, options) = (&ctx.output_domain, ctx.required_exec_options());
     let col = if let Some(value) = binary_rhs_scalar_value(exponent) {
         let exponent = Scalar::from_scalar_value_in_domain(value, domain)?;
-        binary::pow_checked_vs_impl(&base_view, &exponent, domain, options, ctx.operation)?
+        power::pow_checked_vs_impl(&base_view, &exponent, domain, options, ctx.operation)?
     } else {
         let exponent = exponent.eval_with_context(ctx)?;
-        binary::pow_checked_vv_impl(&base_view, &exponent.view()?, domain, options, ctx.operation)?
+        power::pow_checked_vv_impl(&base_view, &exponent.view()?, domain, options, ctx.operation)?
     };
     ctx.wrap_column(col)
 }
