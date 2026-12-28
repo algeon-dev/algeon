@@ -42,6 +42,32 @@ Do not parse `Display` or `Debug` output, since adapter `Error::Display` emits
 only the human message and native `QueryError` formatting can contain raw facts
 and source text for trusted in-process use.
 
+## Subject and remedy of a rejected query {/* #subject-and-remedy */}
+
+A query rejected during planning states in metadata what the rejected
+[`EXPLAIN GPU` summary](./gpu-coverage-report.mdx#rejected-summary-row) states in
+its columns. The keys are the same whether `GetFlightInfo` or `DoGet` returned
+the status. A key without a value is absent.
+
+| Metadata key | Example value |
+| --- | --- |
+| `x-algeon-reason` | `unsupported_weight_dtype` |
+| `x-algeon-blocking-kind` | `relation_field` |
+| `x-algeon-blocking-subject` | ``field `edges.weight` of cugraph_personalized_pagerank with Arrow type `Int64` `` |
+| `x-algeon-function-name` | `cugraph_personalized_pagerank` |
+| `x-algeon-relation-role` | `edges` |
+| `x-algeon-field` | `weight` |
+| `x-algeon-actual-type` | `Int64` |
+| `x-algeon-expected-types` | `["Float32","Float64"]` |
+| `x-algeon-precision-loss-possible` | `true` |
+| `x-algeon-remedy-code` | `cast_to_double` |
+| `x-algeon-remedy-kind` | `user_action` |
+| `x-algeon-remedy` | `Cast the input column to DOUBLE if precision loss is acceptable.` |
+
+`GetQueryStats` has the same values as `fact.field`, `fact.remedy_code` and so
+on. A remedy is advice for changing the query. For a query that started, follow
+the [sealed retry advice](../integration/handling-errors.mdx#retry-and-recovery-are-evidence-based).
+
 ## Flight SQL status and metadata reference {/* #flight-sql-reference */}
 
 Every status returned by the built-in Flight SQL server for an adapter error or
@@ -63,6 +89,12 @@ apply.
   (the `x-algeon-native-message` value) follow the error message, as in
   `native cuGraph SQL GPU-resident query execution failed: exact betweenness requires explicit seeds or k above the configured vertex threshold`.
   An error message that already quotes the native message is not extended.
+- A division by zero names its cause in place of the native message.
+  On the GPU the code is `rapids_invalid_input`, and the sentence also covers
+  `POWER` of zero with a negative exponent, which cuDF reports the same way. In
+  a DataFusion operator the code is `invalid_request`, because no RAPIDS library
+  took part. DataFusion has no typed error for the `POWER` case, so there it is
+  `internal` with the static text.
 - `invalid_configuration` has kind `invalid_input`. `algorithm_did_not_converge`
   returns `FAILED_PRECONDITION`.
 - `query_timeout` has kind `cancelled` and returns `DEADLINE_EXCEEDED`. The

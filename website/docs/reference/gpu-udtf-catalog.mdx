@@ -111,14 +111,23 @@ An unknown UDTF or an invalid call returns one row with `valid=false`. An
 unavailable UDTF reports its `unavailable_reason` before anything else.
 Otherwise the row lists, from one pass, every unresolved relation, every
 option error and the relation schema errors that do not depend on a rejected
-option. `error_code` and `details_json` describe the first. A check that depends on a rejected option,
+option. `error_code` and `details_json` describe the first. When there are more,
+`details_json.other_problems` is an array with the `error_code`, the `message`
+and the locator of each. A check that depends on a rejected option,
 such as a required option that failed its own check, runs once that option is
 valid. `details_json` locates the first problem with `path` and, when present,
 `argument`, `relation_role` and `field`.
 
 When a cuGraph column has the wrong type, `details_json` also has `actual_type`,
-`expected_types` and `precision_loss_possible`. The last is `true` if a cast to
-an accepted type can change a value, and null if the column is not numeric.
+`expected_types` and `precision_loss_possible`. `expected_types` lists the types
+to cast the column to. `precision_loss_possible` is `true` if a cast to at least
+one of them can change a value and `false` if all of them keep every value. It is
+absent if no type is accepted or the column is not numeric.
+
+A problem that one fixed change solves in every call has `remedy_code`,
+`remedy_kind` and `remedy`, with the codes of the
+[coverage report](./gpu-coverage-report.mdx#remedies-for-rejected-calls).
+
 `data_types` in `relation_roles_json` lists the types a column is accepted by,
 whatever its values. A field's `description` states an exception that depends on
 the value.

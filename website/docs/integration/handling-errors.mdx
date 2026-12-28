@@ -522,6 +522,30 @@ classification and a URI-redacted `cudf_message` fact but attaches no source.
 
 ## Operator and feature diagnostics {/* #operator-diagnostics */}
 
+### Rejected GPU function calls {/* #rejected-calls */}
+
+A call with a wrong input relation fails in `GetFlightInfo` or while a statement
+is prepared. The status metadata names the function, the relation, the column and
+the types, and has a remedy when one change is right for every such call.
+[Subject and remedy](../reference/error-codes.mdx#subject-and-remedy) lists the
+keys. Correct the call and submit it again.
+
+### Division by zero {/* #division-by-zero */}
+
+A [checked operation](../reference/native-evaluation-semantics.mdx#checked-operations)
+that divides by zero fails the query while it runs. The client message names the
+cause:
+
+~~~text
+Algeon native query execution failed: the query divides by zero or raises zero to a negative power in a row whose operands are not null
+~~~
+
+The code is `rapids_invalid_input` on the GPU and `invalid_request` in a
+DataFusion operator. Both have kind `invalid_input`. Exclude the rows with
+[`CASE` or a filter](../reference/native-evaluation-semantics.mdx#guarded-evaluation).
+The other checked operations, such as a cast that overflows, share codes with
+unrelated failures, so read their cause in `GetQueryStats`.
+
 ### Column element limit {/* #column-element-limit */}
 
 For `size_overflow`, check the [column limit](../reference/data-type-support.md#list-column-limits)
@@ -570,6 +594,7 @@ native_required mode rejected a plan that needs DataFusion CPU: GPU execution do
 | `x-algeon-unsupported-column` | `countDetail` |
 | `x-algeon-unsupported-column-type` | `List(Decimal128(10, 2))` |
 | `x-algeon-unsupported-column-role` | `projected` |
+| `x-algeon-remedy-code` | `cast_or_exclude_type` |
 
 Look for `fact.unsupported_column` in `GetQueryStats`. For other failures,
 check `x-algeon-blocking-kind` and `x-algeon-blocking-subject` against
@@ -595,7 +620,9 @@ settings change.
 [`EXPLAIN GPU`](./gpu-coverage-validation.mdx#rejected-statements) returns a
 `rejected` summary row where execution returns a status. Its `reason_code` is
 the `x-algeon-error-code` value, and `detail_json.detail` is the status message
-without the trailing `EXPLAIN GPU` pointer or any `x-algeon-*` metadata. The
+without the trailing `EXPLAIN GPU` pointer. Its `blocking` and `remedy` columns
+hold the [subject and remedy](../reference/error-codes.mdx#subject-and-remedy)
+of the status metadata. The
 [rejected summary row](../reference/gpu-coverage-report.mdx#rejected-summary-row)
 reference has the remaining rules.
 

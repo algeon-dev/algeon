@@ -83,7 +83,8 @@ diagnostics intended for each audience.
 A bound parameter value becomes a literal of the plan. For a query with
 [bound parameters](../integration/flight-sql-server.mdx#query-parameters), the
 server masks the literals of a blocking expression, removes the solver options
-from a non-convergence error, and keeps only source messages from Algeon,
+from a non-convergence error, omits the subject of an unresolved column name,
+which can be an expression, and keeps only source messages from Algeon,
 RAPIDS and object storage. Those messages name an option and its accepted
 values, never the value a call supplied.
 
@@ -94,6 +95,12 @@ selects facts independently of the logging rules. These can include a
 blocking column, a planner rule or algorithm parameters. The [error kind](../reference/error-codes.mdx#flight-sql-reference)
 determines whether `native_message` is visible. Resource errors can include
 the operation and allocation sizes.
+
+A rejection carries its subject and its remedy as typed values. The rejected
+`EXPLAIN GPU` summary, `gpu_validate_call`, the metadata and the query
+statistics read them from the error. The subject can name the caller's columns,
+so it stays out of logs. The remedy is one of a fixed set of sentences, and its
+code can be logged. An error of a masked kind discloses neither.
 
 Each fact uses an `x-algeon-` key with hyphens in place of underscores.
 Values must be ASCII and are capped at 256 bytes. For example, a non-ASCII
@@ -113,5 +120,7 @@ distinguishes the query cap from physical GPU exhaustion.
    from the code. Use typed component errors instead of parsing messages.
 2. Update the [adapter mappings](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/error/code.rs)
    and preserve the original classification and cause.
-3. Choose which facts each audience can see. Test the mapping and the
+3. Attach a remedy only if its sentence is right for every query that reaches
+   the error. Put what differs between those queries into the subject.
+4. Choose which facts each audience can see. Test the mapping and the
    disclosure rules at each affected boundary.

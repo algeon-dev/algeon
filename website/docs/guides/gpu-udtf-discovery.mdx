@@ -91,7 +91,8 @@ A rejected call also returns one row:
 </Details>
 
 `message` lists every problem found in one pass. `error_code` and
-`details_json` locate the first.
+`details_json` locate the first, and `details_json.other_problems` locates the
+rest. A problem with a fixed remedy has `remedy_code` and `remedy`.
 
 ## 4. Execute with the provider's relation syntax
 

@@ -35,6 +35,22 @@ Candidates appear only if planning reached them.
 including DataFusion classifications such as `sql_parse` or `field_not_found`.
 Messages keep the same redactions and omit the trailing `EXPLAIN GPU` hint.
 
+`blocking` names the rejected part of the query, and `detail_json.blocking` has
+its fields. `remedy_code`, `remedy_kind` and `remedy` state the change to make.
+`coverage_json.planning_outcome.rejection` holds the same values.
+
+| Cause of the rejection | `blocking` | Remedy |
+| --- | --- | --- |
+| A GPU function call, or the statement itself, does not plan. There is no candidate row. | A [part of the call or a column name](#rejected-before-a-candidate). | [By reason](#remedies-for-rejected-calls). |
+| `native_required` refuses a plan that needs DataFusion operators. | The subject of the first `not_supported` candidate. The other candidates have their own rows. | The remedy of that candidate. |
+| Any other rejection. | null | null |
+
+Each `remedy_code` has one fixed sentence. What differs between two queries
+with the same code is in `detail_json.blocking`. When no sentence is right for
+every query with a reason, the three remedy columns are null and `blocking`
+still names the subject. The summary of a query that plans has null in all four
+columns, whatever its candidate rows say.
+
 For example, `SELECT BIT_XOR(x) FROM t` under `native_required` returns this
 message.
 
@@ -42,8 +58,8 @@ message.
 native_required mode rejected a plan that needs DataFusion CPU: GPU execution does not support aggregate function bit_xor
 ```
 
-Its `not_supported` candidate row repeats the subject in `blocking` as
-`aggregate function bit_xor`.
+The summary row and the `not_supported` candidate row both have
+`aggregate function bit_xor` in `blocking`.
 
 ## Columns {/* #columns */}
 
@@ -56,9 +72,9 @@ Its `not_supported` candidate row repeats the subject in `blocking` as
 | `physical_root`, `post_native_plan_root` | Summary-row physical-plan roots, defined below the table. |
 | `candidate_shape`, `candidate_family`, `outcome` | Candidate-row shape, stable shape family and outcome. |
 | `reason_code`, `unsupported_category` | Stable candidate or terminal-rejection reason and its triage category. |
-| `remedy_code`, `remedy_kind`, `remedy` | Stable advice for a non-selected candidate. The kind is `user_action`, `config_action`, `engine_gap` or `cpu_preferred`. |
-| `blocking` | One line naming what blocked a `not_supported` candidate, or null when the producing site could not name it. |
-| `detail_json` | Summary metadata or candidate detail, and its structured `blocking` subject. |
+| `remedy_code`, `remedy_kind`, `remedy` | Stable advice for a non-selected candidate or a rejected query, or null when no fixed sentence is right for every query with the reason. The kind is `user_action`, `config_action`, `engine_gap` or `cpu_preferred`. |
+| `blocking` | One line naming what blocked a `not_supported` candidate or a rejected query, or null when the producing site could not name it. |
+| `detail_json` | Summary metadata or candidate detail, and the structured `blocking` subject of a candidate or a rejected query. |
 | `coverage_json` | The complete structured result on the summary row, or null on candidate rows. |
 
 `physical_root` is the root before native optimization, or null without
@@ -107,6 +123,23 @@ contains `kind`, `text` and the fields below.
   it is the native plan's form, where `input0` and `input1` are the left and
   right join input.
 
+### Rejected before a candidate exists {/* #rejected-before-a-candidate */}
+
+The summary row of a query that fails before native planning uses these kinds.
+
+| `kind` | Names | Fields |
+| --- | --- | --- |
+| `relation_field` | A column of a GPU function's input relation: of the wrong type, missing, or not recognized. | `reason`, `function_name`, `relation_role`, `field`; for a wrong type also `actual_type`, `expected_types` and `precision_loss_possible` |
+| `column_reference` | A column name that no relation has (`column_not_found`) or that several have (`ambiguous_column`). | `reason`, `column` |
+| `repeated_function_call` | A GPU function that one `FROM` clause calls twice without an alias. | `reason`, `function_name` |
+
+- `expected_types` lists the types to cast the column to. cuVS and cuML describe
+  the shapes they accept in the text field `expected_type` instead.
+- `precision_loss_possible` is `true` if a cast to at least one expected type can
+  change a value and `false` if all of them keep every value. It is absent if no
+  type is accepted or the column is not numeric.
+- A field that the rejecting check does not know is absent.
+
 The text and the type names can quote the query's own SQL and identifiers.
 `EXPLAIN GPU` returns them to the session that ran the statement, and the
 [disclosure model](../design/error-ownership.mdx#disclosure-model) keeps them out of
@@ -129,6 +162,33 @@ Each entry in `coverage_json.candidate_outcomes` includes a `candidate_family`.
 | `native_host_literal_passthrough_not_selected_by_cost` | The plan only returns literal rows already on the host. |
 
 The last two rules apply only when CPU execution is allowed.
+
+### Remedies for rejected calls {/* #remedies-for-rejected-calls */}
+
+These remedies appear on the rejected summary row. All have the kind
+`user_action`.
+
+| `blocking.reason` | `remedy_code` | Sentence |
+| --- | --- | --- |
+| `unsupported_weight_dtype`, `unsupported_value_dtype` of a numeric column | `cast_to_double` | Cast the input column to DOUBLE if precision loss is acceptable. |
+| `column_not_found` in a cuGraph relation | `provide_relation_column` | Give the relation a column with the required name. |
+| `unrecognized_relation_column` | `rename_or_remove_column` | Rename the column to a name that the relation accepts, or remove it from the relation. |
+| `vertex_dtype_mismatch` | `match_vertex_types` | Give every vertex column and vertex option of the call the same type. |
+| `function_alias_required` | `alias_each_call` | Give each call of the GPU function its own alias. |
+
+The other reasons have no remedy. A ForceAtlas2 column must be `Float32`, so
+`cast_to_double` does not apply to it. The name of a missing cuVS or cuML column
+can come from an option, so either the relation or the option can be wrong.
+
+### Remedies for expressions {/* #remedies-for-expressions */}
+
+- `array_agg(x) IGNORE NULLS` has the code `filter_out_nulls`. The same call
+  with `x IS NOT NULL` in its `FILTER` clause returns the same lists.
+- An expression in a join condition that the join evaluates while it matches
+  rows has no remedy, such as `IS NOT DISTINCT FROM` over floats or a `POWER`
+  that can fail. `blocking` names the expression and its types.
+- Any other `unsupported_expression` or `unsupported_type` candidate has the
+  code `rewrite_expression` or `cast_or_exclude_type`.
 
 ### Remedies for plan shapes {/* #remedies-for-plan-shapes */}
 
@@ -238,6 +298,12 @@ match &coverage.planning_outcome {
     },
     QueryGpuPlanningOutcome::Rejected(rejection) => {
         eprintln!("{} {}: {}", rejection.phase.as_str(), rejection.reason_code, rejection.detail);
+        if let Some(blocking) = &rejection.blocking {
+            eprintln!("rejected {}: {}", blocking.kind(), blocking.to_json());
+        }
+        if let Some(remedy) = rejection.remedy {
+            eprintln!("{}: {}", remedy.code, remedy.guidance);
+        }
     }
 }
 
@@ -246,6 +312,6 @@ println!("{}", coverage.to_json());
 
 </details>
 
-Forward only `detail` to clients. `trusted_diagnostic` can include raw
+Forward only `detail`, `blocking` and `remedy` to clients. `trusted_diagnostic` can include raw
 errors and local paths. It stays out of JSON, SQL rows and Flight statuses.
 A masked message may point to a server query ID even in an embedded session.

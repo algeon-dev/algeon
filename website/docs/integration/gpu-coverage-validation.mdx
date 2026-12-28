@@ -154,7 +154,7 @@ Read **`gpu_path` on the summary row** first.
 | `native` | No known DataFusion CPU work. Verify runtime results after execution. |
 | `partial_native` | Check `cpu_boundaries` to see how many CPU boundaries remain. |
 | `cpu` | No GPU work selected. Check `blocking` and `remedy` on candidate rows. |
-| `rejected` | No executable plan. Read `reason_code` and `detail_json.detail`. |
+| `rejected` | No executable plan. Read `blocking` and `remedy` on the summary row, then `reason_code` and `detail_json.detail`. |
 
 A `not_supported` candidate can appear under `native` when another candidate
 covers the query. For a mixed plan, look for the expression in `blocking`,
@@ -163,11 +163,33 @@ explains when a setting can help.
 
 ## Rejected statements {/* #rejected-statements */}
 
-For example, this query needs a `label` column in its training input.
+This query counts purchases, so its edge weight is a `BIGINT`, which cuGraph
+does not read.
+
+```sql
+EXPLAIN GPU
+WITH purchase_edges AS (
+  SELECT buyer AS src, item AS dst, COUNT(*) AS weight
+  FROM purchases GROUP BY buyer, item
+)
+SELECT p.vertex, p.value
+FROM cugraph_personalized_pagerank(
+  edges => (SELECT src, dst, weight FROM purchase_edges),
+  personalization => (SELECT 123 AS vertex, 1 AS value)
+) AS p;
+```
+
+The summary row has `reason_code=unsupported_type`,
+`remedy_code=cast_to_double` and the remedy `Cast the input column to DOUBLE if
+precision loss is acceptable.` `detail_json.blocking` names the column.
 
 ~~~json
-{"planning_outcome":"rejected","reason_code":"invalid_request","detail":"cuML training relation requires a 'label' column","confidence":"plan_time_only","planning_did_io":false,"runtime_caveat_count":0}
+{"kind":"relation_field","text":"field `edges.weight` of cugraph_personalized_pagerank with Arrow type `Int64`","reason":"unsupported_weight_dtype","function_name":"cugraph_personalized_pagerank","relation_role":"edges","field":"weight","actual_type":"Int64","expected_types":["Float32","Float64"],"precision_loss_possible":true}
 ~~~
+
+The `edges` argument therefore needs `CAST(weight AS DOUBLE) AS weight`. The
+remedy columns are null when [no fixed sentence is right](../reference/gpu-coverage-report.mdx#rejected-summary-row)
+for every query with the reason.
 
 See [rejection fields](./handling-errors.mdx#rejections-in-explain-gpu)
 to match an execution error. Validation accepts a single query and rejects
