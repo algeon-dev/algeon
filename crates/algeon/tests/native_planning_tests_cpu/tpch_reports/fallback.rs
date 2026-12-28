@@ -90,13 +90,14 @@ async fn tpch_scalar_fallback_pressure_report_pins_expression_categories() {
         .with_workload_dataset_metadata(metadata.to_workload_dataset_metadata());
 
     let expected = [
-        ("q12_scalar_in_list_null", "expression_in_list"),
         ("q22_scalar_substring_dynamic_start", "expression_substring_argument"),
         ("q07_scalar_extract_dow", "expression_extract_field"),
         ("q01_scalar_interval_minus_date", "expression_interval_arithmetic"),
     ];
-    assert_eq!(report.rows.len(), expected.len());
-    assert_eq!(report.selected_count(), 0);
+    // A NULL entry in an `IN` list runs natively.
+    assert_eq!(report_row(&report, "q12_scalar_in_list_null").outcome, Some(CandidateOutcomeKind::Selected));
+    assert_eq!(report.rows.len(), expected.len() + 1);
+    assert_eq!(report.selected_count(), 1);
     assert_eq!(report.not_selected_count(), expected.len());
 
     for (query_id, expected_category) in expected {
@@ -108,7 +109,6 @@ async fn tpch_scalar_fallback_pressure_report_pins_expression_categories() {
     }
 
     let text = report.to_tsv();
-    assert!(text.contains("\tunsupported_expression\texpression_in_list\t"));
     assert!(text.contains("\tunsupported_expression\texpression_substring_argument\t"));
     assert!(text.contains("\tunsupported_expression\texpression_extract_field\t"));
     assert!(text.contains("\tunsupported_expression\texpression_interval_arithmetic\t"));
