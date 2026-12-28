@@ -1534,6 +1534,12 @@ async fn aggregate_order_keys_are_not_evaluated_on_filtered_rows() {
             true,
         ),
         ("first_value(id ORDER BY {key}, id) FILTER (WHERE id > 0) AS a, last_value(id) AS b", true),
+        // The calls without a clause read the rows in the order of the list, on the rows they keep.
+        (
+            "array_agg(id ORDER BY {key}, id) FILTER (WHERE id > 0) AS a, first_value(o) FILTER (WHERE id > 0) AS b, \
+             last_value(id) FILTER (WHERE id > 100) AS c, count(*) AS d",
+            false,
+        ),
     ];
     let query = |calls: &str, grouped: bool| {
         if grouped {
@@ -1558,6 +1564,7 @@ async fn aggregate_order_keys_are_not_evaluated_on_filtered_rows() {
             "first_value(id ORDER BY {key}, id) FILTER (WHERE id >= 0) AS a",
             "array_agg(id ORDER BY {key}, id) AS a",
             "first_value(id ORDER BY {key}, id) FILTER (WHERE id > 0) AS a, last_value(id ORDER BY {key}, id) AS b",
+            "array_agg(id ORDER BY {key}, id) FILTER (WHERE id > 0) AS a, first_value(id) AS b",
         ] {
             for grouped in [false, true] {
                 let sql = query(&calls.replace("{key}", key), grouped).replace("{t}", "t");

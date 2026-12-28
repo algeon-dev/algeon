@@ -39,7 +39,7 @@ use crate::{
     native::{
         LoweringFailure, ParquetReadStrategyConfig,
         expression_contract::{native_aggregate_function_kind, validate_physical_expr_contract},
-        normalize::NormalizedNativeAggregate,
+        normalize::{NormalizedNativeAggregate, NormalizedNativeInput},
         validate::{
             AggregateInputOrdering, aggregate_blocked, aggregate_input_ordering, aggregate_is_count_star_only,
             resolve_aggregate_call, validate_aggregate_for_native_lowering, validate_schema,
@@ -96,9 +96,13 @@ pub(super) fn required_aggregate_input_fields(
 /// a sort below the probe side of a join, or carries a declared order through
 /// `DISTINCT`, and the native operator emits other rows first. The aggregate
 /// sorts above such an operator.
+///
+/// It also replaces a sort directly below it, which serves its clauses. Only
+/// the aggregate knows the rows their filters drop.
 fn native_input_ordering(aggregate: &NormalizedNativeAggregate<'_>) -> Result<AggregateInputOrdering, LoweringFailure> {
     let ordering = aggregate_input_ordering(aggregate.aggregate)?;
-    if ordering.relies_on_planned_order() && !input_keeps_row_order(&aggregate.input) {
+    let replaces_sort = matches!(aggregate.input.as_ref(), NormalizedNativeInput::Sort(sort) if sort.fetch.is_none());
+    if ordering.relies_on_planned_order() && (replaces_sort || !input_keeps_row_order(&aggregate.input)) {
         return Ok(ordering.sorted());
     }
     Ok(ordering)

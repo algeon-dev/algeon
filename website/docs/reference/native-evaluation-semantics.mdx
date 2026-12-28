@@ -47,7 +47,7 @@ WHERE n >= 0 AND total / n > 1          -- fails on a row with n = 0, as on Data
 | `left AND right` | Check `right` when `left` is true or null. |
 | `left OR right` | Check `right` when `left` is false or null. |
 | `SUM(total / n) FILTER (WHERE n <> 0)` | Only rows where the filter is true. |
-| `first_value(x ORDER BY total / n) FILTER (WHERE n <> 0)` | Only rows where the filter is true. When several calls sort by the key, rows where the filter of any of them is true. This also applies to `last_value`, `array_agg` and `string_agg`. |
+| `first_value(x ORDER BY total / n) FILTER (WHERE n <> 0)` | Only rows where the filter is true. When several calls sort by the key, rows where the filter of any of them is true. This also applies to `last_value`, `array_agg` and `string_agg`. A call without `ORDER BY` beside an `array_agg` or `string_agg` with one reads the sorted rows, so the key is also evaluated on the rows that call keeps. |
 
 DataFusion can evaluate the right side of `AND` or `OR` on additional rows
 in some batches, and the `ORDER BY` of a filtered `array_agg` or `string_agg`
