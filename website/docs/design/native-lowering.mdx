@@ -42,6 +42,11 @@ DataFusion does not sort the input for the `ORDER BY` of a `first_value` or
 sort. When there are any, lowering numbers the rows first, and those calls
 select by that number instead of the sorted position.
 
+DataFusion can also report that the input already has the order of a clause,
+for example because it sorted the probe side of a join. The native join,
+aggregate and union do not keep that order. Above one of them, lowering sorts
+the aggregate's input again.
+
 <PlanTranslation />
 
 ## Plan selection and rejection {/* #selection-fallback-and-mixed-execution */}

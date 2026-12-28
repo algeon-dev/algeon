@@ -97,9 +97,13 @@ which rows they match or leave unmatched.
 
 Without an `ORDER BY` clause, `array_agg`, `string_agg`, `first_value` and
 `last_value` follow the order of the input rows, which for a Parquet scan is
-the file and row order. An `ORDER BY` in a `first_value` or `last_value` does
-not change the order that other calls read. An `ORDER BY` in an `array_agg` or
-`string_agg` does, because DataFusion sorts the input for it.
+the file and row order. Above a join, `DISTINCT`, `GROUP BY` or `UNION`, SQL
+defines no order, and the GPU can deliver the rows in another order than
+DataFusion.
+
+An `ORDER BY` in a `first_value` or `last_value` does not change the order that
+other calls read. An `ORDER BY` in an `array_agg` or `string_agg` does, because
+DataFusion sorts the input for it.
 
 Calls of `first_value` with the same order and `FILTER` read the same row when
 rows tie. The same holds for `last_value`. One sort serves all the `ORDER BY`

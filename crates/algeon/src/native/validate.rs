@@ -237,16 +237,22 @@ pub(super) fn resolve_aggregate_call(expr: &AggregateFunctionExpr) -> Result<Nat
 pub(super) struct AggregateInputOrdering {
     /// The order that serves every call with an `ORDER BY` clause, if any.
     ordering: Option<LexOrdering>,
+    /// The order the aggregate sorts by when it does not take the rows as they
+    /// arrive.
+    sort: Option<LexOrdering>,
     planned: PlannedOrderUse,
 }
 
 /// What an aggregate does with the row order DataFusion planned for its input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PlannedOrderUse {
-    /// No call reads it.
+    /// No call reads it. Every order-sensitive call reads the rows as sorted.
     Unread,
     /// Every order-sensitive call reads the rows as they arrive.
     Kept,
+    /// As `Kept`, and the clauses need that order. DataFusion reports it for
+    /// the input, which does not prove that the native input has it.
+    Relied,
     /// The rows are sorted for the clauses, and the first or last values
     /// without one select by the position a row had before that sort.
     Numbered,
@@ -255,7 +261,20 @@ enum PlannedOrderUse {
 impl AggregateInputOrdering {
     /// The order to sort the input by before the aggregate reads it.
     pub(super) fn sort(&self) -> Option<&LexOrdering> {
-        self.ordering.as_ref().filter(|_| self.planned != PlannedOrderUse::Kept)
+        self.sort.as_ref().filter(|_| !self.relies_on_planned_order())
+    }
+
+    /// Whether the clauses are served only if the rows arrive in the order
+    /// DataFusion reports.
+    pub(super) fn relies_on_planned_order(&self) -> bool {
+        self.planned == PlannedOrderUse::Relied
+    }
+
+    /// The same calls over rows the aggregate sorts for the clauses. The calls
+    /// without a clause read the sorted rows too, as they do in DataFusion's
+    /// plan.
+    pub(super) fn sorted(self) -> Self {
+        Self { planned: PlannedOrderUse::Unread, ..self }
     }
 
     /// Whether the rows must arrive in the order DataFusion planned.
@@ -273,6 +292,19 @@ impl AggregateInputOrdering {
         self.numbers_rows() && function.selects_row() && expr.order_bys().is_empty()
     }
 
+    /// Whether `key`, a key of [`Self::sort`], places the rows that the call
+    /// `expr` reads. It does when the `ORDER BY` clause of the call names it, or
+    /// when the call has no clause and reads the rows as sorted.
+    pub(super) fn reads_sort_key(&self, expr: &AggregateFunctionExpr, key: &PhysicalSortExpr) -> bool {
+        let (function, ordering) = written_aggregate(expr);
+        function.is_some_and(NativeAggregateFunction::is_order_sensitive)
+            && if ordering.is_empty() {
+                !self.numbers_rows()
+            } else {
+                ordering.iter().any(|sort| sort.expr.eq(&key.expr))
+            }
+    }
+
     /// The function that computes the call `expr` over the ordered rows, where
     /// `written` is the function of the query. It is the opposite end when the
     /// rows are in the reverse of the order the call names.
@@ -287,13 +319,6 @@ impl AggregateInputOrdering {
             _ => written,
         }
     }
-}
-
-/// Whether the call `expr` orders its rows by the key at `index` of
-/// [`AggregateInputOrdering::sort`], that is, has an `ORDER BY` clause that long.
-pub(super) fn orders_by_sort_key(expr: &AggregateFunctionExpr, index: usize) -> bool {
-    let (function, ordering) = written_aggregate(expr);
-    function.is_some_and(NativeAggregateFunction::is_order_sensitive) && ordering.len() > index
 }
 
 /// Finds the orders in which the calls of `aggregate` read its input.
@@ -319,7 +344,7 @@ pub(super) fn aggregate_input_ordering(aggregate: &AggregateExec) -> Result<Aggr
     let longest = calls.iter().map(|(_, _, ordering)| ordering).max_by_key(|ordering| ordering.len());
     let Some(longest) = longest.cloned().and_then(LexOrdering::new) else {
         let planned = if calls.is_empty() { PlannedOrderUse::Unread } else { PlannedOrderUse::Kept };
-        return Ok(AggregateInputOrdering { ordering: None, planned });
+        return Ok(AggregateInputOrdering { ordering: None, sort: None, planned });
     };
     let unserved = |input: &LexOrdering| {
         calls
@@ -344,35 +369,39 @@ pub(super) fn aggregate_input_ordering(aggregate: &AggregateExec) -> Result<Aggr
         },
     };
     validate_sort_ordering(&ordering, &aggregate.input().schema())?;
-    let planned = if without_clause().next().is_none() {
-        PlannedOrderUse::Unread
-    } else if planned_order_serves(aggregate, &ordering)? {
-        PlannedOrderUse::Kept
-    } else if let Some((expr, _, _)) = without_clause().find(|(_, function, _)| !function.selects_row()) {
-        // A list is collected in the order of the rows, so it cannot read
-        // another order than the calls beside it.
-        return Err(aggregate_blocked(
-            CapabilityReason::UnsupportedExpression,
-            written_function_name(expr),
-            AggregateDefect::MissingOrderBy,
-        ));
-    } else {
-        PlannedOrderUse::Numbered
+    // The group keys are constant within a group, so they order nothing.
+    let keys = aggregate.group_expr().input_exprs();
+    let within_group = LexOrdering::new(ordering.iter().filter(|sort| !keys.contains(&sort.expr)).cloned());
+    let (planned, sort) = match within_group {
+        _ if without_clause().next().is_none() => (PlannedOrderUse::Unread, Some(ordering.clone())),
+        None => (PlannedOrderUse::Kept, None),
+        Some(within_group) if reports_input_order(aggregate, &within_group)? => {
+            (PlannedOrderUse::Relied, Some(within_group))
+        },
+        Some(_) => {
+            // A list is collected in the order of the rows, so it cannot read
+            // another order than the calls beside it.
+            if let Some((expr, _, _)) = without_clause().find(|(_, function, _)| !function.selects_row()) {
+                return Err(aggregate_blocked(
+                    CapabilityReason::UnsupportedExpression,
+                    written_function_name(expr),
+                    AggregateDefect::MissingOrderBy,
+                ));
+            }
+            (PlannedOrderUse::Numbered, Some(ordering.clone()))
+        },
     };
-    Ok(AggregateInputOrdering { ordering: Some(ordering), planned })
+    Ok(AggregateInputOrdering { ordering: Some(ordering), sort, planned })
 }
 
-/// Whether the rows DataFusion planned for `aggregate` are in `ordering`
-/// within each group, where the group keys are constant.
-fn planned_order_serves(aggregate: &AggregateExec, ordering: &LexOrdering) -> Result<bool, CapabilityReason> {
-    let keys = aggregate.group_expr().input_exprs();
-    let within_group = ordering.iter().filter(|sort| !keys.contains(&sort.expr)).cloned();
-    let Some(within_group) = LexOrdering::new(within_group) else { return Ok(true) };
+/// Whether DataFusion reports that the input of `aggregate` arrives in
+/// `ordering`.
+fn reports_input_order(aggregate: &AggregateExec, ordering: &LexOrdering) -> Result<bool, CapabilityReason> {
     let input = aggregate.input().properties();
     Ok(input.output_partitioning().partition_count() == 1
         && input
             .equivalence_properties()
-            .ordering_satisfy(within_group)
+            .ordering_satisfy(ordering.iter().cloned())
             .map_err(|_error| CapabilityReason::UnsupportedExpression)?)
 }
 

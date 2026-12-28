@@ -1613,6 +1613,67 @@ async fn first_and_last_values_without_a_clause_keep_the_input_order() {
     sessions.close().await;
 }
 
+/// DataFusion plans the sort of a collected list below the probe side of a join,
+/// and carries a declared order through `DISTINCT`. The native join and
+/// aggregate emit rows in another order, so a call with a clause needs a sort
+/// above them, also beside a call without one.
+#[tokio::test]
+async fn ordered_calls_beside_unordered_ones_sort_above_joins_and_distinct() {
+    const ROWS: i64 = 1500;
+    let _serial = super::root_gpu_fixture::lock();
+    let column = |value: fn(i64) -> Option<i64>| Arc::new((0..ROWS).map(value).collect::<Int64Array>()) as ArrayRef;
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        ("id", column(Some), false),
+        ("k", column(|row| (row % 11 != 3).then_some(row % 7)), true),
+        ("o", column(|row| Some(row * 13 % 17)), true),
+        ("v", column(|row| (row % 13 != 5).then_some(row * 7919 % 211 - 100)), true),
+    ])
+    .unwrap();
+    let tables = [("s1", vec![batch.clone()]), ("t", vec![batch.clone()]), ("e", vec![batch.slice(0, 0)])];
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("so.parquet");
+    write(&path, &batch);
+    for context in [&sessions.gpu, &sessions.cpu] {
+        let options =
+            ParquetReadOptions { file_sort_order: vec![vec![col("id").sort(true, false)]], ..Default::default() };
+        context.register_parquet("so", path.to_str().unwrap(), options).await.unwrap();
+    }
+    let mut queries = vec![
+        "SELECT k, array_agg(id ORDER BY v, id) AS a1, first_value(o) AS a2 FROM s1 \
+         WHERE id IN (SELECT id * 2 FROM s1) GROUP BY k ORDER BY k"
+            .to_string(),
+        "SELECT first_value(c ORDER BY i), last_value(c ORDER BY i), first_value(c) \
+         FROM (SELECT DISTINCT id AS i, id * 10 AS c FROM so)"
+            .to_string(),
+        "SELECT o, array_agg(i ORDER BY i) AS a, last_value(i) AS b, string_agg(CAST(i AS VARCHAR), ',') AS c \
+         FROM (SELECT DISTINCT id AS i, o FROM so) GROUP BY o ORDER BY o"
+            .to_string(),
+    ];
+    let inputs = [
+        "(SELECT x.* FROM {t} x JOIN {t} y ON x.id = y.id)",
+        "(SELECT x.* FROM {t} x JOIN {t} y ON x.id = y.id * 2 WHERE x.v > y.o)",
+        "(SELECT x.* FROM {t} x LEFT JOIN {t} y ON x.id = y.id AND y.o > 3)",
+        "(SELECT * FROM {t} WHERE id IN (SELECT id * 2 FROM {t}))",
+        "(SELECT * FROM {t} WHERE id NOT IN (SELECT id * 2 FROM {t}))",
+    ];
+    for input in inputs {
+        for (keys, group) in [("k, ", " GROUP BY k ORDER BY k"), ("", "")] {
+            for calls in [
+                "array_agg(id ORDER BY v, id) AS a, first_value(id) AS b, last_value(o) AS c",
+                "first_value(o) FILTER (WHERE o > 2) AS a, array_agg(id ORDER BY v DESC, id) AS b, array_agg(v) AS c",
+                "string_agg(CAST(id AS VARCHAR), ',' ORDER BY o, id DESC) AS a, first_value(v) IGNORE NULLS AS b, \
+                 last_value(id ORDER BY o, id DESC) AS c",
+            ] {
+                queries.push(format!("SELECT {keys}{calls} FROM {input}{group}"));
+            }
+        }
+    }
+    sessions.assert_parity(&queries.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    sessions.close().await;
+}
+
 /// A masked copy of each argument would take more than half of this limit, and
 /// the state of a first or last value cannot be merged across row chunks. The
 /// calls mask one row position instead, so they run in one pass.

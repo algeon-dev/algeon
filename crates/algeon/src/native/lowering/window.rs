@@ -36,7 +36,7 @@ use super::{
     Demand, FieldBinding, LoweredNativeInput, RequiredFields,
     aggregate::{lower_native_aggregate_function, project_required_output_columns},
     expr::{collect_required_field_indices, lower_physical_expr_with_bindings},
-    lower_native_input,
+    input_keeps_row_order, lower_native_input,
     naming::{sanitize_field_name, unique_name_with_suffix},
     sort::{SortedNativeInput, lower_sort_ordering_unprojected_with_input, project_sort_output},
 };
@@ -177,35 +177,6 @@ fn window_needs_ordered_input(window_exprs: &[Arc<dyn WindowExpr>], keys: &[Prep
         })
     });
     !keys.order_by.is_empty() || (numbers_rows && !keys.partition_by.is_empty())
-}
-
-/// Whether the native plan lowered from `input` returns the rows in the order
-/// DataFusion reports for it. A sort, or a source read in its declared order,
-/// establishes the order; filters, projections, unnests and windows keep it; joins,
-/// aggregates, unions and GPU-resident inputs do not, and a limit keeps it
-/// only over an input that establishes or keeps it without a limit of its
-/// own. `native_plan_reproduces_declared_output_ordering` applies the same
-/// rule to the optimized native plan.
-fn input_keeps_row_order(input: &NormalizedNativeInput<'_>) -> bool {
-    match input {
-        NormalizedNativeInput::Source(_) | NormalizedNativeInput::LiteralSource(_) | NormalizedNativeInput::Sort(_) => {
-            true
-        },
-        NormalizedNativeInput::Filter(filter) => input_keeps_row_order(&filter.input),
-        NormalizedNativeInput::Projection(projection) => input_keeps_row_order(&projection.input),
-        NormalizedNativeInput::Unnest(unnest) => input_keeps_row_order(&unnest.input),
-        NormalizedNativeInput::Window(window) => input_keeps_row_order(&window.input),
-        NormalizedNativeInput::Limit(limit) => match limit.input.as_ref() {
-            NormalizedNativeInput::Limit(_) => false,
-            input => input_keeps_row_order(input),
-        },
-        NormalizedNativeInput::GpuResidentSource(_)
-        | NormalizedNativeInput::Aggregate(_)
-        | NormalizedNativeInput::HashJoin(_)
-        | NormalizedNativeInput::CrossJoin(_)
-        | NormalizedNativeInput::NestedLoopJoin(_)
-        | NormalizedNativeInput::Union(_) => false,
-    }
 }
 
 /// Orders the window input by the partition keys, then the order keys, which

@@ -6,7 +6,7 @@ use std::{
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::{
     logical_expr::AggregateUDF,
-    physical_expr::{PhysicalExpr, expressions::Column},
+    physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, expressions::Column},
     physical_plan::{ExecutionPlan, aggregates::AggregateExec, projection::ProjectionExec},
 };
 use query_planning::{
@@ -28,7 +28,7 @@ use super::{
         alias_if_needed, collect_required_field_indices, lower_physical_expr_on_rows,
         lower_physical_expr_with_bindings, physical_expr_field,
     },
-    lower_native_input,
+    input_keeps_row_order, lower_native_input,
     naming::{sanitize_field_name, unique_name_with_suffix},
     projection_outputs,
     sort::lower_sort_ordering_unprojected_with_input,
@@ -41,7 +41,7 @@ use crate::{
         expression_contract::{native_aggregate_function_kind, validate_physical_expr_contract},
         normalize::NormalizedNativeAggregate,
         validate::{
-            aggregate_blocked, aggregate_input_ordering, aggregate_is_count_star_only, orders_by_sort_key,
+            AggregateInputOrdering, aggregate_blocked, aggregate_input_ordering, aggregate_is_count_star_only,
             resolve_aggregate_call, validate_aggregate_for_native_lowering, validate_schema,
         },
     },
@@ -51,6 +51,7 @@ use crate::{
 pub(super) fn required_aggregate_input_fields(
     aggregate: &AggregateExec,
     pre_aggregate_projection: Option<&ProjectionExec>,
+    sort: Option<&LexOrdering>,
 ) -> Result<RequiredFields, LoweringFailure> {
     let mut required = BTreeSet::new();
     let mut predicate_required = BTreeSet::new();
@@ -82,28 +83,48 @@ pub(super) fn required_aggregate_input_fields(
         for (group_expr, _alias) in aggregate.group_expr().expr() {
             collect_required_field_indices(group_expr, &aggregate.input().schema(), &mut required)?;
         }
-        for sort in aggregate_input_ordering(aggregate)?.sort().into_iter().flatten() {
+        for sort in sort.into_iter().flatten() {
             collect_required_field_indices(&sort.expr, &aggregate.input().schema(), &mut required)?;
         }
     }
     Ok(RequiredFields::only_with_predicates(required, predicate_required))
 }
 
+/// The orders in which the calls of `aggregate` read its native input.
+///
+/// DataFusion can report an order that the native input does not have: it plans
+/// a sort below the probe side of a join, or carries a declared order through
+/// `DISTINCT`, and the native operator emits other rows first. The aggregate
+/// sorts above such an operator.
+fn native_input_ordering(aggregate: &NormalizedNativeAggregate<'_>) -> Result<AggregateInputOrdering, LoweringFailure> {
+    let ordering = aggregate_input_ordering(aggregate.aggregate)?;
+    if ordering.relies_on_planned_order() && !input_keeps_row_order(&aggregate.input) {
+        return Ok(ordering.sorted());
+    }
+    Ok(ordering)
+}
+
 /// What an aggregate reads from its input: the fields its group keys,
 /// arguments and filters use, or only the row count for a `COUNT(*)` without
 /// a projection below it. The aggregate selects those fields itself. It reads
 /// the input's order when a collected list or string or a first or last value
-/// has no `ORDER BY` clause.
+/// has no `ORDER BY` clause, unless the aggregate sorts the rows for that call
+/// too.
 pub(in crate::native) fn aggregate_input_demand(
     aggregate: &NormalizedNativeAggregate<'_>,
 ) -> Result<Demand, LoweringFailure> {
+    let ordering = native_input_ordering(aggregate)?;
     Ok(Demand {
-        fields: required_aggregate_input_fields(aggregate.aggregate, aggregate.pre_aggregate_projection)?,
+        fields: required_aggregate_input_fields(
+            aggregate.aggregate,
+            aggregate.pre_aggregate_projection,
+            ordering.sort(),
+        )?,
         row_count_only: aggregate.pre_aggregate_projection.is_none()
             && aggregate_is_count_star_only(aggregate.aggregate),
         row_limit: None,
         extra_fields_allowed: true,
-        ordered: aggregate_input_ordering(aggregate.aggregate)?.reads_planned_order(),
+        ordered: ordering.reads_planned_order(),
     })
 }
 
@@ -135,7 +156,7 @@ pub(super) fn lower_aggregate_input(
     let (input_node, spec) = if zero_column_count {
         (input.node, lower_zero_column_count_aggregate_spec(aggregate.aggregate)?)
     } else {
-        let input_ordering = aggregate_input_ordering(aggregate.aggregate)?;
+        let input_ordering = native_input_ordering(aggregate)?;
         let (input, row_position) = if input_ordering.numbers_rows() {
             let (input, row_position) = number_input_rows(builder, input)?;
             (input, Some(row_position))
@@ -145,8 +166,9 @@ pub(super) fn lower_aggregate_input(
         let input = match input_ordering.sort() {
             Some(ordering) => {
                 let schema = aggregate.aggregate.input().schema();
-                let key_rows = (0..ordering.len())
-                    .map(|key| sort_key_rows(aggregate.aggregate, key, &input))
+                let key_rows = ordering
+                    .iter()
+                    .map(|key| sort_key_rows(aggregate.aggregate, &input_ordering, key, &input))
                     .collect::<Result<Vec<_>, _>>()?;
                 lower_sort_ordering_unprojected_with_input(builder, ordering, &schema, input, &key_rows)?.input
             },
@@ -161,21 +183,23 @@ pub(super) fn lower_aggregate_input(
     project_required_output_columns(builder, node, output_schema, output_bindings, required_output_fields)
 }
 
-/// A predicate that is TRUE on the rows some call orders by the sort key at
-/// index `key`, or `None` when that is every row.
+/// A predicate that is TRUE on the rows whose place `key`, a key of the sort of
+/// `input_ordering`, decides for some call, or `None` when that is every row.
 ///
 /// A call drops the rows where its filter is not TRUE, so their keys decide
 /// nothing, and DataFusion does not evaluate the clause of a first or last value
-/// on them. One sort serves every clause, so its key is evaluated on the rows
-/// any of them keeps.
+/// on them. One sort serves every call, so its key is evaluated on the rows any
+/// call that names it keeps. A call without a clause that reads the sorted rows
+/// needs every key on the rows it keeps.
 fn sort_key_rows(
     aggregate: &AggregateExec,
-    key: usize,
+    input_ordering: &AggregateInputOrdering,
+    key: &PhysicalSortExpr,
     input: &LoweredNativeInput,
 ) -> Result<Option<NativeExpr>, LoweringFailure> {
     let mut filters = Vec::new();
     for (expr, filter) in aggregate.aggr_expr().iter().zip(aggregate.filter_expr()) {
-        if !orders_by_sort_key(expr, key) {
+        if !input_ordering.reads_sort_key(expr, key) {
             continue;
         }
         let Some(filter) = filter else {

@@ -187,12 +187,15 @@ DataFusion rewrites some queries with a single `DISTINCT` argument, such as
   or `last_value` can also be the exact reverse, so
   `first_value(x ORDER BY t), first_value(x ORDER BY t DESC)` runs with one
   sort.
+- Beside an `array_agg` or `string_agg` with `ORDER BY`, the input is sorted,
+  and calls without `ORDER BY` read the sorted rows, as in DataFusion.
 - Beside a `first_value` or `last_value` with `ORDER BY`, a `first_value` or
-  `last_value` without it reads the input order, as in DataFusion. An
-  `array_agg` or `string_agg` without `ORDER BY` is rejected there, unless the
-  input already has the requested order. Beside an `array_agg` or `string_agg`
-  with `ORDER BY`, DataFusion sorts the input, and calls without `ORDER BY` read
-  the sorted rows.
+  `last_value` without it reads the rows in the order the GPU input delivers
+  them. Over a scan with filters, projections or a sorted `LIMIT`, that is
+  DataFusion's order. Above a join, `DISTINCT`, `GROUP BY` or `UNION`, SQL
+  defines no order, and the selected row can differ from DataFusion's. An
+  `array_agg` or `string_agg` without `ORDER BY` is rejected there, unless
+  DataFusion reports that the input already has the requested order.
 - `first_value` and `last_value` take any native column type, including
   [carry types](./data-type-support.md), and accept `FILTER` and
   `IGNORE NULLS`.

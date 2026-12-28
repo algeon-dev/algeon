@@ -181,6 +181,22 @@ async fn calls_without_a_clause_read_the_order_datafusion_planned() {
              FROM events GROUP BY key",
             "m01 ASC NULLS LAST: ArrayAgg(m00), StringAgg(__algeon_native_aggregate_arg_1), FirstValue(m00)",
         ),
+        // DataFusion sorts below the probe side of a join, and the native join keeps no order.
+        (
+            1,
+            vec![],
+            "SELECT key, array_agg(m00 ORDER BY m01), string_agg(payload, ','), first_value(m00) FROM events \
+             WHERE m00 IN (SELECT m00 * 2 FROM events) GROUP BY key",
+            "m01 ASC NULLS LAST: ArrayAgg(m00), StringAgg(__algeon_native_aggregate_arg_1), FirstValue(m00)",
+        ),
+        // The scan has a declared order, and the join above it loses that order.
+        (
+            1,
+            by_m01(),
+            "SELECT last_value(l.payload ORDER BY l.m01), first_value(l.m00) FROM events l \
+             JOIN events r ON l.m00 = r.m00",
+            "m01 ASC NULLS LAST: LastValue(payload), FirstValue(m00)",
+        ),
         // That sort leaves rows that tie on `m01` in an order the longer clause changes.
         (
             1,
