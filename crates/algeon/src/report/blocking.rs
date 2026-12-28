@@ -7,7 +7,8 @@ use serde_json::{Map, Value};
 
 use super::{NotSupportedDetail, UnsupportedColumnDetail};
 use crate::native::{
-    ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, LiteralText, RenderedSql, truncate_sql,
+    ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, LiteralText, MAX_CASE_REWRITE_NODES,
+    RenderedSql, truncate_sql,
 };
 
 /// Plan element, outside the expression contract, that blocked a candidate.
@@ -371,7 +372,12 @@ fn expression_blocking(rejection: &ExpressionRejection, literals: LiteralText) -
             ("literal", format!("literal of type {data_type}{location}"))
         },
         ExpressionRejectionSubject::Unnamed | ExpressionRejectionSubject::DynamicFilterError(_) => {
-            ("expression", format!("expression{location}"))
+            let size = if rejection.capability() == ExpressionCapability::JoinResidualCaseSize {
+                format!(", a join condition that takes more than {MAX_CASE_REWRITE_NODES} operations without `CASE`")
+            } else {
+                String::new()
+            };
+            ("expression", format!("expression{location}{size}"))
         },
     };
     if let Some(sql) = sql {

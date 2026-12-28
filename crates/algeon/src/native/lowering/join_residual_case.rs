@@ -16,11 +16,7 @@
 use arrow::datatypes::DataType;
 use query_planning::expr::{BinaryOp, CaseWhen, Expr, LiteralValue};
 
-/// Most expression nodes the rewrite of one condition may build. Each `CASE`
-/// operand of an operator multiplies the branches of the others, so the size
-/// is exponential in the number of such operands, and the AST evaluates all of
-/// it for every candidate pair.
-pub(super) const MAX_CASE_REWRITE_NODES: usize = 4096;
+use crate::native::expression_contract::MAX_CASE_REWRITE_NODES;
 
 /// What a rewritten predicate returns on a pair where it is not true.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

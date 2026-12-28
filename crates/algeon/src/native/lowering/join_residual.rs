@@ -17,8 +17,8 @@ use datafusion::{
     physical_plan::joins::utils::JoinFilter,
 };
 use query_planning::expr::{
-    BinaryOp as NativeBinaryOp, CaseWhen as NativeCaseWhen, ColumnRef as NativeColumnRef, Expr as NativeExpr,
-    LiteralValue as NativeLiteralValue,
+    BinaryOp as NativeBinaryOp, CaseWhen as NativeCaseWhen, ColumnQualifier, ColumnRef as NativeColumnRef,
+    Expr as NativeExpr, LiteralValue as NativeLiteralValue,
 };
 
 use super::{
@@ -27,7 +27,7 @@ use super::{
         alias_if_needed, collect_required_field_indices, lower_binary_operator, lower_literal,
         lower_validated_join_residual_expr, physical_expr_field_from_validated,
     },
-    join::CanonicalJoin,
+    join::{CanonicalJoin, CanonicalJoinKind},
     join_residual_case::rewrite_case,
     naming::unique_name_with_suffix,
 };
@@ -45,7 +45,9 @@ use crate::{
 /// Residual predicate lowered for a native join, plus the input columns and
 /// pre-join synthetic expressions needed to evaluate it.
 pub(super) struct LoweredJoinResidual {
-    pub(super) predicate: NativeExpr,
+    /// `None` when the condition is true on every pair and the join has a form
+    /// without a residual.
+    pub(super) predicate: Option<NativeExpr>,
     pub(super) left_required: BTreeSet<usize>,
     pub(super) right_required: BTreeSet<usize>,
     pub(super) materializations: JoinResidualMaterializations,
@@ -169,7 +171,7 @@ pub(super) fn lower_join_filter(
                 lower_validated_join_residual_expr(&conjunct, &columns, &substitutions)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        all_of(conjuncts)
+        Some(all_of(conjuncts))
     } else {
         let conjuncts = split_conjunction(filter.expression())
             .into_iter()
@@ -183,20 +185,65 @@ pub(super) fn lower_join_filter(
                 rewrite_case(lowered).ok_or_else(|| oversized_case_rejection(conjunct).into())
             })
             .collect::<Result<Vec<_>, LoweringFailure>>()?;
-        all_of(conjuncts)
+        reading_both_inputs(all_of(conjuncts), context, &mut left_required, &mut right_required)?
     };
     debug_assert!(
-        !left_required.is_empty() && !right_required.is_empty(),
+        predicate.is_none() || (!left_required.is_empty() && !right_required.is_empty()),
         "validated join residual must reference both inputs"
     );
     Ok(LoweredJoinResidual { predicate, left_required, right_required, materializations })
 }
 
+/// The conjunction of `conjuncts` without those that are constant true.
 fn all_of(conjuncts: Vec<NativeExpr>) -> NativeExpr {
     conjuncts
         .into_iter()
+        .filter(|conjunct| !is_true(conjunct))
         .reduce(|left, right| NativeExpr::binary(left, NativeBinaryOp::And, right))
-        .expect("a predicate has at least one conjunct")
+        .unwrap_or_else(|| NativeExpr::literal(NativeLiteralValue::Boolean(true)))
+}
+
+fn is_true(expr: &NativeExpr) -> bool {
+    matches!(expr, NativeExpr::Literal(NativeLiteralValue::Boolean(true)))
+}
+
+/// `predicate` as the residual of a native join, which reads a column of each
+/// input.
+///
+/// [`rewrite_case`] can leave a predicate that reads one input or none. One
+/// that is constant true is dropped where the join has a form without a
+/// residual. Any other gets, for each input it does not read, a condition on
+/// one of its columns that is true whatever the column holds.
+fn reading_both_inputs(
+    predicate: NativeExpr,
+    context: JoinFilterLoweringContext<'_>,
+    left_required: &mut BTreeSet<usize>,
+    right_required: &mut BTreeSet<usize>,
+) -> Result<Option<NativeExpr>, LoweringFailure> {
+    let runs_without_residual = context.contract.has_keys()
+        || matches!(context.canonical.kind(), CanonicalJoinKind::Left | CanonicalJoinKind::Full);
+    if is_true(&predicate) && runs_without_residual {
+        return Ok(None);
+    }
+    let mut columns = BTreeSet::new();
+    collect_required_field_indices(context.filter.expression(), context.filter.schema(), &mut columns)?;
+    let mut predicate = predicate;
+    for side in [DataFusionJoinSide::Left, DataFusionJoinSide::Right] {
+        let input = ColumnQualifier::Input { index: context.canonical.native_input_index_for_datafusion_side(side)? };
+        if predicate.columns().any(|column| column.qualifier() == Some(&input)) {
+            continue;
+        }
+        let index = columns
+            .iter()
+            .copied()
+            .find(|index| context.filter.column_indices()[*index].side == side)
+            .expect("a validated join residual reads both inputs");
+        let column = Column::new(context.filter.schema().field(index).name(), index);
+        let column = lower_join_filter_column(&column, context, left_required, right_required)?;
+        let always = NativeExpr::is_not_null(NativeExpr::is_null(column));
+        predicate = NativeExpr::binary(predicate, NativeBinaryOp::And, always);
+    }
+    Ok(Some(predicate))
 }
 
 /// Lowers the residual operators the cuDF join AST evaluates, or that an
@@ -303,9 +350,14 @@ fn lower_join_filter_case_expr(
     lower: &mut impl FnMut(&Arc<dyn PhysicalExpr>) -> Result<NativeExpr, LoweringFailure>,
 ) -> Result<NativeExpr, LoweringFailure> {
     let base_expr = case.expr().map(&mut *lower).transpose()?;
+    // A NULL label equals no value of the base, so its branch is never taken.
+    let is_null_label = |when: &Arc<dyn PhysicalExpr>| {
+        case.expr().is_some() && when.downcast_ref::<Literal>().is_some_and(|label| label.value().is_null())
+    };
     let branches = case
         .when_then_expr()
         .iter()
+        .filter(|(when, _)| !is_null_label(when))
         .map(|(when, then)| {
             let when = match &base_expr {
                 Some(base_expr) => NativeExpr::binary(base_expr.clone(), NativeBinaryOp::Eq, lower(when)?),
@@ -322,7 +374,7 @@ fn lower_join_filter_case_expr(
             NativeExpr::literal(NativeLiteralValue::Null(data_type))
         },
     };
-    Ok(NativeExpr::case(branches, else_expr))
+    Ok(if branches.is_empty() { else_expr } else { NativeExpr::case(branches, else_expr) })
 }
 
 /// Appends `expr`, which reads only `side`, to that input as a synthetic
@@ -467,7 +519,7 @@ mod tests {
     use query_planning::plan::{JoinSide as NativeJoinSide, JoinType as NativeJoinType};
 
     use super::*;
-    use crate::native::{expression_contract::validate_join_residual, lowering::join::CanonicalJoinKind};
+    use crate::native::expression_contract::validate_join_residual;
 
     fn scalar_function(
         name: &str,
@@ -524,6 +576,10 @@ mod tests {
         lowered
     }
 
+    fn residual(lowered: &LoweredJoinResidual) -> &NativeExpr {
+        lowered.predicate.as_ref().expect("the join has a residual")
+    }
+
     /// The single left-input materialization of `lowered`, which the residual reads by its alias.
     fn left_materialization<'l>(label: &str, lowered: &'l LoweredJoinResidual) -> &'l NativeExpr {
         let [materialization] = lowered.materializations.side(DataFusionJoinSide::Left).unwrap() else {
@@ -531,9 +587,9 @@ mod tests {
         };
         let alias = materialization.alias.as_str();
         assert!(
-            lowered.predicate.any(|expr| matches!(expr, NativeExpr::Column(column) if column.name() == alias)),
+            residual(lowered).any(|expr| matches!(expr, NativeExpr::Column(column) if column.name() == alias)),
             "{label} residual must read {alias}: {}",
-            lowered.predicate
+            residual(lowered)
         );
         let NativeExpr::Alias { expr, .. } = &materialization.expr else {
             panic!("{label} materialization must carry its alias: {:?}", materialization.expr);
@@ -671,7 +727,7 @@ mod tests {
                 &schema,
             );
             assert!(matches!(
-                lowered.predicate,
+                residual(&lowered),
                 NativeExpr::IsDistinctFrom { .. } | NativeExpr::IsNotDistinctFrom { .. }
             ));
         }

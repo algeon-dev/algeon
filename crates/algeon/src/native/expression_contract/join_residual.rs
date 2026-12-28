@@ -53,6 +53,7 @@ pub(in crate::native) struct ValidatedJoinResidual<'a> {
 }
 
 /// A residual subexpression that lowering evaluates on one join input before
+    has_keys: bool,
 /// the join. Sites are distinct `Arc`s in residual pre-order, and lowering
 /// substitutes each by pointer identity.
 #[derive(Debug)]
@@ -85,6 +86,11 @@ impl ValidatedJoinResidual<'_> {
     /// runs only in the cuDF join AST, for which lowering rewrites `CASE`.
     pub(in crate::native) fn filters_matched_pairs(&self) -> bool {
         self.filters_matched_pairs
+    /// Whether the join has equality keys.
+    pub(in crate::native) fn has_keys(&self) -> bool {
+        self.has_keys
+    }
+
     }
 
     /// Whether lowering emits the residual for the filter over key-matched
@@ -185,6 +191,7 @@ fn validate_residual<'a>(
         after_matching,
     })
 }
+        has_keys: keyed_join.is_some(),
 
 /// `filter` with each cast over a `CASE` of both inputs moved into the
 /// branches, unless the cast can fail or the AST evaluates it. DataFusion
@@ -274,6 +281,12 @@ impl ResidualShape<'_> {
     fn visit_children(&mut self, expr: &Arc<dyn PhysicalExpr>) -> Result<(), ExpressionRejection> {
         expr.children().into_iter().try_for_each(|child| self.visit(child))
     }
+
+/// Most expression nodes the form of one join condition without `CASE` may
+/// have. Each `CASE` operand of an operator multiplies the branches of the
+/// others, so the size is exponential in the number of such operands, and the
+/// AST evaluates all of it for every candidate pair.
+pub(crate) const MAX_CASE_REWRITE_NODES: usize = 4096;
 
     fn visit_shape(&mut self, expr: &Arc<dyn PhysicalExpr>) -> Result<(), ExpressionRejection> {
         if expr.downcast_ref::<Column>().is_some() || expr.downcast_ref::<Literal>().is_some() {

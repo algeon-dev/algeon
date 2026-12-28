@@ -44,7 +44,7 @@ use datafusion::{
 use excluded_rows::attach_excluded_rows;
 pub(crate) use expression_contract::{
     ExpressionCapability, ExpressionRejection, ExpressionRejectionKind, ExpressionRejectionSubject, LiteralText,
-    RenderedSql, contains_fallible_operation, truncate_sql,
+    MAX_CASE_REWRITE_NODES, RenderedSql, contains_fallible_operation, truncate_sql,
 };
 #[cfg(test)]
 pub(crate) use footers::footer_parses_on_this_thread;

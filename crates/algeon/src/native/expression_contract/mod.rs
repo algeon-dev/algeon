@@ -15,6 +15,7 @@ pub(in crate::native) use capability::{
     is_list_carry_type, is_narrow_decimal_carry, is_numeric_or_decimal_type, is_supported_native_cast,
     is_supported_to_timestamp_seconds_cast, is_supported_try_cast_pair, native_aggregate_function_kind,
 };
+pub(crate) use join_residual::MAX_CASE_REWRITE_NODES;
 pub(in crate::native) use join_residual::{ValidatedJoinResidual, oversized_case_rejection, validate_join_residual};
 pub(crate) use rejection::{
     ExpressionCapability, ExpressionRejection, ExpressionRejectionKind, ExpressionRejectionSubject, truncate_sql,

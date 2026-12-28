@@ -557,6 +557,16 @@ async fn case_in_join_conditions_matches_datafusion() {
         "l.d < CASE WHEN l.k > r.k THEN r.d + INTERVAL '1 day' ELSE l.d - INTERVAL '1 month' END",
         "l.d + INTERVAL '1 day' < CASE WHEN l.k > r.k THEN r.d ELSE l.d + INTERVAL '2 day' END",
         "l.tz IS NOT DISTINCT FROM CASE WHEN l.k > r.k THEN r.tz ELSE l.tz END AND l.id >= r.id",
+        // Without `CASE`, these are constant or read one input.
+        "CASE WHEN l.v > r.v THEN true ELSE true END",
+        "CASE WHEN l.v > r.v THEN false END",
+        "CASE WHEN l.v > r.v THEN 1 ELSE 2 END = 3",
+        "l.v < CASE WHEN l.v > r.v THEN NULL END",
+        "CASE WHEN l.b THEN true WHEN r.v > l.v THEN false END",
+        "l.v < r.v AND CASE WHEN l.o > r.o THEN true ELSE true END",
+        // A NULL label equals nothing.
+        "CASE l.v WHEN NULL THEN r.b ELSE r.v > 0 END",
+        "CASE l.k WHEN 1 THEN l.b WHEN NULL THEN r.b WHEN 2 THEN l.v > r.v ELSE r.v > 0 END",
         // The product repeats the `CASE` in the base.
         "POWER(CASE WHEN l.k > r.k THEN l.o ELSE r.o END + r.k, 4) > 10",
         "POWER(CASE WHEN l.k > r.k THEN l.o ELSE r.o END - CASE WHEN l.v > r.v THEN l.k ELSE r.o END, 3) > l.v",
@@ -587,8 +597,13 @@ async fn case_in_join_conditions_matches_datafusion() {
 
     // The error names the expression the join cannot evaluate.
     let distinct_floats = "`IS DISTINCT FROM` over Float64 and Float64";
+    let too_large = "a join condition that takes more than 4096 operations without `CASE`";
+    let summand = |label| format!(" + CASE WHEN l.k > r.k + {label} THEN l.o ELSE r.o END");
+    let summands = (0..9).map(summand).collect::<String>();
     for (condition, blocked) in [
         (many_branches(300).as_str(), "does not support expression in `CASE WHEN o + o > 300 THEN"),
+        (many_branches(300).as_str(), too_large),
+        (&format!("POWER(l.o{summands}, 4) > 10"), too_large),
         ("l.f IS DISTINCT FROM CASE WHEN l.k > r.k THEN r.f ELSE l.f END", distinct_floats),
         ("l.v % CASE WHEN l.k > r.k THEN 3 ELSE 5 END = 1", "`%` over Int64 and Int64"),
     ] {

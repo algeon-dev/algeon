@@ -522,8 +522,8 @@ pub(super) fn lower_hash_join_input(
     if let Some(statistics) = datafusion_join_advisory_output_statistics(join.join) {
         spec = spec.with_advisory_output_statistics(statistics);
     }
-    if let Some(residual) = residual {
-        spec = spec.with_residual_predicate(residual.predicate);
+    if let Some(predicate) = residual.and_then(|residual| residual.predicate) {
+        spec = spec.with_residual_predicate(predicate);
     }
     if matches!(canonical.kind, CanonicalJoinKind::Inner | CanonicalJoinKind::Left)
         && let Some(bounded_side) = inferred_lookup_side
@@ -630,7 +630,8 @@ pub(super) fn lower_nested_loop_join_input(
         (left, right)
     };
     let (native_left, native_right) = canonical.order_inputs(left, right);
-    let build_side = native_join_build_side(canonical, 0, residual.is_some());
+    let has_residual = residual.as_ref().is_some_and(|residual| residual.predicate.is_some());
+    let build_side = native_join_build_side(canonical, 0, has_residual);
     let join_type = canonical.native_join_type(false, 0, output_columns.mark_column_name.as_deref())?;
     let mut spec = NativeJoinSpec::new(join_type, Vec::new())
         .with_output_projection(output_columns.projection)
@@ -638,8 +639,8 @@ pub(super) fn lower_nested_loop_join_input(
     if let Some(statistics) = datafusion_join_advisory_output_statistics(join.join) {
         spec = spec.with_advisory_output_statistics(statistics);
     }
-    if let Some(residual) = residual {
-        spec = spec.with_residual_predicate(residual.predicate);
+    if let Some(predicate) = residual.and_then(|residual| residual.predicate) {
+        spec = spec.with_residual_predicate(predicate);
     }
     let node = builder.add_join(native_left.node, native_right.node, spec, Arc::clone(&output_columns.schema))?;
     Ok(LoweredNativeInput::with_bindings(node, output_columns.schema, output_columns.bindings))
