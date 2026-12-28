@@ -264,6 +264,32 @@ fn join_strategy_rows_preserve_planned_strategy_while_counting_runtime_execution
 }
 
 #[test]
+fn join_strategy_rows_without_a_planning_decision_name_the_strategy_that_ran() {
+    for (execution_strategy, join_strategy, mixed_join_size_data_bytes) in [
+        ("bounded_mixed_left_match_join", "mixed_keyed_residual", 512),
+        ("bounded_keyless_outer_cross_join", "keyless_outer_cross", 0),
+    ] {
+        let metrics_set = ExecutionPlanMetricsSet::new();
+        let native_metrics = AlgeonNativeMetrics::new(&metrics_set, 0);
+        let mut query_metrics = QueryMetrics::default();
+        query_metrics.record_operator_metrics(OperatorMetrics::join(
+            "n6",
+            JoinOperatorMetrics {
+                execution_strategy: execution_strategy.to_string(),
+                mixed_size_data_bytes: mixed_join_size_data_bytes,
+                ..Default::default()
+            },
+        ));
+        native_metrics.record_query_metrics(&query_metrics);
+
+        let metrics = NativeDataFusionExecutionMetrics::from_metrics(&metrics_set.clone_inner());
+        let [row] = metrics.join_strategy_rows.as_slice() else { panic!("{:?}", metrics.join_strategy_rows) };
+        assert_eq!(row.join_strategy, join_strategy, "{execution_strategy}");
+        assert_eq!(row.mixed_join_size_data_bytes as u64, mixed_join_size_data_bytes, "{execution_strategy}");
+    }
+}
+
+#[test]
 fn source_read_runtime_rows_bridge_runtime_labels() {
     let metrics_set = ExecutionPlanMetricsSet::new();
     let native_metrics = AlgeonNativeMetrics::new(&metrics_set, 0);

@@ -1367,6 +1367,8 @@ fn aggregate_fact(facts: &BTreeMap<String, String>, key: &str) -> String {
     facts.get(key).cloned().unwrap_or_else(|| "none".to_string())
 }
 
+/// The planned strategy (`JoinStrategy::as_str`) that runs as the join's
+/// execution strategy, for a join without a recorded planning decision.
 fn join_strategy_label(join: &JoinOperatorMetrics) -> &'static str {
     match join.execution_strategy.as_str() {
         "bounded_one_shot_equi_join" => "one_shot_equi",
@@ -1375,8 +1377,9 @@ fn join_strategy_label(join: &JoinOperatorMetrics) -> &'static str {
         "bounded_reusable_hash_join" | "hash_join" => "reusable_hash_equi",
         "bounded_hash_left_match_join" => "hash_left_match",
         "bounded_reusable_filtered_join" => "filtered_join",
-        "bounded_mixed_keyed_residual_join" | "mixed_join" => "mixed_keyed_residual",
+        "bounded_mixed_keyed_residual_join" | "bounded_mixed_left_match_join" | "mixed_join" => "mixed_keyed_residual",
         "bounded_keyless_conditional_join" | "conditional_join" => "keyless_conditional",
+        "bounded_keyless_outer_cross_join" => "keyless_outer_cross",
         "bounded_projected_cross_join" | "cross_join" => "projected_cross",
         _ => "unknown",
     }
