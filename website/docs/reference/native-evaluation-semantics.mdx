@@ -1,6 +1,6 @@
 ---
 sidebar_position: 3
-description: Which native expressions can fail a query, on which rows, and how CASE, AND and OR limit that evaluation.
+description: Which native expressions can fail a query, on which rows, how CASE, AND and OR limit that evaluation, and how NULL and NaN compare.
 ---
 
 # Native Evaluation Semantics
@@ -50,6 +50,26 @@ WHERE n >= 0 AND total / n > 1          -- fails on a row with n = 0, as on Data
 DataFusion can evaluate the right side of `AND` or `OR` on additional rows
 in some batches. That can raise an error the GPU avoids. Long chains of
 checked conditions can also keep an expression on DataFusion.
+
+## Null-aware comparisons
+
+`a IS NOT DISTINCT FROM b` is true when both operands are `NULL` or both hold
+equal values. `a IS DISTINCT FROM b` is its negation. Neither returns `NULL`.
+In a join condition both run while the join matches rows, so outer and anti
+joins keep the rows they leave unmatched.
+
+## Floating-point comparisons
+
+`-0.0` equals `0.0`, as on DataFusion. `NaN` does not compare as it does there.
+
+| Evaluated in | `NaN` on the GPU | `NaN` on DataFusion |
+| --- | --- | --- |
+| Projections, filters and join conditions | Equal to no value, itself included, and neither less nor greater than any value. `NaN IS DISTINCT FROM NaN` is true. | Equal to a `NaN` with the same bits. A `NaN` sorts above every number, or below every number if its sign bit is set. |
+| Equality keys of a join | Equal to every `NaN`. | Equal to a `NaN` with the same bits. |
+
+For `IS [NOT] DISTINCT FROM` between floating-point values of both inputs,
+outer, anti and keyless joins stay on DataFusion, because a `NaN` would change
+which rows they match or leave unmatched.
 
 ## Percentiles and collected values
 
