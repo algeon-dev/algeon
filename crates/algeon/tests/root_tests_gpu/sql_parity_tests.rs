@@ -409,6 +409,32 @@ async fn window_aggregates_match_datafusion_over_every_native_frame() {
     sessions.close().await;
 }
 
+/// A frame without a kept row counts 0 and returns NULL otherwise, and a NULL
+/// condition drops the row. The unfiltered `sum(v)` must keep its own argument.
+#[tokio::test]
+async fn window_aggregate_filters_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    let calls = "sum(v) OVER w AS a, sum(v) FILTER (WHERE b) OVER w AS b, count(*) FILTER (WHERE o > 2) OVER w AS c, \
+        count(v) FILTER (WHERE b) OVER w AS d, avg(m) FILTER (WHERE v % 3 = 0) OVER w AS e, \
+        min(d) FILTER (WHERE s LIKE 'a%') OVER w AS f, max(ts) FILTER (WHERE b OR o < 0) OVER w AS g, \
+        max(b) FILTER (WHERE v > 0) OVER w AS h, sum(o) FILTER (WHERE false) OVER w AS i";
+    let windows = [
+        "PARTITION BY k",
+        "PARTITION BY k ORDER BY o",
+        "PARTITION BY k ORDER BY id ROWS UNBOUNDED PRECEDING",
+        "ORDER BY id ROWS 6 PRECEDING",
+        "PARTITION BY k ORDER BY id DESC ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING",
+    ];
+    let cases = windows.map(|window| format!("SELECT id, {calls} FROM {{t}} WINDOW w AS ({window}) ORDER BY id"));
+    sessions.assert_parity(&cases.each_ref().map(String::as_str)).await;
+    sessions
+        .assert_parity(&["SELECT id, median(o) FILTER (WHERE b) OVER w AS a, max(s) FILTER (WHERE v > 0) OVER w AS b \
+             FROM {t} WINDOW w AS (PARTITION BY k) ORDER BY id"])
+        .await;
+    sessions.close().await;
+}
+
 /// NaN is the largest float: `max` returns it and `min` skips it.
 #[tokio::test]
 async fn window_min_and_max_order_nan_last() {
@@ -443,8 +469,6 @@ async fn window_functions_run_natively_together_and_reject_what_they_cannot_eval
         ])
         .await;
     for (call, blocked) in [
-        ("sum(v) FILTER (WHERE b) OVER (PARTITION BY k)", "window function sum with a FILTER clause"),
-        ("sum(v) FILTER (WHERE b) OVER (ORDER BY id ROWS 2 PRECEDING)", "window function sum with a FILTER clause"),
         ("lag(v) IGNORE NULLS OVER (ORDER BY id)", "window function lag with IGNORE NULLS"),
         ("sum(v) OVER (ORDER BY id RANGE 2 PRECEDING)", "over frame RANGE BETWEEN 2 PRECEDING AND CURRENT ROW"),
         ("sum(v) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)", "over frame ROWS"),

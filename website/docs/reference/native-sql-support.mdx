@@ -218,8 +218,8 @@ An empty `OVER ()` aggregates the whole input as one partition. With `ORDER BY`
 and no frame, SQL ends the frame at the last row with equal order keys, so such
 rows share one result.
 
-Other frames, `FILTER` on a window aggregate and `IGNORE NULLS` stay on
-DataFusion.
+Each of these aggregates accepts a `FILTER` clause. Other frames and
+`IGNORE NULLS` stay on DataFusion.
 
 - A `ROWS` frame between finite bounds reads its rows again for each output
   row, so its cost grows with the frame length.

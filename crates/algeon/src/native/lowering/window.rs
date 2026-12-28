@@ -1,4 +1,4 @@
-use std::{any::Any, collections::BTreeSet, fmt::Debug, sync::Arc};
+use std::{any::Any, collections::BTreeSet, sync::Arc};
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use cudf::interop::arrow_host::is_supported_arrow_type;
@@ -13,8 +13,10 @@ use datafusion::{
     physical_expr::{
         PhysicalExpr,
         aggregate::AggregateFunctionExpr,
-        expressions::{Column, Literal},
-        window::{PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr, WindowExpr},
+        expressions::{CaseExpr, Column, Literal},
+        window::{
+            AggregateWindowExpr, PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr, WindowExpr,
+        },
     },
     physical_plan::windows::WindowUDFExpr,
 };
@@ -261,15 +263,30 @@ fn window_aggregate(window_expr: &dyn WindowExpr) -> Option<&AggregateFunctionEx
     )
 }
 
-/// Whether the derived `Debug` text of `value` ends with `field`, its last
-/// field.
-///
-/// DataFusion keeps the `FILTER` of a window aggregate and the `IGNORE NULLS`
-/// of a window function private. The callers accept a function only when the
-/// text states that the clause is absent, so a changed representation rejects
-/// the function.
-fn last_debug_field_is(value: &dyn Debug, field: &str) -> bool {
-    format!("{value:?}").strip_suffix(" }").is_some_and(|text| text.ends_with(field))
+/// The `FILTER` of an aggregate window expression.
+fn window_aggregate_filter(window_expr: &dyn WindowExpr) -> Option<&Arc<dyn PhysicalExpr>> {
+    let window_expr = window_expr.as_any();
+    if let Some(plain) = window_expr.downcast_ref::<PlainAggregateWindowExpr>() {
+        plain.filter_expr()
+    } else {
+        window_expr.downcast_ref::<SlidingAggregateWindowExpr>().and_then(AggregateWindowExpr::filter_expr)
+    }
+}
+
+/// The value a window aggregate reads for each row: `argument`, or
+/// `CASE WHEN filter THEN argument END` under a `FILTER`. Every aggregate with
+/// a native window form skips NULL, so a row the filter does not keep adds
+/// nothing to its frame.
+fn window_aggregate_argument(
+    window_expr: &dyn WindowExpr,
+    argument: &Arc<dyn PhysicalExpr>,
+) -> Result<Arc<dyn PhysicalExpr>, LoweringFailure> {
+    let Some(filter) = window_aggregate_filter(window_expr) else {
+        return Ok(Arc::clone(argument));
+    };
+    let filtered = CaseExpr::try_new(None, vec![(Arc::clone(filter), Arc::clone(argument))], None)
+        .map_err(|_error| CapabilityReason::UnsupportedExpression)?;
+    Ok(Arc::new(filtered))
 }
 
 fn validate_aggregate_window(
@@ -278,9 +295,6 @@ fn validate_aggregate_window(
     input_schema: &SchemaRef,
 ) -> Result<(), LoweringFailure> {
     let function = aggregate.fun().name();
-    if !last_debug_field_is(&window_expr, ", filter: None") {
-        return Err(window_blocked(CapabilityReason::UnsupportedOperator, function, WindowDefect::Filter));
-    }
     if aggregate.is_distinct() {
         return Err(
             aggregate_blocked(CapabilityReason::UnsupportedOperator, function, AggregateDefect::Distinct).into()
@@ -299,7 +313,8 @@ fn validate_aggregate_window(
         )
         .into());
     };
-    validate_window_value_expr(arg, input_schema)?;
+    let arg = window_aggregate_argument(window_expr, arg)?;
+    validate_window_value_expr(&arg, input_schema)?;
     let data_type = arg.data_type(input_schema.as_ref()).map_err(|_error| CapabilityReason::UnsupportedExpression)?;
     if frame.supports_argument(&data_type) { Ok(()) } else { Err(unsupported_frame(window_expr, aggregate)) }
 }
@@ -374,7 +389,8 @@ fn validate_standard_window(standard: &StandardWindowExpr, input_schema: &Schema
             if standard.order_by().is_empty() {
                 return Err(missing_order_by());
             }
-            if !last_debug_field_is(standard.get_standard_func_expr(), ", ignore_nulls: false") {
+            let function = standard.get_standard_func_expr().as_any().downcast_ref::<WindowUDFExpr>();
+            if function.is_none_or(WindowUDFExpr::ignore_nulls) {
                 return Err(window_blocked(
                     CapabilityReason::UnsupportedOperator,
                     standard_function_name(standard),
@@ -749,14 +765,15 @@ fn materialize_window_key_expressions(
 
 /// The expression a window aggregate or LAG / LEAD reads for each row. The
 /// native window kernel reads columns, so a computed argument such as the
-/// `1` of `COUNT(*)` or `x + 1` is materialized like a computed key.
+/// `1` of `COUNT(*)`, `x + 1` or a filtered value is materialized like a
+/// computed key.
 fn window_function_argument(
     window_expr: &dyn WindowExpr,
     input_schema: &SchemaRef,
 ) -> Result<Option<Arc<dyn PhysicalExpr>>, LoweringFailure> {
     if let Some(aggregate) = window_aggregate(window_expr) {
         return match aggregate.expressions().as_slice() {
-            [argument] => Ok(Some(Arc::clone(argument))),
+            [argument] => window_aggregate_argument(window_expr, argument).map(Some),
             _ => Ok(None),
         };
     }
