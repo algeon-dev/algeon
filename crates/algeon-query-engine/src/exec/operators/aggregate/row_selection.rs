@@ -134,6 +134,25 @@ fn position_type(expr: &AggregateExpr) -> ArrowDataType {
     if expr.row_position.is_some() { ArrowDataType::Int64 } else { ArrowDataType::Int32 }
 }
 
+/// Type and nullability of each column that [`number_selectable_rows`] adds to the frame for
+/// `spec`.
+pub(super) fn position_columns(spec: &AggregateSpec) -> Result<Vec<(ArrowDataType, bool)>> {
+    let position = Expr::column("position");
+    let mut read = Vec::new();
+    let mut columns = Vec::new();
+    for (expr, positions) in spec.aggr_exprs.iter().zip(positions_read(spec, "position")?) {
+        let Some(positions) = positions else { continue };
+        if columns.is_empty() {
+            columns.push((ArrowDataType::Int32, false));
+        }
+        if positions != position && !read.contains(&positions) {
+            columns.push((position_type(expr), expr.filter.is_some() || expr.ignore_nulls));
+            read.push(positions);
+        }
+    }
+    Ok(columns)
+}
+
 /// `number` above the row position in `position`, as one Int64. Both are not negative.
 fn numbered_position(number: Expr, position: &str) -> Expr {
     let int64 = |expr| Expr::cast(expr, ArrowDataType::Int64);

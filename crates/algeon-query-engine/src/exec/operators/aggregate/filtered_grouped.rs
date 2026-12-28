@@ -17,7 +17,7 @@
 //! `UnsupportedOperator`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -29,14 +29,13 @@ use super::{
     AggregateExecutionStage, AggregateExpr, AggregateFunction, AggregateSpec, AggregateStrategyCapabilityDecision,
     ArrowDataType, AvgStateAliases, CudfAggSpec, DataFrame, ExecutionBudgetToken, ExecutionContext, ExecutionMetrics,
     Expr, Field, GpuDataFrame, LoweredAggregate, NodeId, PartialAggregateInputEvidence, QueryError, QueryErrorCode,
-    Result, STRING_OFFSET_BYTES_CONSERVATIVE, Schema, aggregate_strategy_capability_decision,
-    attach_budget_token_failure_facts, budgeted_value, cast_count_output_columns_with_budget,
-    cast_reduction_output_columns_with_budget, cudf_query_error, execute_groupby_aggregate_with_budget,
-    execute_groupby_aggregate_with_budget_observed,
+    Result, Schema, aggregate_strategy_capability_decision, attach_budget_token_failure_facts, budgeted_value,
+    cast_count_output_columns_with_budget, cast_reduction_output_columns_with_budget, cudf_query_error,
+    execute_groupby_aggregate_with_budget, execute_groupby_aggregate_with_budget_observed,
     filter_inputs::{grouped_aggregate_input_type, materialized_aggregate_argument},
     filtered_common::{
-        add_segmented_budgeted_execution_stats, estimate_column_bytes, filtered_fixed_width_dtype_size,
-        filtered_inputs_per_segment_for_budget, null_mask_bytes, unsupported_stateful_filtered_merge,
+        FilteredInputFootprint, add_segmented_budgeted_execution_stats, estimate_column_bytes,
+        filtered_inputs_per_segment_for_budget, unsupported_stateful_filtered_merge,
     },
     filtered_segment_policy::{FilteredAggregateScope, FilteredAggregateSegmentationPolicy},
     finalize_avg_output_columns_with_budget, lower_aggregate_function, lower_aggregate_spec_keys, lower_column_expr,
@@ -881,39 +880,20 @@ fn estimate_filtered_grouped_materialization_footprint(
             estimate_column_bytes(field.data_type(), field.is_nullable(), input_rows)
         })
         .try_fold(0u64, |acc, bytes| bytes.map(|bytes| acc.saturating_add(bytes)))?;
-    let mut filtered_count = 0usize;
-    let mut value_bytes = 0u64;
-    let mut validity_bytes = 0u64;
-    let mut predicate_bytes = 0u64;
-    let mut max_segment_input_bytes_per_row = 1u64;
-    let mut unique_filter_predicates = BTreeSet::new();
-    for aggregate_expr in spec.aggr_exprs.iter().filter(|expr| expr.filter.is_some()) {
-        filtered_count += 1;
-        if let Some(filter) = &aggregate_expr.filter {
-            unique_filter_predicates.insert(filter.to_string());
-        }
-        let input_type = grouped_aggregate_input_type(aggregate_expr, input_schema)?;
-        let element_width = filtered_fixed_width_dtype_size(&input_type).unwrap_or(STRING_OFFSET_BYTES_CONSERVATIVE);
-        value_bytes = value_bytes.saturating_add(input_rows.saturating_mul(element_width));
-        validity_bytes = validity_bytes.saturating_add(null_mask_bytes(input_rows));
-        predicate_bytes = predicate_bytes.saturating_add(input_rows);
-        max_segment_input_bytes_per_row = max_segment_input_bytes_per_row.max(element_width.saturating_add(2));
-    }
-    let estimated_materialization_bytes = original_frame_retained_bytes
-        .saturating_add(group_key_retained_bytes)
-        .saturating_add(value_bytes)
-        .saturating_add(validity_bytes)
-        .saturating_add(predicate_bytes);
+    let added =
+        FilteredInputFootprint::estimate(spec, input_rows, |expr| grouped_aggregate_input_type(expr, input_schema))?;
+    let estimated_materialization_bytes =
+        original_frame_retained_bytes.saturating_add(group_key_retained_bytes).saturating_add(added.total_bytes());
     Ok(FilteredGroupedMaterializationFootprint {
-        filtered_count,
-        unique_filter_predicate_count: unique_filter_predicates.len(),
+        filtered_count: added.filtered_count,
+        unique_filter_predicate_count: added.unique_filter_predicate_count,
         estimated_materialization_bytes,
         original_frame_retained_bytes,
         group_key_retained_bytes,
-        value_bytes,
-        validity_bytes,
-        predicate_bytes,
-        max_segment_input_bytes_per_row,
+        value_bytes: added.value_bytes,
+        validity_bytes: added.validity_bytes,
+        predicate_bytes: added.predicate_bytes,
+        max_segment_input_bytes_per_row: added.max_segment_input_bytes_per_row,
     })
 }
 

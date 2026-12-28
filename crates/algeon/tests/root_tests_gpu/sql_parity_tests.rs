@@ -1182,6 +1182,43 @@ async fn first_and_last_values_without_a_clause_keep_the_input_order() {
     sessions.close().await;
 }
 
+/// A masked copy of each argument would take more than half of this limit, and
+/// the state of a first or last value cannot be merged across row chunks. The
+/// calls mask one row position instead, so they run in one pass.
+#[tokio::test]
+async fn filtered_first_and_last_values_run_in_one_pass_over_many_columns() {
+    let _serial = super::root_gpu_fixture::lock();
+    const ROWS: i64 = 1_200_000;
+    const COLUMNS: usize = 10;
+    let mut columns: Vec<(String, ArrayRef)> = vec![
+        ("id".to_string(), Arc::new(Int64Array::from_iter_values(0..ROWS))),
+        ("k".to_string(), Arc::new((0..ROWS).map(|row| Some((row % 7) as i32)).collect::<Int32Array>())),
+        ("b".to_string(), Arc::new((0..ROWS).map(|row| Some(row % 1000 > 500)).collect::<BooleanArray>())),
+    ];
+    for column in 0..COLUMNS {
+        let values = (0..ROWS).map(|row| Some(i128::from(row % 997) + column as i128)).collect::<Decimal128Array>();
+        columns.push((format!("m{column}"), Arc::new(values.with_precision_and_scale(30, 2).unwrap())));
+    }
+    let batch = RecordBatch::try_from_iter(columns).unwrap();
+    let empty = vec![batch.slice(0, 0)];
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let profile = GpuDeviceProfile::new(0).with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 1 << 30 });
+    let sessions = Sessions::over(builder, profile, &[("t", vec![batch]), ("e", empty)]).await;
+    let calls = (0..COLUMNS)
+        .map(|column| {
+            format!(
+                "first_value(m{column} ORDER BY id) FILTER (WHERE b) AS a{column}, \
+                 last_value(m{column} ORDER BY id) FILTER (WHERE b) AS b{column}"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let global = format!("SELECT {calls} FROM {{t}}");
+    let grouped = format!("SELECT k, {calls} FROM {{t}} GROUP BY k ORDER BY k");
+    sessions.assert_parity(&[global.as_str(), grouped.as_str()]).await;
+    sessions.close().await;
+}
+
 /// List columns and narrow decimals have no native kernel of their own, but the
 /// selected row is copied with them.
 #[tokio::test]
