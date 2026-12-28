@@ -74,7 +74,7 @@ import Examples from '../../_examples/cugraph_jaccard.mdx';
 
 - similarity is explicit-pair only; all-pairs candidate generation and all-pairs top-k search are not exposed
 - vertex_pairs is a required relation with canonical first and second columns
-- candidate-pair columns must match the graph vertex domain; logical string graphs accept Utf8, LargeUtf8, or Utf8View independently per column
+- candidate-pair columns are integers for an integer graph and strings for a logical string graph, where each column can be Utf8, LargeUtf8, or Utf8View
 - null candidate-pair values are rejected at execution and are never dropped
 - candidate pairs are a multiset: duplicate, reversed, and self pairs remain distinct output rows
 - result rows have no global ordering; use ORDER BY when order is required

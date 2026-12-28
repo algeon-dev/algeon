@@ -1441,6 +1441,13 @@ fn gpu_cases_1() {
                 .expect("case runtime")
                 .block_on(cugraph_sql_gpu_duplicate_edges_follow_the_selected_rule())
         }),
+        ("cugraph_sql_gpu_mixed_integer_vertex_ids_match_explicit_casts", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_mixed_integer_vertex_ids_match_explicit_casts())
+        }),
     ]);
 }
 
@@ -2177,6 +2184,63 @@ async fn cugraph_sql_gpu_duplicate_edges_follow_the_selected_rule() {
     assert_eq!(single_batch(&batches).num_rows(), 3);
     let raw = plan(&sssp(unweighted, ", construction_policy => 'raw_libcugraph'")).await;
     assert!(displayable(raw.as_ref()).indent(false).to_string().contains("duplicate_edges=unchecked"));
+}
+
+/// A call over `Int32` and `Int64` vertex columns returns what the same call
+/// returns after casting them by hand. The `Int64` side holds an ID beyond the
+/// `Int32` range, and the edges are read by a resident Parquet scan.
+async fn cugraph_sql_gpu_mixed_integer_vertex_ids_match_explicit_casts() {
+    const FAR: i64 = 5_000_000_000;
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("mixed.parquet");
+    // Two edges join 1 and 2, and only their order tells which one is last.
+    let batch = RecordBatch::try_from_iter([
+        ("a", Arc::new(Int32Array::from(vec![0, 1, 1, 2, 3])) as ArrayRef),
+        ("b", Arc::new(Int64Array::from(vec![1, 2, 2, FAR, 0])) as ArrayRef),
+        ("w", Arc::new(Float64Array::from(vec![1.0, 7.0, 2.0, 1.0, 1.0])) as ArrayRef),
+        ("id", Arc::new(Int32Array::from(vec![10, 11, 12, 13, 14])) as ArrayRef),
+    ])
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    ctx.register_parquet("mixed", path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+
+    for template in [
+        "SELECT * FROM cugraph_pagerank(edges => (SELECT {a} AS src, b AS dst FROM mixed)) ORDER BY vertex",
+        "SELECT * FROM cugraph_pagerank(edges => (SELECT b AS src, {a} AS dst FROM mixed)) ORDER BY vertex",
+        "SELECT * FROM cugraph_sssp(edges => (SELECT {a} AS src, b AS dst, w AS weight FROM mixed ORDER BY src, weight), \
+         source_vertex => 0, duplicate_edges => 'last') ORDER BY vertex",
+        "SELECT * FROM cugraph_sssp(edges => (SELECT {a} AS src, b AS dst, w AS weight FROM mixed ORDER BY 1, 3 DESC), \
+         source_vertex => 0, duplicate_edges => 'last') ORDER BY vertex",
+        "SELECT * FROM cugraph_bfs(edges => (SELECT {a} AS src, b AS dst, {id} AS edge_id FROM mixed), \
+         sources => (SELECT {a} AS vertex FROM mixed WHERE a = 0), \
+         include_edge_ids => (SELECT {id} AS edge_id FROM mixed WHERE id <> 13)) ORDER BY vertex",
+        "SELECT * FROM cugraph_bfs(edges => (SELECT {a} AS src, {a} + CAST(1 AS INT) AS dst FROM mixed WHERE a < 3), \
+         sources => (SELECT b AS vertex FROM mixed WHERE b = 0)) ORDER BY vertex",
+        "SELECT * FROM cugraph_jaccard(edges => (SELECT {a} AS src, {a} + CAST(1 AS INT) AS dst FROM mixed WHERE a < 3), \
+         vertex_pairs => (SELECT {a} AS first, b AS second FROM mixed WHERE b < 4)) ORDER BY first, second",
+        "SELECT * FROM cugraph_minimum_spanning_tree(edges => (SELECT {a} AS src, b AS dst, w AS weight FROM mixed), \
+         directed => false, duplicate_edges => 'sum') ORDER BY src, dst",
+    ] {
+        let mut results = Vec::new();
+        for (a, id) in [("a", "id"), ("CAST(a AS BIGINT)", "CAST(id AS BIGINT)")] {
+            let sql = template.replace("{a}", a).replace("{id}", id);
+            let physical = ctx.sql(&sql).await.expect(&sql).create_physical_plan().await.expect(&sql);
+            let graph = find_cugraph_algo_exec(physical.as_ref()).expect("expected a cuGraph operator");
+            assert!(
+                cugraph_input_is_native_gpu_producer(graph.children()[0].as_ref()),
+                "{sql}: {}",
+                displayable(physical.as_ref()).indent(false)
+            );
+            let batches = collect(physical, ctx.task_ctx()).await.expect(&sql);
+            results.push(single_batch(&batches).clone());
+        }
+        assert_eq!(results[0].column(0).data_type(), &DataType::Int64, "{template}");
+        assert!(results[0].num_rows() > 0, "{template}");
+        assert_eq!(results[0], results[1], "{template}");
+    }
 }
 
 async fn cugraph_sql_gpu_bfs_include_edges_predicate_executes_end_to_end() {

@@ -1,9 +1,9 @@
 use std::{cmp::Ordering, fmt, hash::Hash, slice, sync::Arc};
 
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::{
-    common::{DFSchema, DFSchemaRef, Result as DataFusionResult},
-    logical_expr::{Expr, LogicalPlan, SortExpr, UserDefinedLogicalNodeCore},
+    common::{Column, DFSchema, DFSchemaRef, Result as DataFusionResult},
+    logical_expr::{Expr, LogicalPlan, LogicalPlanBuilder, SortExpr, UserDefinedLogicalNodeCore, cast},
 };
 use serde_json::{Map, Value};
 
@@ -11,7 +11,9 @@ use super::{
     CugraphAlgorithm, CugraphAlgorithmParams, CugraphAlgorithmSpec, CugraphBfsOutputMode, CugraphBfsSource,
     CugraphBfsSourceVertex, CugraphForceAtlas2InitialPositionsTable, CugraphForceAtlas2VertexAttributesTable,
     CugraphGraphEdgePredicateTable, CugraphGraphPredicateTable, CugraphSqlConfig,
-    definitions::{CugraphArgumentKind, CugraphRelationColumnDefinition, arguments_for_algorithm},
+    definitions::{
+        CugraphArgumentKind, CugraphRelationColumnDefinition, CugraphRelationColumnType, arguments_for_algorithm,
+    },
     options, plan,
     planning::{validate_edge_source_schema, validate_predicate_source_schema},
     result_schema_for_params, result_schema_for_vertex_domain,
@@ -117,6 +119,66 @@ impl CugraphLogicalNode {
     pub(crate) fn roles(&self) -> &[CugraphRelationRole] {
         &self.roles
     }
+}
+
+/// Gives every integer vertex column of a call one type.
+///
+/// A graph has one vertex type, so a call that mixes `Int32` and `Int64`
+/// vertex columns reads all of them as `Int64`. cuGraph stores edge IDs in the
+/// vertex type, so `Int32` edge IDs become `Int64` too, but edge IDs alone do
+/// not widen the graph. Columns of other types stay as they are, and validation
+/// decides whether the call accepts them.
+pub(super) fn widen_vertex_ids(
+    algorithm: CugraphAlgorithm,
+    inputs: Vec<LogicalPlan>,
+    roles: &[CugraphRelationRole],
+) -> DataFusionResult<Vec<LogicalPlan>> {
+    let column_type = |role: CugraphRelationRole, name: &str| {
+        relation_columns(algorithm, role)?.iter().find(|column| column.name == name).map(|column| column.column_type)
+    };
+    let vertex_types = roles
+        .iter()
+        .zip(&inputs)
+        .flat_map(|(role, input)| {
+            let vertices = input.schema().fields().iter();
+            vertices.filter(move |field| column_type(*role, field.name()) == Some(CugraphRelationColumnType::VertexId))
+        })
+        .map(|field| field.data_type())
+        .collect::<Vec<_>>();
+    if !vertex_types.contains(&&DataType::Int32) || !vertex_types.contains(&&DataType::Int64) {
+        return Ok(inputs);
+    }
+    roles
+        .iter()
+        .zip(inputs)
+        .map(|(role, input)| {
+            let is_narrow = |name: &str, data_type: &DataType| {
+                data_type == &DataType::Int32
+                    && matches!(
+                        column_type(*role, name),
+                        Some(CugraphRelationColumnType::VertexId | CugraphRelationColumnType::EdgeId)
+                    )
+            };
+            if !input.schema().fields().iter().any(|field| is_narrow(field.name(), field.data_type())) {
+                return Ok(input);
+            }
+            // A widened column keeps its qualifier and name, which the edge
+            // sort keys refer to.
+            let columns = input
+                .schema()
+                .iter()
+                .map(|(qualifier, field)| {
+                    let column = Expr::Column(Column::from((qualifier, field)));
+                    if is_narrow(field.name(), field.data_type()) {
+                        cast(column, DataType::Int64).alias_qualified(qualifier.cloned(), field.name())
+                    } else {
+                        column
+                    }
+                })
+                .collect::<Vec<_>>();
+            LogicalPlanBuilder::from(input).project(columns)?.build()
+        })
+        .collect()
 }
 
 /// The result schema of a call whose options in `unbound` are parameters;

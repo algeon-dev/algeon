@@ -15,7 +15,7 @@ use super::{
     CugraphAlgorithm, CugraphDuplicateEdges, CugraphLogicalNode, CugraphRelationRole, CugraphSqlConfig,
     definitions::{CugraphArgumentKind, CugraphArgumentType, arguments_for_algorithm},
     error::invalid_argument,
-    logical::unbound_call_schema,
+    logical::{unbound_call_schema, widen_vertex_ids},
     options::{SOURCE_OPTIONS, declared_value_definition, exactly_one_source},
     plan,
 };
@@ -121,6 +121,7 @@ impl RelationPlanner for CugraphRelationPlanner {
         }
         let mut input_orderings = vec![Vec::new(); inputs.len()];
         input_orderings[0] = edge_ordering;
+        let inputs = widen_vertex_ids(algorithm, inputs, &roles)?;
         let site = Arc::new(CugraphCallSite {
             algorithm,
             roles,

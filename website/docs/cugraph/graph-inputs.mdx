@@ -36,6 +36,14 @@ also map `Int64` IDs. Both require at most 2,147,483,647 distinct vertices.
 
 ## Vertex id width
 
+If the vertex columns of a call mix `Int32` and `Int64`, Algeon casts the
+`Int32` columns to `Int64`, and the result has `Int64` vertices. This includes
+the columns of side inputs such as `sources` or `vertex_pairs`.
+
+`edge_id` must have the vertex type. `Int32` edge IDs are cast together with
+the vertices. `Int64` edge IDs with only `Int32` vertices fail, so cast `src`
+and `dst` to `BIGINT`.
+
 Algeon can use `Int32` internally when the graph and all supplied IDs fit.
 The SQL result keeps the declared vertex type. See
 [reproducibility](../design/gpu-table-functions.mdx#reproducibility) for

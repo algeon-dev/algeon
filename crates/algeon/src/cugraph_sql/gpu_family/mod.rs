@@ -25,6 +25,7 @@ use super::{
         CugraphAllowedValue, CugraphArgumentDefinition, CugraphArgumentKind, CugraphArgumentType,
         CugraphRelationColumnType, CugraphValueDefinition, CugraphValueRange, arguments_for_algorithm,
     },
+    logical::widen_vertex_ids,
     options,
     relation_planner::relation_role,
 };
@@ -172,7 +173,7 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
                     options::require_declared_options(algorithm, values)?;
                     CugraphLogicalNode::try_new(
                         algorithm,
-                        inputs.clone(),
+                        widen_vertex_ids(algorithm, inputs.clone(), &roles)?,
                         roles.clone(),
                         values.clone(),
                         &self.config,
@@ -649,9 +650,9 @@ fn mapped_numeric_endpoint_types(algorithm: CugraphAlgorithm) -> Vec<&'static st
         .collect()
 }
 
-/// Arrow dtypes a relation column may carry. Vertex columns of side inputs must
-/// additionally share the edge endpoints' vertex domain, and edge IDs exist only
-/// in integer vertex domains; `gpu_validate_call` enforces both per call.
+/// Arrow dtypes a relation column may carry. The vertex columns of one call are
+/// all integers or all strings, and edge IDs exist only beside integer
+/// vertices; `gpu_validate_call` enforces both per call.
 fn relation_column_data_types(column_type: CugraphRelationColumnType) -> Vec<&'static str> {
     match column_type {
         CugraphRelationColumnType::VertexId => {

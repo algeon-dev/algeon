@@ -395,7 +395,8 @@ async fn cugraph_validation_keeps_relation_aware_errors_structured() {
     let ctx = SessionContext::new_with_state(state);
     register_edge_memtable(&ctx, "edges", DataType::Int32, DataType::Int32, DataType::Float64);
     register_vertex_pair_memtable(&ctx, "candidate_pairs", DataType::Int32, DataType::Int32, false);
-    register_vertex_pair_memtable(&ctx, "bad_pairs", DataType::Int32, DataType::Int64, false);
+    register_vertex_pair_memtable(&ctx, "wide_pairs", DataType::Int32, DataType::Int64, false);
+    register_vertex_pair_memtable(&ctx, "bad_pairs", DataType::Int32, DataType::Utf8, false);
 
     let valid = validate_with_relations(
         &ctx,
@@ -407,6 +408,18 @@ async fn cugraph_validation_keeps_relation_aware_errors_structured() {
     .await;
     assert!(bool_value(&valid, 0, 0), "{}", string_value(&valid, 2, 0));
     assert!(string_value(&valid, 6, 0).contains(r#""similarity""#));
+
+    let widened = validate_with_relations(
+        &ctx,
+        "cugraph_jaccard",
+        "edges",
+        serde_json::json!({"vertex_pairs": {"table": "wide_pairs"}}),
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(bool_value(&widened, 0, 0), "{}", string_value(&widened, 2, 0));
+    let fields = json_value(string_value(&widened, 6, 0));
+    assert_eq!([&fields["fields"][0]["data_type"], &fields["fields"][1]["data_type"]], ["Int64", "Int64"]);
 
     let invalid = validate_with_relations(
         &ctx,

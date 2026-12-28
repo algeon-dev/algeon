@@ -16,7 +16,12 @@ use arrow::{
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
-use datafusion::{datasource::MemTable, execution::SessionStateBuilder, prelude::SessionContext};
+use datafusion::{
+    common::{DFSchema, ScalarValue},
+    datasource::MemTable,
+    execution::SessionStateBuilder,
+    prelude::SessionContext,
+};
 use serde_json::{Map, Value, json};
 
 const INVALID_VALUE: &str = "missing_or_invalid_option";
@@ -738,4 +743,194 @@ async fn cugraph_vertex_dtype_rejection_lists_the_supported_vertex_types() {
         typed.message(),
         "cuGraph cugraph_pagerank source column has unsupported dtype Float64; supported vertex types: Int32, Int64, Utf8, LargeUtf8, Utf8View"
     );
+}
+
+/// Tables with each integer vertex type, and edges whose endpoints mix them.
+fn integer_vertex_context() -> SessionContext {
+    let ctx = cugraph_context();
+    let (narrow, wide) = (DataType::Int32, DataType::Int64);
+    for (name, src, dst, id) in [
+        ("edges_i32", &narrow, &narrow, &narrow),
+        ("edges_i64", &wide, &wide, &wide),
+        ("edges_i32_i64", &narrow, &wide, &narrow),
+        ("edges_i64_i32", &wide, &narrow, &narrow),
+    ] {
+        let columns =
+            [("src", src.clone()), ("dst", dst.clone()), ("weight", DataType::Float64), ("edge_id", id.clone())];
+        register_table(&ctx, name, &columns);
+    }
+    for (suffix, vertex) in [("i32", &narrow), ("i64", &wide), ("text", &DataType::Utf8)] {
+        let columns = [
+            ("vertex", vertex.clone()),
+            ("value", DataType::Float64),
+            ("mass", DataType::Float32),
+            ("x", DataType::Float32),
+            ("y", DataType::Float32),
+        ];
+        register_table(&ctx, &format!("vertices_{suffix}"), &columns);
+    }
+    ctx
+}
+
+/// Types of the vertex columns in a result schema.
+fn vertex_types(schema: &DFSchema) -> Vec<&DataType> {
+    let vertices = ["vertex", "predecessor", "src", "dst", "first", "second"];
+    schema
+        .fields()
+        .iter()
+        .filter(|field| vertices.contains(&field.name().as_str()))
+        .map(|field| field.data_type())
+        .collect()
+}
+
+#[tokio::test]
+async fn cugraph_reads_mixed_integer_vertex_ids_as_int64() {
+    let ctx = integer_vertex_context();
+    // The last value counts the columns that the call casts.
+    for (call, casts) in [
+        ("cugraph_pagerank(edges => (SELECT src, dst FROM edges_i32_i64))", 1),
+        ("cugraph_pagerank(edges => (SELECT src, dst FROM edges_i64_i32))", 1),
+        // The native graph of this function has Int32 vertices, so its Int64
+        // vertices go through a codebook.
+        ("cugraph_minimum_spanning_tree(edges => (SELECT src, dst, weight FROM edges_i32_i64))", 1),
+        ("cugraph_sssp(edges => (SELECT src, dst, weight FROM edges_i32_i64), source_vertex => 1)", 1),
+        ("cugraph_bfs(edges => (SELECT src, dst FROM edges_i64_i32), source_vertices => [1, 5000000000])", 1),
+        (
+            "cugraph_personalized_pagerank(edges => (SELECT src, dst FROM edges_i32),
+             personalization => (SELECT vertex, value FROM vertices_i64))",
+            2,
+        ),
+        (
+            "cugraph_personalized_pagerank(edges => (SELECT src, dst FROM edges_i64),
+             personalization => (SELECT vertex, value FROM vertices_i32))",
+            1,
+        ),
+        (
+            "cugraph_bfs(edges => (SELECT src, dst, edge_id FROM edges_i32),
+             sources => (SELECT vertex FROM vertices_i32),
+             target_vertices => (SELECT vertex FROM vertices_i32),
+             include_vertices => (SELECT vertex FROM vertices_i64),
+             include_edge_ids => (SELECT edge_id FROM edges_i32),
+             include_edges => (SELECT src, dst, edge_id FROM edges_i32), output_mode => 'path')",
+            9,
+        ),
+        (
+            "cugraph_bfs(edges => (SELECT src, dst, edge_id FROM edges_i32_i64), source_vertex => 1,
+             exclude_vertices => (SELECT vertex FROM vertices_i32),
+             include_edges => (SELECT src, dst, edge_id FROM edges_i64))",
+            3,
+        ),
+        (
+            "cugraph_jaccard(edges => (SELECT src, dst FROM edges_i32),
+             vertex_pairs => (SELECT src AS first, dst AS second FROM edges_i64_i32))",
+            3,
+        ),
+        (
+            "cugraph_force_atlas2(edges => (SELECT src, dst FROM edges_i32),
+             vertex_attributes => (SELECT vertex, mass FROM vertices_i32),
+             initial_positions => (SELECT vertex, x, y FROM vertices_i64))",
+            3,
+        ),
+    ] {
+        let plan = ctx.state().create_logical_plan(&format!("SELECT * FROM {call}")).await.expect(call);
+        let types = vertex_types(plan.schema());
+        assert!(!types.is_empty() && types.iter().all(|data_type| **data_type == DataType::Int64), "{call}: {types:?}");
+        let display = plan.display_indent().to_string();
+        assert_eq!(display.matches("CAST(").count(), casts, "{call}: {display}");
+        ctx.state().create_physical_plan(&plan).await.expect(call);
+    }
+}
+
+#[tokio::test]
+async fn cugraph_keeps_one_integer_vertex_type_without_a_cast() {
+    let ctx = integer_vertex_context();
+    for (suffix, vertex) in [("i32", DataType::Int32), ("i64", DataType::Int64)] {
+        let sql = format!(
+            "SELECT * FROM cugraph_bfs(edges => (SELECT src, dst, edge_id FROM edges_{suffix}), source_vertex => 1,
+             include_vertices => (SELECT vertex FROM vertices_{suffix}))"
+        );
+        let plan = ctx.state().create_logical_plan(&sql).await.unwrap();
+        assert_eq!(vertex_types(plan.schema()), [&vertex, &vertex]);
+        assert!(!plan.display_indent().to_string().contains("CAST("), "{}", plan.display_indent());
+    }
+}
+
+/// The edge sort keys that choose the last duplicate still name the columns of
+/// the widened relation.
+#[tokio::test]
+async fn cugraph_widening_keeps_the_declared_edge_order() {
+    let ctx = integer_vertex_context();
+    for edges in [
+        "SELECT src, dst, weight FROM edges_i32_i64 ORDER BY src DESC, weight",
+        "SELECT e.src, e.dst, e.weight FROM edges_i32_i64 AS e ORDER BY 1 DESC, 3",
+    ] {
+        for rule in ["'last'", "$1"] {
+            let sql = format!(
+                "SELECT * FROM cugraph_sssp(edges => ({edges}), source_vertex => 1, duplicate_edges => {rule})"
+            );
+            let mut plan = ctx.state().create_logical_plan(&sql).await.unwrap();
+            if rule == "$1" {
+                plan = plan.with_param_values(vec![ScalarValue::from("last")]).unwrap();
+            }
+            let display = plan.display_indent().to_string();
+            assert!(display.contains("input_order[edges]=[") && display.contains(".src DESC"), "{display}");
+            ctx.state().create_physical_plan(&plan).await.unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn cugraph_parameters_take_the_widened_vertex_type() {
+    let ctx = integer_vertex_context();
+    let sql = "SELECT * FROM cugraph_bfs(edges => (SELECT src, dst FROM edges_i32 WHERE weight > $2),
+               source_vertices => $1, include_vertices => (SELECT vertex FROM vertices_i64))";
+    let plan = ctx.state().create_logical_plan(sql).await.unwrap();
+    assert_eq!(vertex_types(plan.schema()), [&DataType::Int64, &DataType::Int64]);
+    assert_eq!(plan.get_parameter_types().unwrap()["$1"], Some(DataType::new_list(DataType::Int64, true)));
+
+    let sources = ScalarValue::List(ScalarValue::new_list_nullable(
+        &[ScalarValue::from(1_i64), ScalarValue::from(5_000_000_000_i64)],
+        &DataType::Int64,
+    ));
+    let bound = plan.with_param_values(vec![sources, ScalarValue::from(0.5)]).unwrap();
+    assert_eq!(vertex_types(bound.schema()), [&DataType::Int64, &DataType::Int64]);
+    ctx.state().create_physical_plan(&bound).await.unwrap();
+}
+
+/// Only a mix of the two vertex types is widened. An edge ID follows the
+/// vertices and does not widen them.
+#[tokio::test]
+async fn cugraph_rejects_other_column_type_mixes() {
+    let ctx = integer_vertex_context();
+    register_table(&ctx, "edges_i8", &[("src", DataType::Int8), ("dst", DataType::Int64)]);
+    register_table(&ctx, "edges_text", &[("src", DataType::Utf8), ("dst", DataType::Int32)]);
+    for (call, expected) in [
+        (
+            "cugraph_pagerank(edges => (SELECT src, dst FROM edges_text))",
+            "requires string source and destination columns, found source=Utf8, destination=Int32",
+        ),
+        (
+            "cugraph_bfs(edges => (SELECT src, dst FROM edges_i32_i64),
+             sources => (SELECT vertex FROM vertices_text))",
+            "side-input vertex column 'vertex' must have dtype Int64",
+        ),
+        (
+            "cugraph_bfs(edges => (SELECT src, dst FROM edges_i32), sources => (SELECT vertex FROM vertices_text))",
+            "side-input vertex column 'vertex' must have dtype Int32",
+        ),
+        ("cugraph_pagerank(edges => (SELECT src, dst FROM edges_i8))", "source column has unsupported dtype Int8"),
+        (
+            "cugraph_bfs(edges => (SELECT e.src, e.dst, w.edge_id FROM edges_i32 e CROSS JOIN edges_i64 w),
+             source_vertex => 1)",
+            "edge-id column 'edge_id' must have dtype Int32",
+        ),
+        (
+            "cugraph_sssp(edges => (SELECT src, dst, edge_id AS weight FROM edges_i32_i64), source_vertex => 1)",
+            "edge weight column 'weight' must have dtype Float32 or Float64, found Int32",
+        ),
+    ] {
+        let error = ctx.state().create_logical_plan(&format!("SELECT * FROM {call}")).await.expect_err(call);
+        let message = error.find_algeon_error().expect("typed rejection").message().to_string();
+        assert!(message.contains(expected), "{call}: {message}");
+    }
 }

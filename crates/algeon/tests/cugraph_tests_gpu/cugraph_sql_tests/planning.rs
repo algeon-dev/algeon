@@ -199,7 +199,8 @@ async fn cugraph_similarity_sql_resolves_the_pair_relation_as_an_explicit_second
     register_edge_memtable(&ctx, "similarity_edges", DataType::Int32, DataType::Int32, DataType::Float64);
     register_vertex_pair_memtable(&ctx, "candidate_pairs", DataType::Int32, DataType::Int32, false);
     register_vertex_pair_memtable(&ctx, "nullable_pairs", DataType::Int32, DataType::Int32, true);
-    register_vertex_pair_memtable(&ctx, "mismatched_pairs", DataType::Int32, DataType::Int64, false);
+    register_vertex_pair_memtable(&ctx, "mixed_pairs", DataType::Int32, DataType::Int64, false);
+    register_vertex_pair_memtable(&ctx, "mismatched_pairs", DataType::Int32, DataType::Utf8, false);
     register_vertex_pair_memtable(&ctx, "int64_pairs", DataType::Int64, DataType::Int64, false);
     register_vertex_pair_memtable(&ctx, "utf8_pairs", DataType::Utf8, DataType::Utf8, false);
 
@@ -232,11 +233,19 @@ async fn cugraph_similarity_sql_resolves_the_pair_relation_as_an_explicit_second
             .await
             .expect("nullable but null-free pair schemas must be admitted until execution");
 
+        for pairs in ["mixed_pairs", "int64_pairs"] {
+            let sql = format!(
+                "SELECT * FROM {function}(\
+                 edges => (SELECT src, dst FROM similarity_edges),\
+                 vertex_pairs => (SELECT first, second FROM {pairs}))"
+            );
+            assert_sql_schema_with_vertex_type(&ctx, &sql, algorithm, &DataType::Int64, &["first", "second"]).await;
+        }
+
         for (pairs, first, second, expected) in [
             ("missing_pairs", "first", "second", "missing_pairs' not found"),
             ("candidate_pairs", "missing", "second", "No field named missing"),
             ("mismatched_pairs", "first", "second", "must have the same dtype"),
-            ("int64_pairs", "first", "second", "must have dtype Int32"),
             ("utf8_pairs", "first", "second", "must have dtype Int32"),
         ] {
             let sql = format!(
