@@ -118,8 +118,9 @@ impl JoinSideOutputBound {
     /// output carries them. A string column needs its longest value, found by a device reduction
     /// over the whole column (byte counts, then a maximum) under a budget token on the attempt
     /// context; this call can allocate on the query domain, and the request does not depend on
-    /// the output row count. A list column of fixed-width elements needs its longest list, found
-    /// the same way. Any other list column is bounded by the whole input column per gathered row.
+    /// the output row count. A list column needs its longest list, found the same way, and a list
+    /// of strings also needs the most string bytes one list holds. A list of nested elements, which
+    /// the type contract does not admit, is bounded by the whole input column per gathered row.
     pub(super) fn new(
         execution: &mut BoundedExecutionAttempt<'_>,
         node_id: NodeId,
@@ -173,9 +174,15 @@ enum JoinOutputColumnBound {
         max_elements: u64,
         element: JoinOutputColumnUpperBoundInput,
     },
-    /// A list of strings or of nested values. The payload of a gathered row is bounded only by
-    /// the whole input column.
-    List {
+    /// A list of strings: a gathered row holds at most the elements of the longest list and at most
+    /// the string bytes of the list with the most. The two lists can be different rows.
+    StringList {
+        max_elements: u64,
+        max_string_bytes: u64,
+    },
+    /// A list of nested elements. The payload of a gathered row is bounded only by the whole input
+    /// column.
+    NestedList {
         input_column_bytes: u64,
     },
 }
@@ -193,14 +200,24 @@ fn join_output_columns_upper_bound_bytes(
                 join_output_upper_bound_bytes(expected_output_rows, std::slice::from_ref(column))?
             },
             JoinOutputColumnBound::FixedWidthList { max_elements, element } => {
-                let elements = match expected_output_rows.checked_mul(*max_elements) {
-                    Some(elements) => join_output_upper_bound_bytes(elements, std::slice::from_ref(element))?,
+                list_output_upper_bound_bytes(expected_output_rows, *max_elements, element)?
+            },
+            JoinOutputColumnBound::StringList { max_elements, max_string_bytes } => {
+                match expected_output_rows.checked_mul(*max_string_bytes) {
+                    Some(string_bytes) => list_output_upper_bound_bytes(
+                        expected_output_rows,
+                        *max_elements,
+                        &JoinOutputColumnUpperBoundInput {
+                            data_type: ArrowDataType::Utf8,
+                            input_max_string_length_bytes: None,
+                            input_total_string_bytes: Some(string_bytes),
+                        },
+                    )?,
                     None => None,
-                };
-                elements.and_then(|elements| elements.checked_add(list_rows_bytes(expected_output_rows)?))
+                }
             },
             // A gather output row cannot retain more child payload than the entire input list column.
-            JoinOutputColumnBound::List { input_column_bytes } => expected_output_rows
+            JoinOutputColumnBound::NestedList { input_column_bytes } => expected_output_rows
                 .checked_mul(*input_column_bytes)
                 .and_then(|gathered| gathered.checked_add(list_rows_bytes(expected_output_rows)?)),
         };
@@ -210,6 +227,20 @@ fn join_output_columns_upper_bound_bytes(
         total = next;
     }
     Ok(Some(total))
+}
+
+/// Bytes of a list column of `rows` rows of at most `max_elements` elements each, or `None` on
+/// overflow. `element` bounds the column of all elements.
+fn list_output_upper_bound_bytes(
+    rows: u64,
+    max_elements: u64,
+    element: &JoinOutputColumnUpperBoundInput,
+) -> Result<Option<u64>> {
+    let Some(elements) = rows.checked_mul(max_elements) else {
+        return Ok(None);
+    };
+    let elements = join_output_upper_bound_bytes(elements, std::slice::from_ref(element))?;
+    Ok(elements.and_then(|elements| elements.checked_add(list_rows_bytes(rows)?)))
 }
 
 /// Bytes of the offsets and the validity mask of a list column of `rows` rows, or `None` on
@@ -282,6 +313,14 @@ fn join_output_upper_bound_column_for_frame_column(
                 },
             }));
         }
+        if element.id() == TypeId::String {
+            let mut longest =
+                |length| longest_value_for_join_output_sizing(execution, node_id, frame, column, side, length);
+            return Ok(Some(JoinOutputColumnBound::StringList {
+                max_elements: longest(ValueLength::Elements)?,
+                max_string_bytes: longest(ValueLength::ElementStringBytes)?,
+            }));
+        }
         let input_column_bytes = series.device_allocated_size_bytes().map_err(|error| {
             cudf_query_error(
                 "query_engine.bounded.join.output_upper_bound",
@@ -294,7 +333,7 @@ fn join_output_upper_bound_column_for_frame_column(
         })?;
         return Ok(u64::try_from(input_column_bytes)
             .ok()
-            .map(|input_column_bytes| JoinOutputColumnBound::List { input_column_bytes }));
+            .map(|input_column_bytes| JoinOutputColumnBound::NestedList { input_column_bytes }));
     }
     // A dtype the Arrow mapping does not cover has no closed-form bound.
     let Ok(data_type) = arrow_type_from_cudf_dtype(cudf_dtype) else {
@@ -317,6 +356,8 @@ fn join_output_upper_bound_column_for_frame_column(
 enum ValueLength {
     StringBytes,
     Elements,
+    /// The bytes of all strings of a list.
+    ElementStringBytes,
 }
 
 impl ValueLength {
@@ -324,6 +365,7 @@ impl ValueLength {
         match self {
             Self::StringBytes => "join_output_string_length_sizing",
             Self::Elements => "join_output_list_length_sizing",
+            Self::ElementStringBytes => "join_output_list_string_bytes_sizing",
         }
     }
 }
@@ -331,8 +373,8 @@ impl ValueLength {
 /// Length of the longest value of a string or list column, by a device reduction under a budget
 /// token.
 ///
-/// An empty frame returns 0 without touching the device, and so does a column whose
-/// maximum is null.
+/// An empty frame returns 0 without touching the device. A column whose maximum is null
+/// returns 0.
 fn longest_value_for_join_output_sizing(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
@@ -364,11 +406,22 @@ fn longest_value_for_join_output_sizing(
     let lengths = match length {
         ValueLength::StringBytes => frame.series(column).and_then(|series| series.on(token.exec()).str().byte_count()),
         ValueLength::Elements => col(column).list().len().eval_in(frame, token.exec()),
+        ValueLength::ElementStringBytes => {
+            frame.series(column).and_then(|series| series.on(token.exec()).list().string_bytes())
+        },
     }
     .map_err(|error| {
         with_facts(cudf_query_error(OPERATION, "failed to compute value lengths for join output sizing", error))
     })?;
-    let longest = lengths.on(token.exec()).max_value::<i32>().map_err(|error| {
+    let lengths = lengths.on(token.exec());
+    // One value's length is an INT32; the bytes of a list's strings can exceed it.
+    let longest = match length {
+        ValueLength::StringBytes | ValueLength::Elements => {
+            lengths.max_value::<i32>().map(|longest| longest.map(i64::from))
+        },
+        ValueLength::ElementStringBytes => lengths.max_value::<i64>(),
+    }
+    .map_err(|error| {
         with_facts(cudf_query_error(OPERATION, "failed to reduce the value lengths for join output sizing", error))
     })?;
     Ok(longest.unwrap_or(0).max(0) as u64)
@@ -380,10 +433,10 @@ fn join_output_dtype_needs_string_max(data_type: &ArrowDataType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{ops::Range, sync::Arc};
 
     use arrow::{
-        array::{ArrayRef, ListArray, ListBuilder, StringBuilder},
+        array::{Array, ArrayRef, GenericListBuilder, ListArray, OffsetSizeTrait, StringBuilder},
         datatypes::Float32Type,
         record_batch::RecordBatch,
     };
@@ -401,34 +454,97 @@ mod tests {
         let vectors = ListArray::from_iter_primitive::<Float32Type, _, _>(
             (0..ROWS).map(|row| (row % 5 != 0).then(|| (0..row % (ELEMENTS + 1)).map(|value| Some(value as f32)))),
         );
-        let mut names = ListBuilder::new(StringBuilder::new());
-        for row in 0..ROWS {
-            names.append_value([Some(format!("name-{row}"))]);
-        }
-        let batch = RecordBatch::try_from_iter([
-            ("vectors", Arc::new(vectors) as ArrayRef),
-            ("names", Arc::new(names.finish()) as ArrayRef),
-        ])
-        .unwrap();
+        let batch = RecordBatch::try_from_iter([("vectors", Arc::new(vectors) as ArrayRef)]).unwrap();
         let fixture = CapFixture::new(1 << 30, "list_output_bound");
         let mut execution = fixture.attempt();
         let input = upload(&execution, &batch);
-        let mut bound = |column: &str, rows| {
-            join_side_output_upper_bound_bytes(
-                &mut execution,
-                NodeId::from_index_for_test(1),
-                input.frame.frame(),
-                rows,
-                &[column.to_string()],
-                JoinSide::Left,
-            )
-            .unwrap()
-            .expect("a list column has a bound")
-        };
+        let bound = column_bound(&mut execution, &input, "vectors").bytes(ROWS).unwrap().expect("a list has a bound");
 
         let payload = ROWS * ELEMENTS * 4;
-        assert!((payload..payload * 5 / 4).contains(&bound("vectors", ROWS)), "{}", bound("vectors", ROWS));
-        let names_bytes = input.frame.frame().series("names").unwrap().device_allocated_size_bytes().unwrap() as u64;
-        assert!(bound("names", 2) >= 2 * names_bytes);
+        assert!((payload..payload * 5 / 4).contains(&bound), "{bound}");
+    }
+
+    fn column_bound(
+        execution: &mut BoundedExecutionAttempt<'_>,
+        input: &ResidentGpuFrame,
+        column: &str,
+    ) -> JoinSideOutputBound {
+        let node_id = NodeId::from_index_for_test(1);
+        JoinSideOutputBound::new(execution, node_id, input.frame.frame(), &[column.to_string()], JoinSide::Left)
+            .unwrap()
+    }
+
+    /// A list column over `rows`. `list(row)` gives the elements, `None` for a NULL list.
+    fn string_lists<O: OffsetSizeTrait>(
+        rows: Range<usize>,
+        list: impl Fn(usize) -> Option<Vec<Option<String>>>,
+    ) -> ArrayRef {
+        let mut builder = GenericListBuilder::<O, _>::new(StringBuilder::new());
+        for row in rows {
+            builder.append_option(list(row));
+        }
+        Arc::new(builder.finish())
+    }
+
+    /// The bound of a list of strings covers what a gather allocates, for every gather a join can
+    /// ask for: each row once, one row many times, a single row, and the NULL rows an outer join
+    /// adds. Where all rows are alike it stays within twice the allocation, whatever the number of
+    /// input rows.
+    #[test]
+    fn string_list_output_bound_covers_every_gather() {
+        const ROWS: usize = 4096;
+        const TAIL: usize = 1234;
+        let text = |row: usize, element: usize| Some(format!("tag-{:06}", row * 31 + element));
+        let alike = |row: usize| Some((0..4).map(|element| text(row, element)).collect::<Vec<_>>());
+        let long_list = |row: usize| {
+            let elements = if row == TAIL { 5000 } else { row % 3 };
+            Some((0..elements).map(|element| text(row, element)).collect())
+        };
+        let long_string = |row: usize| Some(vec![Some("x".repeat(if row == TAIL { 1 << 18 } else { row % 9 }))]);
+        let holes = |row: usize| {
+            (!row.is_multiple_of(7)).then(|| {
+                (0..row % 5).map(|element| text(row, element).filter(|_| !(row + element).is_multiple_of(3))).collect()
+            })
+        };
+        let shapes = [
+            ("alike", string_lists::<i32>(0..ROWS, alike)),
+            ("alike_large", string_lists::<i64>(0..ROWS, alike)),
+            ("sliced", string_lists::<i32>(0..2 * ROWS, alike).slice(ROWS / 2, ROWS)),
+            ("long_list", string_lists::<i32>(0..ROWS, long_list)),
+            ("long_string", string_lists::<i64>(0..ROWS, long_string)),
+            ("holes", string_lists::<i32>(0..ROWS, holes)),
+            ("empty", string_lists::<i32>(0..ROWS, |_| Some(Vec::new()))),
+            ("null_elements", string_lists::<i32>(0..ROWS, |_| Some(vec![None; 3]))),
+            ("null_lists", string_lists::<i32>(0..ROWS, |_| None)),
+        ];
+        let names = shapes.each_ref().map(|(name, _)| *name);
+        let batch = RecordBatch::try_from_iter(shapes).unwrap();
+        let fixture = CapFixture::new(4 << 30, "string_list_output_bound");
+        let mut execution = fixture.attempt();
+        let input = upload(&execution, &batch);
+        let runtime = execution.context().runtime().unwrap();
+        let (rows, tail) = (ROWS as i32, TAIL as i32);
+        let gathers: [(&str, Vec<i32>); 6] = [
+            ("each row once", (0..rows).rev().collect()),
+            ("one row many times", vec![tail; 300]),
+            ("one row", vec![tail]),
+            // An index past the input gives a NULL row.
+            ("half NULL rows", (0..2 * rows).collect()),
+            ("NULL rows", vec![rows; 1000]),
+            ("no row", Vec::new()),
+        ];
+        for name in names {
+            let bound = column_bound(&mut execution, &input, name);
+            let series = input.frame.frame().series(name).unwrap();
+            for (gather, map) in &gathers {
+                let output = series.on(runtime.exec()).gather(&runtime.series(map).unwrap()).unwrap();
+                let allocated = output.device_allocated_size_bytes().unwrap() as u64;
+                let bytes = bound.bytes(map.len() as u64).unwrap().expect("a list of strings has a bound");
+                assert!(allocated <= bytes, "{name}, {gather}: {allocated} bytes allocated, bound {bytes}");
+                if name.starts_with("alike") && *gather == "each row once" {
+                    assert!(bytes < 2 * allocated, "{name}, {gather}: {allocated} bytes allocated, bound {bytes}");
+                }
+            }
+        }
     }
 }

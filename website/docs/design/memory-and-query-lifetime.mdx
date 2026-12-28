@@ -71,7 +71,9 @@ indices after gathering its last output frame.
 
 A consumer pulling these frames can release one before requesting the next.
 Before a range delivers its first frame, the join can retry the range in
-halves. After that, only the remaining output slices can shrink. A join that
+halves. After that, only the remaining output slices can shrink. The join
+counts every row of a slice at the largest string or list in each output
+column, so one very long value leaves fewer rows per slice. A join that
 tracks unmatched build rows across the probe input, such as a full outer
 join, probes its whole input in one call, and its indices have to fit.
 
