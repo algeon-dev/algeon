@@ -263,5 +263,8 @@ async fn row_selection_stages_that_differ_are_rejected() {
         assert_distributed_aggregate_rejection(&result, CapabilityReason::NativeDistributedAggregateUnsupported);
         let outcome = format!("{:?}", result.report.outcomes());
         assert!(outcome.contains(blocker), "expected {blocker} in {outcome}");
+        // Only the stages disagree about IGNORE NULLS, so removing the clause
+        // from the query is not the remedy.
+        assert_ne!(rejected_candidate_remedy(&result).code, "filter_out_nulls");
     }
 }

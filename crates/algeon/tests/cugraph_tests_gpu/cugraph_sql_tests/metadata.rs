@@ -442,8 +442,10 @@ async fn cugraph_validation_details_name_the_offending_argument_or_relation() {
     assert!(!bool_value(&personalization, 0, 0));
     assert!(string_value(&personalization, 2, 0).contains("'value'"));
     let details = json_value(string_value(&personalization, 8, 0));
-    assert_eq!(details["path"], "relations.personalization");
+    assert_eq!(string_value(&personalization, 1, 0), "column_not_found");
+    assert_eq!(details["path"], "relations.personalization.fields.value");
     assert_eq!(details["relation_role"], "personalization");
+    assert_eq!(details["remedy_code"], "provide_relation_column");
     assert!(details["personalization"]["resolved"].as_bool().unwrap());
 }
 
@@ -488,7 +490,7 @@ async fn cugraph_force_atlas2_validation_resolves_every_optional_relation_role()
     )
     .await;
     assert!(!bool_value(&missing_x, 0, 0));
-    assert_eq!(json_value(string_value(&missing_x, 8, 0))["path"], "relations.initial_positions");
+    assert_eq!(json_value(string_value(&missing_x, 8, 0))["path"], "relations.initial_positions.fields.x");
 }
 
 #[tokio::test]
