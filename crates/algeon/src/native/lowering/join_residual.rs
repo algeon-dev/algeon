@@ -1,11 +1,11 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
-use arrow::datatypes::{Field, SchemaRef};
+use arrow::datatypes::{DataType, Field, SchemaRef};
 use datafusion::{
-    common::JoinSide as DataFusionJoinSide,
+    common::{JoinSide as DataFusionJoinSide, ScalarValue},
     logical_expr::Operator,
     physical_expr::{
         PhysicalExpr,
@@ -170,13 +170,31 @@ pub(super) fn lower_join_filter(
             .reduce(|left, right| NativeExpr::binary(left, NativeBinaryOp::And, right))
             .expect("a predicate has at least one conjunct")
     } else {
-        lower_join_filter_expr(filter.expression(), context, &substitutions, &mut left_required, &mut right_required)?
+        lower_join_filter_expr(
+            filter.expression(),
+            context,
+            &substitutions,
+            NullResult::False,
+            &mut left_required,
+            &mut right_required,
+        )?
     };
     debug_assert!(
         !left_required.is_empty() && !right_required.is_empty(),
         "validated join residual must reference both inputs"
     );
     Ok(LoweredJoinResidual { predicate, left_required, right_required, materializations })
+}
+
+/// What a NULL value of a residual subexpression means to the join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NullResult {
+    /// The join keeps a pair only when the residual is true, so NULL has the
+    /// effect of false. This holds for the residual itself and through `AND`,
+    /// `OR` and the results of a rewritten `CASE`.
+    False,
+    /// An enclosing operator such as `NOT` or `IS NULL` tells NULL from false.
+    Distinct,
 }
 
 /// Lowers the residual operators the cuDF join AST evaluates, or that an
@@ -187,6 +205,7 @@ fn lower_join_filter_expr(
     expr: &Arc<dyn PhysicalExpr>,
     context: JoinFilterLoweringContext<'_>,
     substitutions: &[(Arc<dyn PhysicalExpr>, NativeExpr)],
+    null_result: NullResult,
     left_required: &mut BTreeSet<usize>,
     right_required: &mut BTreeSet<usize>,
 ) -> Result<NativeExpr, LoweringFailure> {
@@ -199,18 +218,27 @@ fn lower_join_filter_expr(
     if let Some(literal) = expr.downcast_ref::<Literal>() {
         return Ok(lower_literal(literal.value()).expect("validated join-residual literal must lower"));
     }
-    let mut lower = |child: &Arc<dyn PhysicalExpr>| {
-        lower_join_filter_expr(child, context, substitutions, left_required, right_required)
+    let mut lower_with = |child: &Arc<dyn PhysicalExpr>, null_result: NullResult| {
+        lower_join_filter_expr(child, context, substitutions, null_result, left_required, right_required)
     };
+    if let Some(case) = expr.downcast_ref::<CaseExpr>()
+        && !context.contract.filters_matched_pairs()
+        && let Some(predicate) = lower_boolean_case(case, context, null_result, &mut lower_with)?
+    {
+        return Ok(predicate);
+    }
     if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
-        let left = lower(binary.left())?;
-        let right = lower(binary.right())?;
+        let operands =
+            if matches!(binary.op(), Operator::And | Operator::Or) { null_result } else { NullResult::Distinct };
+        let left = lower_with(binary.left(), operands)?;
+        let right = lower_with(binary.right(), operands)?;
         return Ok(match binary.op() {
             Operator::IsDistinctFrom => NativeExpr::is_distinct_from(left, right),
             Operator::IsNotDistinctFrom => NativeExpr::is_not_distinct_from(left, right),
             op => NativeExpr::binary(left, lower_binary_operator(op), right),
         });
     }
+    let mut lower = |child: &Arc<dyn PhysicalExpr>| lower_with(child, NullResult::Distinct);
     if let Some(not) = expr.downcast_ref::<NotExpr>() {
         return Ok(!lower(not.arg())?);
     }
@@ -248,6 +276,97 @@ fn lower_join_filter_expr(
         return lower_join_filter_case_expr(case, context, &mut lower);
     }
     unreachable!("validated join residual must have a lowering branch")
+}
+
+/// Rewrites a Boolean `CASE` as the `AND`, `OR` and `IS NULL` predicate with
+/// the same value, because the cuDF join AST has no `CASE`:
+///
+/// `CASE WHEN w THEN v ELSE e END` is `(w AND v) OR ((w IS NULL OR NOT w) AND e)`.
+///
+/// Where the join tells NULL from false, `w` in the first operand is
+/// `w IS NOT NULL AND w`, so a NULL condition selects nothing. Conditions that
+/// compare one base with distinct constants exclude each other, so only `ELSE`
+/// needs the second guard.
+///
+/// Returns `None` for a `CASE` that is not Boolean, and for one that can return
+/// a constant NULL the join tells from false: the AST has no NULL literal.
+fn lower_boolean_case(
+    case: &CaseExpr,
+    context: JoinFilterLoweringContext<'_>,
+    null_result: NullResult,
+    lower: &mut impl FnMut(&Arc<dyn PhysicalExpr>, NullResult) -> Result<NativeExpr, LoweringFailure>,
+) -> Result<Option<NativeExpr>, LoweringFailure> {
+    let case_type = case_expr_data_type(case, context.filter.schema())
+        .expect("validated join-residual CASE must have an output type");
+    if case_type != DataType::Boolean {
+        return Ok(None);
+    }
+    let is_null =
+        |expr: &Arc<dyn PhysicalExpr>| expr.downcast_ref::<Literal>().is_some_and(|literal| literal.value().is_null());
+    let returns_null =
+        case.else_expr().is_none_or(is_null) || case.when_then_expr().iter().any(|(_, then)| is_null(then));
+    if returns_null && null_result == NullResult::Distinct {
+        return Ok(None);
+    }
+    let never_true = |expr: &Arc<dyn PhysicalExpr>| {
+        expr.downcast_ref::<Literal>().is_some_and(|literal| {
+            literal.value().is_null() || matches!(literal.value(), ScalarValue::Boolean(Some(false)))
+        })
+    };
+
+    let and = |left, right| NativeExpr::binary(left, NativeBinaryOp::And, right);
+    let or = |left, right| NativeExpr::binary(left, NativeBinaryOp::Or, right);
+    let base = case.expr().map(|base| lower(base, NullResult::Distinct)).transpose()?;
+    let whens = case
+        .when_then_expr()
+        .iter()
+        .map(|(when, _)| lower(when, NullResult::Distinct))
+        .collect::<Result<Vec<_>, LoweringFailure>>()?;
+    let mut otherwise = match case.else_expr() {
+        Some(else_expr) if !never_true(else_expr) => Some(lower(else_expr, null_result)?),
+        _ => None,
+    };
+    let exclusive = base.is_some() && are_distinct_constants(case.when_then_expr().iter().map(|(when, _)| when));
+    if exclusive && let Some(base) = &base {
+        let no_match = or(NativeExpr::is_null(base.clone()), NativeExpr::not_in_list(base.clone(), whens.clone()));
+        otherwise = otherwise.map(|value| and(no_match, value));
+    }
+    for (when, (_, then)) in whens.into_iter().zip(case.when_then_expr()).rev() {
+        let when = match &base {
+            Some(base) => NativeExpr::binary(base.clone(), NativeBinaryOp::Eq, when),
+            None => when,
+        };
+        if !exclusive {
+            let not_selected = or(NativeExpr::is_null(when.clone()), !when.clone());
+            otherwise = otherwise.map(|value| and(not_selected, value));
+        }
+        if never_true(then) {
+            continue;
+        }
+        let selected = match null_result {
+            NullResult::False => when,
+            NullResult::Distinct => and(NativeExpr::is_not_null(when.clone()), when),
+        };
+        let branch = and(selected, lower(then, null_result)?);
+        otherwise = Some(match otherwise {
+            Some(value) => or(branch, value),
+            None => branch,
+        });
+    }
+    Ok(Some(otherwise.unwrap_or_else(|| NativeExpr::literal(NativeLiteralValue::Boolean(false)))))
+}
+
+/// Whether `values` are non-null constants of which a base equals at most one.
+/// Floating-point constants do not qualify: `0.0` and `-0.0` are different
+/// constants that SQL compares as equal.
+fn are_distinct_constants<'e>(mut values: impl Iterator<Item = &'e Arc<dyn PhysicalExpr>>) -> bool {
+    let mut constants = HashSet::new();
+    values.all(|value| {
+        value.downcast_ref::<Literal>().is_some_and(|literal| {
+            let value = literal.value();
+            !value.is_null() && !value.data_type().is_floating() && constants.insert(value)
+        })
+    })
 }
 
 fn lower_join_filter_case_expr(
@@ -403,9 +522,8 @@ fn side_native_name<'a>(
 
 #[cfg(test)]
 mod tests {
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::Schema;
     use datafusion::{
-        common::{JoinSide as DataFusionJoinSide, ScalarValue},
         config::ConfigOptions,
         functions::{string, unicode},
         logical_expr::{Operator, ScalarUDF},

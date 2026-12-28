@@ -43,6 +43,7 @@ pub(in crate::native) struct ValidatedJoinResidual<'a> {
     left_schema: SchemaRef,
     right_schema: SchemaRef,
     materializations: Vec<JoinResidualMaterializationSite>,
+    filters_matched_pairs: bool,
     after_matching: bool,
 }
 
@@ -70,6 +71,13 @@ impl<'a> ValidatedJoinResidual<'a> {
 
     pub(in crate::native) fn right_schema(&self) -> &SchemaRef {
         &self.right_schema
+    }
+
+    /// Whether the join can filter its key-matched pairs
+    /// ([`keyed_join_filters_matched_pairs`]). The residual of any other join
+    /// runs only in the cuDF join AST, which has no `CASE`.
+    pub(in crate::native) fn filters_matched_pairs(&self) -> bool {
+        self.filters_matched_pairs
     }
 
     /// Whether lowering runs the residual as the checked filter over
@@ -139,6 +147,7 @@ pub(in crate::native) fn validate_join_residual<'a>(
         left_schema: Arc::clone(left_schema),
         right_schema: Arc::clone(right_schema),
         materializations: shape.materializations,
+        filters_matched_pairs,
         after_matching,
     })
 }
@@ -190,7 +199,9 @@ impl ResidualShape<'_> {
     /// Admits an expression over both inputs that the AST does not evaluate:
     /// a checked operation, arithmetic or a cast the filter over matched pairs
     /// evaluates, and `CASE` or a null-aware comparison, which query planning
-    /// evaluates in that filter for an inner join.
+    /// evaluates in that filter for an inner join. For a join without that
+    /// filter, lowering rewrites a Boolean `CASE` for the AST, and query
+    /// planning rejects what remains.
     fn visit_cross_input(&mut self, expr: &Arc<dyn PhysicalExpr>) -> Result<(), ExpressionRejection> {
         let schema = self.filter.schema();
         if fallible_operand(expr, schema).is_some() {

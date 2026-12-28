@@ -435,6 +435,56 @@ async fn window_aggregate_filters_match_datafusion() {
     sessions.close().await;
 }
 
+/// Joins whose residual runs in the cuDF join AST, which has no `CASE`: the
+/// conditions, results and base are NULL on some rows, and conditions overlap.
+#[tokio::test]
+async fn boolean_case_in_join_conditions_matches_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    let conditions = [
+        "CASE l.k WHEN 0 THEN l.o < r.o WHEN 1 THEN l.o > r.o WHEN 2 THEN l.v < r.v WHEN 3 THEN r.b ELSE l.b END",
+        "CASE l.k WHEN 0 THEN l.o < r.o WHEN 1 THEN l.o > r.o WHEN 2 THEN l.v < r.v WHEN 0 THEN r.b WHEN 1 THEN l.b END",
+        "CASE l.o WHEN 0 THEN r.b WHEN 1 THEN l.v < r.v WHEN 2 THEN l.v > r.v WHEN 3 THEN r.k = 1 WHEN 4 THEN r.k = 2 \
+         WHEN 5 THEN l.id < r.id WHEN 6 THEN l.id > r.id WHEN 7 THEN l.k = r.k END",
+        "CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b WHEN l.k = r.k THEN l.id > r.id END",
+        "CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN NULL WHEN l.k = r.k THEN false ELSE r.b END",
+        "CASE l.f + 0.0 WHEN 0.0 THEN l.o < r.o WHEN -0.0 THEN l.o > r.o WHEN 1.5 THEN r.b ELSE l.v < r.v END",
+        "NOT CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b WHEN l.k = r.k THEN l.id > r.id ELSE l.o < 3 END",
+        "NOT CASE l.k WHEN 0 THEN l.o < r.o WHEN 1 THEN l.o > r.o WHEN 2 THEN l.v < r.v ELSE r.b END",
+        "(CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b WHEN l.k = r.k THEN l.id > r.id ELSE l.o < 3 END) IS NULL",
+        "(l.b OR CASE WHEN l.o > r.o THEN CASE l.k WHEN 0 THEN r.b WHEN 1 THEN l.v < r.v WHEN 2 THEN l.v > r.v END \
+         WHEN l.v < r.v THEN r.b WHEN l.k = r.k THEN l.id > r.id END) AND l.id > r.id",
+    ];
+    let mut cases = Vec::new();
+    for condition in conditions {
+        cases.push(format!(
+            "SELECT l.id, r.id AS rid FROM {{t}} l JOIN (SELECT * FROM {{t}} WHERE id < 40) r ON {condition} \
+             ORDER BY 1, 2"
+        ));
+        cases.push(format!(
+            "SELECT l.id, r.id AS rid FROM {{t}} l LEFT JOIN (SELECT * FROM {{t}} WHERE id < 40) r \
+             ON l.k = r.k AND {condition} ORDER BY 1, 2"
+        ));
+        cases.push(format!(
+            "SELECT l.id FROM {{t}} l WHERE NOT EXISTS (SELECT 1 FROM {{t}} r WHERE l.k = r.k AND r.id < 40 \
+             AND {condition}) ORDER BY 1"
+        ));
+    }
+    sessions.assert_parity(&cases.iter().map(String::as_str).collect::<Vec<_>>()).await;
+
+    // The error names the expression the join cannot evaluate.
+    for (condition, expression) in [
+        ("l.v < CASE WHEN l.k > r.k THEN r.v ELSE l.id END", "`case` expression `CASE WHEN"),
+        ("NOT CASE WHEN l.o > r.o THEN l.b WHEN l.v < r.v THEN r.b END", "`case` expression `CASE WHEN"),
+        ("l.v IS DISTINCT FROM r.v", "`is_distinct_from` expression `("),
+    ] {
+        let error =
+            sessions.on_gpu(&format!("SELECT l.id FROM t l JOIN t r ON {condition}")).await.expect_err(condition);
+        assert!(error.contains(expression), "{condition}: {error}");
+    }
+    sessions.close().await;
+}
+
 /// NaN is the largest float: `max` returns it and `min` skips it.
 #[tokio::test]
 async fn window_min_and_max_order_nan_last() {
