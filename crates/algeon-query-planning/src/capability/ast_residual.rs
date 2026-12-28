@@ -73,7 +73,7 @@ pub(crate) fn join_residual_refusal<'j>(join: &'j JoinNode, inputs: &[&Schema]) 
 /// cuDF evaluates operands left to right and holds the result of every
 /// operator that waits for its other operand. `a OR (b AND (c OR ...))` needs
 /// one more per level as written and at most two in this order. The engine
-/// lowers residuals in this order, so [`join_residual_refusal`] counts what
+/// lowers residuals in this order, so `join_residual_refusal` counts what
 /// the kernel allocates.
 pub fn order_join_ast_operands(expr: Expr) -> (Expr, usize) {
     let unary = |inner: Box<Expr>| {
