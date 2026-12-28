@@ -18,7 +18,12 @@ use std::{
 use arrow::datatypes::{DataType, Field};
 use datafusion::{
     common::{DFSchemaRef, DataFusionError, Result as DataFusionResult, tree_node::TreeNode},
-    logical_expr::{Expr, InvariantLevel, LogicalPlan, SortExpr, UserDefinedLogicalNode, expr::Placeholder},
+    logical_expr::{
+        Expr, Extension, InvariantLevel, LogicalPlan, SortExpr, UserDefinedLogicalNode,
+        expr::Placeholder,
+        planner::{PlannedRelation, RelationPlanning},
+    },
+    sql::sqlparser::ast::{Ident, TableAlias},
 };
 
 use super::{GpuFunctionInvocation, input_ordering_expressions, input_orderings_with_expressions};
@@ -72,9 +77,30 @@ pub(crate) trait GpuFunctionCallSite: fmt::Debug + Send + Sync {
     ) -> DataFusionResult<DFSchemaRef>;
 }
 
+/// Plans the call as a relation of the query. Its columns are qualified by
+/// `alias`, or by the function name when the SQL gives no alias.
+pub(crate) fn plan_gpu_function_relation(
+    site: Arc<dyn GpuFunctionCallSite>,
+    relations: CallRelations,
+    options: Vec<CallOption>,
+    alias: Option<TableAlias>,
+) -> DataFusionResult<RelationPlanning> {
+    // DataFusion keeps a quoted name as it is, whatever its identifier
+    // normalization setting.
+    let alias = alias.unwrap_or_else(|| TableAlias {
+        explicit: false,
+        name: Ident::with_quote('"', site.function_name()),
+        columns: Vec::new(),
+        at: None,
+    });
+    let node = plan_gpu_function_call(site, relations, options)?;
+    let plan = LogicalPlan::Extension(Extension { node });
+    Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, Some(alias)))))
+}
+
 /// Plans the call: the family's node, or a [`ParameterizedCall`] when an
 /// option contains a statement parameter.
-pub(crate) fn plan_gpu_function_call(
+fn plan_gpu_function_call(
     site: Arc<dyn GpuFunctionCallSite>,
     relations: CallRelations,
     mut options: Vec<CallOption>,

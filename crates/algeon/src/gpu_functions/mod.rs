@@ -20,7 +20,7 @@ mod table_functions;
 mod unknown_function;
 mod validation;
 
-pub(crate) use call::{CallOption, CallRelations, GpuFunctionCallSite, plan_gpu_function_call, require_bound_call};
+pub(crate) use call::{CallOption, CallRelations, GpuFunctionCallSite, plan_gpu_function_relation, require_bound_call};
 pub(crate) use catalog::GpuFunctionCatalog;
 pub(crate) use descriptor::{GpuFunctionAvailability, GpuFunctionDescriptor, REQUIRED_FEATURE_DISABLED};
 pub(crate) use family::GpuFunctionFamily;

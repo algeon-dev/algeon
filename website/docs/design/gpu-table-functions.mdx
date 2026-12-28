@@ -44,6 +44,19 @@ can influence other papers' scores.
 
 <GpuUdtfFlow />
 
+### How are result columns qualified? {/* #result-qualifier */}
+
+Without an alias, the function name qualifies the columns:
+
+```sql
+SELECT p.title, cugraph_pagerank.value
+FROM cugraph_pagerank(edges => (SELECT src, dst FROM citations))
+JOIN papers p ON p.paper_id = cugraph_pagerank.vertex;
+```
+
+An alias replaces the function name. In a join, qualify a column that both sides
+have, or join on it with `USING`.
+
 In [`functions_only` mode](../integration/execution-modes.mdx#functions-only),
 DataFusion runs the surrounding SQL on the CPU. The edge columns travel to
 the GPU and the scores come back as Arrow batches.

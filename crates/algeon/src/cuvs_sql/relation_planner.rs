@@ -4,8 +4,8 @@ use arrow::datatypes::DataType;
 use datafusion::{
     common::{DFSchemaRef, Result as DataFusionResult},
     logical_expr::{
-        Extension, LogicalPlan, UserDefinedLogicalNode,
-        planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning},
+        LogicalPlan, UserDefinedLogicalNode,
+        planner::{RelationPlanner, RelationPlannerContext, RelationPlanning},
     },
     sql::sqlparser::ast::TableFactor,
 };
@@ -20,7 +20,7 @@ use crate::{
     error::Error,
     gpu_functions::{
         CallOption, CallRelations, GpuFunctionCallSite, GpuFunctionInvocation, dense_relation::table_function_name,
-        plan_gpu_function_call,
+        plan_gpu_function_relation,
     },
 };
 
@@ -48,9 +48,7 @@ impl RelationPlanner for CuvsRelationPlanner {
         };
         let call = dense_relation_function(operation).plan_call(relation, context)?;
         let site = Arc::new(CuvsCallSite { operation, invocation: GpuFunctionInvocation::mint("cuvs") });
-        let node = plan_gpu_function_call(site, call.relations, call.options)?;
-        let plan = LogicalPlan::Extension(Extension { node });
-        Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, call.alias))))
+        plan_gpu_function_relation(site, call.relations, call.options, call.alias)
     }
 }
 

@@ -4,8 +4,8 @@ use arrow::datatypes::DataType;
 use datafusion::{
     common::{DFSchema, DFSchemaRef, Result as DataFusionResult},
     logical_expr::{
-        Extension, LogicalPlan, UserDefinedLogicalNode,
-        planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning},
+        LogicalPlan, UserDefinedLogicalNode,
+        planner::{RelationPlanner, RelationPlannerContext, RelationPlanning},
     },
     sql::sqlparser::ast::{Query as SqlQuery, TableFactor},
 };
@@ -23,7 +23,7 @@ use crate::{
     error::{ClientDetail, Error, Result},
     gpu_functions::{
         CallOption, CallRelations, GpuFunctionCallSite, GpuFunctionInvocation, NamedArgumentDefinition,
-        NamedArgumentKind, RELATION_ARGUMENT, bind_named_arguments, plan_gpu_function_call, resolve_input_ordering,
+        NamedArgumentKind, RELATION_ARGUMENT, bind_named_arguments, plan_gpu_function_relation, resolve_input_ordering,
         scalar_arguments::literal_json,
     },
 };
@@ -128,9 +128,7 @@ impl RelationPlanner for CugraphRelationPlanner {
             invocation: GpuFunctionInvocation::mint("cugraph"),
             unsupported_edge_ordering,
         });
-        let node = plan_gpu_function_call(site, CallRelations { inputs, input_orderings }, options)?;
-        let plan = LogicalPlan::Extension(Extension { node });
-        Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, alias))))
+        plan_gpu_function_relation(site, CallRelations { inputs, input_orderings }, options, alias)
     }
 }
 
