@@ -58,8 +58,11 @@ pub(crate) fn keyless_conditional_join_input_subplan_plan(variant: KeylessInputS
     let output_schema = Arc::new(Schema::new(vec![
         Field::new("order_id", DataType::Int32, false),
         Field::new("qty", DataType::Int32, false),
-        Field::new("threshold", threshold_type, true),
+        Field::new("threshold", threshold_type.clone(), true),
     ]));
+    // The join AST compares operands of one type.
+    let qty = Expr::input_column(0, "qty", "qty");
+    let qty = if threshold_type == DataType::Int32 { qty } else { Expr::cast(qty, threshold_type) };
 
     let mut builder = QueryPlanBuilder::new();
     let lineitem = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::new(
@@ -180,7 +183,7 @@ pub(crate) fn keyless_conditional_join_input_subplan_plan(variant: KeylessInputS
             right_input,
             JoinSpec::new(JoinType::Inner, Vec::new())
                 .with_residual_predicate(Expr::binary(
-                    Expr::input_column(0, "qty", "qty"),
+                    qty,
                     BinaryOp::Gt,
                     Expr::input_column(1, "threshold", "threshold"),
                 ))

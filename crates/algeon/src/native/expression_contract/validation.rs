@@ -28,7 +28,8 @@ use super::{
     is_supported_try_cast_pair,
 };
 use crate::native::literal::{
-    NativeLiteralContext, is_interval_literal_expr, literal_i32, literal_string, validate_native_literal,
+    NativeLiteralContext, is_interval_literal_expr, literal_i32, literal_string, native_literal_value,
+    validate_native_literal,
 };
 
 const fn unsupported_expression() -> ExpressionRejection {
@@ -422,7 +423,7 @@ fn checked_power_base(function: &ScalarFunctionExpr) -> Option<&Arc<dyn Physical
 
 /// Whether `binary` is a timestamp `+` or `-` whose result native evaluation
 /// checks for `Int64` overflow, as Arrow does.
-pub(in crate::native) fn is_checked_temporal_arithmetic(binary: &BinaryExpr, input_schema: &SchemaRef) -> bool {
+fn is_checked_temporal_arithmetic(binary: &BinaryExpr, input_schema: &SchemaRef) -> bool {
     let op = match binary.op() {
         Operator::Plus => NativeBinaryOp::Add,
         Operator::Minus => NativeBinaryOp::Subtract,
@@ -1012,9 +1013,11 @@ fn validate_interval_binary_expr(
         return Err(unsupported_interval());
     }
     match (binary.op(), left_interval, right_interval) {
-        (Operator::Plus, true, false) => validate_datetime_interval_operand(binary.right(), input_schema),
+        (Operator::Plus, true, false) => {
+            validate_datetime_interval_operand(binary.right(), binary.left(), input_schema)
+        },
         (Operator::Plus | Operator::Minus, false, true) => {
-            validate_datetime_interval_operand(binary.left(), input_schema)
+            validate_datetime_interval_operand(binary.left(), binary.right(), input_schema)
         },
         _ => Err(unsupported_interval()),
     }
@@ -1022,11 +1025,16 @@ fn validate_interval_binary_expr(
 
 fn validate_datetime_interval_operand(
     expr: &Arc<dyn PhysicalExpr>,
+    interval: &Arc<dyn PhysicalExpr>,
     input_schema: &SchemaRef,
 ) -> Result<(), ExpressionRejection> {
     validate_physical_expr(expr, input_schema)?;
     let data_type = physical_expr_data_type(expr, input_schema)?;
-    if matches!(data_type, DataType::Date32 | DataType::Timestamp(_, None)) {
+    let fits_resolution = interval
+        .downcast_ref::<Literal>()
+        .and_then(|literal| native_literal_value(literal.value(), NativeLiteralContext::Expression).ok())
+        .is_some_and(|interval| interval.interval_fits_datetime_resolution(&data_type));
+    if matches!(data_type, DataType::Date32 | DataType::Timestamp(_, None)) && fits_resolution {
         Ok(())
     } else {
         Err(ExpressionRejection::unsupported_expression(ExpressionCapability::IntervalArithmetic))

@@ -22,9 +22,9 @@ use algeon::{
 use arrow::{
     array::{
         Array, ArrayRef, BooleanArray, BooleanBuilder, Date32Array, Decimal64Array, Decimal128Array,
-        FixedSizeListArray, Float64Array, Float64Builder, Int32Array, Int32Builder, Int64Array, Int64Builder,
-        LargeListBuilder, ListArray, ListBuilder, RecordBatch, StringArray, StringBuilder, StructArray,
-        TimestampMicrosecondArray,
+        FixedSizeListArray, Float64Array, Float64Builder, Int8Array, Int32Array, Int32Builder, Int64Array,
+        Int64Builder, LargeListBuilder, ListArray, ListBuilder, RecordBatch, StringArray, StringBuilder, StructArray,
+        TimestampMicrosecondArray, UInt16Array,
     },
     datatypes::{DataType, Field, Fields, Float32Type, Int32Type, Schema, TimeUnit},
     util::display::{ArrayFormatter, FormatOptions},
@@ -102,12 +102,19 @@ fn fixture() -> RecordBatch {
         (
             "m",
             Arc::new(
-                rows.map(|row| nullable(row, 9, (row as i128 * 7919) % 100_000 - 50_000))
+                rows.clone()
+                    .map(|row| nullable(row, 9, (row as i128 * 7919) % 100_000 - 50_000))
                     .collect::<Decimal128Array>()
                     .with_precision_and_scale(12, 2)
                     .unwrap(),
             ),
         ),
+        // Sums and products of two narrow integers leave their type.
+        (
+            "i8",
+            Arc::new(rows.clone().map(|row| nullable(row, 10, (row * 41 % 256) as u8 as i8)).collect::<Int8Array>()),
+        ),
+        ("u16", Arc::new(rows.map(|row| nullable(row, 11, (row * 7919) as u16)).collect::<UInt16Array>())),
     ];
     let schema = Schema::new(
         columns
@@ -547,14 +554,22 @@ async fn null_aware_comparisons_in_join_conditions_match_datafusion() {
         "NOT (l.m IS DISTINCT FROM r.m) OR l.o = r.o",
         "l.d IS NOT DISTINCT FROM r.d + INTERVAL '1 day' OR l.d - INTERVAL '1 month' IS NOT DISTINCT FROM r.d",
         "(l.v IS DISTINCT FROM r.v) = l.b",
+        "(l.v = r.v) IS UNKNOWN",
+        "(l.v = r.v) IS NOT UNKNOWN AND l.o + r.o IS DISTINCT FROM NULL",
+        "l.v IS DISTINCT FROM r.v AND l.d < r.d + INTERVAL '1 day'",
+        "l.v IS DISTINCT FROM r.v AND l.d - INTERVAL '3 day' < r.d + INTERVAL '1 month'",
+        "l.v IS DISTINCT FROM r.v AND l.ts < r.ts + INTERVAL '1 hour'",
+        "l.m * 2 IS DISTINCT FROM r.m AND l.m + 1 > r.m",
+        "l.i8 + l.i8 IS DISTINCT FROM r.i8 * r.i8 AND l.u16 & l.u16 > r.u16",
         "(l.o < r.o) IS NOT DISTINCT FROM (l.v < r.v)",
         "CASE WHEN l.b IS NOT DISTINCT FROM r.b THEN l.o < r.o ELSE l.s IS NOT DISTINCT FROM r.s END",
     ];
     let joins = conditions.into_iter().flat_map(joins_on).collect::<Vec<_>>();
     sessions.assert_parity(&joins.iter().map(|(sql, _)| sql.as_str()).collect::<Vec<_>>()).await;
-    for (sql, strategy) in joins_on(conditions[0]).into_iter().chain(joins_on(conditions[1])) {
+    // A keyed join that can filter its matched pairs evaluates `CASE` there.
+    for (sql, strategy) in joins.iter().filter(|(sql, _)| !sql.contains("CASE")) {
         let executed = sessions.join_strategies(&sql.replace("{t}", "t")).await;
-        assert!(executed.len() == 1 && executed[0].starts_with(strategy), "{sql}: {executed:?}");
+        assert!(executed.len() == 1 && executed[0].starts_with(*strategy), "{sql}: {executed:?}");
     }
 
     // The two predicates split every pair between them, so neither is NULL.
@@ -577,6 +592,63 @@ async fn null_aware_comparisons_in_join_conditions_match_datafusion() {
         let error = sessions.on_gpu(&join).await.expect_err(&join);
         assert!(error.contains("`IS DISTINCT FROM` over Float64 and Float64"), "{join}: {error}");
     }
+    sessions.close().await;
+}
+
+/// The cuDF join AST refuses one part of each condition, whatever stands beside
+/// it. A keyed inner join, and a keyed `EXISTS` that builds its right side, then
+/// filter the pairs their keys match. Any other join does not run on the GPU,
+/// and is refused before it reads a row.
+#[tokio::test]
+async fn join_conditions_the_ast_refuses_filter_matched_pairs_or_fall_back() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    let mut on_either = Vec::new();
+    for (condition, blocked) in [
+        ("l.m + r.m > 0", "`+` over Decimal128(12, 2) and Decimal128(12, 2)"),
+        ("l.v IS DISTINCT FROM r.v AND l.m + r.m > 0", "`+` over Decimal128(12, 2) and Decimal128(12, 2)"),
+        ("l.m * r.m IS DISTINCT FROM r.m OR l.id < r.id", "`*` over Decimal128(12, 2) and Decimal128(12, 2)"),
+        ("l.i8 + r.i8 IS NOT DISTINCT FROM r.i8 OR l.v < r.v", "`+` over Int8 and Int8"),
+        ("l.i8 * r.i8 > r.i8", "`*` over Int8 and Int8"),
+        ("l.v IS DISTINCT FROM r.v AND CAST(l.i8 + r.i8 AS BIGINT) > 100", "`+` over Int8 and Int8"),
+        ("l.u16 - r.u16 IS DISTINCT FROM l.u16", "`-` over UInt16 and UInt16"),
+        ("l.v IS DISTINCT FROM r.v AND (l.o > r.o OR NULL)", "NULL"),
+        // The bounds keep NaN out, which DataFusion compares by its bits.
+        (
+            "l.v IS DISTINCT FROM r.v AND l.f IS DISTINCT FROM r.f AND l.f < 1e301 AND r.f < 1e301",
+            "`IS DISTINCT FROM` over Float64 and Float64",
+        ),
+        ("l.v IS DISTINCT FROM r.v AND CAST(l.v AS DOUBLE) % (r.o + 10.5e0) < 1", "`%` over Float64 and Float64"),
+    ] {
+        let joins = joins_on(condition).into_iter().map(|(sql, _)| sql).collect::<Vec<_>>();
+        let filters = [&joins[6], &joins[10]];
+        sessions.assert_parity(&filters.map(String::as_str)).await;
+        for sql in &joins {
+            let on_t = sql.replace("{t}", "t");
+            if filters.contains(&sql) {
+                assert_eq!(sessions.join_strategies(&on_t).await, ["bounded_one_shot_equi_join"], "{sql}");
+                continue;
+            }
+            let error = sessions.on_gpu(&on_t).await.expect_err(sql);
+            assert!(error.contains("GPU execution does not support") && error.contains(blocked), "{sql}: {error}");
+        }
+        on_either.extend(joins);
+    }
+
+    // libcudf offsets a date by whole days only.
+    let condition = "l.d + INTERVAL '36 hours' IS NOT DISTINCT FROM r.d";
+    for sql in [
+        format!("SELECT l.id, r.id AS rid FROM {{t}} l JOIN {{t}} r ON l.k = r.k AND {condition} ORDER BY 1, 2"),
+        "SELECT id, d - INTERVAL '36 hours' AS x FROM {t} ORDER BY id".to_string(),
+    ] {
+        let error = sessions.on_gpu(&sql.replace("{t}", "t")).await.expect_err(&sql);
+        assert!(error.contains("GPU execution does not support"), "{sql}: {error}");
+        on_either.push(sql);
+    }
+    sessions.close().await;
+
+    let sessions = Sessions::new(GpuExecutionMode::NativePreferred).await;
+    sessions.assert_parity(&on_either.iter().map(String::as_str).collect::<Vec<_>>()).await;
     sessions.close().await;
 }
 

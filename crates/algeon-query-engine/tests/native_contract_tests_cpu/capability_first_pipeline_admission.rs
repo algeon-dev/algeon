@@ -20,7 +20,7 @@ use query_planning::{
         DynamicFilterProducer, DynamicFilterRoute,
     },
     error::Result as QueryEngineResult,
-    expr::{CaseWhen, GroupingSetsSpec},
+    expr::GroupingSetsSpec,
     mode::StatisticalAggregateExecutionMode,
     pipeline::{
         AcceptedInputForm, AggregateInputHints, PipelineTaskKind, ResidentDataForm, ResourceSharing, SinkBoundaryKind,
@@ -788,8 +788,8 @@ fn capability_admission_accepts_regexp_replace_with_an_empty_replacement() {
 
 #[test]
 fn capability_admission_rejects_an_unsupported_regexp_replace_in_a_post_join_residual() {
-    // `CASE` has no mixed-join AST form, so the residual runs as a filter over
-    // the matched pairs, which admits REGEXP_REPLACE.
+    // The join AST evaluates `IS DISTINCT FROM` but not REGEXP_REPLACE, so the
+    // residual runs as a filter over the matched pairs, which admits both.
     let left_schema =
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false), Field::new("s", DataType::Utf8, true)]));
     let right_schema =
@@ -808,13 +808,6 @@ fn capability_admission_rejects_an_unsupported_regexp_replace_in_a_post_join_res
             vec!["id".to_string(), "t".to_string()],
         )));
         let rewritten = Expr::regexp_replace(Expr::input_column(0, "s", "s"), pattern, replacement, DataType::Utf8);
-        let residual = Expr::case(
-            vec![CaseWhen::new(
-                Expr::binary(rewritten, BinaryOp::Eq, Expr::input_column(1, "t", "t")),
-                Expr::literal(LiteralValue::Boolean(false)),
-            )],
-            Expr::literal(LiteralValue::Boolean(true)),
-        );
         let join = builder
             .add_join(
                 left,
@@ -823,7 +816,7 @@ fn capability_admission_rejects_an_unsupported_regexp_replace_in_a_post_join_res
                     JoinType::Inner,
                     vec![JoinKey::new(ColumnRef::input(0, "id", "id"), ColumnRef::input(1, "id", "id"))],
                 )
-                .with_residual_predicate(residual)
+                .with_residual_predicate(Expr::is_distinct_from(rewritten, Expr::input_column(1, "t", "t")))
                 .with_output_projection(vec![JoinOutputColumn::left(ColumnRef::input(0, "id", "id"), "id")])
                 .with_build_side(JoinSide::Right),
                 Arc::clone(&join_schema),

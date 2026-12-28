@@ -233,8 +233,18 @@ fn lower_join_filter_expr(
         let left = lower_with(binary.left(), operands)?;
         let right = lower_with(binary.right(), operands)?;
         return Ok(match binary.op() {
-            Operator::IsDistinctFrom => NativeExpr::is_distinct_from(left, right),
-            Operator::IsNotDistinctFrom => NativeExpr::is_not_distinct_from(left, right),
+            // `IS [NOT] UNKNOWN` arrives as a comparison with a NULL literal,
+            // which the AST does not have.
+            Operator::IsDistinctFrom => match (left, right) {
+                (operand, NativeExpr::Literal(NativeLiteralValue::Null(_)))
+                | (NativeExpr::Literal(NativeLiteralValue::Null(_)), operand) => NativeExpr::is_not_null(operand),
+                (left, right) => NativeExpr::is_distinct_from(left, right),
+            },
+            Operator::IsNotDistinctFrom => match (left, right) {
+                (operand, NativeExpr::Literal(NativeLiteralValue::Null(_)))
+                | (NativeExpr::Literal(NativeLiteralValue::Null(_)), operand) => NativeExpr::is_null(operand),
+                (left, right) => NativeExpr::is_not_distinct_from(left, right),
+            },
             op => NativeExpr::binary(left, lower_binary_operator(op), right),
         });
     }

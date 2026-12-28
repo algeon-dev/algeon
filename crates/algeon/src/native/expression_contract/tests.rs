@@ -373,21 +373,6 @@ fn join_residual_rejects_cross_input_expressions_neither_evaluator_runs() {
         ExpressionRejectionSubject::BinaryOperator { operator: Operator::StringConcat, .. }
     ));
 
-    let sum = binary(column("n"), Operator::Plus, column("r"), &schema).unwrap();
-    let widened = binary(
-        Arc::new(CastExpr::new(sum, DataType::Decimal128(12, 0), None)),
-        Operator::Gt,
-        lit(ScalarValue::Decimal128(Some(5), 12, 0)),
-        &schema,
-    )
-    .unwrap();
-    let rejection = validate(widened).unwrap_err();
-    assert_eq!(rejection.capability(), ExpressionCapability::JoinResidualCastTarget);
-    assert_eq!(
-        rejection.subject(),
-        &ExpressionRejectionSubject::Cast { source: DataType::Int32, target: DataType::Decimal128(12, 0) }
-    );
-
     let difference = binary(column("n"), Operator::Minus, column("r"), &schema).unwrap();
     let distance = binary(
         scalar_function("abs", math::abs(), vec![difference], DataType::Int32),
@@ -1235,8 +1220,7 @@ fn join_residual_checked_arithmetic_filters_matched_pairs_and_is_rejected_where_
 
     // A floating-point `%` cannot fail, but the AST has no verified
     // remainder, and the AST casts a sum to no decimal type. The filter over
-    // matched pairs evaluates both when a checked operation already runs the
-    // residual there.
+    // matched pairs evaluates both, alone or beside a checked operation.
     let remainder =
         op(op(column("f"), Operator::Modulo, column("g")), Operator::Gt, lit(ScalarValue::Float64(Some(0.5))));
     let widened_sum: Arc<dyn PhysicalExpr> =
@@ -1246,10 +1230,12 @@ fn join_residual_checked_arithmetic_filters_matched_pairs_and_is_rejected_where_
         ("floating-point %", remainder, ExpressionCapability::JoinResidualShape),
         ("cast of a sum to a decimal", widened, ExpressionCapability::JoinResidualCastTarget),
     ] {
-        let rejection =
-            validate_join_residual(&filter(Arc::clone(&post_join_only)), &left_schema, &right_schema, KEYED_INNER_JOIN)
-                .unwrap_err();
-        assert_eq!(rejection.capability(), capability, "{label} alone runs in the AST");
+        let alone = filter(Arc::clone(&post_join_only));
+        let validated = validate_join_residual(&alone, &left_schema, &right_schema, KEYED_INNER_JOIN)
+            .unwrap_or_else(|error| panic!("{label} alone: {error:?}"));
+        assert!(validated.evaluates_after_matching(), "{label} alone");
+        let rejection = validate_join_residual(&alone, &left_schema, &right_schema, left_join).unwrap_err();
+        assert_eq!(rejection.capability(), capability, "{label} has no filter in a left join");
 
         let division = op(op(column("l"), Operator::Divide, column("r")), Operator::Gt, one());
         let filter = filter(op(post_join_only, Operator::And, division));

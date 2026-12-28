@@ -582,7 +582,7 @@ fn list_string_null_predicates_are_rejected_in_native_join_residuals() {
                 vec![CaseWhen::new(same_key, Expr::literal(LiteralValue::Boolean(true)))],
                 Expr::literal(LiteralValue::Boolean(false)),
             ),
-            "post-join residual IS NULL input",
+            "join residual IS NULL input",
         ),
     ] {
         let error = native_validation_error_for_plan(|builder| {
@@ -609,7 +609,7 @@ fn list_string_null_predicates_are_rejected_in_native_join_residuals() {
 #[test]
 fn floating_point_null_aware_comparisons_are_rejected_in_keyless_join_residuals() {
     for data_type in [DataType::Float32, DataType::Float64] {
-        let schema = Arc::new(Schema::new(vec![Field::new("score", data_type.clone(), true)]));
+        let schema = Arc::new(Schema::new(vec![Field::new("score", data_type, true)]));
         let score = |input| Expr::input_column(input, "score", "score");
         for residual in [
             Expr::is_distinct_from(score(0), score(1)),
@@ -628,13 +628,13 @@ fn floating_point_null_aware_comparisons_are_rejected_in_keyless_join_residuals(
                 builder.add_join(left, right, spec, Arc::clone(&schema)).unwrap()
             });
 
-            assert_eq!(error.code(), QueryErrorCode::UnsupportedType, "{residual}");
+            assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression, "{residual}");
             assert_eq!(
                 error.fact_value("reason"),
                 Some("join_residual_null_aware_float_comparison_unsupported"),
                 "{residual}"
             );
-            assert_eq!(error.fact_value("left_type"), Some(format!("{data_type:?}").as_str()), "{residual}");
+            assert!(error.fact_value("expression").unwrap().contains("DISTINCT FROM"), "{residual}");
         }
     }
 }

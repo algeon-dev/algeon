@@ -9,12 +9,11 @@
 //! tables. The options and the AST must come from the same layout value, or the positions
 //! point at the wrong columns.
 //!
-//! Only expressions with a cuDF AST form lower. AND and OR use cuDF's null-aware logical
-//! operators. IS NOT DISTINCT FROM is `NULL_EQUAL` and IS DISTINCT FROM is its negation; plan
-//! validation keeps floating-point operands out of both
-//! (`is_ast_null_aware_comparison_type`). Casts target Int64, UInt64 or Float64, IN lists hold literals, and interval
-//! arithmetic is accepted only inside a comparison against a datetime difference. Anything
-//! else fails with `UnsupportedExpression`.
+//! Planning gives a join this form only when the AST evaluates its whole residual with
+//! DataFusion's result (`ast_residual_type` in `algeon-query-planning`), so the refusals here
+//! mark a plan that skipped it. AND and OR use cuDF's null-aware logical operators. IS NOT
+//! DISTINCT FROM is `NULL_EQUAL` and IS DISTINCT FROM is its negation. A comparison with a date
+//! offset by whole days compares the difference of both dates.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,7 +21,7 @@ use cudf::{
     ScalarValue, TimestampResolution,
     ops::ast::{AstExpression, AstOperator},
 };
-use query_planning::expr::{ColumnQualifier, interval_month_day_nano};
+use query_planning::expr::{ColumnQualifier, fixed_day_date_offset};
 
 use super::{
     ArrowDataType, BinaryOp, ExecutionContext, Expr, JoinNode, JoinSide, LiteralValue, QueryError, QueryErrorCode,
@@ -358,18 +357,15 @@ fn lower_join_ast_expr(
         },
         Expr::Binary { left, op, right, .. }
             if join_ast_operator_is_comparison(*op)
-                && (expr_contains_interval_literal(left) || expr_contains_interval_literal(right)) =>
+                && let Some((base, days)) = fixed_day_date_offset(right) =>
         {
-            lower_join_ast_datetime_interval_comparison(context, left, *op, right, residual_columns)
+            lower_join_ast_date_offset_comparison(context, [left, base], *op, days, residual_columns)
         },
         Expr::Binary { left, op, right, .. }
-            if expr_contains_interval_literal(left) || expr_contains_interval_literal(right) =>
+            if join_ast_operator_is_comparison(*op)
+                && let Some((base, days)) = fixed_day_date_offset(left) =>
         {
-            Err(QueryError::new(
-                QueryErrorCode::UnsupportedExpression,
-                "query_engine.join.lower_residual",
-                "join residual interval arithmetic is supported only inside a comparison",
-            ))
+            lower_join_ast_date_offset_comparison(context, [base, right], *op, -days, residual_columns)
         },
         Expr::Binary { left, op, right, .. } => {
             let left = lower_join_ast_expr(context, left, residual_columns)?;
@@ -475,120 +471,33 @@ fn lower_join_ast_null_equal(
     })
 }
 
-/// Rewrites `a <cmp> b +/- interval` (or the mirror image) as `(a - b) <cmp> duration`. The
-/// comparison then needs only a timestamp difference and one day-resolution duration literal.
-///
-/// Exactly one operand must be a datetime plus or minus a fixed-day interval literal. The
-/// mirror form negates the day count because the difference is taken from the other operand.
-fn lower_join_ast_datetime_interval_comparison(
+/// Lowers the comparison of two dates, the right one offset by `days`, as
+/// `(left - right) <op> days`. The AST then needs only a date difference and
+/// one day-resolution duration literal.
+fn lower_join_ast_date_offset_comparison(
     context: &ExecutionContext,
-    left: &Expr,
+    [left, right]: [&Expr; 2],
     op: BinaryOp,
-    right: &Expr,
+    days: i32,
     residual_columns: &JoinResidualColumns,
 ) -> Result<AstExpression> {
-    let (diff_left, raw_days) = if let Some((base, raw_days)) = interval_date_offset_expr(right)? {
-        let left = lower_join_ast_expr(context, left, residual_columns)?;
-        let base = lower_join_ast_expr(context, base, residual_columns)?;
-        (
-            AstExpression::binary(AstOperator::Sub, left, base).map_err(|error| {
-                cudf_query_error(
-                    "query_engine.join.lower_residual",
-                    "failed to build cudf AST timestamp difference for interval comparison",
-                    error,
-                )
-            })?,
-            raw_days,
-        )
-    } else if let Some((base, raw_days)) = interval_date_offset_expr(left)? {
-        let base = lower_join_ast_expr(context, base, residual_columns)?;
-        let right = lower_join_ast_expr(context, right, residual_columns)?;
-        (
-            AstExpression::binary(AstOperator::Sub, base, right).map_err(|error| {
-                cudf_query_error(
-                    "query_engine.join.lower_residual",
-                    "failed to build cudf AST timestamp difference for interval comparison",
-                    error,
-                )
-            })?,
-            raw_days.checked_neg().ok_or_else(|| {
-                QueryError::new(
-                    QueryErrorCode::UnsupportedExpression,
-                    "query_engine.join.lower_residual",
-                    "join residual interval day count cannot be negated without overflow",
-                )
-                .with_fact("raw_days", raw_days)
-            })?,
-        )
-    } else {
-        return Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.lower_residual",
-            "join residual interval comparison requires one datetime plus/minus fixed-day interval operand",
-        ));
-    };
-    let duration = lower_duration_days_ast_literal(context, raw_days)?;
-    let op = lower_join_ast_operator(op)?;
-    AstExpression::binary(op, diff_left, duration).map_err(|error| {
+    let left = lower_join_ast_expr(context, left, residual_columns)?;
+    let right = lower_join_ast_expr(context, right, residual_columns)?;
+    let difference = AstExpression::binary(AstOperator::Sub, left, right).map_err(|error| {
         cudf_query_error(
             "query_engine.join.lower_residual",
-            "failed to build cudf AST datetime interval comparison expression",
+            "failed to build cudf AST date difference for interval comparison",
+            error,
+        )
+    })?;
+    let duration = lower_duration_days_ast_literal(context, days)?;
+    AstExpression::binary(lower_join_ast_operator(op)?, difference, duration).map_err(|error| {
+        cudf_query_error(
+            "query_engine.join.lower_residual",
+            "failed to build cudf AST date interval comparison expression",
             error,
         )
     })
-}
-
-/// Splits `datetime + interval`, `interval + datetime` or `datetime - interval` into the
-/// datetime operand and a signed day count. Returns `None` when neither operand is an
-/// interval literal. `interval - datetime` and any other operator are `UnsupportedExpression`.
-fn interval_date_offset_expr(expr: &Expr) -> Result<Option<(&Expr, i32)>> {
-    let Expr::Binary { left, op, right, .. } = expr else {
-        return Ok(None);
-    };
-    let left_interval = interval_month_day_nano(left);
-    let right_interval = interval_month_day_nano(right);
-    if left_interval.is_none() && right_interval.is_none() {
-        return Ok(None);
-    }
-    if left_interval.is_some() == right_interval.is_some() {
-        return Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.lower_residual",
-            "join residual interval arithmetic requires exactly one interval literal operand",
-        ));
-    }
-    if let Some(interval) = left_interval {
-        if *op != BinaryOp::Add {
-            return Err(QueryError::new(
-                QueryErrorCode::UnsupportedExpression,
-                "query_engine.join.lower_residual",
-                "join residual interval arithmetic supports interval + datetime but not interval minus datetime",
-            ));
-        }
-        return Ok(Some((right, fixed_day_interval_raw(interval.0, interval.1, interval.2)?)));
-    }
-    let interval = right_interval.expect("right interval checked above");
-    if !matches!(op, BinaryOp::Add | BinaryOp::Subtract) {
-        return Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.lower_residual",
-            "join residual interval arithmetic supports only datetime plus/minus interval",
-        ));
-    }
-    let raw_days = fixed_day_interval_raw(interval.0, interval.1, interval.2)?;
-    let raw_days = if *op == BinaryOp::Subtract {
-        raw_days.checked_neg().ok_or_else(|| {
-            QueryError::new(
-                QueryErrorCode::UnsupportedExpression,
-                "query_engine.join.lower_residual",
-                "join residual interval day count cannot be negated without overflow",
-            )
-            .with_fact("raw_days", raw_days)
-        })?
-    } else {
-        raw_days
-    };
-    Ok(Some((left, raw_days)))
 }
 
 fn lower_duration_days_ast_literal(context: &ExecutionContext, value: i32) -> Result<AstExpression> {
@@ -607,85 +516,6 @@ fn lower_duration_days_ast_literal(context: &ExecutionContext, value: i32) -> Re
         cudf_query_error("query_engine.join.lower_residual", "failed to build cudf AST duration-days literal", error)
             .with_fact("value", value)
     })
-}
-
-/// Collapses an interval to whole days. A month component or a sub-day remainder has no
-/// day-resolution duration and is rejected, as is a total that overflows i32.
-fn fixed_day_interval_raw(months: i32, days: i32, nanoseconds: i64) -> Result<i32> {
-    const NANOS_PER_DAY: i64 = 86_400_000_000_000;
-    if months != 0 || nanoseconds % NANOS_PER_DAY != 0 {
-        return Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.lower_residual",
-            "join residual AST interval arithmetic currently supports only fixed day-resolution intervals",
-        )
-        .with_fact("months", months)
-        .with_fact("nanoseconds", nanoseconds));
-    }
-    let nanos_days = i32::try_from(nanoseconds / NANOS_PER_DAY).map_err(|_error| {
-        QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.lower_residual",
-            "join residual interval day count exceeds i32 range",
-        )
-        .with_fact("nanoseconds", nanoseconds)
-    })?;
-    days.checked_add(nanos_days).ok_or_else(|| {
-        QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.lower_residual",
-            "join residual interval day count overflows i32",
-        )
-        .with_fact("days", days)
-        .with_fact("nanoseconds", nanoseconds)
-    })
-}
-
-fn expr_contains_interval_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(LiteralValue::IntervalMonthDayNano { .. }) => true,
-        Expr::Not(expr)
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::Cast { expr, .. }
-        | Expr::TryCast { expr, .. }
-        | Expr::Lower(expr)
-        | Expr::Upper(expr)
-        | Expr::Trim { expr, .. }
-        | Expr::LTrim { expr, .. }
-        | Expr::RTrim { expr, .. }
-        | Expr::StringContains { expr, .. }
-        | Expr::StartsWith { expr, .. }
-        | Expr::EndsWith { expr, .. }
-        | Expr::StringLength { expr, .. }
-        | Expr::StringFunction { expr, .. }
-        | Expr::ListFunction { expr, .. }
-        | Expr::RegexpReplace { expr, .. }
-        | Expr::Extract { expr, .. }
-        | Expr::DateTrunc { expr, .. }
-        | Expr::Abs(expr)
-        | Expr::UnaryMath { expr, .. }
-        | Expr::Round { expr, .. }
-        | Expr::Alias { expr, .. }
-        | Expr::Substring { expr, .. }
-        | Expr::Like { expr, .. } => expr_contains_interval_literal(expr),
-        Expr::Binary { left, right, .. } => {
-            expr_contains_interval_literal(left) || expr_contains_interval_literal(right)
-        },
-        Expr::Concat(exprs) | Expr::Extremum { exprs, .. } => exprs.iter().any(expr_contains_interval_literal),
-        Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right } => {
-            expr_contains_interval_literal(left) || expr_contains_interval_literal(right)
-        },
-        Expr::InList { expr, list, .. } => {
-            expr_contains_interval_literal(expr) || list.iter().any(expr_contains_interval_literal)
-        },
-        Expr::Case { branches, else_expr } => {
-            branches.iter().any(|branch| {
-                expr_contains_interval_literal(&branch.when) || expr_contains_interval_literal(&branch.then)
-            }) || expr_contains_interval_literal(else_expr)
-        },
-        Expr::Column(_) | Expr::Literal(_) => false,
-    }
 }
 
 fn join_ast_operator_is_comparison(op: BinaryOp) -> bool {

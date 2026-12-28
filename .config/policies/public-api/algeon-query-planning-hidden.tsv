@@ -128,7 +128,10 @@ query_planning::error::quote	cross-crate	query-planning error	prod: algeon	narro
 query_planning::expr::Expr::regexp_replace_over_column	cross-crate	query-planning expr	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::expr::Expr::regexp_replace_with_mode	cross-crate	query-planning expr	prod: algeon, algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::expr::alias_wrapped_column	cross-crate	query-planning expr	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::expr::fixed_day_date_offset	cross-crate	query-planning expr	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::expr::interval_month_day_nano	cross-crate	query-planning expr	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
+query_planning::expr::literal::LiteralValue::fixed_interval_days	cross-crate	query-planning expr	prod: algeon	narrow to pub(crate) once no other workspace crate names it
+query_planning::expr::literal::LiteralValue::interval_fits_datetime_resolution	cross-crate	query-planning expr	prod: algeon	narrow to pub(crate) once no other workspace crate names it
 query_planning::expr::representation_cast_column	cross-crate	query-planning expr	prod: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::expression_lowering_policy	cross-crate	query-planning crate root	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it
 query_planning::expression_lowering_policy::ExpressionLoweringPolicy	cross-crate	query-planning expression_lowering_policy	prod: algeon-query-engine; tests: algeon-query-engine	narrow to pub(crate) once no other workspace crate names it

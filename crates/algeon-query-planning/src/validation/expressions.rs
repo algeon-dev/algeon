@@ -7,9 +7,8 @@
 //! `available_columns` is what the input produces at execution time and the
 //! schema supplies the type, and the two differ for a local Parquet source
 //! whose execution frame carries fewer columns than its declared schema. Join
-//! residuals have their own checker in `join`, because the cuDF AST that
-//! evaluates them admits fewer forms than the column-wise kernels admitted
-//! here.
+//! residuals have their own checker in `join`, because they read two inputs and
+//! the form of the join decides what evaluates them.
 
 use std::collections::BTreeSet;
 
@@ -19,9 +18,9 @@ use super::{
     BinaryOp, Expr, LiteralValue, QueryError, QueryErrorCode, Result,
     types::{
         is_decimal_type, is_integral_type, require_arithmetic_type, require_boolean, require_comparable_types,
-        require_compatible_types, require_date_or_timestamp, require_integral_type, require_list_element_type,
-        require_power_type, require_remainder_type, require_scalar_operator_value, require_string, require_timestamp,
-        require_timestamp_preserving_output, temporal_duration_binary_output_type,
+        require_compatible_types, require_date_or_timestamp, require_integral_type, require_interval_resolution,
+        require_list_element_type, require_power_type, require_remainder_type, require_scalar_operator_value,
+        require_string, require_timestamp, require_timestamp_preserving_output, temporal_duration_binary_output_type,
     },
 };
 use crate::{
@@ -653,7 +652,8 @@ fn validate_interval_binary_expr(
         left
     };
     let operand_type = validate_expr(operand, input_schema, available_columns, ctx)?;
-    require_date_or_timestamp(&operand_type, "interval arithmetic datetime operand")?;
+    let interval = if left_interval.is_some() { left } else { right };
+    require_interval_resolution(&operand_type, interval, "interval arithmetic datetime operand")?;
     Ok(operand_type)
 }
 

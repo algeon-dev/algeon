@@ -15,17 +15,17 @@ use datafusion::{
 use query_engine::rapids_backend::rapids_backend;
 use query_planning::{
     capability::keyed_join_filters_matched_pairs,
-    datatypes::{is_ast_null_aware_comparison_type, is_supported_ast_cast},
+    datatypes::{is_ast_arithmetic_type, is_ast_null_aware_comparison_type, is_supported_ast_cast},
     plan::{JoinSide as NativeJoinSide, JoinType as NativeJoinType},
     validation::is_integral_type,
 };
 
 use super::{
     ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, ValidatedPhysicalExpr,
-    binary_operator_subject, contains_fallible_operation, fallible_operand, is_checked_temporal_arithmetic,
-    physical_expr_data_type, power_operands, validate_physical_expr_contract,
+    binary_operator_subject, contains_fallible_operation, fallible_operand, physical_expr_data_type, power_operands,
+    validate_physical_expr_contract,
 };
-use crate::native::literal::is_interval_literal_expr;
+use crate::native::literal::{NativeLiteralContext, is_interval_literal_expr, native_literal_value};
 
 /// Proof that a join filter satisfies both the general physical-expression
 /// contract and the native join residual contract.
@@ -35,8 +35,9 @@ use crate::native::literal::is_interval_literal_expr;
 /// [`JoinResidualMaterializationSite`]: lowering evaluates it on every row of
 /// that input before the join and the residual reads the result as a column.
 /// A checked operation stays in the residual, whether it reads one input or
-/// both, and the residual then runs as the checked filter over key-matched
-/// pairs ([`Self::evaluates_after_matching`]).
+/// both, and so does arithmetic over both inputs that the AST does not
+/// evaluate. The residual then runs as the filter over key-matched pairs
+/// ([`Self::evaluates_after_matching`]).
 #[derive(Debug)]
 pub(in crate::native) struct ValidatedJoinResidual<'a> {
     filter: &'a JoinFilter,
@@ -81,13 +82,12 @@ impl<'a> ValidatedJoinResidual<'a> {
         self.filters_matched_pairs
     }
 
-    /// Whether lowering runs the residual as the checked filter over
-    /// key-matched pairs instead of the cuDF join AST. It does exactly when
-    /// the residual keeps a checked operation ([`fallible_operand`]) and the
-    /// join filters its matched pairs ([`keyed_join_filters_matched_pairs`]):
-    /// the AST applies none of the checks. Query planning classifies such a
-    /// residual `KeyedEquiPostFilter` because its native expression can fail
-    /// (`Expr::can_fail`).
+    /// Whether lowering emits the residual for the filter over key-matched
+    /// pairs instead of the cuDF join AST. It does exactly when the join filters
+    /// its matched pairs ([`keyed_join_filters_matched_pairs`]) and the
+    /// residual keeps a checked operation ([`fallible_operand`]), arithmetic or
+    /// a cast that the AST does not evaluate. Query planning classifies such a
+    /// residual `KeyedEquiPostFilter`, because the AST refuses it.
     pub(in crate::native) fn evaluates_after_matching(&self) -> bool {
         self.after_matching
     }
@@ -106,7 +106,7 @@ impl<'a> ValidatedJoinResidual<'a> {
 /// ([`keyed_join_filters_matched_pairs`]). For any other join the residual is
 /// rejected with the reason of the first such operation, which names it.
 /// Arithmetic or a cast over both inputs that cannot fail but that the AST
-/// does not evaluate, such as a floating-point `%`, is admitted only in that
+/// does not evaluate, such as a decimal `+`, is admitted only in that
 /// filter. A floating-point null-aware comparison over both inputs is admitted
 /// only for a join that has the filter, because the AST compares `NaN` as
 /// distinct from itself.
@@ -133,8 +133,7 @@ pub(in crate::native) fn validate_join_residual<'a>(
     if !filters_matched_pairs && let Some(rejection) = shape.first_float_null_aware_comparison {
         return Err(rejection);
     }
-    let after_matching = filters_matched_pairs && checked_operation.is_some();
-    if !after_matching {
+    if !filters_matched_pairs {
         if let Some(operation) = checked_operation {
             return Err(checked_operation_rejection(operation, filter.schema()));
         }
@@ -142,6 +141,8 @@ pub(in crate::native) fn validate_join_residual<'a>(
             return Err(rejection);
         }
     }
+    let after_matching =
+        filters_matched_pairs && (checked_operation.is_some() || shape.first_post_join_operation.is_some());
     validate_join_residual_side_indices(residual, filter, left_schema, right_schema)
         .map_err(|rejection| rejection.at_expression(residual))?;
 
@@ -168,10 +169,10 @@ pub(in crate::native) fn validate_join_residual<'a>(
 struct ResidualShape<'f> {
     filter: &'f JoinFilter,
     materializations: Vec<JoinResidualMaterializationSite>,
-    /// The rejection of the first arithmetic ([`is_unchecked_ast_arithmetic`])
+    /// The rejection of the first arithmetic ([`is_refused_ast_arithmetic`])
     /// or cast over both inputs that cannot fail but that the AST does not
     /// evaluate. The filter over matched pairs evaluates it, so it is admitted
-    /// only when a checked operation already runs the residual as that filter.
+    /// when the join has that filter.
     first_post_join_operation: Option<ExpressionRejection>,
     /// The rejection of the first null-aware comparison over both inputs that
     /// the AST does not evaluate as DataFusion does
@@ -195,6 +196,21 @@ impl ResidualShape<'_> {
             return Ok(());
         }
         let schema = self.filter.schema();
+        if is_interval_arithmetic(expr)
+            && !contains_fallible_operation(expr, schema)
+            && let Some(side) = join_filter_expr_single_side(expr, self.filter)
+        {
+            self.materialize(expr, side);
+            return Ok(());
+        }
+        if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
+            && matches!(
+                binary.op(),
+                Operator::Eq | Operator::NotEq | Operator::Lt | Operator::LtEq | Operator::Gt | Operator::GtEq
+            )
+        {
+            return self.visit_comparison(binary);
+        }
         if is_inline_operator(expr, schema) {
             return self.visit_children(expr);
         }
@@ -217,6 +233,20 @@ impl ResidualShape<'_> {
         }
     }
 
+    /// The AST evaluates interval arithmetic only as one operand of a
+    /// comparison of two dates, the other of which has none. Any other interval
+    /// arithmetic that cannot fail is computed before the join.
+    fn visit_comparison(&mut self, binary: &BinaryExpr) -> Result<(), ExpressionRejection> {
+        for (operand, other) in [(binary.left(), binary.right()), (binary.right(), binary.left())] {
+            if is_ast_date_offset(operand, self.filter.schema()) && !is_interval_arithmetic(other) {
+                self.visit_children(operand)?;
+            } else {
+                self.visit(operand)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Admits an expression over both inputs that the AST does not evaluate:
     /// a checked operation, arithmetic or a cast the filter over matched pairs
     /// evaluates, a `power` that cannot fail, which the AST does evaluate, and
@@ -230,7 +260,7 @@ impl ResidualShape<'_> {
         if fallible_operand(expr, schema).is_some() {
             return self.visit_children(expr);
         }
-        if is_unchecked_ast_arithmetic(expr, schema) || expr.downcast_ref::<CastExpr>().is_some() {
+        if is_refused_ast_arithmetic(expr, schema) || expr.downcast_ref::<CastExpr>().is_some() {
             if self.first_post_join_operation.is_none() {
                 self.first_post_join_operation = Some(cross_input_rejection(expr, schema).at_expression(expr));
             }
@@ -264,14 +294,10 @@ impl ResidualShape<'_> {
                         .at_expression(expr),
                 );
             }
-            // The AST compares interval arithmetic only as a difference of
-            // both operands, which loses which of them is NULL.
-            match join_filter_expr_single_side(operand, self.filter) {
-                Some(side) if is_interval_arithmetic(operand) && !contains_fallible_operation(operand, schema) => {
-                    self.materialize(operand, side);
-                },
-                _ => self.visit(operand)?,
-            }
+            // This computes interval arithmetic before the join: the AST
+            // compares it as a difference of both operands, which loses which
+            // of them is NULL.
+            self.visit(operand)?;
         }
         Ok(())
     }
@@ -284,9 +310,24 @@ fn is_interval_arithmetic(expr: &Arc<dyn PhysicalExpr>) -> bool {
         .is_some_and(|binary| is_interval_literal_expr(binary.left()) || is_interval_literal_expr(binary.right()))
 }
 
-/// Whether the residual keeps `expr` as an operator over its operands: the
-/// cuDF join AST evaluates it, or, for a decimal `/`, the checked post-join
-/// filter does. The AST has no concatenation, bit shift or regular expression.
+/// Whether `expr` offsets a date by an interval of whole days, the interval
+/// arithmetic the AST compares with another date.
+fn is_ast_date_offset(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
+    let has_fixed_days = |operand: &Arc<dyn PhysicalExpr>| {
+        operand
+            .downcast_ref::<Literal>()
+            .and_then(|literal| native_literal_value(literal.value(), NativeLiteralContext::Expression).ok())
+            .is_some_and(|literal| literal.fixed_interval_days().is_some())
+    };
+    matches!(physical_expr_data_type(expr, schema), Ok(DataType::Date32))
+        && expr
+            .downcast_ref::<BinaryExpr>()
+            .is_some_and(|binary| has_fixed_days(binary.left()) || has_fixed_days(binary.right()))
+}
+
+/// Whether the residual keeps `expr` as an operator over its operands, because
+/// the cuDF join AST evaluates it. The AST has no concatenation, bit shift or
+/// regular expression.
 /// A null-aware comparison depends on its operand types
 /// ([`ResidualShape::visit_null_aware_comparison`]).
 fn is_inline_operator(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
@@ -302,7 +343,7 @@ fn is_inline_operator(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool 
                 | Operator::RegexIMatch
                 | Operator::RegexNotMatch
                 | Operator::RegexNotIMatch
-        ) && !is_unchecked_ast_arithmetic(expr, schema);
+        ) && !is_refused_ast_arithmetic(expr, schema);
     }
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
         return physical_expr_data_type(cast.expr(), schema)
@@ -314,19 +355,29 @@ fn is_inline_operator(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool 
         || expr.downcast_ref::<InListExpr>().is_some()
 }
 
-/// Whether `expr` is arithmetic the cuDF AST would evaluate without the checks
-/// DataFusion applies. The AST has no zero-divisor or overflow checks and no
-/// verified floating-point remainder, and it wraps timestamp arithmetic that
-/// Arrow checks. Decimal division uses the checked post-join filter.
-fn is_unchecked_ast_arithmetic(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
+/// Whether `expr` is arithmetic the cuDF AST does not evaluate with
+/// DataFusion's result. The AST evaluates arithmetic over some types only
+/// ([`is_ast_arithmetic_type`]). It has no zero-divisor or overflow checks for
+/// an integer division, no verified floating-point remainder, and it wraps
+/// timestamp arithmetic that Arrow checks. The filter over matched pairs
+/// evaluates all of these.
+fn is_refused_ast_arithmetic(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
     let Some(binary) = expr.downcast_ref::<BinaryExpr>() else {
         return false;
     };
+    let left_type = || physical_expr_data_type(binary.left(), schema);
     match binary.op() {
         Operator::Modulo => true,
-        Operator::Plus | Operator::Minus => is_checked_temporal_arithmetic(binary, schema),
         Operator::Divide => {
-            physical_expr_data_type(binary.left(), schema).map_or(true, |data_type| is_integral_type(&data_type))
+            left_type().map_or(true, |data_type| is_integral_type(&data_type) || !is_ast_arithmetic_type(&data_type))
+        },
+        Operator::Plus
+        | Operator::Minus
+        | Operator::Multiply
+        | Operator::BitwiseAnd
+        | Operator::BitwiseOr
+        | Operator::BitwiseXor => {
+            !is_interval_arithmetic(expr) && left_type().map_or(true, |data_type| !is_ast_arithmetic_type(&data_type))
         },
         _ => false,
     }

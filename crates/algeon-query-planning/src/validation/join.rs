@@ -3,16 +3,12 @@
 //! Join keys, output columns and residual columns must be input-qualified
 //! (`ColumnQualifier::Input` 0 or 1), because both inputs may produce a column
 //! of one name; an unqualified or out-of-range qualifier is a malformed plan.
-//! A residual predicate is checked against one of two evaluators, chosen by
-//! the form `classify_join` assigns. The cuDF mixed join evaluates its
-//! residual as an AST expression while matching, and the AST has no string
-//! functions, no `CASE`, no temporal casts, compares a `NaN` as distinct from
-//! itself, and divides integers without DataFusion's zero and overflow checks
-//! (`validate_join_residual_expr`). When the form is `KeyedEquiPostFilter`,
-//! the residual instead runs as a column-wise filter over the matched rows of
-//! an inner or semi join, and `validate_post_join_residual_expr` admits the wider
-//! column-wise set. Execution reads the same classification, so the set
-//! validated here is the set that runs.
+//! `validate_join_residual_expr` types a residual predicate over both inputs.
+//! `classify_join` decides which evaluator runs it: the cuDF join AST while
+//! matching when `ast_residual_type` accepts all of it, or else a column-wise
+//! filter over the matched rows of an inner or semi join. Execution reads the
+//! same classification. A residual that neither can run in its join is
+//! rejected here with the subexpression the AST refuses.
 
 use std::collections::BTreeSet;
 
@@ -25,17 +21,17 @@ use super::{
         validate_string_function_types, validate_unary_math_types,
     },
     types::{
-        is_integral_type, require_arithmetic_type, require_boolean, require_comparable_types, require_compatible_types,
-        require_date_or_timestamp, require_integral_type, require_power_type, require_remainder_type,
-        require_scalar_operator_key, require_scalar_operator_value, require_string,
+        require_arithmetic_type, require_boolean, require_comparable_types, require_compatible_types,
+        require_date_or_timestamp, require_integral_type, require_interval_resolution, require_power_type,
+        require_remainder_type, require_scalar_operator_key, require_scalar_operator_value, require_string,
         temporal_duration_binary_output_type,
     },
 };
 use crate::{
     backend::AnalysisContext,
-    capability::{JoinForm, classify_join, expr_family},
-    datatypes::{is_ast_null_aware_comparison_type, is_supported_arrow_cast, is_supported_ast_cast},
-    expr::{BinaryOp, ColumnQualifier, ColumnRef, DatePart, LiteralValue, UnaryMathOp, power_operands_can_fail},
+    capability::{JoinForm, ast_residual_type, classify_join, expr_family},
+    datatypes::is_supported_arrow_cast,
+    expr::{BinaryOp, ColumnQualifier, ColumnRef, DatePart, LiteralValue, UnaryMathOp},
     plan::{JoinNode, JoinOutputColumn, JoinSide, JoinType, NodeId},
 };
 
@@ -148,38 +144,25 @@ pub(crate) fn validate_join_capability(
         require_scalar_operator_key(&right_type, "join right key")?;
         require_comparable_types(&left_type, &right_type)?;
     }
-    // The AST checker runs first. Only when it refuses and the join form runs
-    // the residual as a post-join filter does the wider checker decide, so an
-    // AST-evaluable residual is never reported against the filter rules.
     if let Some(predicate) = &join.spec.residual_predicate {
-        let predicate_type = match validate_join_residual_expr(
-            predicate,
-            left_schema,
-            left_available,
-            right_schema,
-            right_available,
-            ctx,
-        ) {
-            Ok(data_type) => data_type,
-            Err(_error)
-                if matches!(
-                    classify_join(node_id, join, &[left_schema.as_ref(), right_schema.as_ref()]),
-                    Ok(JoinForm::KeyedEquiPostFilter)
-                ) =>
-            {
-                validate_post_join_residual_expr(
-                    predicate,
-                    left_schema,
-                    left_available,
-                    right_schema,
-                    right_available,
-                    ctx,
-                )?
-            },
-            Err(error) => return Err(error),
-        };
+        let predicate_type =
+            validate_join_residual_expr(predicate, left_schema, left_available, right_schema, right_available, ctx)?;
         require_boolean(&predicate_type, "join residual predicate")?;
         validate_join_residual_column_sides(predicate)?;
+        let inputs = [left_schema.as_ref(), right_schema.as_ref()];
+        if let Err(refusal) = ast_residual_type(predicate, &inputs)
+            && !matches!(classify_join(node_id, join, &inputs), Ok(JoinForm::KeyedEquiPostFilter))
+        {
+            return Err(QueryError::new(
+                QueryErrorCode::UnsupportedExpression,
+                "query_engine.join.validate_residual",
+                "the join AST does not evaluate this residual, and the join cannot filter its matched pairs instead",
+            )
+            .with_fact("reason", refusal.rule)
+            .with_fact("expression_family", expr_family(refusal.expression))
+            .with_fact("expression", refusal.expression)
+            .with_fact("join_type", &join.spec.join_type));
+        }
     }
 
     validate_join_type_projection(join)?;
@@ -476,14 +459,12 @@ pub(crate) fn walk_join_residual_column_sides(
     }
 }
 
-/// Type check of a residual the cuDF mixed join evaluates as an AST expression
-/// while matching. The AST admits columns, literals, `NOT`, null tests,
-/// numeric casts (`is_supported_ast_cast`), arithmetic without integer
-/// division, comparison, null-aware comparison of non-floating-point operands
-/// (`is_ast_null_aware_comparison_type`), boolean logic, literal `IN` lists
-/// and fixed-day `Date32` interval arithmetic. Every other family is
-/// `UnsupportedExpression` here and may still run through the post-join filter
-/// path.
+/// Type check of a residual. The admitted set is what the column-wise filter
+/// over matched rows evaluates (`JoinForm::KeyedEquiPostFilter`): the
+/// single-input expression set with both inputs' columns in scope. The join AST
+/// evaluates a subset of it, which `ast_residual_type` decides. The declared
+/// output type of a binary arithmetic node is kept, since it carries the
+/// decimal division scale.
 fn validate_join_residual_expr(
     expr: &Expr,
     left_schema: &SchemaRef,
@@ -508,14 +489,6 @@ fn validate_join_residual_expr(
             .with_fact("column", column.name())
             .with_fact("qualifier", qualifier.map(ToString::to_string).unwrap_or_else(|| "none".to_string()))),
         },
-        Expr::Literal(LiteralValue::Null(data_type)) => Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.validate_residual",
-            "native join residual AST has no NULL literal",
-        )
-        .with_fact("expression_family", expr_family(expr))
-        .with_fact("expression", expr)
-        .with_fact("data_type", format!("{data_type:?}"))),
         Expr::Literal(value) => validate_literal(value, ctx),
         Expr::Not(expr) => {
             let data_type =
@@ -532,16 +505,122 @@ fn validate_join_residual_expr(
         Expr::Cast { expr, target_type } => {
             let source_type =
                 validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
-            if !is_supported_ast_cast(&source_type, target_type, ctx.backend()) {
+            if !is_supported_arrow_cast(&source_type, target_type, ctx.backend()) {
                 return Err(QueryError::new(
-                    QueryErrorCode::UnsupportedExpression,
+                    QueryErrorCode::UnsupportedType,
                     "query_engine.join.validate_residual",
-                    "native join residual cast is not supported by the cudf AST contract",
+                    "native join residual cast source and target types are not supported",
                 )
                 .with_fact("source_type", format!("{source_type:?}"))
                 .with_fact("target_type", format!("{target_type:?}")));
             }
             Ok(target_type.clone())
+        },
+        Expr::Lower(expr) | Expr::Upper(expr) => validate_join_string_unary_expr(
+            expr,
+            left_schema,
+            left_available,
+            right_schema,
+            right_available,
+            "join residual string case input",
+            ctx,
+        ),
+        Expr::StringContains { expr, .. } | Expr::StartsWith { expr, .. } | Expr::EndsWith { expr, .. } => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            require_string(&data_type, "join residual string predicate input")?;
+            Ok(ArrowDataType::Boolean)
+        },
+        Expr::StringLength { expr, output_type, .. } => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            require_string(&data_type, "join residual string length input")?;
+            require_integral_type(output_type, "join residual string length output")?;
+            Ok(output_type.clone())
+        },
+        Expr::StringFunction { function, expr, output_type } => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            validate_string_function_types(function, &data_type, output_type)?;
+            Ok(output_type.clone())
+        },
+        Expr::ListFunction { function, expr, output_type } => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            validate_list_function_types(function, &data_type, output_type)?;
+            Ok(output_type.clone())
+        },
+        Expr::Extremum { exprs, output_type, .. } => {
+            for expr in exprs {
+                let data_type =
+                    validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+                validate_extremum_types(&data_type, output_type)?;
+            }
+            Ok(output_type.clone())
+        },
+        Expr::RegexpReplace { expr, output_type, .. } => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            require_string(&data_type, "join residual REGEXP_REPLACE input")?;
+            require_string(output_type, "join residual REGEXP_REPLACE output")?;
+            Ok(output_type.clone())
+        },
+        Expr::Extract { field, expr } => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            if !DatePart::POST_JOIN_EXTRACT_FIELDS.contains(field) {
+                return Err(QueryError::new(
+                    QueryErrorCode::UnsupportedExpression,
+                    "query_engine.join.validate_residual",
+                    "join residual EXTRACT does not support this field",
+                )
+                .with_fact("field", field.to_string()));
+            }
+            require_date_or_timestamp(&data_type, "join residual EXTRACT input")?;
+            Ok(ArrowDataType::Int32)
+        },
+        Expr::Abs(expr) => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            require_arithmetic_type(&data_type, "join residual ABS input")?;
+            Ok(data_type)
+        },
+        Expr::UnaryMath { op, expr, output_type } => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            let (input_context, output_context) = join_residual_unary_math_type_contexts(*op);
+            validate_unary_math_types(*op, &data_type, output_type)?;
+            require_arithmetic_type(&data_type, input_context)?;
+            require_arithmetic_type(output_type, output_context)?;
+            Ok(output_type.clone())
+        },
+        Expr::Round { expr, output_type, .. } => {
+            let data_type =
+                validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+            require_arithmetic_type(&data_type, "join residual ROUND input")?;
+            require_arithmetic_type(output_type, "join residual ROUND output")?;
+            Ok(output_type.clone())
+        },
+        Expr::Concat(exprs) => {
+            if exprs.is_empty() {
+                return Err(QueryError::new(
+                    QueryErrorCode::UnsupportedExpression,
+                    "query_engine.join.validate_residual",
+                    "join residual CONCAT requires at least one argument",
+                ));
+            }
+            let mut output_type = ArrowDataType::Utf8;
+            for expr in exprs {
+                let data_type =
+                    validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+                require_string(&data_type, "join residual CONCAT input")?;
+                if data_type == ArrowDataType::Utf8View {
+                    output_type = ArrowDataType::Utf8View;
+                } else if data_type == ArrowDataType::LargeUtf8 && output_type != ArrowDataType::Utf8View {
+                    output_type = ArrowDataType::LargeUtf8;
+                }
+            }
+            Ok(output_type)
         },
         Expr::Binary { left, op, right, .. } if expr_is_interval_literal(left) || expr_is_interval_literal(right) => {
             validate_join_interval_binary_expr(
@@ -555,46 +634,44 @@ fn validate_join_residual_expr(
                 ctx,
             )
         },
-        Expr::Binary { left, op, right, .. } => {
+        Expr::Binary { left, op, right, output_type } => {
             let left_type =
                 validate_join_residual_expr(left, left_schema, left_available, right_schema, right_available, ctx)?;
             let right_type =
                 validate_join_residual_expr(right, left_schema, left_available, right_schema, right_available, ctx)?;
+            // Temporal arithmetic is resolved before the arithmetic rules
+            // below, which would reject a timestamp or duration operand.
+            if let Some(output_type) = temporal_duration_binary_output_type(*op, &left_type, &right_type)? {
+                return Ok(output_type);
+            }
             match op {
                 BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide => {
                     require_arithmetic_type(&left_type, "join residual arithmetic left operand")?;
                     require_arithmetic_type(&right_type, "join residual arithmetic right operand")?;
                     require_compatible_types(&left_type, &right_type, "join residual arithmetic operands", ctx)?;
-                    if *op == BinaryOp::Divide {
-                        require_no_ast_integer_division(&left_type)?;
-                    }
-                    Ok(left_type)
+                    Ok(output_type.clone().unwrap_or(left_type))
                 },
                 BinaryOp::Modulo => {
-                    require_integral_type(&left_type, "join residual modulo left operand")?;
-                    require_integral_type(&right_type, "join residual modulo right operand")?;
+                    require_remainder_type(&left_type, "join residual modulo left operand")?;
+                    require_remainder_type(&right_type, "join residual modulo right operand")?;
                     require_compatible_types(&left_type, &right_type, "join residual modulo operands", ctx)?;
-                    require_no_ast_integer_division(&left_type)?;
                     Ok(left_type)
                 },
                 BinaryOp::Power => {
                     require_power_type(&left_type, "join residual POWER base")?;
                     require_power_type(&right_type, "join residual POWER exponent")?;
-                    require_no_ast_checked_power(left, right)?;
                     Ok(ArrowDataType::Float64)
                 },
-                BinaryOp::BitwiseAnd | BinaryOp::BitwiseOr | BinaryOp::BitwiseXor => {
+                BinaryOp::BitwiseAnd
+                | BinaryOp::BitwiseOr
+                | BinaryOp::BitwiseXor
+                | BinaryOp::ShiftLeft
+                | BinaryOp::ShiftRight => {
                     require_integral_type(&left_type, "join residual bitwise left operand")?;
                     require_integral_type(&right_type, "join residual bitwise right operand")?;
                     require_compatible_types(&left_type, &right_type, "join residual bitwise operands", ctx)?;
                     Ok(left_type)
                 },
-                BinaryOp::ShiftLeft | BinaryOp::ShiftRight => Err(QueryError::new(
-                    QueryErrorCode::UnsupportedExpression,
-                    "query_engine.join.validate_residual",
-                    "native join residual AST does not support bit-shift operators",
-                )
-                .with_fact("operator", op.to_string())),
                 BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
                     require_comparable_types(&left_type, &right_type)?;
                     Ok(ArrowDataType::Boolean)
@@ -606,6 +683,14 @@ fn validate_join_residual_expr(
                 },
             }
         },
+        Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right } => {
+            let left_type =
+                validate_join_residual_expr(left, left_schema, left_available, right_schema, right_available, ctx)?;
+            let right_type =
+                validate_join_residual_expr(right, left_schema, left_available, right_schema, right_available, ctx)?;
+            require_comparable_types(&left_type, &right_type)?;
+            Ok(ArrowDataType::Boolean)
+        },
         Expr::InList { expr, list, .. } => {
             let expr_type =
                 validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
@@ -613,7 +698,7 @@ fn validate_join_residual_expr(
                 return Err(QueryError::new(
                     QueryErrorCode::UnsupportedExpression,
                     "query_engine.join.validate_residual",
-                    "native join residual IN list must not be empty",
+                    "join residual IN list must not be empty",
                 ));
             }
             for item in list {
@@ -621,446 +706,18 @@ fn validate_join_residual_expr(
                     return Err(QueryError::new(
                         QueryErrorCode::UnsupportedExpression,
                         "query_engine.join.validate_residual",
-                        "native join residual IN list values must be literals",
+                        "join residual IN list values must be literals",
                     ));
                 };
                 if matches!(value, LiteralValue::Null(_)) {
                     return Err(QueryError::new(
                         QueryErrorCode::UnsupportedExpression,
                         "query_engine.join.validate_residual",
-                        "native join residual IN list does not yet model SQL null-containing list semantics",
+                        "join residual IN list does not yet model SQL null-containing list semantics",
                     ));
                 }
                 let item_type = validate_literal(value, ctx)?;
                 require_compatible_types(&expr_type, &item_type, "join residual IN list value", ctx)?;
-            }
-            Ok(ArrowDataType::Boolean)
-        },
-        Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right } => {
-            let left_type =
-                validate_join_residual_expr(left, left_schema, left_available, right_schema, right_available, ctx)?;
-            let right_type =
-                validate_join_residual_expr(right, left_schema, left_available, right_schema, right_available, ctx)?;
-            require_comparable_types(&left_type, &right_type)?;
-            if !is_ast_null_aware_comparison_type(&left_type) || !is_ast_null_aware_comparison_type(&right_type) {
-                return Err(QueryError::new(
-                    QueryErrorCode::UnsupportedType,
-                    "query_engine.join.validate_residual",
-                    "native join residual AST compares NaN as distinct from itself, unlike DataFusion",
-                )
-                .with_fact("reason", "join_residual_null_aware_float_comparison_unsupported")
-                .with_fact("left_type", format!("{left_type:?}"))
-                .with_fact("right_type", format!("{right_type:?}")));
-            }
-            Ok(ArrowDataType::Boolean)
-        },
-        Expr::Alias { expr, .. } => {
-            validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)
-        },
-        Expr::TryCast { .. }
-        | Expr::Like { .. }
-        | Expr::Substring { .. }
-        | Expr::Lower(_)
-        | Expr::Upper(_)
-        | Expr::Trim { .. }
-        | Expr::LTrim { .. }
-        | Expr::RTrim { .. }
-        | Expr::StringContains { .. }
-        | Expr::StartsWith { .. }
-        | Expr::EndsWith { .. }
-        | Expr::StringLength { .. }
-        | Expr::StringFunction { .. }
-        | Expr::ListFunction { .. }
-        | Expr::RegexpReplace { .. }
-        | Expr::Concat(_)
-        | Expr::Extremum { .. }
-        | Expr::Abs(_)
-        | Expr::UnaryMath { .. }
-        | Expr::Round { .. }
-        | Expr::Case { .. }
-        | Expr::Extract { .. }
-        | Expr::DateTrunc { .. } => Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.validate_residual",
-            "native join residual predicates do not yet support this expression family",
-        )
-        .with_fact("expression_family", expr_family(expr))
-        .with_fact("expression", expr)),
-    }
-}
-
-/// Type check of a residual that runs as a column-wise filter over the matched
-/// rows of an inner or semi join (`JoinForm::KeyedEquiPostFilter`). The admitted set is
-/// the single-input expression set with both inputs' columns in scope; the
-/// declared output type of a binary arithmetic node is kept, since it carries
-/// the decimal division scale.
-fn validate_post_join_residual_expr(
-    expr: &Expr,
-    left_schema: &SchemaRef,
-    left_available: &BTreeSet<String>,
-    right_schema: &SchemaRef,
-    right_available: &BTreeSet<String>,
-    ctx: AnalysisContext<'_>,
-) -> Result<ArrowDataType> {
-    match expr {
-        Expr::Column(column) => match column.qualifier() {
-            Some(ColumnQualifier::Input { index: 0 }) => {
-                validate_column(column.name(), left_schema, left_available, ctx)
-            },
-            Some(ColumnQualifier::Input { index: 1 }) => {
-                validate_column(column.name(), right_schema, right_available, ctx)
-            },
-            qualifier => Err(QueryError::new(
-                QueryErrorCode::InvalidPlan,
-                "query_engine.join.validate_residual",
-                "post-join residual column must be input-qualified",
-            )
-            .with_fact("column", column.name())
-            .with_fact("qualifier", qualifier.map(ToString::to_string).unwrap_or_else(|| "none".to_string()))),
-        },
-        Expr::Literal(value) => validate_literal(value, ctx),
-        Expr::Not(expr) => {
-            let data_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            require_boolean(&data_type, "post-join residual NOT argument")?;
-            Ok(ArrowDataType::Boolean)
-        },
-        Expr::IsNull(expr) | Expr::IsNotNull(expr) => {
-            let data_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            require_scalar_operator_value(&data_type, "post-join residual IS NULL input")?;
-            Ok(ArrowDataType::Boolean)
-        },
-        Expr::Cast { expr, target_type } => {
-            let source_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            if !is_supported_arrow_cast(&source_type, target_type, ctx.backend()) {
-                return Err(QueryError::new(
-                    QueryErrorCode::UnsupportedType,
-                    "query_engine.join.validate_residual",
-                    "native post-join residual cast source and target types are not supported",
-                )
-                .with_fact("source_type", format!("{source_type:?}"))
-                .with_fact("target_type", format!("{target_type:?}")));
-            }
-            Ok(target_type.clone())
-        },
-        Expr::Lower(expr) | Expr::Upper(expr) => validate_post_join_string_unary_expr(
-            expr,
-            left_schema,
-            left_available,
-            right_schema,
-            right_available,
-            "post-join residual string case input",
-            ctx,
-        ),
-        Expr::StringContains { expr, .. } | Expr::StartsWith { expr, .. } | Expr::EndsWith { expr, .. } => {
-            let data_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            require_string(&data_type, "post-join residual string predicate input")?;
-            Ok(ArrowDataType::Boolean)
-        },
-        Expr::StringLength { expr, output_type, .. } => {
-            let data_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            require_string(&data_type, "post-join residual string length input")?;
-            require_integral_type(output_type, "post-join residual string length output")?;
-            Ok(output_type.clone())
-        },
-        Expr::StringFunction { function, expr, output_type } => {
-            let data_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            validate_string_function_types(function, &data_type, output_type)?;
-            Ok(output_type.clone())
-        },
-        Expr::ListFunction { function, expr, output_type } => {
-            let data_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            validate_list_function_types(function, &data_type, output_type)?;
-            Ok(output_type.clone())
-        },
-        Expr::Extremum { exprs, output_type, .. } => {
-            for expr in exprs {
-                let data_type = validate_post_join_residual_expr(
-                    expr,
-                    left_schema,
-                    left_available,
-                    right_schema,
-                    right_available,
-                    ctx,
-                )?;
-                validate_extremum_types(&data_type, output_type)?;
-            }
-            Ok(output_type.clone())
-        },
-        Expr::RegexpReplace { expr, output_type, .. } => {
-            let data_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            require_string(&data_type, "post-join residual REGEXP_REPLACE input")?;
-            require_string(output_type, "post-join residual REGEXP_REPLACE output")?;
-            Ok(output_type.clone())
-        },
-        Expr::Extract { field, expr } => {
-            let data_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            if !DatePart::POST_JOIN_EXTRACT_FIELDS.contains(field) {
-                return Err(QueryError::new(
-                    QueryErrorCode::UnsupportedExpression,
-                    "query_engine.join.validate_residual",
-                    "post-join residual EXTRACT does not support this field",
-                )
-                .with_fact("field", field.to_string()));
-            }
-            require_date_or_timestamp(&data_type, "post-join residual EXTRACT input")?;
-            Ok(ArrowDataType::Int32)
-        },
-        Expr::Abs(expr) => {
-            let data_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            require_arithmetic_type(&data_type, "post-join residual ABS input")?;
-            Ok(data_type)
-        },
-        Expr::UnaryMath { op, expr, output_type } => {
-            let data_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            let (input_context, output_context) = post_join_residual_unary_math_type_contexts(*op);
-            validate_unary_math_types(*op, &data_type, output_type)?;
-            require_arithmetic_type(&data_type, input_context)?;
-            require_arithmetic_type(output_type, output_context)?;
-            Ok(output_type.clone())
-        },
-        Expr::Round { expr, output_type, .. } => {
-            let data_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            require_arithmetic_type(&data_type, "post-join residual ROUND input")?;
-            require_arithmetic_type(output_type, "post-join residual ROUND output")?;
-            Ok(output_type.clone())
-        },
-        Expr::Concat(exprs) => {
-            if exprs.is_empty() {
-                return Err(QueryError::new(
-                    QueryErrorCode::UnsupportedExpression,
-                    "query_engine.join.validate_residual",
-                    "post-join residual CONCAT requires at least one argument",
-                ));
-            }
-            let mut output_type = ArrowDataType::Utf8;
-            for expr in exprs {
-                let data_type = validate_post_join_residual_expr(
-                    expr,
-                    left_schema,
-                    left_available,
-                    right_schema,
-                    right_available,
-                    ctx,
-                )?;
-                require_string(&data_type, "post-join residual CONCAT input")?;
-                if data_type == ArrowDataType::Utf8View {
-                    output_type = ArrowDataType::Utf8View;
-                } else if data_type == ArrowDataType::LargeUtf8 && output_type != ArrowDataType::Utf8View {
-                    output_type = ArrowDataType::LargeUtf8;
-                }
-            }
-            Ok(output_type)
-        },
-        Expr::Binary { left, op, right, .. } if expr_is_interval_literal(left) || expr_is_interval_literal(right) => {
-            validate_post_join_interval_binary_expr(
-                left,
-                *op,
-                right,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )
-        },
-        Expr::Binary { left, op, right, output_type } => {
-            let left_type = validate_post_join_residual_expr(
-                left,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            let right_type = validate_post_join_residual_expr(
-                right,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            // Temporal arithmetic is resolved before the arithmetic rules
-            // below, which would reject a timestamp or duration operand.
-            if let Some(output_type) = temporal_duration_binary_output_type(*op, &left_type, &right_type)? {
-                return Ok(output_type);
-            }
-            match op {
-                BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide => {
-                    require_arithmetic_type(&left_type, "post-join residual arithmetic left operand")?;
-                    require_arithmetic_type(&right_type, "post-join residual arithmetic right operand")?;
-                    require_compatible_types(&left_type, &right_type, "post-join residual arithmetic operands", ctx)?;
-                    Ok(output_type.clone().unwrap_or(left_type))
-                },
-                BinaryOp::Modulo => {
-                    require_remainder_type(&left_type, "post-join residual modulo left operand")?;
-                    require_remainder_type(&right_type, "post-join residual modulo right operand")?;
-                    require_compatible_types(&left_type, &right_type, "post-join residual modulo operands", ctx)?;
-                    Ok(left_type)
-                },
-                BinaryOp::Power => {
-                    require_power_type(&left_type, "post-join residual POWER base")?;
-                    require_power_type(&right_type, "post-join residual POWER exponent")?;
-                    Ok(ArrowDataType::Float64)
-                },
-                BinaryOp::BitwiseAnd
-                | BinaryOp::BitwiseOr
-                | BinaryOp::BitwiseXor
-                | BinaryOp::ShiftLeft
-                | BinaryOp::ShiftRight => {
-                    require_integral_type(&left_type, "post-join residual bitwise left operand")?;
-                    require_integral_type(&right_type, "post-join residual bitwise right operand")?;
-                    require_compatible_types(&left_type, &right_type, "post-join residual bitwise operands", ctx)?;
-                    Ok(left_type)
-                },
-                BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
-                    require_comparable_types(&left_type, &right_type)?;
-                    Ok(ArrowDataType::Boolean)
-                },
-                BinaryOp::And | BinaryOp::Or => {
-                    require_boolean(&left_type, "post-join residual logical left operand")?;
-                    require_boolean(&right_type, "post-join residual logical right operand")?;
-                    Ok(ArrowDataType::Boolean)
-                },
-            }
-        },
-        Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right } => {
-            let left_type = validate_post_join_residual_expr(
-                left,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            let right_type = validate_post_join_residual_expr(
-                right,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            require_comparable_types(&left_type, &right_type)?;
-            Ok(ArrowDataType::Boolean)
-        },
-        Expr::InList { expr, list, .. } => {
-            let expr_type = validate_post_join_residual_expr(
-                expr,
-                left_schema,
-                left_available,
-                right_schema,
-                right_available,
-                ctx,
-            )?;
-            if list.is_empty() {
-                return Err(QueryError::new(
-                    QueryErrorCode::UnsupportedExpression,
-                    "query_engine.join.validate_residual",
-                    "post-join residual IN list must not be empty",
-                ));
-            }
-            for item in list {
-                let Expr::Literal(value) = item else {
-                    return Err(QueryError::new(
-                        QueryErrorCode::UnsupportedExpression,
-                        "query_engine.join.validate_residual",
-                        "post-join residual IN list values must be literals",
-                    ));
-                };
-                if matches!(value, LiteralValue::Null(_)) {
-                    return Err(QueryError::new(
-                        QueryErrorCode::UnsupportedExpression,
-                        "query_engine.join.validate_residual",
-                        "post-join residual IN list does not yet model SQL null-containing list semantics",
-                    ));
-                }
-                let item_type = validate_literal(value, ctx)?;
-                require_compatible_types(&expr_type, &item_type, "post-join residual IN list value", ctx)?;
             }
             Ok(ArrowDataType::Boolean)
         },
@@ -1069,10 +726,10 @@ fn validate_post_join_residual_expr(
                 return Err(QueryError::new(
                     QueryErrorCode::UnsupportedExpression,
                     "query_engine.join.validate_residual",
-                    "post-join residual CASE requires at least one WHEN branch",
+                    "join residual CASE requires at least one WHEN branch",
                 ));
             }
-            let else_type = validate_post_join_residual_expr(
+            let else_type = validate_join_residual_expr(
                 else_expr,
                 left_schema,
                 left_available,
@@ -1081,7 +738,7 @@ fn validate_post_join_residual_expr(
                 ctx,
             )?;
             for branch in branches {
-                let when_type = validate_post_join_residual_expr(
+                let when_type = validate_join_residual_expr(
                     &branch.when,
                     left_schema,
                     left_available,
@@ -1089,8 +746,8 @@ fn validate_post_join_residual_expr(
                     right_available,
                     ctx,
                 )?;
-                require_boolean(&when_type, "post-join residual CASE WHEN predicate")?;
-                let then_type = validate_post_join_residual_expr(
+                require_boolean(&when_type, "join residual CASE WHEN predicate")?;
+                let then_type = validate_join_residual_expr(
                     &branch.then,
                     left_schema,
                     left_available,
@@ -1098,12 +755,12 @@ fn validate_post_join_residual_expr(
                     right_available,
                     ctx,
                 )?;
-                require_compatible_types(&else_type, &then_type, "post-join residual CASE branch result", ctx)?;
+                require_compatible_types(&else_type, &then_type, "join residual CASE branch result", ctx)?;
             }
             Ok(else_type)
         },
         Expr::Alias { expr, .. } => {
-            validate_post_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)
+            validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)
         },
         Expr::TryCast { .. }
         | Expr::Like { .. }
@@ -1114,14 +771,14 @@ fn validate_post_join_residual_expr(
         | Expr::DateTrunc { .. } => Err(QueryError::new(
             QueryErrorCode::UnsupportedExpression,
             "query_engine.join.validate_residual",
-            "post-join residual predicates do not yet support this expression family",
+            "join residual predicates do not yet support this expression family",
         )
         .with_fact("expression_family", expr_family(expr))
         .with_fact("expression", expr)),
     }
 }
 
-fn validate_post_join_string_unary_expr(
+fn validate_join_string_unary_expr(
     expr: &Expr,
     left_schema: &SchemaRef,
     left_available: &BTreeSet<String>,
@@ -1130,8 +787,7 @@ fn validate_post_join_string_unary_expr(
     context: &'static str,
     ctx: AnalysisContext<'_>,
 ) -> Result<ArrowDataType> {
-    let data_type =
-        validate_post_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
+    let data_type = validate_join_residual_expr(expr, left_schema, left_available, right_schema, right_available, ctx)?;
     require_string(&data_type, context)?;
     Ok(data_type)
 }
@@ -1159,8 +815,6 @@ fn validate_join_interval_binary_expr(
             "join residual interval arithmetic requires exactly one interval literal operand",
         ));
     }
-    let interval = if left_interval { left } else { right };
-    validate_fixed_day_interval_literal(interval)?;
     let operand = if left_interval {
         if op != BinaryOp::Add {
             return Err(QueryError::new(
@@ -1180,68 +834,10 @@ fn validate_join_interval_binary_expr(
         }
         left
     };
-    // The AST has no timestamp arithmetic. A Date32 plus a whole number of
-    // days is an integer add on the day count, which is why the interval must
-    // carry no months and a day-resolution nanosecond part.
     let operand_type =
         validate_join_residual_expr(operand, left_schema, left_available, right_schema, right_available, ctx)?;
-    if operand_type != ArrowDataType::Date32 {
-        return Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.validate_residual",
-            "join residual AST interval arithmetic currently supports only Date32 fixed-day operands",
-        )
-        .with_fact("operand_type", format!("{operand_type:?}")));
-    }
-    Ok(operand_type)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "expression/join residual validation threads the shared schema pair plus the backend context"
-)]
-fn validate_post_join_interval_binary_expr(
-    left: &Expr,
-    op: BinaryOp,
-    right: &Expr,
-    left_schema: &SchemaRef,
-    left_available: &BTreeSet<String>,
-    right_schema: &SchemaRef,
-    right_available: &BTreeSet<String>,
-    ctx: AnalysisContext<'_>,
-) -> Result<ArrowDataType> {
-    let left_interval = expr_is_interval_literal(left);
-    let right_interval = expr_is_interval_literal(right);
-    if left_interval == right_interval {
-        return Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.validate_residual",
-            "post-join residual interval arithmetic requires exactly one interval literal operand",
-        ));
-    }
-    let operand = if left_interval {
-        if op != BinaryOp::Add {
-            return Err(QueryError::new(
-                QueryErrorCode::UnsupportedExpression,
-                "query_engine.join.validate_residual",
-                "post-join residual interval arithmetic supports interval + datetime but not interval minus datetime",
-            ));
-        }
-        right
-    } else {
-        if !matches!(op, BinaryOp::Add | BinaryOp::Subtract) {
-            return Err(QueryError::new(
-                QueryErrorCode::UnsupportedExpression,
-                "query_engine.join.validate_residual",
-                "post-join residual interval arithmetic supports only datetime plus/minus interval",
-            ));
-        }
-        right_interval.then_some(()).expect("right interval was checked above");
-        left
-    };
-    let operand_type =
-        validate_post_join_residual_expr(operand, left_schema, left_available, right_schema, right_available, ctx)?;
-    require_date_or_timestamp(&operand_type, "post-join residual interval datetime operand")?;
+    let interval = if left_interval { left } else { right };
+    require_interval_resolution(&operand_type, interval, "join residual interval datetime operand")?;
     Ok(operand_type)
 }
 
@@ -1249,64 +845,14 @@ fn expr_is_interval_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal(LiteralValue::IntervalMonthDayNano { .. }))
 }
 
-fn validate_fixed_day_interval_literal(expr: &Expr) -> Result<()> {
-    let Expr::Literal(LiteralValue::IntervalMonthDayNano { months, nanoseconds, .. }) = expr else {
-        return Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.validate_residual",
-            "join residual interval arithmetic requires an interval literal",
-        ));
-    };
-    const NANOS_PER_DAY: i64 = 86_400_000_000_000;
-    if *months != 0 || *nanoseconds % NANOS_PER_DAY != 0 {
-        return Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.validate_residual",
-            "join residual AST interval arithmetic currently supports only fixed day-resolution intervals",
-        )
-        .with_fact("months", *months)
-        .with_fact("nanoseconds", *nanoseconds));
-    }
-    Ok(())
-}
-
-/// The cudf AST divides without the zero-divisor and overflow checks that
-/// DataFusion applies to integer `/` and `%`.
-fn require_no_ast_integer_division(operand_type: &ArrowDataType) -> Result<()> {
-    if is_integral_type(operand_type) {
-        return Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.validate_residual",
-            "native join residual AST does not evaluate integer division or remainder",
-        )
-        .with_fact("operand_type", format!("{operand_type:?}")));
-    }
-    Ok(())
-}
-
-/// The cudf AST raises zero to a negative power without failing, as IEEE 754
-/// does, so it takes only a power whose literal operand rules that out.
-fn require_no_ast_checked_power(base: &Expr, exponent: &Expr) -> Result<()> {
-    if power_operands_can_fail(base, exponent) {
-        return Err(QueryError::new(
-            QueryErrorCode::UnsupportedExpression,
-            "query_engine.join.validate_residual",
-            "native join residual AST does not evaluate a POWER that can fail",
-        )
-        .with_fact("base", base.to_string())
-        .with_fact("exponent", exponent.to_string()));
-    }
-    Ok(())
-}
-
-fn post_join_residual_unary_math_type_contexts(op: UnaryMathOp) -> (&'static str, &'static str) {
+fn join_residual_unary_math_type_contexts(op: UnaryMathOp) -> (&'static str, &'static str) {
     match op {
-        UnaryMathOp::Negate => ("post-join residual NEGATE input", "post-join residual NEGATE output"),
-        UnaryMathOp::Sqrt => ("post-join residual SQRT input", "post-join residual SQRT output"),
-        UnaryMathOp::Ln => ("post-join residual LN input", "post-join residual LN output"),
-        UnaryMathOp::Exp => ("post-join residual EXP input", "post-join residual EXP output"),
-        UnaryMathOp::Floor => ("post-join residual FLOOR input", "post-join residual FLOOR output"),
-        UnaryMathOp::Ceil => ("post-join residual CEIL input", "post-join residual CEIL output"),
+        UnaryMathOp::Negate => ("join residual NEGATE input", "join residual NEGATE output"),
+        UnaryMathOp::Sqrt => ("join residual SQRT input", "join residual SQRT output"),
+        UnaryMathOp::Ln => ("join residual LN input", "join residual LN output"),
+        UnaryMathOp::Exp => ("join residual EXP input", "join residual EXP output"),
+        UnaryMathOp::Floor => ("join residual FLOOR input", "join residual FLOOR output"),
+        UnaryMathOp::Ceil => ("join residual CEIL input", "join residual CEIL output"),
     }
 }
 

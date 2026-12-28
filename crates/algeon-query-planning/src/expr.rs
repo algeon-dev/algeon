@@ -68,6 +68,29 @@ pub fn interval_month_day_nano(expr: &Expr) -> Option<(i32, i32, i64)> {
     Some((*months, *days, *nanoseconds))
 }
 
+/// Splits `date + interval`, `interval + date` or `date - interval` into the
+/// date operand and a signed day count, when the interval has one
+/// ([`LiteralValue::fixed_interval_days`]).
+///
+/// The join AST compares `a` with `b + days` by comparing `a - b` with `days`.
+#[doc(hidden)]
+pub fn fixed_day_date_offset(expr: &Expr) -> Option<(&Expr, i32)> {
+    let fixed_days = |expr: &Expr| match expr {
+        Expr::Literal(value) => value.fixed_interval_days(),
+        _ => None,
+    };
+    match expr {
+        Expr::Alias { expr, .. } => fixed_day_date_offset(expr),
+        Expr::Binary { left, op: BinaryOp::Add, right, .. } => match (fixed_days(left), fixed_days(right)) {
+            (Some(days), None) => Some((right, days)),
+            (None, Some(days)) => Some((left, days)),
+            _ => None,
+        },
+        Expr::Binary { left, op: BinaryOp::Subtract, right, .. } => Some((left, -fixed_days(right)?)),
+        _ => None,
+    }
+}
+
 /// Scalar expression IR used by native query-plan nodes.
 ///
 /// `Expr` describes logical expression structure independently of DataFusion's

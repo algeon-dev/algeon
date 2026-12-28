@@ -116,10 +116,11 @@ Examples include floating-point remainder, integer division or remainder
 by a literal other than `0` or `-1`, and `power` with a literal exponent
 that is not negative.
 
-When these operations or unsupported join casts read both inputs, they
-require a separate check after matching. Without a checked operation to
-trigger that step, the join stays on DataFusion. A `power` that cannot fail
-is the exception: any native join evaluates it while matching.
+When they read both inputs, these operations run after matching, and so do
+decimal arithmetic, arithmetic on integers narrower than 32 bits, a `NULL`
+literal and most casts. One such part moves the whole condition there. Joins
+that cannot check pairs after matching stay on DataFusion. A `power` that
+cannot fail is the exception: any native join evaluates it while matching.
 
 </details>
 

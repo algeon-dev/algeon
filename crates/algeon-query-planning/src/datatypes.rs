@@ -277,6 +277,24 @@ pub fn is_ast_null_aware_comparison_type(data_type: &ArrowDataType) -> bool {
     !data_type.is_floating()
 }
 
+/// Returns whether the cuDF AST evaluates arithmetic over operands of
+/// `data_type` with DataFusion's result.
+///
+/// The AST has no `Decimal128` arithmetic. It computes integers narrower than
+/// 32 bits in `Int32`, where DataFusion wraps at the operand width, and it
+/// then compares the `Int32` result only with other `Int32` values.
+pub fn is_ast_arithmetic_type(data_type: &ArrowDataType) -> bool {
+    matches!(
+        data_type,
+        ArrowDataType::Int32
+            | ArrowDataType::Int64
+            | ArrowDataType::UInt32
+            | ArrowDataType::UInt64
+            | ArrowDataType::Float32
+            | ArrowDataType::Float64
+    )
+}
+
 /// Returns whether the cuDF AST evaluates an explicit cast.
 ///
 /// The AST casts integer, floating-point, and decimal values to its
@@ -289,10 +307,15 @@ pub fn is_supported_ast_cast(
     target_type: &ArrowDataType,
     backend: &dyn BackendCapabilities,
 ) -> bool {
+    is_ast_cast(source_type, target_type) && is_supported_arrow_cast(source_type, target_type, backend)
+}
+
+/// [`is_supported_ast_cast`] without the question whether the backend supports
+/// the cast at all, which expression validation answers separately.
+pub(crate) fn is_ast_cast(source_type: &ArrowDataType, target_type: &ArrowDataType) -> bool {
     is_ast_cast_target(target_type)
         && (source_type.is_integer()
             || matches!(source_type, ArrowDataType::Float32 | ArrowDataType::Float64 | ArrowDataType::Decimal128(_, _)))
-        && is_supported_arrow_cast(source_type, target_type, backend)
         && !cast_can_fail_at_runtime(source_type, target_type)
 }
 

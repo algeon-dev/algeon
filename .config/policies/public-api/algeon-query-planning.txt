@@ -201,7 +201,6 @@ pub query_planning::capability::Reason::OutputLineageProjectionColumnResolution
 pub query_planning::capability::Reason::OutputLineageProjectionFieldIndexOutOfRange
 pub query_planning::capability::Reason::OutputLineageWindowMissingInput
 pub query_planning::capability::Reason::PlanValidation(query_planning::capability::UnsupportedPart)
-pub query_planning::capability::Reason::PostJoinResidualFilterRequiresOneShotEquiJoin
 pub query_planning::capability::Reason::ProjectionTransparentResidencyConsumerNotProjection
 pub query_planning::capability::Reason::ProjectionTransparentResidencyMissingProducer
 pub query_planning::capability::Reason::ProjectionTransparentResidencyMissingProjection
@@ -564,6 +563,7 @@ pub fn query_planning::datatypes::arrow_fixed_width_byte_size(&arrow_schema::dat
 pub fn query_planning::datatypes::cast_can_fail_at_runtime(&arrow_schema::datatype::DataType, &arrow_schema::datatype::DataType) -> bool
 pub fn query_planning::datatypes::diagnostic_arrow_type(&arrow_schema::datatype::DataType) -> alloc::string::String
 pub fn query_planning::datatypes::is_arrow_fixed_width(&arrow_schema::datatype::DataType) -> bool
+pub fn query_planning::datatypes::is_ast_arithmetic_type(&arrow_schema::datatype::DataType) -> bool
 pub fn query_planning::datatypes::is_ast_cast_target(&arrow_schema::datatype::DataType) -> bool
 pub fn query_planning::datatypes::is_ast_null_aware_comparison_type(&arrow_schema::datatype::DataType) -> bool
 pub fn query_planning::datatypes::is_narrow_decimal_carry_type(&arrow_schema::datatype::DataType) -> bool

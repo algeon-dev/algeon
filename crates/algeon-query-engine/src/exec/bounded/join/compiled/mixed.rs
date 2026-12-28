@@ -1,10 +1,10 @@
 //! Keyed joins whose residual predicate is evaluated while matching (`MixedKeyedResidual`).
 //!
-//! The planner picks this strategy for keyed inner, left, full, semi and anti joins whose residual
-//! can run inside the matching kernel. For an inner join, a residual containing CASE, IS DISTINCT
-//! FROM, IS NOT DISTINCT FROM or an operation that can fail filters after matching and goes to the
-//! one-shot path (`residual.rs`); other join types reject such a residual during planning. Large inputs use
-//! the partitioned variant instead (`partitioned/mixed_keyed.rs`).
+//! The planner picks this strategy for keyed inner, left, full, semi and anti joins when the cuDF
+//! join AST evaluates the whole residual. When it refuses any part, an inner join and a semi join
+//! that builds its right side filter after matching instead (`residual.rs`), and planning rejects
+//! every other join, naming the part. Large inputs use the partitioned variant instead
+//! (`partitioned/mixed_keyed.rs`).
 //!
 //! The cuDF primitive is the mixed join: it hashes the equality keys and evaluates the lowered AST
 //! predicate on each candidate pair. The call has two steps. `mixed_*_join_size_data` counts the

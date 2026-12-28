@@ -85,7 +85,8 @@ fn native_query_rejects_unsupported_join_residual_cast_before_source_read() {
 
     assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
     assert_eq!(error.operation(), "query_engine.join.validate_residual");
-    assert_eq!(error.fact_value("target_type"), Some("Int32"));
+    assert_eq!(error.fact_value("reason"), Some("join_residual_cast_not_supported"));
+    assert_eq!(error.fact_value("expression_family"), Some("cast"));
     assert!(error.fact_value("path").is_none());
 }
 
@@ -134,8 +135,7 @@ fn native_query_rejects_join_residual_operations_the_ast_cannot_check() {
     );
     assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
     assert_eq!(error.operation(), "query_engine.join.validate_residual");
-    assert_eq!(error.fact_value("source_type"), Some("Float64"));
-    assert_eq!(error.fact_value("target_type"), Some("Int64"));
+    assert_eq!(error.fact_value("reason"), Some("join_residual_cast_not_supported"));
 
     // The AST has no cast over temporal values, although the cast itself cannot fail.
     for (column, data_type) in [
@@ -152,7 +152,7 @@ fn native_query_rejects_join_residual_operations_the_ast_cannot_check() {
             widened_id(1, "id", "right_id"),
         );
         let error = residual_validation_error_with_schema(
-            JoinType::Inner,
+            JoinType::Left,
             vec![id_join_key()],
             temporal_to_integer,
             temporal_schema,
@@ -160,11 +160,13 @@ fn native_query_rejects_join_residual_operations_the_ast_cannot_check() {
         );
         assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression, "{data_type:?}");
         assert_eq!(error.operation(), "query_engine.join.validate_residual", "{data_type:?}");
-        assert_eq!(error.fact_value("source_type"), Some(format!("{data_type:?}").as_str()));
-        assert_eq!(error.fact_value("target_type"), Some("Int64"));
+        assert_eq!(error.fact_value("reason"), Some("join_residual_cast_not_supported"), "{data_type:?}");
     }
 
-    for op in [BinaryOp::Divide, BinaryOp::Modulo] {
+    for (op, rule) in [
+        (BinaryOp::Divide, "join_residual_integer_division_not_supported"),
+        (BinaryOp::Modulo, "join_residual_operator_not_supported"),
+    ] {
         let integer_arithmetic = Expr::binary(
             Expr::binary(widened_id(0, "id", "left_id"), op, widened_id(1, "id", "right_id")),
             BinaryOp::Gt,
@@ -179,7 +181,7 @@ fn native_query_rejects_join_residual_operations_the_ast_cannot_check() {
         );
         assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression, "{op:?}");
         assert_eq!(error.operation(), "query_engine.join.validate_residual", "{op:?}");
-        assert!(error.message().contains("integer division or remainder"), "{op:?}: {error}");
+        assert_eq!(error.fact_value("reason"), Some(rule), "{op:?}: {error}");
     }
 
     // The AST gives infinity for zero raised to a negative power, where SQL `POWER` fails. A literal exponent that
@@ -199,7 +201,7 @@ fn native_query_rejects_join_residual_operations_the_ast_cannot_check() {
     );
     assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
     assert_eq!(error.operation(), "query_engine.join.validate_residual");
-    assert!(error.message().contains("POWER that can fail"), "{error}");
+    assert_eq!(error.fact_value("reason"), Some("join_residual_power_that_can_fail_not_supported"), "{error}");
 
     let integer_power = Expr::binary(
         Expr::binary(widened_id(0, "id", "left_id"), BinaryOp::Power, widened_id(1, "id", "right_id")),
@@ -223,7 +225,6 @@ fn native_query_rejects_unsupported_residual_expression_families_before_source_r
     let cases = vec![
         ("LIKE", Expr::like(Expr::input_column(0, "id", "left_id"), "1%")),
         ("SUBSTRING", Expr::substring(Expr::input_column(0, "id", "left_id"), 1, Some(1))),
-        ("EXTRACT", Expr::extract(DatePart::Year, Expr::input_column(0, "id", "left_id"))),
     ];
 
     for (family, residual) in cases {
