@@ -14,10 +14,11 @@ use arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use query_planning::naming::unique_name_with_suffix_from;
 
 use super::{
-    AggregateNode, BoundedExecutionAttempt, CudfSortOptions, GpuDataFrame, NodeId, ResidentFrameStreamPayload,
+    AggregateNode, BoundedExecutionAttempt, CudfSortOptions, Exec, GpuDataFrame, NodeId, ResidentFrameStreamPayload,
     ResidentGpuFrame, Result, aggregate_frame_in_one_stage, aggregate_spec_requires_whole_input, budgeted_value,
-    cudf_query_error, execute_bounded_union, execute_compiled_bounded_aggregate_from_empty_input,
-    execute_compiled_bounded_aggregate_from_frame, execution_budget_token_for_boundary,
+    cudf_query_error, execute_bounded_unary, execute_bounded_union,
+    execute_compiled_bounded_aggregate_from_empty_input, execute_compiled_bounded_aggregate_from_frame,
+    execution_budget_token_for_boundary,
     hash_partition::{concatenate_rows, hash_partition_rows},
     lower_aggregate_spec_keys, observe_device_memory_bytes, run_budgeted,
 };
@@ -112,22 +113,19 @@ pub(super) fn aggregate_frame_by_partition(
 }
 
 /// Adds the position of each row to `input` as the column `column`.
+///
+/// The positions are allocated in the domain of the frame. A join or a union can leave its output
+/// in another domain than the attempt's, and a frame takes only columns of its own domain.
 fn with_row_order(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
     input: ResidentGpuFrame,
     column: &str,
 ) -> Result<ResidentGpuFrame> {
-    const OPERATION: &str = "query_engine.bounded.aggregate.row_order";
-    run_budgeted(execution, node_id, "compiled_aggregate_row_order", input.frame, |_, input, token, metrics| {
-        let frame = input.into_frame();
-        let positions = token
-            .run("dataframe::row_positions", |exec| frame.on(exec).row_positions())
-            .map_err(|error| cudf_query_error(OPERATION, "failed to number aggregate input rows", error))?;
-        frame
-            .with_column(column, budgeted_value(positions, metrics, OPERATION))
-            .map(GpuDataFrame::new)
-            .map_err(|error| cudf_query_error(OPERATION, "failed to add aggregate row positions", error))
+    execute_bounded_unary(execution, node_id, input.frame, |_, input, _| {
+        input.into_frame().on(Exec::RETAINED).with_position_column(column).map(GpuDataFrame::new).map_err(|error| {
+            cudf_query_error("query_engine.bounded.aggregate.row_order", "failed to number aggregate input rows", error)
+        })
     })
 }
 
