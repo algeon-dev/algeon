@@ -2392,7 +2392,8 @@ async fn distinct_edge_subquery_marks_undirected_edge_normalization_with_distinc
 /// A union of a scan and its endpoint swap holds the reverse of every edge, so
 /// an undirected call needs no normalization. The optimizer moves the swap and
 /// a widening cast into the scan. Branches that can read different rows, or
-/// name the same file column differently, prove nothing.
+/// name the same file column differently, prove nothing. Neither does a union
+/// with a third branch.
 #[tokio::test]
 async fn widening_cast_of_symmetric_edges_needs_no_normalization() {
     let ctx = SessionContext::new();
@@ -2451,6 +2452,15 @@ async fn widening_cast_of_symmetric_edges_needs_no_normalization() {
         ]);
     }
     cases.push((endpoints, ("FROM narrow".to_owned(), "src, dst FROM reordered".to_owned()), true));
+    // The third branch can add an edge without its reverse.
+    cases.push((
+        endpoints,
+        (
+            "FROM narrow".to_owned(),
+            "dst AS src, src AS dst FROM narrow) UNION ALL (SELECT src, dst FROM other".to_owned(),
+        ),
+        true,
+    ));
     for (endpoints, (forward, reverse), normalizes) in cases {
         let sql = format!(
             "SELECT {endpoints} FROM (SELECT src, dst FROM ((SELECT src, dst {forward}) UNION ALL \

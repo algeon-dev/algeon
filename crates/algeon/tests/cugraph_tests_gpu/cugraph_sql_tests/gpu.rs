@@ -2340,7 +2340,7 @@ async fn cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores() {
 }
 
 /// A union of the edges and their swap that a `GROUP BY` or `UNION` makes
-/// distinct skips normalization and gives the scores that normalization gives
+/// distinct skips normalization and gives the results that normalization gives
 /// for the same edges. A union with a branch that reads other rows does not
 /// skip it. Such a union can lack the reverse of an edge, and its scores match
 /// those of its rows in a table of their own.
@@ -2376,22 +2376,57 @@ async fn cugraph_sql_gpu_reverse_edge_proof_keeps_the_scores() {
         ctx.register_table(format!("memory_{table}"), Arc::new(memory)).unwrap();
     }
 
-    let scores = async |edges: &str, normalizes: bool| {
-        let sql = format!(
-            "SELECT CAST(vertex AS BIGINT) AS vertex, value \
-             FROM cugraph_pagerank(edges => ({edges}), directed => false) ORDER BY vertex"
-        );
-        let physical = ctx.sql(&sql).await.expect(&sql).create_physical_plan().await.expect(&sql);
-        let node = cugraph_node_display(physical.as_ref());
-        assert!(node.contains(&format!("edge_normalize_inserted={normalizes},")), "{sql}: {node}");
-        pagerank_rows(&collect(physical, ctx.task_ctx()).await.expect(&sql))
+    // The rows of each function as a key and a value.
+    let functions = [
+        ("vertex, value", "pagerank"),
+        ("vertex, CAST(community AS DOUBLE) AS value", "louvain"),
+        ("vertex, CAST(component AS DOUBLE) AS value", "weakly_connected_components"),
+        ("10 * first + second AS vertex, similarity AS value", "jaccard"),
+    ];
+    let pagerank = &functions[..1];
+    let scores = async |edges: &str, normalizes: bool, functions: &[(&str, &str)]| {
+        let mut scores = Vec::<PageRankRow>::new();
+        for &(columns, function) in functions {
+            // PageRank has returned every vertex.
+            let options = if function == "jaccard" {
+                let vertices = scores.iter().map(|row| row.vertex).collect::<BTreeSet<_>>();
+                let pairs = vertices
+                    .iter()
+                    .flat_map(|first| vertices.iter().map(move |second| format!("({first}, {second})")))
+                    .collect::<Vec<_>>();
+                format!(
+                    ", vertex_pairs => (SELECT CAST(a AS INT) AS first, CAST(b AS INT) AS second \
+                     FROM (VALUES {}) AS p (a, b))",
+                    pairs.join(", ")
+                )
+            } else {
+                String::new()
+            };
+            let sql = format!(
+                "SELECT CAST(vertex AS BIGINT) AS vertex, value FROM (SELECT {columns} \
+                 FROM cugraph_{function}(edges => ({edges}), directed => false{options})) AS g ORDER BY vertex"
+            );
+            let physical = ctx.sql(&sql).await.expect(&sql).create_physical_plan().await.expect(&sql);
+            let node = cugraph_node_display(physical.as_ref());
+            assert!(node.contains(&format!("edge_normalize_inserted={normalizes},")), "{sql}: {node}");
+            let mut rows = pagerank_rows(&collect(physical, ctx.task_ctx()).await.expect(&sql));
+            if ["louvain", "weakly_connected_components"].contains(&function) {
+                // The number of a group is arbitrary, so its first vertex names it.
+                let groups = rows.clone();
+                for row in &mut rows {
+                    row.value = groups.iter().find(|other| other.value == row.value).unwrap().vertex as f64;
+                }
+            }
+            scores.extend(rows);
+        }
+        scores
     };
     for table in ["asymmetric", "partial", "duplicates"] {
-        for table in [table.to_owned(), format!("memory_{table}")] {
-            for filter in ["", " WHERE src > 0"] {
+        for (table, functions) in [(table.to_owned(), functions.as_slice()), (format!("memory_{table}"), pagerank)] {
+            for (filter, functions) in [("", functions), (" WHERE src > 0", pagerank)] {
                 let forward = format!("SELECT src, dst FROM {table}{filter}");
                 let reverse = format!("SELECT dst AS src, src AS dst FROM {table}{filter}");
-                let expected = scores(&forward, true).await;
+                let expected = scores(&forward, true, functions).await;
                 assert!(expected.len() > 1, "{forward}");
                 for edges in [
                     format!("SELECT src, dst FROM ({forward} UNION ALL {reverse}) AS e GROUP BY src, dst"),
@@ -2401,7 +2436,7 @@ async fn cugraph_sql_gpu_reverse_edge_proof_keeps_the_scores() {
                          FROM ({forward} UNION ALL {reverse}) AS e"
                     ),
                 ] {
-                    assert_same_scores(&scores(&edges, false).await, &expected, &edges);
+                    assert_same_scores(&scores(&edges, false, functions).await, &expected, &edges);
                 }
             }
 
@@ -2416,8 +2451,8 @@ async fn cugraph_sql_gpu_reverse_edge_proof_keeps_the_scores() {
                     .collect()
                     .await
                     .unwrap();
-                let expected = scores("SELECT src, dst FROM rows_of_union", true).await;
-                assert_same_scores(&scores(&edges, true).await, &expected, &edges);
+                let expected = scores("SELECT src, dst FROM rows_of_union", true, pagerank).await;
+                assert_same_scores(&scores(&edges, true, pagerank).await, &expected, &edges);
             }
         }
     }

@@ -223,21 +223,34 @@ fn reverse_edge_proof_needs_two_branches_that_swap_the_endpoints_of_the_same_row
             });
             branches.push(builder.add_projection(rows, outputs.into()).unwrap());
         }
-        let union = builder.add_union(branches, edge_schema_no_weight()).unwrap();
-        let keys = vec![Expr::column("src"), Expr::column("dst")];
-        let grouped =
-            builder.add_aggregate(union, AggregateSpec::new(keys, Vec::new()), edge_schema_no_weight()).unwrap();
+        let distinct = |builder: &mut QueryPlanBuilder, branches| {
+            let union = builder.add_union(branches, edge_schema_no_weight()).unwrap();
+            let keys = vec![Expr::column("src"), Expr::column("dst")];
+            builder.add_aggregate(union, AggregateSpec::new(keys, Vec::new()), edge_schema_no_weight()).unwrap()
+        };
+        // A third branch can add an edge without its reverse.
+        let mut extended = builder.clone();
+        let third = extended.add_source(literal(5));
+        let root = distinct(&mut extended, [branches.as_slice(), &[third]].concat());
+        let plan = extended.finish_gpu_resident(root).unwrap();
+        assert!(!edge_plan_has_reverse_edges(&plan, "src", "dst"), "{label}");
+
+        let grouped = distinct(&mut builder, branches);
         let sorted =
             builder.add_sort(grouped, SortSpec::new(vec![SortExpr::new(Expr::column("dst"), false, false)])).unwrap();
         let mut limited = builder.clone();
+        let mut filtered = builder.clone();
         let mut shifted = builder.clone();
         let plan = builder.finish_gpu_resident(sorted).unwrap();
         assert_eq!(edge_plan_has_reverse_edges(&plan, "src", "dst"), expected, "{label}");
 
-        // A limit can keep an edge without its reverse, and an offset changes
-        // one endpoint of each edge.
+        // A limit or a filter can keep an edge without its reverse, and an
+        // offset changes one endpoint of each edge.
         let root = limited.add_limit(sorted, LimitSpec::new(0, Some(1))).unwrap();
         let plan = limited.finish_gpu_resident(root).unwrap();
+        assert!(!edge_plan_has_reverse_edges(&plan, "src", "dst"), "{label}");
+        let root = filtered.add_filter(sorted, positive("src").unwrap()).unwrap();
+        let plan = filtered.finish_gpu_resident(root).unwrap();
         assert!(!edge_plan_has_reverse_edges(&plan, "src", "dst"), "{label}");
         let offset = Expr::binary(Expr::column("src"), BinaryOp::Add, Expr::literal(LiteralValue::Int64(1)));
         let outputs = [(offset, "src"), (Expr::column("dst"), "dst")]
