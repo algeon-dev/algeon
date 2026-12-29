@@ -1146,7 +1146,7 @@ async fn a_required_native_plan_states_its_subject_and_remedy_on_every_surface()
     for (sql, remedy, facts) in [
         (
             "SELECT l.src FROM edges AS l LEFT JOIN edges AS r
-             ON l.src = r.src AND CAST(l.dst AS DOUBLE) IS NOT DISTINCT FROM CAST(r.dst AS DOUBLE)",
+             ON l.src = r.src AND CAST(l.dst AS DOUBLE) % CAST(r.dst AS DOUBLE) > 1",
             None,
             serde_json::json!({"kind": "binary_operator", "left_type": "Float64", "right_type": "Float64"}),
         ),
