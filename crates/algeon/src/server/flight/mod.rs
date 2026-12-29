@@ -25,7 +25,7 @@ use datafusion::{
     datasource::TableType,
     error::DataFusionError,
     logical_expr::{DdlStatement, LogicalPlan, Statement},
-    physical_plan::{SendableRecordBatchStream, execute_stream},
+    physical_plan::SendableRecordBatchStream,
     prelude::SessionContext,
 };
 use futures::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
@@ -59,6 +59,7 @@ use crate::server::{
     planner::native::{Invocation, InvocationExecution},
 };
 
+mod blocking_stream;
 mod correlation;
 mod ddl;
 mod execution;

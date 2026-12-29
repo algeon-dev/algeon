@@ -28,9 +28,9 @@ use super::{
     Owner, QueryCoordinatorErrorKind, QueryExecutionGuard, Response, Schema, SendableRecordBatchStream,
     StatementExecutionDomain, StatementStop, StatementTicketKind, Status, Stream, StreamExt, TicketStatementQuery,
     TryStreamExt, adapter_error_status, adapter_error_to_status_and_capture, arrow_flight_error_to_status_and_capture,
-    arrow_flight_error_to_status_for_operation, bind_parameters, cancellation_error, coverage_batch, coverage_schema,
-    datafusion_attempt_refusal, datafusion_error_to_flight_error, datafusion_error_to_status_and_capture,
-    encode_flight_data_stream, execute_stream, flight_result_schema, forest_model_digests,
+    arrow_flight_error_to_status_for_operation, bind_parameters, blocking_stream::execute_blocking, cancellation_error,
+    coverage_batch, coverage_schema, datafusion_attempt_refusal, datafusion_error_to_flight_error,
+    datafusion_error_to_status_and_capture, encode_flight_data_stream, flight_result_schema, forest_model_digests,
     log_native_planning_report_for_tables, log_statement_status, query_error_to_status_and_capture,
     query_timeout_error, referenced_table_names, status_with_query_id_and_correlation_id, tracing_correlation_id,
     validate_query, verify_ddl_targets, verify_forest_model_identity,
@@ -777,7 +777,7 @@ impl DatafusionAlgeonFlightSqlService {
                 Some(attempt) => attempt
                     .execute_physical_plan(Arc::clone(&plan), &query_ctx)
                     .map(|stream| Box::pin(stream) as SendableRecordBatchStream),
-                None => execute_stream(Arc::clone(&plan), Arc::new(df.task_ctx())),
+                None => execute_blocking(Arc::clone(&plan), Arc::new(df.task_ctx()), &token, &self.shutdown_token),
             };
             let stream_result = match copy {
                 Some(copy) => stream_result.and_then(|stream| {

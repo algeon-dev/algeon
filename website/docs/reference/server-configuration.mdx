@@ -346,7 +346,9 @@ records the outcome `cancelled` with the reason `deadline_expired`.
 
 The client gets the error at the timeout. A single libcudf call that is
 already running cannot be interrupted, so the statement can hold its GPU grant
-and slot until that call returns.
+and slot until that call returns. A
+[metadata query](gpu-coverage-report.mdx#rejected-summary-row) takes no slot and
+computes on the CPU until its current batch ends.
 
 ## Native execution {/* #native-execution */}
 

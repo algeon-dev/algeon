@@ -66,7 +66,8 @@ covers the adapter and the types it exposes.
 ## Where work runs {/* #runtimes-and-threads */}
 
 - **Application runtime.** The host supplies Tokio with its time driver
-  enabled. It handles planning, admission waits and result streams.
+  enabled. It handles planning, admission waits and result streams. The Flight
+  SQL server runs metadata statements on its blocking threads.
 - **One pool per GPU.** Workers submit synchronous GPU calls. One worker
   stays available for setup and cleanup. Chunk jobs and source reads use the
   pool's blocking threads.
