@@ -6,6 +6,7 @@ use datafusion::{
     common::ScalarValue,
     functions_window::{
         lead_lag::{WindowShift, WindowShiftKind},
+        nth_value::{NthValue, NthValueKind},
         rank::Rank,
         row_number::RowNumber,
     },
@@ -336,10 +337,22 @@ fn lower_window_frame(
     }
 }
 
-/// The SQL function name of a standard window function, such as `rank`.
+/// The SQL function that the query wrote, such as `rank`. DataFusion computes a
+/// first value over reversed rows as a last value, and the other way round.
 fn standard_function_name(standard: &StandardWindowExpr) -> &str {
     let function = standard.get_standard_func_expr();
-    function.as_any().downcast_ref::<WindowUDFExpr>().map_or_else(|| function.name(), |expr| expr.fun().name())
+    let Some(udf) = function.as_any().downcast_ref::<WindowUDFExpr>() else {
+        return function.name();
+    };
+    let reversed_end = (udf.fun().inner().as_ref() as &dyn Any)
+        .downcast_ref::<NthValue>()
+        .filter(|_| udf.is_reversed())
+        .map(NthValue::kind);
+    match reversed_end {
+        Some(NthValueKind::First) => "last_value",
+        Some(NthValueKind::Last) => "first_value",
+        Some(NthValueKind::Nth) | None => udf.fun().name(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,14 +399,24 @@ fn validate_standard_window(standard: &StandardWindowExpr, input_schema: &Schema
     }
 }
 
+/// The native function that computes `standard` over the row order the window
+/// reports.
+///
+/// DataFusion can compute a window over rows sorted the other way. It then
+/// reverses the `ORDER BY` and the frame, and marks the function as reversed.
+/// `lag` and `lead` keep their function under that mark, so each becomes the
+/// other one here. DataFusion never reverses an operator with a ranking
+/// function.
 fn standard_window_kind(standard: &StandardWindowExpr) -> Result<StandardWindowKind, LoweringFailure> {
-    let unsupported_function =
-        |name: &str| window_blocked(CapabilityReason::UnsupportedOperator, name, WindowDefect::UnsupportedFunction);
-    let udf = standard
-        .get_standard_func_expr()
-        .as_any()
-        .downcast_ref::<WindowUDFExpr>()
-        .ok_or_else(|| unsupported_function(standard_function_name(standard)))?;
+    let unsupported_function = || {
+        window_blocked(
+            CapabilityReason::UnsupportedOperator,
+            standard_function_name(standard),
+            WindowDefect::UnsupportedFunction,
+        )
+    };
+    let udf =
+        standard.get_standard_func_expr().as_any().downcast_ref::<WindowUDFExpr>().ok_or_else(unsupported_function)?;
     let implementation = udf.fun().inner().as_ref() as &dyn Any;
     // `rank()`, `dense_rank()` and `percent_rank()` are one type with a
     // private rank kind.
@@ -403,17 +426,17 @@ fn standard_window_kind(standard: &StandardWindowExpr) -> Result<StandardWindowK
         } else if *rank == Rank::dense_rank() {
             Ok(StandardWindowKind::DenseRank)
         } else {
-            Err(unsupported_function(udf.fun().name()))
+            Err(unsupported_function())
         }
     } else if implementation.is::<RowNumber>() {
         Ok(StandardWindowKind::RowNumber)
     } else if let Some(shift) = implementation.downcast_ref::<WindowShift>() {
-        match shift.kind() {
-            WindowShiftKind::Lag => Ok(StandardWindowKind::Lag),
-            WindowShiftKind::Lead => Ok(StandardWindowKind::Lead),
+        match (shift.kind(), udf.is_reversed()) {
+            (WindowShiftKind::Lag, false) | (WindowShiftKind::Lead, true) => Ok(StandardWindowKind::Lag),
+            (WindowShiftKind::Lead, false) | (WindowShiftKind::Lag, true) => Ok(StandardWindowKind::Lead),
         }
     } else {
-        Err(unsupported_function(udf.fun().name()))
+        Err(unsupported_function())
     }
 }
 
@@ -970,8 +993,14 @@ mod tests {
     use arrow::datatypes::FieldRef;
     use datafusion::{
         common::Result as DataFusionResult,
+        functions_window::{
+            cume_dist::cume_dist_udwf,
+            ntile::ntile_udwf,
+            rank::{dense_rank_udwf, percent_rank_udwf, rank_udwf},
+            row_number::row_number_udwf,
+        },
         logical_expr::{
-            PartitionEvaluator, Signature, WindowUDF, WindowUDFImpl,
+            PartitionEvaluator, ReversedUDWF, Signature, WindowUDF, WindowUDFImpl,
             function::{PartitionEvaluatorArgs, WindowUDFFieldArgs},
         },
         physical_expr::window::StandardWindowExpr,
@@ -1010,5 +1039,16 @@ mod tests {
         let func_expr = create_udwf_window_expr(&shadowing, &[], schema.as_ref(), "rank".to_string(), false).unwrap();
         let standard = StandardWindowExpr::new(func_expr, &[], &[], Arc::new(WindowFrame::new(None)));
         assert!(standard_window_kind(&standard).is_err());
+    }
+
+    /// `standard_window_kind` reads the mark of a reversed function only for
+    /// the functions that DataFusion reverses.
+    #[test]
+    fn datafusion_reverses_no_ranking_function() {
+        for function in
+            [rank_udwf(), dense_rank_udwf(), percent_rank_udwf(), row_number_udwf(), ntile_udwf(), cume_dist_udwf()]
+        {
+            assert!(matches!(function.reverse_expr(), ReversedUDWF::NotSupported), "{}", function.name());
+        }
     }
 }

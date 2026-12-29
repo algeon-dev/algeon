@@ -1156,6 +1156,67 @@ async fn window_functions_run_natively_together_and_reject_what_they_cannot_eval
     sessions.close().await;
 }
 
+/// DataFusion computes a window over rows sorted the other way when the input
+/// already has that order: a table with a declared order, or the sort of
+/// another window in the query. It reverses the clause, the frame and the
+/// function together.
+#[tokio::test]
+async fn window_functions_match_datafusion_in_both_directions() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = sessions_with_ordered_tables().await;
+    // Each window orders by `id` in the direction `{d}`.
+    let shifts = ["lag(v)", "lead(v)", "lag(id, 3, -7)", "lead(id, 2)", "lag(o + 1, 0)"].map(str::to_string);
+    let rankings = ["row_number()", "rank()", "dense_rank()"].map(str::to_string);
+    let mut calls = shifts.iter().chain(&rankings).map(|call| (call.clone(), "")).collect::<Vec<_>>();
+    for frame in
+        [" ROWS 2 PRECEDING", " ROWS BETWEEN 1 PRECEDING AND 3 FOLLOWING", " ROWS BETWEEN CURRENT ROW AND 2 FOLLOWING"]
+    {
+        calls.extend(["sum", "min", "max", "count", "avg"].map(|function| (format!("{function}(v)"), frame)));
+    }
+    let mut queries = Vec::new();
+    for (call, frame) in &calls {
+        for table in ["{t}", "so"] {
+            for partition in ["", "PARTITION BY k "] {
+                let up = format!("{call} OVER ({partition}ORDER BY id{frame}) AS a");
+                let down = format!("{call} OVER ({partition}ORDER BY id DESC{frame}) AS b");
+                queries.push(format!("SELECT id, {down} FROM {table} ORDER BY id"));
+                queries.push(format!("SELECT id, {up}, {down} FROM {table} ORDER BY id"));
+                // Query planning does not take the declared order of a scan as
+                // the order that a ranking function needs.
+                if !(rankings.contains(call) && table == "so" && partition.is_empty()) {
+                    queries.push(format!("SELECT id, {up} FROM {table} ORDER BY id"));
+                }
+            }
+        }
+    }
+    // The other window reads its rows in no order.
+    queries.push(
+        "SELECT id, lag(o) OVER (PARTITION BY k ORDER BY id DESC) AS a, sum(o) OVER (PARTITION BY k) AS b \
+         FROM so WHERE k = 0 ORDER BY id"
+            .to_string(),
+    );
+    sessions.assert_parity(&queries.iter().map(String::as_str).collect::<Vec<_>>()).await;
+
+    // A rejection names the function of the query, also when DataFusion
+    // computes it as the opposite one. A reversed frame that no native window
+    // evaluates is rejected too.
+    let mut rejected = vec![(
+        "sum(v) OVER (ORDER BY id DESC)".to_string(),
+        "window function sum over frame RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING".to_string(),
+    )];
+    for call in ["first_value(v)", "last_value(v)", "nth_value(v, 2)", "ntile(4)", "percent_rank()", "cume_dist()"] {
+        let function = format!("window function {}", &call[..call.find('(').unwrap()]);
+        for direction in ["ASC", "DESC"] {
+            rejected.push((format!("{call} OVER (ORDER BY id {direction})"), function.clone()));
+        }
+    }
+    for (call, blocked) in rejected {
+        let error = sessions.on_gpu(&format!("SELECT id, {call} AS a FROM so")).await.unwrap_err();
+        assert!(error.contains(&blocked), "{call}: {error}");
+    }
+    sessions.close().await;
+}
+
 /// `CASE id % n WHEN 0 THEN 'first' ...`, a string column that holds each value.
 fn cycle(values: &[&str]) -> String {
     let branches = values.iter().enumerate().map(|(index, value)| format!(" WHEN {index} THEN '{value}'"));
