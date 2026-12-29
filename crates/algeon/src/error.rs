@@ -55,8 +55,8 @@ mod code;
 mod failure;
 mod rejection;
 
-use code::code_for_native_error;
 pub use code::{ErrorCode, ErrorKind, ErrorStatus};
+use code::{code_for_native_error, kind_from_native};
 pub use failure::{QueryFailure, QueryResult};
 /// Native-engine error types, so a caller can downcast
 /// [`Error::source_error`] to the `QueryError` this adapter linked without
@@ -927,6 +927,26 @@ impl ErrorLogDiagnostics {
     /// implementations. A foreign implementation can still spend memory
     /// producing its own message; that cost cannot be bounded externally.
     pub fn from_error(error: &(dyn StdError + 'static)) -> Self {
+        Self::from_layers(error, |_| true)
+    }
+
+    /// [`Self::from_error`] for a failed statement: a layer whose message can
+    /// quote the statement gives no cause.
+    #[cfg_attr(not(feature = "server"), expect(dead_code, reason = "only the Flight boundary logs a statement"))]
+    pub(crate) fn of_statement(error: &(dyn StdError + 'static)) -> Self {
+        Self::from_layers(error, |layer| {
+            let quotes = if let Some(error) = layer.downcast_ref::<Error>() {
+                message_can_quote_statement(error)
+            } else if let Some(error) = layer.downcast_ref::<QueryError>() {
+                quotes_statement(kind_from_native(error.kind()))
+            } else {
+                false
+            };
+            !quotes
+        })
+    }
+
+    fn from_layers(error: &(dyn StdError + 'static), states_cause: impl Fn(&(dyn StdError + 'static)) -> bool) -> Self {
         let mut current = Some(error);
         let mut cause = None;
         let mut diagnostics = Self { cause: None, source_path: None, truncated: false };
@@ -940,7 +960,7 @@ impl ErrorLogDiagnostics {
             let (message, message_truncated) =
                 truncate_with_marker(&log_diagnostic_error_message(error), MAX_LOG_CAUSE_BYTES);
             diagnostics.truncated |= message_truncated;
-            if !message.is_empty() {
+            if !message.is_empty() && states_cause(error) {
                 cause = Some(message);
             }
             current = error.source();
@@ -1587,6 +1607,18 @@ pub fn datafusion_error_human_message(error: &DataFusionError) -> String {
         DataFusionError::Shared(source) => datafusion_error_human_message(source.as_ref()),
         _ => normalize_diagnostic_message(&error.message()),
     }
+}
+
+/// Whether the message of `error` can contain names or values of the statement,
+/// so that the log must not have it. The sentence of a DataFusion failure is
+/// fixed, and its text is a client detail.
+pub(crate) fn message_can_quote_statement(error: &Error) -> bool {
+    quotes_statement(error.kind()) && error.message() != client::datafusion_failure_sentence(error.code())
+}
+
+/// Kinds of the rejections that say what is wrong with a statement.
+fn quotes_statement(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::NotFound | ErrorKind::Planning | ErrorKind::InvalidInput | ErrorKind::Unsupported)
 }
 
 fn normalize_diagnostic_message(message: &str) -> String {

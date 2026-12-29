@@ -76,7 +76,7 @@ diagnostics intended for each audience.
 | Audience | What they can see |
 | --- | --- |
 | Submitting caller | A client message that may name columns or quote SQL, plus the caller's query statistics. |
-| Operators | Sanitized classifications and explicitly log-safe facts. Logs omit statement text and caller column names. |
+| Operators | Sanitized classifications and explicitly log-safe facts. Logs omit statement text and the names in it, so a message that can quote the statement is not logged. |
 | Retry logic | A limited set of facts in the sealed report. |
 | Trusted local tools | Raw facts and the original error chain. Keep these out of logs and client responses. |
 

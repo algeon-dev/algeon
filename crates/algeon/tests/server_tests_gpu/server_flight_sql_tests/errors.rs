@@ -465,3 +465,138 @@ async fn a_very_long_name_leaves_the_rejection_within_the_metadata_limit_of_a_gr
     }
     server.abort();
 }
+
+/// Every rejection says in the log what is wrong by its code, its operation and
+/// its log-safe facts. The names and the values that the caller wrote are in the
+/// status and the query statistics.
+#[cfg(all(feature = "cugraph", feature = "cuvs", feature = "cuml"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_rejection_writes_a_name_of_its_statement_to_the_log() {
+    const NAME: &str = "zq_marker";
+    const EDGES: &str = "(SELECT * FROM (VALUES (1, 2), (2, 3)) AS t(src, dst))";
+    const VECTORS: &str = "(SELECT * FROM (VALUES (1, 0.5, 1.5), (2, 2.5, 3.5)) AS t(id, d0, d1))";
+    let logs = CapturedLogs::default();
+    let writer = logs.clone();
+    // The most detailed filter that the error page gives. DataFusion logs whole
+    // plans at `debug`.
+    tracing_subscriber::fmt()
+        .with_env_filter("info,algeon=debug")
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .init();
+    let (listener, addr) = free_local_addr();
+    let env = std::collections::BTreeMap::from(
+        [("ALGEON_SERVER_NATIVE_EXECUTION_MODE", "native_required"), ("ALGEON_SERVER_CUGRAPH_ENABLED", "true")]
+            .map(|(key, value)| (key, value.to_string())),
+    );
+    let mut config = test_server_config_with_env(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+
+    let queries = [
+        // DataFusion's parser and planner.
+        format!("SELEC {NAME}"),
+        format!("SELECT * FROM {NAME}"),
+        format!("SELECT {NAME} FROM {EDGES} AS e"),
+        format!("SELECT {NAME}(src) FROM {EDGES} AS e"),
+        format!("SELECT a.src AS {NAME}, a.dst AS {NAME} FROM {EDGES} AS a"),
+        format!("SELECT * FROM {EDGES} AS {NAME}, {EDGES} AS {NAME}"),
+        format!("SELECT src + '{NAME}' FROM {EDGES} AS e"),
+        // Names of a call.
+        format!("SELECT * FROM cugraph_{NAME}(edges => {EDGES})"),
+        format!("SELECT * FROM cuvs_{NAME}(input => {VECTORS})"),
+        format!("SELECT * FROM cugraph_pagerank(edges => {EDGES}, {NAME} => 1)"),
+        format!("SELECT * FROM cugraph_pagerank(edges => {EDGES}, {NAME} => {EDGES})"),
+        format!("SELECT * FROM cuvs_kmeans(input => {VECTORS}, n_clusters => 1, metric => 'sqeuclidean', {NAME} => 1)"),
+        format!("SELECT * FROM cuml_tsvd(input => {VECTORS}, n_components => 1, {NAME} => 1)"),
+        // Values of a call.
+        format!("SELECT * FROM cugraph_pagerank(edges => {EDGES}, construction_policy => '{NAME}')"),
+        format!("SELECT * FROM cugraph_pagerank(edges => {EDGES}, alpha => '{NAME}')"),
+        format!("SELECT * FROM cugraph_bfs(edges => {EDGES}, source_vertex => '{NAME}')"),
+        format!("SELECT * FROM cuvs_kmeans(input => {VECTORS}, n_clusters => 1, metric => '{NAME}')"),
+        format!("SELECT * FROM cuml_tsvd(input => {VECTORS}, n_components => '{NAME}')"),
+        format!("SELECT * FROM cuml_forest_predict(input => {VECTORS}, model => '{NAME}', model_format => 'xgboost_json')"),
+        // Columns of a relation.
+        format!("SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst AS {NAME} FROM {EDGES} AS e))"),
+        format!("SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, 1.0 AS {NAME} FROM {EDGES} AS e))"),
+        format!("SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, '{NAME}' AS weight FROM {EDGES} AS e))"),
+        format!(
+            "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst FROM {EDGES} AS e ORDER BY src + dst), \
+             duplicate_edges => '{NAME}')"
+        ),
+        format!(
+            "SELECT * FROM cuvs_kmeans(input => (SELECT id, CAST(d0 AS REAL) AS d0, d1 AS {NAME} FROM {VECTORS} AS v), \
+             n_clusters => 1, metric => 'sqeuclidean')"
+        ),
+        format!(
+            "SELECT * FROM cuvs_kmeans(input => (SELECT id, d0, '{NAME}' AS {NAME} FROM {VECTORS} AS v), \
+             n_clusters => 1, metric => 'sqeuclidean')"
+        ),
+        format!(
+            "SELECT * FROM cuvs_kmeans(input => (SELECT id, d0, make_array(d1) AS {NAME} FROM {VECTORS} AS v), \
+             n_clusters => 1, metric => 'sqeuclidean')"
+        ),
+        format!(
+            "SELECT * FROM cuvs_kmeans(input => (SELECT id, d0 FROM {VECTORS} AS v), n_clusters => 1, \
+             metric => 'sqeuclidean', passthrough_columns => ['{NAME}'])"
+        ),
+        format!(
+            "SELECT * FROM cuml_tsvd(input => (SELECT id, d0, '{NAME}' AS {NAME} FROM {VECTORS} AS v), n_components => 1)"
+        ),
+        // Values that fail while the call runs.
+        "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, -1.0 AS weight FROM (VALUES (1, 2)) AS zq_marker(src, \
+         dst)))"
+            .to_string(),
+        // Plans that need DataFusion.
+        format!("SELECT {NAME}, median({NAME}) FROM (SELECT src AS {NAME} FROM {EDGES} AS e) AS e GROUP BY ROLLUP({NAME})"),
+        format!("SELECT DATE '2024-01-01' + src * INTERVAL '1 day' AS {NAME} FROM {EDGES} AS {NAME}"),
+        format!("SELECT CAST(CAST(src AS DOUBLE) AS VARCHAR) || '{NAME}' AS {NAME} FROM {EDGES} AS {NAME}"),
+        // Metadata functions.
+        format!("SELECT * FROM gpu_describe_function('{NAME}')"),
+        format!("SELECT {NAME} FROM gpu_list_functions()"),
+    ];
+    let mut defects = Vec::new();
+    for sql in &queries {
+        for sql in [sql.clone(), format!("EXPLAIN GPU {sql}"), format!("EXPLAIN GPU VERBOSE {sql}")] {
+            logs.take();
+            let rejected = match client.execute(sql.clone(), None).await {
+                Err(_) => true,
+                Ok(info) => match client.do_get(info.endpoint[0].ticket.clone().unwrap()).await {
+                    Err(_) => true,
+                    Ok(stream) => stream.try_collect::<Vec<_>>().await.is_err(),
+                },
+            };
+            let logs = logs.take();
+            if !rejected && !sql.starts_with("EXPLAIN GPU") {
+                defects.push(format!("not rejected: {sql}"));
+            }
+            if rejected && !logs.contains("converted adapter error to Flight SQL status") {
+                defects.push(format!("not logged: {sql}: {logs}"));
+            }
+            defects.extend(logs.lines().filter(|line| line.contains(NAME)).map(|line| format!("{sql}: {line}")));
+        }
+    }
+    assert!(defects.is_empty(), "{defects:#?}");
+    server.abort();
+}
+
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl CapturedLogs {
+    fn take(&self) -> String {
+        String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
+    }
+}
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

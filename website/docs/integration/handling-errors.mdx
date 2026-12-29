@@ -641,8 +641,12 @@ failures use the following levels.
 | `WARN` | `resource_exhausted`, `dependency_failure` |
 | `ERROR` | `execution`, `invariant_violation`, `internal` |
 
-Logs omit SQL, raw facts and caller schema details. They mask credentials
-and object-store URIs. Local paths can appear.
+Logs omit SQL, raw facts and caller schema details. An error whose message can
+quote the statement, such as `planning` or `invalid_input`, is logged without
+its message; the caller has it in the status. Logs mask credentials and
+object-store URIs. Local paths can appear. The filter `debug` without a target
+also turns on the logs of DataFusion and its SQL parser, which contain
+statements and plans.
 
 If `error_facts_truncated` or `error_diagnostics_truncated` is true, use
 [`GetQueryStats`](./observability.mdx#query-stats) with the same `query_id`.

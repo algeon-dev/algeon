@@ -18,6 +18,7 @@ use crate::{
                 client_actionable_kind, client_datafusion_error_message, client_message, datafusion_error_variant,
                 datafusion_failure,
             },
+            message_can_quote_statement,
         },
         observability::CapturedError,
     },
@@ -503,13 +504,13 @@ pub(crate) fn adapter_error_to_status(error: &Error) -> Status {
     // message is the text without them, like `error_message`.
     let client = client_message(error);
     let (message, message_cut) = bounded_status_message(client.status_message());
-    let log_message = client.logged;
-    let diagnostics = ErrorLogDiagnostics::from_error(error);
-    // Caller SQL can put an object-store URI into DataFusion's text; the log
-    // redacts it as the cause and source-path fields already do.
-    let error_message = redact_uri_tokens(error.message());
-    let log_message = redact_uri_tokens(&log_message);
-    let log_messages = adapter_status_log_messages(&error_message, &log_message, &diagnostics);
+    let diagnostics = ErrorLogDiagnostics::of_statement(error);
+    // The message of a rejection can name what the caller wrote. Its code, its
+    // operation and its log-safe facts identify it in the log, and
+    // `GetQueryStats` has the text.
+    let messages =
+        (!message_can_quote_statement(error)).then(|| [error.message(), client.logged.as_str()].map(redact_uri_tokens));
+    let log_messages = adapter_status_log_messages(messages.as_ref(), &diagnostics);
     // The logged `error_message` is owner-authored adapter text: foreign
     // DataFusion text enters it only through the bounded
     // `client_datafusion_error_message` constructor, and foreign source chains
@@ -525,7 +526,7 @@ pub(crate) fn adapter_error_to_status(error: &Error) -> Status {
                 error_kind = error.kind().as_str(),
                 error_status = error.status().as_str(),
                 error_operation = error.operation(),
-                error_message = error_message.as_str(),
+                error_message = log_messages.error_message,
                 error_cause = log_messages.cause,
                 error_source_path = diagnostics.source_path(),
                 error_diagnostics_truncated = log_messages.diagnostics_truncated,
@@ -640,6 +641,7 @@ fn adapter_status_log_level(code: ErrorCode) -> AdapterStatusLogLevel {
 
 #[derive(Debug, PartialEq, Eq)]
 struct AdapterStatusLogMessages<'a> {
+    error_message: Option<&'a str>,
     cause: Option<&'a str>,
     diagnostics_truncated: Option<bool>,
     client_message: Option<&'a str>,
@@ -657,14 +659,15 @@ fn adapter_status_log_facts(error: &Error) -> AdapterStatusLogFacts {
 }
 
 fn adapter_status_log_messages<'a>(
-    error_message: &'a str,
-    client_message: &'a str,
+    messages: Option<&'a [String; 2]>,
     diagnostics: &'a ErrorLogDiagnostics,
 ) -> AdapterStatusLogMessages<'a> {
+    let error_message = messages.map(|[error, _]| error.as_str());
     AdapterStatusLogMessages {
-        cause: diagnostics.cause().filter(|cause| *cause != error_message),
+        error_message,
+        cause: diagnostics.cause().filter(|cause| error_message != Some(*cause)),
         diagnostics_truncated: diagnostics.truncated().then_some(true),
-        client_message: (client_message != error_message).then_some(client_message),
+        client_message: messages.map(|[_, client]| client.as_str()).filter(|client| error_message != Some(*client)),
     }
 }
 
@@ -981,7 +984,8 @@ mod tests {
         assert!(!diagnostics.chain().unwrap().contains("ParserError("));
 
         let log_diagnostics = ErrorLogDiagnostics::from_error(&adapter);
-        let log_messages = adapter_status_log_messages(adapter.message(), adapter.message(), &log_diagnostics);
+        let messages = [adapter.message(), adapter.message()].map(str::to_string);
+        let log_messages = adapter_status_log_messages(Some(&messages), &log_diagnostics);
         assert_eq!(log_messages.cause, None, "parser text echoes SQL tokens and stays out of the log");
         assert_eq!(log_messages.diagnostics_truncated, None);
         assert_eq!(log_messages.client_message, None);
@@ -1000,9 +1004,15 @@ mod tests {
             .with_source(TestSourceError::leaf("same human message"));
         let diagnostics = ErrorLogDiagnostics::from_error(&error);
 
+        let messages = [error.message(), error.message()].map(str::to_string);
         assert_eq!(
-            adapter_status_log_messages(error.message(), error.message(), &diagnostics),
-            AdapterStatusLogMessages { cause: None, diagnostics_truncated: None, client_message: None }
+            adapter_status_log_messages(Some(&messages), &diagnostics),
+            AdapterStatusLogMessages {
+                error_message: Some(error.message()),
+                cause: None,
+                diagnostics_truncated: None,
+                client_message: None,
+            }
         );
     }
 
@@ -2444,16 +2454,16 @@ mod tests {
     #[test]
     fn logged_messages_redact_object_store_uris_the_status_keeps() {
         const URI: &str = "s3://customer-bucket/private/key.parquet";
-        let error = Error::new(
-            ErrorCode::InvalidRequest,
-            "algeon_datafusion.server.test.uri",
-            format!("the location {URI} is not a table"),
-        );
+        let error =
+            |code| Error::new(code, "algeon_datafusion.server.test.uri", format!("the location {URI} is not a table"));
 
-        let (status, logs) = with_captured_logs(|| adapter_error_to_status(&error));
-
+        let (_, logs) = with_captured_logs(|| adapter_error_to_status(&error(ErrorCode::Internal)));
         assert!(logs.contains("<redacted-uri>"), "{logs}");
         assert!(!logs.contains("s3://"), "{logs}");
+
+        // The caller wrote the location, so the log has nothing of the message.
+        let (status, logs) = with_captured_logs(|| adapter_error_to_status(&error(ErrorCode::InvalidRequest)));
+        assert!(!logs.contains("the location"), "{logs}");
         assert!(status.message().contains(URI), "{status:?}");
     }
 
