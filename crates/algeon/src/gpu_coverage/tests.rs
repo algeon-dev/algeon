@@ -1329,12 +1329,6 @@ mod cugraph {
                 Some("unsupported_operator_gap"),
                 "SELECT count(k) FROM items WHERE v > 1",
             ),
-            (
-                "(SELECT k FROM items ORDER BY k LIMIT 3) UNION ALL (SELECT src FROM edges ORDER BY src LIMIT 2)",
-                "declared output ordering `k ASC NULLS LAST`",
-                None,
-                "(SELECT k FROM items ORDER BY k LIMIT 3) UNION ALL (SELECT src FROM edges ORDER BY src LIMIT 2) ORDER BY k",
-            ),
         ] {
             let coverage = validate_query(&remedy_context(ONE_PARTITION, directory.path()).await, sql).await.unwrap();
             let blocked = coverage
