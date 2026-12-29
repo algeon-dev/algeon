@@ -47,6 +47,20 @@ for example because it sorted the probe side of a join. The native join,
 aggregate and union do not keep that order. Above one of them, lowering sorts
 the aggregate's input again.
 
+The same applies to `LIMIT`, `row_number() OVER ()` and the order of the query
+result. For a table declared `WITH ORDER (id)`, DataFusion plans no sort for
+this query:
+
+```sql
+SELECT DISTINCT id, k FROM t ORDER BY id LIMIT 20;
+```
+
+Lowering adds a sort by `id` below the limit, which keeps 20 rows. When the
+query does not select `id`, DataFusion can remove it from a join's output or
+from the scan. Lowering then reads the key again and drops it after the sort. A
+join with the same plan but no `ORDER BY` is sorted too, because the plan does
+not tell the two apart.
+
 <PlanTranslation />
 
 ## Plan selection and rejection {/* #selection-fallback-and-mixed-execution */}

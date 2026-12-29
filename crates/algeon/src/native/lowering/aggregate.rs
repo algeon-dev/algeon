@@ -28,7 +28,7 @@ use super::{
         alias_if_needed, collect_required_field_indices, lower_physical_expr_on_rows,
         lower_physical_expr_with_bindings, physical_expr_field,
     },
-    input_keeps_row_order, lower_native_input,
+    lower_native_input,
     naming::{sanitize_field_name, unique_name_with_suffix},
     projection_outputs,
     sort::lower_sort_ordering_unprojected_with_input,
@@ -102,7 +102,7 @@ pub(super) fn required_aggregate_input_fields(
 fn native_input_ordering(aggregate: &NormalizedNativeAggregate<'_>) -> Result<AggregateInputOrdering, LoweringFailure> {
     let ordering = aggregate_input_ordering(aggregate.aggregate)?;
     let replaces_sort = matches!(aggregate.input.as_ref(), NormalizedNativeInput::Sort(sort) if sort.fetch.is_none());
-    if ordering.relies_on_planned_order() && (replaces_sort || !input_keeps_row_order(&aggregate.input)) {
+    if ordering.relies_on_planned_order() && (replaces_sort || !aggregate.input.keeps_row_order()) {
         return Ok(ordering.sorted());
     }
     Ok(ordering)

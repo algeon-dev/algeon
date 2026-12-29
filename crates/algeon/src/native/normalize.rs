@@ -8,9 +8,7 @@
 //! one. A rejection carries the candidate shape, the blocking operator, and
 //! what one partition would change.
 
-use std::sync::Arc;
-
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::DataType;
 use datafusion::{
     common::{NullHandling, ScalarValue},
     datasource::{memory::MemorySourceConfig, source::DataSourceExec},
@@ -43,7 +41,7 @@ use query_planning::{
 
 use crate::{
     capability::CapabilityReason,
-    native::validate::validate_sort_ordering,
+    native::{order_keys::window_numbers_planned_rows, validate::validate_sort_ordering},
     native_exec::{
         gpu_resident_producer_hard_output_row_upper_bound, gpu_resident_producer_input_name,
         gpu_resident_producer_unique_output_key,
@@ -100,31 +98,66 @@ fn root_operator_is_normalized(plan: &dyn ExecutionPlan) -> bool {
         || gpu_resident_producer_input_name(plan).is_some()
 }
 
-/// A hash join at the root that stops after `fetch` rows emits them in probe
-/// order, which DataFusion reports as the plan's ordering. The native join
-/// does not keep probe order, so the fetch becomes a sort by that ordering
-/// followed by the fetch.
-pub(super) fn make_declared_ordered_hash_join_fetch_explicit<'a>(
+/// The order of the query's rows, restored below a projection that dropped one
+/// of its keys. A sort over the output columns cannot restore that order. An
+/// order that the output reports in full is restored after the native optimizer,
+/// see `reestablish_declared_output_ordering_if_needed`.
+pub(super) fn restore_order_hidden_from_output<'a>(
     normalized: NormalizedNativePlan<'a>,
-    ordering: Option<&'a LexOrdering>,
-    output_schema: SchemaRef,
+    plan: &'a dyn ExecutionPlan,
 ) -> NormalizedNativePlan<'a> {
-    let output_schema_fields = normalized.candidate.output_schema_fields;
-    match (ordering, normalized.input) {
-        (Some(ordering), NormalizedNativeInput::HashJoin(mut join)) if join.fetch.is_some() => {
-            let fetch = join.fetch.take();
-            NormalizedNativePlan::new(
-                NormalizedNativeInput::Sort(NormalizedNativeSort {
-                    origin: NormalizedNativeSortOrigin::DeclaredOutputOrdering,
-                    sort: NormalizedNativeSortExprs::from_ordering(ordering, Arc::clone(&output_schema), output_schema),
-                    fetch,
-                    input: Box::new(NormalizedNativeInput::HashJoin(join)),
-                }),
-                output_schema_fields,
-            )
+    let mut input = normalized.input.clone();
+    match restore_row_order(&mut input, plan, None) {
+        Some(restored) if plan.output_ordering().map_or(0, |ordering| ordering.len()) < restored.ordering.len() => {
+            NormalizedNativePlan::new(input, normalized.candidate.output_schema_fields)
         },
-        (_, input) => NormalizedNativePlan { candidate: normalized.candidate, input },
+        _ => normalized,
     }
+}
+
+/// A sort that [`restore_row_order`] added.
+struct RestoredOrder<'a> {
+    ordering: &'a LexOrdering,
+    /// The sort also applies the requested fetch.
+    fetched: bool,
+}
+
+/// Makes the native rows of `input` follow the order DataFusion planned for
+/// `rows`, the plan it was normalized from. Returns `None` when they already do
+/// or when DataFusion planned no order.
+///
+/// DataFusion plans no sort where a declared or established order survives, as
+/// through its `DISTINCT` or the probe side of its hash join. A native operator
+/// that does not keep the order gets that sort above it, below any projection
+/// that drops a key. With only projections in between, the sort takes `fetch`.
+fn restore_row_order<'a>(
+    input: &mut NormalizedNativeInput<'a>,
+    rows: &'a dyn ExecutionPlan,
+    fetch: Option<NativeLimitSpec>,
+) -> Option<RestoredOrder<'a>> {
+    if input.keeps_row_order() || !plan_rows_are_ordered(rows) {
+        return None;
+    }
+    let below = match input {
+        NormalizedNativeInput::Projection(node) => Some((&mut node.input, node.projection.input().as_ref(), fetch)),
+        NormalizedNativeInput::Filter(node) => Some((&mut node.input, node.filter.input().as_ref(), None)),
+        NormalizedNativeInput::Unnest(node) => Some((&mut node.input, node.unnest.input().as_ref(), None)),
+        NormalizedNativeInput::Window(node) => Some((&mut node.input, node.window.input(), None)),
+        _ => None,
+    };
+    if let Some((input, rows, fetch)) = below
+        && let Some(restored) = restore_row_order(input, rows, fetch)
+    {
+        return Some(restored);
+    }
+    let ordering = rows.properties().output_ordering()?;
+    *input = NormalizedNativeInput::Sort(NormalizedNativeSort {
+        origin: NormalizedNativeSortOrigin::PlannedRowOrder,
+        sort: NormalizedNativeSortExprs::from_ordering(ordering, rows.schema(), rows.schema()),
+        fetch,
+        input: Box::new(input.clone()),
+    });
+    Some(RestoredOrder { ordering, fetched: fetch.is_some() })
 }
 
 /// Normalizes a merge of sorted partitions. One native sort over the
@@ -155,7 +188,7 @@ fn normalize_sort_preserving_merge<'a>(
         }
         if projection.is_some() || merge.expr() == sort.expr() {
             let sorted = normalize_native_input(merge.input().as_ref(), candidate, true)?;
-            return Ok(with_merge_fetch(sorted, merge_fetch));
+            return Ok(with_merge_fetch(sorted, merge_fetch, merge.input().as_ref()));
         }
     }
     let input = normalize_native_input(merge.input().as_ref(), candidate, true)?;
@@ -185,7 +218,11 @@ fn merge_single_partition_outcome(merge: &SortPreservingMergeExec) -> SinglePart
 /// least as many rows per partition as the merge returns, so the merge fetch
 /// replaces the sort's own. A projection between them keeps the fetch above
 /// it.
-fn with_merge_fetch(sorted: NormalizedNativeInput<'_>, fetch: Option<NativeLimitSpec>) -> NormalizedNativeInput<'_> {
+fn with_merge_fetch<'a>(
+    sorted: NormalizedNativeInput<'a>,
+    fetch: Option<NativeLimitSpec>,
+    merged: &'a dyn ExecutionPlan,
+) -> NormalizedNativeInput<'a> {
     match sorted {
         NormalizedNativeInput::Sort(mut sort) => {
             sort.origin = NormalizedNativeSortOrigin::SortPreservingMergeOverSort { sort_fetch: sort.fetch.is_some() };
@@ -199,7 +236,7 @@ fn with_merge_fetch(sorted: NormalizedNativeInput<'_>, fetch: Option<NativeLimit
                 sort.fetch = None;
             }
             match fetch {
-                Some(fetch) => with_limit("SortPreservingMergeExec(fetch)", projected, fetch, true),
+                Some(fetch) => with_limit("SortPreservingMergeExec(fetch)", projected, fetch, Some(merged)),
                 None => projected,
             }
         },
@@ -207,15 +244,19 @@ fn with_merge_fetch(sorted: NormalizedNativeInput<'_>, fetch: Option<NativeLimit
 }
 
 /// `spec` applied to `input`: folded into a sort's fetch or an inner limit,
-/// otherwise a new limit node named after `operator`. `input_ordered` says
-/// whether the limit's input rows are ordered (`plan_rows_are_ordered`), so
-/// the limit keeps the first rows in that order.
+/// otherwise a new limit node named after `operator`. `rows` is the plan whose
+/// first rows the limit keeps, or `None` when any rows satisfy it.
 fn with_limit<'a>(
     operator: &'static str,
-    input: NormalizedNativeInput<'a>,
+    mut input: NormalizedNativeInput<'a>,
     spec: NativeLimitSpec,
-    input_ordered: bool,
+    rows: Option<&'a dyn ExecutionPlan>,
 ) -> NormalizedNativeInput<'a> {
+    let restored = rows.and_then(|rows| restore_row_order(&mut input, rows, Some(spec)));
+    if restored.is_some_and(|restored| restored.fetched) {
+        return input;
+    }
+    let input_ordered = rows.is_some_and(plan_rows_are_ordered);
     match input {
         NormalizedNativeInput::Sort(mut sort) => {
             sort.fetch = Some(sort.fetch.map_or(spec, |inner| compose_limits(inner, spec)));
@@ -315,7 +356,7 @@ fn normalize_native_input(
     {
         let input = normalize_native_input(coalesce.input().as_ref(), candidate, false)?;
         // Coalescing partitions keeps no order, so any rows satisfy the fetch.
-        return Ok(with_limit("GlobalLimitExec", input, NativeLimitSpec::fetch(fetch), false));
+        return Ok(with_limit("GlobalLimitExec", input, NativeLimitSpec::fetch(fetch), None));
     }
     if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() {
         return normalize_sort_preserving_merge(merge, candidate);
@@ -336,7 +377,7 @@ fn normalize_native_input(
             "LocalLimitExec",
             input,
             NativeLimitSpec::fetch(limit.fetch()),
-            plan_rows_are_ordered(limit.input().as_ref()),
+            Some(limit.input().as_ref()),
         ));
     }
 
@@ -356,12 +397,7 @@ fn normalize_native_input(
         // a fetch only below a merge that enforces the same fetch on all of
         // them, so the fetch is read as one over the whole result.
         if let Some(fetch) = filter.fetch() {
-            return Ok(with_limit(
-                "GlobalLimitExec",
-                normalized,
-                NativeLimitSpec::fetch(fetch),
-                plan_rows_are_ordered(filter),
-            ));
+            return Ok(with_limit("GlobalLimitExec", normalized, NativeLimitSpec::fetch(fetch), Some(filter)));
         }
         return Ok(normalized);
     }
@@ -419,7 +455,7 @@ fn normalize_native_input(
             "GlobalLimitExec",
             input,
             NativeLimitSpec::new(limit.skip(), limit.fetch()),
-            plan_rows_are_ordered(limit.input().as_ref()),
+            Some(limit.input().as_ref()),
         ));
     }
     if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
@@ -455,14 +491,20 @@ fn normalize_native_input(
         }));
     }
     if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
-        let input = normalize_native_input(window.input().as_ref(), candidate, true)?;
+        let mut input = normalize_native_input(window.input().as_ref(), candidate, true)?;
+        if window_numbers_planned_rows(window) {
+            restore_row_order(&mut input, window.input().as_ref(), None);
+        }
         return Ok(NormalizedNativeInput::Window(NormalizedNativeWindow {
             window: NormalizedNativeWindowExec::Unbounded(window),
             input: Box::new(input),
         }));
     }
     if let Some(window) = plan.downcast_ref::<BoundedWindowAggExec>() {
-        let input = normalize_native_input(window.input().as_ref(), candidate, true)?;
+        let mut input = normalize_native_input(window.input().as_ref(), candidate, true)?;
+        if window_numbers_planned_rows(window) {
+            restore_row_order(&mut input, window.input().as_ref(), None);
+        }
         return Ok(NormalizedNativeInput::Window(NormalizedNativeWindow {
             window: NormalizedNativeWindowExec::Bounded(window),
             input: Box::new(input),
@@ -476,12 +518,15 @@ fn normalize_native_input(
         )?;
         let right =
             normalize_native_input(join.right().as_ref(), candidate, allow_ordered_multi_partition_memory_source)?;
-        return Ok(NormalizedNativeInput::HashJoin(NormalizedNativeHashJoin {
-            join,
-            fetch: join.fetch().map(NativeLimitSpec::fetch),
-            left: Box::new(left),
-            right: Box::new(right),
-        }));
+        let normalized = NormalizedNativeHashJoin { join, fetch: None, left: Box::new(left), right: Box::new(right) };
+        let Some(fetch) = join.fetch().map(NativeLimitSpec::fetch) else {
+            return Ok(NormalizedNativeInput::HashJoin(normalized));
+        };
+        let mut ordered = NormalizedNativeInput::HashJoin(normalized.clone());
+        return Ok(match restore_row_order(&mut ordered, join, Some(fetch)) {
+            Some(_) => ordered,
+            None => NormalizedNativeInput::HashJoin(NormalizedNativeHashJoin { fetch: Some(fetch), ..normalized }),
+        });
     }
     if let Some(join) = plan.downcast_ref::<CrossJoinExec>() {
         let left = normalize_native_input(

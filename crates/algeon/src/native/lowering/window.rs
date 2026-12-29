@@ -36,7 +36,7 @@ use super::{
     Demand, FieldBinding, LoweredNativeInput, RequiredFields,
     aggregate::{lower_native_aggregate_function, project_required_output_columns},
     expr::{collect_required_field_indices, lower_physical_expr_with_bindings},
-    input_keeps_row_order, lower_native_input,
+    lower_native_input,
     naming::{sanitize_field_name, unique_name_with_suffix},
     sort::{SortedNativeInput, lower_sort_ordering_unprojected_with_input, project_sort_output},
 };
@@ -146,9 +146,7 @@ pub(super) fn lower_window_input(
         input,
         &sorted_keys,
     )?;
-    if window_needs_ordered_input(window.window.window_expr(), &prepared.keys)
-        && !input_keeps_row_order(window.input.as_ref())
-    {
+    if window_needs_ordered_input(window.window.window_expr(), &prepared.keys) && !window.input.keeps_row_order() {
         prepared = sort_window_input(builder, prepared)?;
     }
     let (output_schema, output_bindings) = native_window_output_schema_and_bindings(&prepared.input, &window_schema)?;

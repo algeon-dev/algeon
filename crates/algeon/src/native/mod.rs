@@ -27,6 +27,7 @@ mod lowering;
 mod lowering_tests;
 mod normalize;
 mod operator_support;
+mod order_keys;
 mod pruning;
 mod source;
 mod struct_fields;
@@ -52,10 +53,11 @@ pub(crate) use footers::{FooterCache, FooterScope};
 pub use footers::{cache_remote_parquet_footer, cached_remote_parquet_footer};
 use lowering::lower_normalized_plan;
 use normalize::{
-    NormalizedNativeAggregate, NormalizedNativeInput, NormalizedNativeLiteralSource,
-    make_declared_ordered_hash_join_fetch_explicit, normalize_native_plan, plan_rows_are_ordered,
+    NormalizedNativeAggregate, NormalizedNativeInput, NormalizedNativeLiteralSource, normalize_native_plan,
+    plan_rows_are_ordered, restore_order_hidden_from_output,
 };
 pub(crate) use operator_support::first_join_operator;
+use order_keys::keep_order_keys_of_joins;
 pub(crate) use pruning::scan_predicate_exactly_matches_filter;
 use query_planning::{
     datatypes::diagnostic_arrow_type,
@@ -293,12 +295,20 @@ fn lower_physical_plan_to_native_with_mode(
         )
         .with_source(error)
     })?;
+    let plan = match mode {
+        NativeLoweringMode::Final => keep_order_keys_of_joins(plan).map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                "algeon_datafusion.native.lower",
+                "failed to keep the keys of a planned row order in the output of a join",
+            )
+            .with_source(error)
+        })?,
+        // The probe selects no plan with a join.
+        NativeLoweringMode::CountOnly => plan,
+    };
     let normalized = normalize_native_plan(plan.as_ref()).map(|normalized| match mode {
-        NativeLoweringMode::Final => make_declared_ordered_hash_join_fetch_explicit(
-            normalized,
-            plan.properties().output_ordering(),
-            plan.schema(),
-        ),
+        NativeLoweringMode::Final => restore_order_hidden_from_output(normalized, plan.as_ref()),
         NativeLoweringMode::CountOnly => normalized,
     });
     match normalized {
@@ -722,47 +732,10 @@ fn native_node_reproduces_declared_output_ordering(
         NativePlanNode::Projection(projection) => {
             native_node_reproduces_declared_output_ordering(plan, projection.input, stack)
         },
-        NativePlanNode::Limit(limit) => native_node_reproduces_limit_output_ordering(plan, limit.input, stack),
+        NativePlanNode::Limit(limit) => native_node_reproduces_declared_output_ordering(plan, limit.input, stack),
         NativePlanNode::Sort(_) => true,
         NativePlanNode::Window(window) => native_node_reproduces_declared_output_ordering(plan, window.input, stack),
         NativePlanNode::Aggregate(_)
-        | NativePlanNode::Join(_)
-        | NativePlanNode::Union(_)
-        | NativePlanNode::EdgeNormalize(_)
-        | NativePlanNode::GraphAlgorithm(_)
-        | NativePlanNode::VectorAlgorithm(_)
-        | NativePlanNode::MlAlgorithm(_) => false,
-    };
-    stack.pop();
-    reproduced
-}
-
-fn native_node_reproduces_limit_output_ordering(
-    plan: &NativeQueryPlan,
-    node_id: NativeNodeId,
-    stack: &mut Vec<NativeNodeId>,
-) -> bool {
-    if stack.contains(&node_id) {
-        return false;
-    }
-    let Some(node) = plan.node(node_id) else {
-        return false;
-    };
-    stack.push(node_id);
-    let reproduced = match &node.kind {
-        NativePlanNode::Source(source) => match source.as_ref() {
-            NativeSourceNode::LocalParquet(_) | NativeSourceNode::LiteralBatch(_) => true,
-            NativeSourceNode::GpuResident(_) => false,
-        },
-        NativePlanNode::Filter(filter) => native_node_reproduces_limit_output_ordering(plan, filter.input, stack),
-        NativePlanNode::Unnest(unnest) => native_node_reproduces_limit_output_ordering(plan, unnest.input, stack),
-        NativePlanNode::Projection(projection) => {
-            native_node_reproduces_limit_output_ordering(plan, projection.input, stack)
-        },
-        NativePlanNode::Sort(_) => true,
-        NativePlanNode::Window(window) => native_node_reproduces_limit_output_ordering(plan, window.input, stack),
-        NativePlanNode::Limit(_)
-        | NativePlanNode::Aggregate(_)
         | NativePlanNode::Join(_)
         | NativePlanNode::Union(_)
         | NativePlanNode::EdgeNormalize(_)

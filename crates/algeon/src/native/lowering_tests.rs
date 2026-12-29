@@ -56,7 +56,7 @@ use datafusion::{
     prelude::{ParquetReadOptions, SessionConfig, SessionContext},
 };
 use query_planning::{
-    expr::{AggregateExpr, AggregateFunction, BinaryOp, Expr, LimitSpec, LiteralValue},
+    expr::{AggregateExpr, AggregateFunction, BinaryOp, Expr, LimitSpec, LiteralValue, SortExpr},
     plan::{
         AggregateNode, JoinNode, JoinNullEquality as NativeJoinNullEquality,
         JoinOutputColumn as NativeJoinOutputColumn, JoinSide as NativeJoinSide, JoinType as NativeJoinType, NodeId,

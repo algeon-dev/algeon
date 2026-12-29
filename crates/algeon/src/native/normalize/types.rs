@@ -75,6 +75,29 @@ impl NormalizedNativeInput<'_> {
             Self::Unnest(unnest) => unary_shape("UnnestExec", unnest.input.shape()),
         }
     }
+
+    /// Whether the native plan lowered from this input returns the rows in the
+    /// order DataFusion reports for it. A sort, or a source read in its declared
+    /// order, establishes the order; filters, projections, unnests, windows and
+    /// limits keep it; joins, aggregates, unions and GPU-resident inputs do not.
+    /// `native_plan_reproduces_declared_output_ordering` applies the same rule
+    /// to the optimized native plan.
+    pub(in crate::native) fn keeps_row_order(&self) -> bool {
+        match self {
+            Self::Source(_) | Self::LiteralSource(_) | Self::Sort(_) => true,
+            Self::Filter(filter) => filter.input.keeps_row_order(),
+            Self::Projection(projection) => projection.input.keeps_row_order(),
+            Self::Unnest(unnest) => unnest.input.keeps_row_order(),
+            Self::Window(window) => window.input.keeps_row_order(),
+            Self::Limit(limit) => limit.input.keeps_row_order(),
+            Self::GpuResidentSource(_)
+            | Self::Aggregate(_)
+            | Self::HashJoin(_)
+            | Self::CrossJoin(_)
+            | Self::NestedLoopJoin(_)
+            | Self::Union(_) => false,
+        }
+    }
 }
 
 /// In-memory literal source recognized by native normalization.
@@ -242,8 +265,9 @@ pub(in crate::native) enum NormalizedNativeSortOrigin {
     SortPreservingMergeOverSort {
         sort_fetch: bool,
     },
-    /// The plan's declared output ordering, made explicit above a fetch.
-    DeclaredOutputOrdering,
+    /// An order DataFusion planned without a sort, over a native operator that
+    /// does not keep it.
+    PlannedRowOrder,
 }
 
 impl NormalizedNativeSort<'_> {
@@ -258,7 +282,7 @@ impl NormalizedNativeSort<'_> {
                 let sort = if sort_fetch { "SortExec(fetch)" } else { "SortExec" };
                 return unary_shape(merge, unary_shape(sort, self.input.shape()));
             },
-            (NormalizedNativeSortOrigin::DeclaredOutputOrdering, _) => DECLARED_OUTPUT_ORDERING_SORT_OPERATOR,
+            (NormalizedNativeSortOrigin::PlannedRowOrder, _) => DECLARED_OUTPUT_ORDERING_SORT_OPERATOR,
         };
         unary_shape(name, self.input.shape())
     }
@@ -315,7 +339,14 @@ pub(in crate::native) enum NormalizedNativeWindowExec<'a> {
     Bounded(&'a BoundedWindowAggExec),
 }
 
-impl NormalizedNativeWindowExec<'_> {
+impl<'a> NormalizedNativeWindowExec<'a> {
+    pub(in crate::native) fn input(&self) -> &'a dyn ExecutionPlan {
+        match self {
+            Self::Unbounded(window) => window.input().as_ref(),
+            Self::Bounded(window) => window.input().as_ref(),
+        }
+    }
+
     pub(in crate::native) fn window_expr(&self) -> &[Arc<dyn WindowExpr>] {
         match self {
             Self::Unbounded(window) => window.window_expr(),
@@ -324,10 +355,7 @@ impl NormalizedNativeWindowExec<'_> {
     }
 
     pub(in crate::native) fn input_schema(&self) -> SchemaRef {
-        match self {
-            Self::Unbounded(window) => window.input().schema(),
-            Self::Bounded(window) => window.input().schema(),
-        }
+        self.input().schema()
     }
 
     pub(in crate::native) fn schema(&self) -> SchemaRef {

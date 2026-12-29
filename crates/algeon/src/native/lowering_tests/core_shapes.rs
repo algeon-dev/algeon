@@ -567,36 +567,34 @@ fn declared_output_ordering_claim_through_aggregate_is_reestablished_with_native
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// The limit keeps the first rows in the order of the aggregate that
+/// DataFusion planned, so the sort runs below it.
 #[test]
-fn declared_output_ordering_limit_above_aggregate_is_rejected_instead_of_sorted_after_limit() {
+fn declared_output_ordering_limit_above_aggregate_reads_a_native_sort() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-ordered-limit-aggregate");
     let path = dir.join("input.parquet");
     write_sorted_numeric_parquet_file(&path);
     let scan = parquet_scan_with_declared_output_ordering(&path);
     let aggregate = grouped_sum_aggregate_plan(scan);
     assert!(aggregate.properties().output_ordering().is_some());
-    let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(aggregate, 0, Some(5)));
+    let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(aggregate, 1, Some(5)));
     assert!(plan.properties().output_ordering().is_some());
 
     let (report, native_plan) = optimize_with_native_rule(plan);
 
-    assert!(native_plan.is_none());
-    assert_ordered_root_rejected_over_sorted_aggregate_fragment(&report);
+    assert!(matches!(report.outcomes(), [CandidateOutcome::Selected { .. }]), "outcomes={:?}", report.outcomes());
+    let native_plan = native_plan.expect("the rule keeps the native plan");
+    let PlanNode::Limit(limit) = &native_plan.root_node().kind else {
+        panic!("the limit is the plan root:\n{native_plan}");
+    };
+    assert_eq!((limit.spec.skip, limit.spec.fetch), (1, Some(5)));
+    let PlanNode::Sort(sort) = &native_plan.node(limit.input).unwrap().kind else {
+        panic!("the limit reads a sort:\n{native_plan}");
+    };
+    assert_eq!(sort.spec.expressions, [SortExpr::new(Expr::column("key"), false, false)]);
+    assert!(matches!(native_plan.node(sort.input).unwrap().kind, PlanNode::Aggregate(_)), "{native_plan}");
 
     fs::remove_dir_all(dir).unwrap();
-}
-
-/// The root candidate misses its ordering contract, and the aggregate below
-/// the DataFusion root runs as a native fragment that sorts its output.
-fn assert_ordered_root_rejected_over_sorted_aggregate_fragment(report: &PlanningReport) {
-    let [
-        CandidateOutcome::NotSupported { capability_reason: CapabilityReason::NativeOrderedOutputUnsupported, .. },
-        CandidateOutcome::Selected { candidate },
-    ] = report.outcomes()
-    else {
-        panic!("outcomes={:?}", report.outcomes());
-    };
-    assert!(candidate.shape.to_string().starts_with("SortExec(AggregateExec("), "{}", candidate.shape);
 }
 
 #[test]

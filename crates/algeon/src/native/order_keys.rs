@@ -1,0 +1,257 @@
+//! Keeps the keys of a planned row order in the output of a hash join.
+//!
+//! DataFusion drops the sort of `ORDER BY id LIMIT 20` above a hash join whose
+//! probe side is already ordered by `id`, because its join emits rows in probe
+//! order. When `id` is not selected, a later rule can prune it from the join's
+//! output, or from the scan below. The native join does not keep that order, so
+//! lowering sorts above it and needs the key. Before normalization, each join
+//! whose rows are read in order takes the keys it lost as additional output
+//! columns, and a projection above it drops them again.
+//!
+//! Such a plan is the same as that of a query without the `ORDER BY`, so that
+//! query is sorted too. The rewritten tree exists only for lowering; DataFusion
+//! keeps executing the original.
+
+use std::{collections::BTreeSet, sync::Arc};
+
+use datafusion::{
+    datasource::{
+        physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource},
+        source::DataSourceExec,
+    },
+    error::Result as DataFusionResult,
+    logical_expr::JoinType,
+    physical_expr::{
+        LexOrdering, PhysicalExpr,
+        projection::{ProjectionExpr, ProjectionExprs},
+        utils::collect_columns,
+        window::StandardWindowExpr,
+    },
+    physical_plan::{
+        ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, InputOrderMode, ReplaceChildrenOptions,
+        aggregates::AggregateExec,
+        expressions::Column,
+        filter::{FilterExec, FilterExecBuilder},
+        joins::HashJoinExec,
+        limit::{GlobalLimitExec, LocalLimitExec},
+        projection::ProjectionExec,
+        repartition::RepartitionExec,
+        sorts::sort_preserving_merge::SortPreservingMergeExec,
+        windows::{BoundedWindowAggExec, WindowAggExec},
+    },
+};
+
+use crate::native_exec::gpu_resident_producer_input_name;
+
+/// Rewrites every hash join of `plan` whose rows the query result, a limit or
+/// a window function reads in order.
+pub(super) fn keep_order_keys_of_joins(plan: Arc<dyn ExecutionPlan>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    rewrite(plan, true)
+}
+
+/// Whether `plan` is a window that numbers its input rows without an
+/// `ORDER BY`, so the result follows the order DataFusion planned for them.
+/// In linear mode that order does not group the partitions, and lowering sorts
+/// by the partition keys instead.
+pub(super) fn window_numbers_planned_rows(plan: &dyn ExecutionPlan) -> bool {
+    let window_exprs = if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
+        window.window_expr()
+    } else if let Some(window) = plan.downcast_ref::<BoundedWindowAggExec>()
+        && window.input_order_mode == InputOrderMode::Sorted
+    {
+        window.window_expr()
+    } else {
+        return false;
+    };
+    window_exprs.iter().any(|expr| expr.order_by().is_empty() && expr.as_any().is::<StandardWindowExpr>())
+}
+
+fn rewrite(plan: Arc<dyn ExecutionPlan>, read_in_order: bool) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    if gpu_resident_producer_input_name(plan.as_ref()).is_some() {
+        return Ok(plan);
+    }
+    let read_in_order = read_in_order || plan.fetch().is_some();
+    let reads_input = plan.is::<GlobalLimitExec>()
+        || plan.is::<LocalLimitExec>()
+        || window_numbers_planned_rows(plan.as_ref())
+        // An aggregate returns the order of its keys, which it outputs. A merge
+        // becomes a native sort.
+        || (read_in_order
+            && !plan.is::<AggregateExec>()
+            && !plan.is::<SortPreservingMergeExec>()
+            && !plan.is::<HashJoinExec>());
+    let children = plan.children().into_iter().cloned().collect::<Vec<_>>();
+    let maintained = plan.maintains_input_order();
+    let mut changed = false;
+    let mut rewritten = Vec::with_capacity(children.len());
+    for (index, child) in children.into_iter().enumerate() {
+        let maintained = maintained.get(index).copied().unwrap_or(false);
+        let child_rewritten = rewrite(Arc::clone(&child), reads_input && maintained)?;
+        changed |= !Arc::ptr_eq(&child, &child_rewritten);
+        rewritten.push(child_rewritten);
+    }
+    let plan = if changed { with_children(plan, rewritten)? } else { plan };
+    if !read_in_order || !plan.is::<HashJoinExec>() {
+        return Ok(plan);
+    }
+    let widened = with_order_keys(&plan)?;
+    if Arc::ptr_eq(&plan, &widened) {
+        return Ok(plan);
+    }
+    let schema = plan.schema();
+    let outputs = schema.fields().iter().enumerate().map(|(index, field)| column(index, field.name()));
+    Ok(Arc::new(ProjectionExec::try_new(outputs, widened)?))
+}
+
+fn with_children(
+    plan: Arc<dyn ExecutionPlan>,
+    children: Vec<Arc<dyn ExecutionPlan>>,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    plan.replace_children(children, ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))
+}
+
+fn column(index: usize, name: &str) -> ProjectionExpr {
+    ProjectionExpr::new(Arc::new(Column::new(name, index)), name)
+}
+
+/// The positions of the columns that `orderings` read.
+fn columns_of<'a>(orderings: impl IntoIterator<Item = &'a LexOrdering>) -> BTreeSet<usize> {
+    orderings
+        .into_iter()
+        .flat_map(|ordering| ordering.iter())
+        .flat_map(|key| collect_columns(&key.expr))
+        .map(|column| column.index())
+        .collect()
+}
+
+/// `plan` with the keys of its row order that its output lacks, placed behind
+/// its columns. Returns the same plan when it lacks none.
+fn with_order_keys(plan: &Arc<dyn ExecutionPlan>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
+        return Ok(scan_with_order_keys(scan)?.unwrap_or_else(|| Arc::clone(plan)));
+    }
+    if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
+        return join_with_order_keys(plan, join);
+    }
+    let children = plan.children();
+    let ([input], [true]) = (children.as_slice(), plan.maintains_input_order().as_slice()) else {
+        return Ok(Arc::clone(plan));
+    };
+    let widened = with_order_keys(input)?;
+    let keys = columns_of(widened.output_ordering());
+    if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
+        let mut outputs = projection.expr().to_vec();
+        let lost = keys.iter().filter(|key| !outputs.iter().any(|output| is_column(&output.expr, **key)));
+        let lost = lost.map(|key| column(*key, widened.schema().field(*key).name())).collect::<Vec<_>>();
+        if lost.is_empty() {
+            return Ok(Arc::clone(plan));
+        }
+        outputs.extend(lost);
+        return Ok(Arc::new(ProjectionExec::try_new(outputs, widened)?));
+    }
+    if let Some(filter) = plan.downcast_ref::<FilterExec>() {
+        let projection = filter.projection().as_deref().map(|projection| with_keys(projection.to_vec(), &keys));
+        if Arc::ptr_eq(input, &widened) && projection.as_deref() == filter.projection().as_deref() {
+            return Ok(Arc::clone(plan));
+        }
+        // A builder projection composes with the one before, so clear it first.
+        let builder = FilterExecBuilder::from(filter).with_input(widened).apply_projection(None)?;
+        return Ok(Arc::new(builder.apply_projection(projection)?.build()?));
+    }
+    // These output their input columns only. DataFusion pushes no projection
+    // below a window or an unnest, so the input of either still has the key.
+    if !Arc::ptr_eq(input, &widened)
+        && (plan.is::<RepartitionExec>() || plan.is::<GlobalLimitExec>() || plan.is::<LocalLimitExec>())
+    {
+        return with_children(Arc::clone(plan), vec![widened]);
+    }
+    Ok(Arc::clone(plan))
+}
+
+fn is_column(expr: &Arc<dyn PhysicalExpr>, index: usize) -> bool {
+    expr.downcast_ref::<Column>().is_some_and(|column| column.index() == index)
+}
+
+fn with_keys(mut projection: Vec<usize>, keys: &BTreeSet<usize>) -> Vec<usize> {
+    let lost = keys.iter().copied().filter(|key| !projection.contains(key)).collect::<Vec<_>>();
+    projection.extend(lost);
+    projection
+}
+
+/// A hash join emits rows in the order of its probe side, the right input, for
+/// the join types that do not add unmatched rows of the left input at the end.
+/// An inner or right join returns the matches of one probe row in the order of
+/// the left input, so DataFusion appends the keys of that order.
+fn join_with_order_keys(
+    plan: &Arc<dyn ExecutionPlan>,
+    join: &HashJoinExec,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    let left = match join.join_type() {
+        JoinType::Inner | JoinType::Right => with_order_keys(join.left())?,
+        JoinType::RightSemi | JoinType::RightAnti => Arc::clone(join.left()),
+        // The other types either do not keep the probe order or end in a mark
+        // column that a wider right input would move.
+        _ => return Ok(Arc::clone(plan)),
+    };
+    let left_width = join.left().schema().fields().len();
+    let added_left = left.schema().fields().len() - left_width;
+    let right = with_order_keys(join.right())?;
+    let join_outputs = match join.join_type() {
+        JoinType::Inner | JoinType::Right => left_width + join.right().schema().fields().len(),
+        _ => join.right().schema().fields().len(),
+    };
+    let outputs = join
+        .projection
+        .as_deref()
+        .map_or_else(|| (0..join_outputs).collect(), <[usize]>::to_vec)
+        .into_iter()
+        .map(|index| if index < left_width { index } else { index + added_left })
+        .collect::<Vec<_>>();
+    let widened = join.builder().with_new_children(vec![left, right])?.with_projection(None).build()?;
+    let projection = with_keys(outputs.clone(), &columns_of(widened.properties().output_ordering()));
+    if projection == outputs {
+        return Ok(Arc::clone(plan));
+    }
+    widened.builder().with_projection(Some(projection)).build_exec()
+}
+
+/// A Parquet scan that also reads the keys of its declared order.
+fn scan_with_order_keys(scan: &DataSourceExec) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+    let Some((config, source)) = scan.downcast_to_file_source::<ParquetSource>() else {
+        return Ok(None);
+    };
+    let Some(projection) = source.projection() else {
+        return Ok(None);
+    };
+    let table = config.file_source().table_schema();
+    let mut outputs = projection.iter().cloned().collect::<Vec<_>>();
+    let lost = columns_of(&config.output_ordering)
+        .into_iter()
+        .filter(|key| !outputs.iter().any(|output| is_column(&output.expr, *key)))
+        .map(|key| column(key, table.table_schema().field(key).name()))
+        .collect::<Vec<_>>();
+    if lost.is_empty() {
+        return Ok(None);
+    }
+    outputs.extend(lost);
+
+    // A projection composes with the one a source already has, so the wider one
+    // needs a new source.
+    let mut widened =
+        ParquetSource::new(table.clone()).with_table_parquet_options(source.table_parquet_options().clone());
+    if let Some(factory) = source.parquet_file_reader_factory() {
+        widened = widened.with_parquet_file_reader_factory(Arc::clone(factory));
+    }
+    if let Some(predicate) = source.filter() {
+        widened = widened.with_predicate(predicate);
+    }
+    let Some(widened) = widened.try_pushdown_projection(&ProjectionExprs::new(outputs))? else {
+        return Ok(None);
+    };
+    let config = FileScanConfigBuilder::from(config.clone())
+        .with_source(widened)
+        // Lowering does not read the declared partitioning.
+        .with_output_partitioning(None)
+        .build();
+    Ok(Some(DataSourceExec::from_data_source(config)))
+}

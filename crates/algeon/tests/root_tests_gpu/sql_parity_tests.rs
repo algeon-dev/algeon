@@ -19,6 +19,8 @@ use algeon::{
     },
     native_exec::{NativeExecutionConfig, SourceChunking},
 };
+#[cfg(feature = "cugraph")]
+use algeon::{cugraph_sql::CugraphSqlConfig, session::AlgeonSessionStateBuilderExt};
 use arrow::{
     array::{
         Array, ArrayRef, BooleanArray, BooleanBuilder, Date32Array, Decimal64Array, Decimal128Array,
@@ -1659,33 +1661,54 @@ async fn first_and_last_values_without_a_clause_keep_the_input_order() {
     sessions.close().await;
 }
 
+/// The tables `s1` and `t` with one row per `id` in no useful order, the empty
+/// table `e`, the small table `n` with some of the rows, and two tables
+/// declared `WITH ORDER (id)`: `so`, whose first column is `id`, and `sz`,
+/// whose last one is.
+async fn sessions_with_ordered_tables() -> Sessions {
+    const ROWS: i64 = 1500;
+    let table = |id: fn(i64) -> i64| {
+        let column = |value: fn(i64) -> Option<i64>| {
+            Arc::new((0..ROWS).map(|row| value(id(row))).collect::<Int64Array>()) as ArrayRef
+        };
+        RecordBatch::try_from_iter_with_nullable([
+            ("id", column(Some), false),
+            ("k", column(|id| (id % 11 != 3).then_some(id % 7)), true),
+            ("o", column(|id| Some(id * 13 % 17)), true),
+            ("v", column(|id| (id % 13 != 5).then_some(id * 7919 % 211 - 100)), true),
+        ])
+        .unwrap()
+    };
+    let shuffled = table(|row| row * 877 % ROWS);
+    let tables = [
+        ("s1", vec![shuffled.clone()]),
+        ("t", vec![shuffled.clone()]),
+        ("e", vec![shuffled.slice(0, 0)]),
+        ("n", vec![shuffled.slice(0, 160)]),
+    ];
+    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
+    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;
+    let ordered = table(|row| row);
+    for (name, batch) in [("so", ordered.clone()), ("sz", ordered.project(&[2, 3, 0]).unwrap())] {
+        let path = sessions._directory.path().join(format!("{name}.parquet"));
+        write(&path, &batch);
+        for context in [&sessions.gpu, &sessions.cpu] {
+            let options =
+                ParquetReadOptions { file_sort_order: vec![vec![col("id").sort(true, false)]], ..Default::default() };
+            context.register_parquet(name, path.to_str().unwrap(), options).await.unwrap();
+        }
+    }
+    sessions
+}
+
 /// DataFusion plans the sort of a collected list below the probe side of a join,
 /// and carries a declared order through `DISTINCT`. The native join and
 /// aggregate emit rows in another order, so a call with a clause needs a sort
 /// above them, also beside a call without one.
 #[tokio::test]
 async fn ordered_calls_beside_unordered_ones_sort_above_joins_and_distinct() {
-    const ROWS: i64 = 1500;
     let _serial = super::root_gpu_fixture::lock();
-    let column = |value: fn(i64) -> Option<i64>| Arc::new((0..ROWS).map(value).collect::<Int64Array>()) as ArrayRef;
-    let batch = RecordBatch::try_from_iter_with_nullable([
-        ("id", column(Some), false),
-        ("k", column(|row| (row % 11 != 3).then_some(row % 7)), true),
-        ("o", column(|row| Some(row * 13 % 17)), true),
-        ("v", column(|row| (row % 13 != 5).then_some(row * 7919 % 211 - 100)), true),
-    ])
-    .unwrap();
-    let tables = [("s1", vec![batch.clone()]), ("t", vec![batch.clone()]), ("e", vec![batch.slice(0, 0)])];
-    let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
-    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("so.parquet");
-    write(&path, &batch);
-    for context in [&sessions.gpu, &sessions.cpu] {
-        let options =
-            ParquetReadOptions { file_sort_order: vec![vec![col("id").sort(true, false)]], ..Default::default() };
-        context.register_parquet("so", path.to_str().unwrap(), options).await.unwrap();
-    }
+    let sessions = sessions_with_ordered_tables().await;
     let mut queries = vec![
         "SELECT k, array_agg(id ORDER BY v, id) AS a1, first_value(o) AS a2 FROM s1 \
          WHERE id IN (SELECT id * 2 FROM s1) GROUP BY k ORDER BY k"
@@ -1717,6 +1740,102 @@ async fn ordered_calls_beside_unordered_ones_sort_above_joins_and_distinct() {
         }
     }
     sessions.assert_parity(&queries.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    sessions.close().await;
+}
+
+/// DataFusion plans no sort for an `ORDER BY` that the declared order of a
+/// table already gives, also through its `DISTINCT` and the probe side of its
+/// hash joins. The native operators do not keep that order, so a limit above
+/// them, or the query result, needs a sort. The key may be missing from the
+/// output of the limit, of the join, or of the scan.
+#[tokio::test]
+async fn limits_and_results_follow_an_order_datafusion_plans_without_a_sort() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = sessions_with_ordered_tables().await;
+    let mut queries = Vec::new();
+    for table in ["so", "s1"] {
+        // Each input has one row per `id`.
+        for input in [
+            format!("(SELECT DISTINCT id, k, o FROM {table})"),
+            format!("(SELECT id, max(k) AS k, sum(o) AS o FROM {table} GROUP BY id)"),
+            format!("(SELECT id, max(k) AS k, sum(o) AS o FROM {table} GROUP BY id HAVING sum(o) > 3)"),
+            format!("(SELECT x.id, y.k, x.o FROM {{t}} y JOIN {table} x ON y.id = x.o)"),
+            format!("(SELECT x.id, y.k, x.o FROM {table} x LEFT JOIN {{t}} y ON y.id = x.o + 1495)"),
+            format!("(SELECT x.id, y.k, x.o FROM {{t}} y RIGHT JOIN {table} x ON y.id = x.o + 1495)"),
+            format!("(SELECT id, k, o FROM {table} WHERE id IN (SELECT id * 2 FROM {{t}}))"),
+            format!("(SELECT id, k, o FROM {table} WHERE id NOT IN (SELECT id * 2 FROM {{t}}))"),
+            format!("(SELECT id * 2 AS id, k, o FROM {table} UNION ALL SELECT id * 2 + 1, k, o FROM {{t}})"),
+            "(SELECT id, k, row_number() OVER () AS o FROM (SELECT DISTINCT id, k FROM so) d)".to_string(),
+        ] {
+            for limit in ["LIMIT 20", "LIMIT 20 OFFSET 7", ""] {
+                queries.push(format!("SELECT id, k, o FROM {input} q ORDER BY id {limit}"));
+                queries.push(format!("SELECT o FROM {input} q ORDER BY id {limit}"));
+                queries.push(format!(
+                    "SELECT sum(o), sum(k), count(*) FROM (SELECT o, k FROM {input} q ORDER BY id {limit}) l"
+                ));
+            }
+        }
+    }
+    queries.extend(
+        [
+            // The scan applies the limit itself. A filter by the keys of the
+            // small table in the reader would let the limit keep other rows.
+            "SELECT count(*), sum(y.o) FROM (SELECT id FROM so ORDER BY id LIMIT 300) q JOIN n y ON y.id = q.id",
+            "SELECT count(*), sum(q.o) FROM (SELECT id, o FROM so ORDER BY id LIMIT 300) q WHERE id IN (SELECT id FROM n)",
+            // The key is in no output below the limit.
+            "SELECT o FROM sz WHERE id IN (SELECT id * 2 FROM {t}) ORDER BY id LIMIT 20",
+            "SELECT o FROM sz WHERE id IN (SELECT id * 2 FROM {t}) ORDER BY id",
+            "SELECT sum(o) FROM (SELECT o FROM sz WHERE id NOT IN (SELECT id * 2 FROM {t}) ORDER BY id LIMIT 20) q",
+            "SELECT y.i, x.o FROM (SELECT id AS i FROM {t}) y JOIN sz x ON y.i = x.o ORDER BY x.id LIMIT 20",
+            "SELECT y.id, x.o FROM (SELECT id FROM {t}) y JOIN sz x ON y.id = x.o ORDER BY x.id LIMIT 20",
+            "SELECT y.i, x.o FROM (SELECT id AS i FROM {t}) y \
+             JOIN (SELECT x.o, x.id FROM {t} z JOIN sz x ON z.id = x.o) x ON y.i = x.o ORDER BY x.id LIMIT 20",
+            // Rows of one probe row follow the build side's order.
+            "SELECT o1, o2 FROM (SELECT y.o AS o1, y.id AS i1, x.v AS o2, x.id AS i2 FROM sz y JOIN sz x ON y.o = x.v) q \
+             ORDER BY i2, i1 LIMIT 300",
+            // A limit above a limit.
+            "SELECT id, k FROM (SELECT * FROM (SELECT DISTINCT id, k, o FROM so) d ORDER BY id LIMIT 150) q \
+             WHERE o > 3 ORDER BY id LIMIT 20 OFFSET 7",
+        ]
+        .map(str::to_string),
+    );
+    sessions.assert_parity(&queries.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    sessions.close().await;
+}
+
+/// A GPU table function returns rows in no order. Vertex `n` of a path is at
+/// distance `n` from its start, so a table of the vertices gives the expected
+/// rows.
+#[cfg(feature = "cugraph")]
+#[tokio::test]
+async fn limits_follow_the_planned_order_over_a_gpu_table_function() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = sessions_with_ordered_tables().await;
+    let state = SessionStateBuilder::new_from_existing(sessions.gpu.state());
+    let state = state.try_with_cugraph_sql(CugraphSqlConfig::default()).unwrap().build();
+    let sessions = Sessions { gpu: SessionContext::new_with_state(state), ..sessions };
+    let mut cases = Vec::new();
+    for table in ["so", "s1"] {
+        let path = format!("(SELECT id AS src, id + 1 AS dst FROM {table} WHERE id < 1499)");
+        let function = format!("cugraph_bfs(edges => {path}, source_vertex => 0)");
+        for limit in ["LIMIT 20", "LIMIT 20 OFFSET 7"] {
+            for query in [
+                format!("SELECT vertex, distance FROM {{f}} f ORDER BY vertex {limit}"),
+                format!("SELECT distance FROM {{f}} f ORDER BY vertex DESC {limit}"),
+                format!("SELECT sum(distance), count(*) FROM (SELECT distance FROM {{f}} f ORDER BY vertex {limit}) q"),
+                format!("SELECT f.distance, x.o FROM {{f}} f JOIN {table} x ON f.vertex = x.o ORDER BY x.id {limit}"),
+                format!(
+                    "SELECT sum(distance), sum(id) FROM (SELECT f.distance, x.id FROM {{f}} f \
+                     JOIN {table} x ON f.vertex = x.o ORDER BY x.id {limit}) q"
+                ),
+            ] {
+                let expected = query.replace("{f}", "(SELECT id AS vertex, id AS distance FROM s1)");
+                cases.push((query.replace("{f}", &function), expected));
+            }
+        }
+    }
+    let cases = cases.iter().map(|(gpu, cpu)| (gpu.as_str(), cpu.as_str())).collect::<Vec<_>>();
+    sessions.assert_equivalent(&cases).await;
     sessions.close().await;
 }
 
