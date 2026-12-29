@@ -848,9 +848,9 @@ mod tests {
         capability::CapabilityReason,
         error::{
             ClientDetail, QueryFailure,
-            client::{MASKED_INTERNAL_ERROR_MESSAGE, MAX_CLIENT_DATAFUSION_MESSAGE_BYTES},
+            client::{MASKED_INTERNAL_ERROR_MESSAGE, MAX_CLIENT_DATAFUSION_MESSAGE_BYTES, client_failure},
         },
-        gpu_coverage::CAST_TO_DOUBLE,
+        gpu_coverage::{CAST_TO_DOUBLE, rejection_remedies},
         gpu_functions::{GpuCallProblem, dense_relation_errors::DenseRelationErrorContext},
         native::{ParquetReadStrategyConfig, lower_physical_plan_to_native},
         planner::{FinalPlanDisposition, native},
@@ -2595,54 +2595,84 @@ mod tests {
         }
     }
 
-    /// The engine rejects the values of a weight column while the call runs.
-    /// The caller gets the facts that a planning rejection of the column has.
+    /// The engine rejects the values of a call while the call runs. The caller
+    /// gets the facts that a planning rejection has, and the logs do not get
+    /// the name of the column.
     #[test]
-    fn a_native_rejection_of_a_relation_column_states_its_facts() {
-        const REMEDY: &str = "Remove the edges with a negative weight.";
-        let native = |code| {
-            QueryError::new(code, "query_engine.graph.edge_weights", "cugraph_sssp: the edges relation has a weight")
+    fn a_native_rejection_of_the_values_of_a_call_states_its_facts() {
+        const SENTENCE: &str = "change the values";
+        let native = |code, reason: &'static str| {
+            QueryError::new(code, "query_engine.graph.edge_weights", "cugraph_sssp: the edges relation has a value")
+                .with_fact("cugraph_operation", "cugraph_sssp")
                 .with_fact("function_name", "cugraph_sssp")
-                .with_fact("relation_role", "edges")
-                .with_fact("field", "weight")
-                .with_fact("reason", "weight_out_of_range")
-                .with_fact("remedy", REMEDY)
+                .with_fact("reason", reason)
+                .with_fact("remedy", SENTENCE)
         };
-        let coded =
-            |code| native(code).with_fact("remedy_code", "remove_edges").with_fact("remedy_kind", "user_action");
-        let subject = "field `edges.weight` of cugraph_sssp";
-        let call = [
-            (REASON_METADATA_KEY, "reason", "weight_out_of_range"),
-            (BLOCKING_KIND_METADATA_KEY, "blocking_kind", "relation_field"),
-            (BLOCKING_SUBJECT_METADATA_KEY, "blocking_subject", subject),
-            (FUNCTION_NAME_METADATA_KEY, "function_name", "cugraph_sssp"),
-            (RELATION_ROLE_METADATA_KEY, "relation_role", "edges"),
-            (FIELD_METADATA_KEY, "field", "weight"),
-        ];
-        let remedy = [
-            (REMEDY_CODE_METADATA_KEY, "remedy_code", "remove_edges"),
-            (REMEDY_KIND_METADATA_KEY, "remedy_kind", "user_action"),
-            (REMEDY_METADATA_KEY, "remedy", REMEDY),
-        ];
-        for (native, visible, has_remedy) in [
-            (coded(QueryErrorCode::GraphInputInvalid), true, true),
-            // A sentence without a code is a part of the message alone.
-            (native(QueryErrorCode::GraphInputInvalid), true, false),
-            (coded(QueryErrorCode::Internal), false, false),
+        let of_column =
+            |code, reason| native(code, reason).with_fact("relation_role", "edges").with_fact("field", "kilometers");
+        let input = QueryErrorCode::GraphInputInvalid;
+        let subject = "field `edges.kilometers` of cugraph_sssp";
+        for (native, reason, column, remedy) in [
+            (
+                of_column(input, "weight_sum_overflow").with_fact("remedy_code", "cast_to_double"),
+                "weight_sum_overflow",
+                true,
+                Some("cast_to_double"),
+            ),
+            (of_column(input, "weight_sum_overflow"), "weight_sum_overflow", true, Some("scale_down_values")),
+            (of_column(input, "weight_out_of_range"), "weight_out_of_range", true, Some("filter_invalid_values")),
+            // The right change depends on the weights.
+            (of_column(input, "distance_step_too_small"), "distance_step_too_small", true, None),
+            (native(input, "positions_not_finite"), "positions_not_finite", false, Some("reduce_layout_values")),
+            // A code that the catalog does not have.
+            (
+                of_column(input, "weight_out_of_range").with_fact("remedy_code", "remove_edges"),
+                "weight_out_of_range",
+                true,
+                None,
+            ),
         ] {
-            let error = Error::from_native("algeon_datafusion.cugraph_sql.execute", "the call failed", native);
-            let status = adapter_error_to_status(&error);
+            let remedy = remedy.map(|code| *rejection_remedies().iter().find(|remedy| remedy.code == code).unwrap());
+            let error = Error::from_native_with_blocking_diagnostics(TEST_OPERATION, "the call failed", native);
+            let (status, logs) = with_captured_logs(|| adapter_error_to_status(&error));
             let captured = CapturedError::from_adapter_error(&error);
-            let states = call.map(|fact| (fact, visible)).into_iter().chain(remedy.map(|fact| (fact, has_remedy)));
-            for ((metadata_key, key, value), stated) in states {
-                let expected = stated.then_some(value);
+            let failure = client_failure(&DataFusionError::from(error), FailedStatement::Other);
+            for (metadata_key, key, expected) in [
+                (REASON_METADATA_KEY, "reason", Some(reason)),
+                (BLOCKING_KIND_METADATA_KEY, "blocking_kind", column.then_some("relation_field")),
+                (BLOCKING_SUBJECT_METADATA_KEY, "blocking_subject", column.then_some(subject)),
+                (FUNCTION_NAME_METADATA_KEY, "function_name", Some("cugraph_sssp")),
+                (RELATION_ROLE_METADATA_KEY, "relation_role", column.then_some("edges")),
+                (FIELD_METADATA_KEY, "field", column.then_some("kilometers")),
+                (REMEDY_CODE_METADATA_KEY, "remedy_code", remedy.map(|remedy| remedy.code)),
+                (REMEDY_KIND_METADATA_KEY, "remedy_kind", remedy.map(|remedy| remedy.kind.as_str())),
+                (REMEDY_METADATA_KEY, "remedy", remedy.map(|remedy| remedy.guidance)),
+            ] {
                 let metadata = status.metadata().get(metadata_key).map(|value| value.to_str().unwrap());
                 let retained = captured.facts.iter().find(|(fact, _)| fact == key).map(|(_, value)| value.as_str());
-                // The reason of a masked error is a code of the operator's.
-                if visible || key != "reason" {
-                    assert_eq!((metadata, retained), (expected, expected), "{key}: {captured:?}");
+                assert_eq!((metadata, retained), (expected, expected), "{reason}: {key}: {captured:?}");
+                if ["reason", "function_name", "relation_role"].contains(&key) {
+                    assert_eq!(failure.facts.get(key).map(String::as_str), expected, "{reason}: {key}");
                 }
             }
+            assert_eq!(failure.blocking.as_ref().map(|blocking| blocking.text()), column.then_some(subject));
+            assert_eq!(failure.remedy, remedy, "{reason}");
+            // The message states what the engine advises for these values.
+            assert!(status.message().contains(SENTENCE), "{}", status.message());
+            for logged in [reason, "cugraph_sssp"].into_iter().chain(column.then_some("edges")) {
+                assert!(logs.contains(logged), "{logged}: {logs}");
+            }
+            assert!(!logs.contains("kilometers"), "{logs}");
+        }
+
+        let masked =
+            of_column(QueryErrorCode::Internal, "weight_out_of_range").with_fact("remedy_code", "cast_to_double");
+        let error = Error::from_native_with_blocking_diagnostics(TEST_OPERATION, "the call failed", masked);
+        let status = adapter_error_to_status(&error);
+        for key in
+            [BLOCKING_SUBJECT_METADATA_KEY, FUNCTION_NAME_METADATA_KEY, FIELD_METADATA_KEY, REMEDY_CODE_METADATA_KEY]
+        {
+            assert!(status.metadata().get(key).is_none(), "{key}");
         }
     }
 

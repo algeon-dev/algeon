@@ -778,7 +778,7 @@ mod cugraph {
             result_schema_for_params,
         },
         error::DataFusionErrorExt,
-        gpu_coverage::remedy::rejection_remedies,
+        gpu_coverage::remedy::{RUN_TIME_REMEDIES, rejection_remedies},
         planner::{AlgeonNativePhysicalOptimizerRule, FinalPlanDisposition, classify_final_plan},
     };
 
@@ -1247,6 +1247,9 @@ mod cugraph {
 
         let declared = rejection_remedies().into_iter().map(|remedy| remedy.code).collect::<BTreeSet<_>>();
         let followed = cases.iter().map(|(code, ..)| *code);
+        // The engine rejects the values of these calls while they run, and the
+        // Flight SQL tests follow the remedies.
+        let followed = followed.chain(RUN_TIME_REMEDIES.map(|remedy| remedy.code));
         let known =
             followed.chain(NAMES_NO_CHANGE).chain(NEEDS_A_REMOTE_STORE).chain(NO_SQL_REACHES).collect::<BTreeSet<_>>();
         assert_eq!(known, declared, "a new remedy needs a query here that follows it");

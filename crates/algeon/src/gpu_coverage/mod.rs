@@ -22,11 +22,13 @@ mod sql;
 #[cfg(feature = "server")]
 pub(crate) use sql::{coverage_batch, coverage_schema};
 
+#[cfg(all(test, feature = "server"))]
+pub(crate) use self::remedy::rejection_remedies;
 pub(crate) use self::{
     preflight::{coverage_validator_recursion_error, gpu_coverage_validation_in_progress},
     remedy::{
         ALIAS_EACH_CALL, CAST_PARAMETER, CAST_TO_DOUBLE, MATCH_VERTEX_TYPES, PROVIDE_RELATION_COLUMN,
-        RENAME_OR_REMOVE_COLUMN,
+        RENAME_OR_REMOVE_COLUMN, remedy_of_rejected_values,
     },
     sql::gpu_coverage_table_function,
 };

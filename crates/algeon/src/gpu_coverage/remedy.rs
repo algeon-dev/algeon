@@ -54,6 +54,48 @@ pub(crate) const ALIAS_EACH_CALL: QueryGpuRemedy = QueryGpuRemedy::new(
     "Give each call of the GPU function its own alias.",
 );
 
+/// Values of a relation column that the function does not accept.
+const FILTER_INVALID_VALUES: QueryGpuRemedy = QueryGpuRemedy::new(
+    "filter_invalid_values",
+    QueryGpuRemedyKind::UserAction,
+    "Filter out or change the rows whose value in the column is negative, NaN or infinite.",
+);
+
+/// Values of a relation column whose sum is too large for their type.
+const SCALE_DOWN_VALUES: QueryGpuRemedy = QueryGpuRemedy::new(
+    "scale_down_values",
+    QueryGpuRemedyKind::UserAction,
+    "Divide every value in the column by the same large number.",
+);
+
+/// A ForceAtlas2 layout whose forces are too large for `FLOAT`.
+const REDUCE_LAYOUT_VALUES: QueryGpuRemedy = QueryGpuRemedy::new(
+    "reduce_layout_values",
+    QueryGpuRemedyKind::UserAction,
+    "Use smaller weights, vertex attributes, initial positions and options, with every value finite and every mass above zero.",
+);
+
+/// The remedies of [`remedy_of_rejected_values`] that no other rejection has.
+#[cfg(test)]
+pub(super) const RUN_TIME_REMEDIES: [QueryGpuRemedy; 3] =
+    [FILTER_INVALID_VALUES, SCALE_DOWN_VALUES, REDUCE_LAYOUT_VALUES];
+
+/// The remedy of a call that the engine rejected for `reason` while it ran.
+///
+/// `code` is the one the engine chose from this catalog. Without it, the reason
+/// decides when one sentence is right for all its queries. The change for
+/// `distance_step_too_small` depends on the weights, so only the message of the
+/// engine states it.
+pub(crate) fn remedy_of_rejected_values(reason: &str, code: Option<&str>) -> Option<QueryGpuRemedy> {
+    match (code, reason) {
+        (Some(code), _) => (code == CAST_TO_DOUBLE.code).then_some(CAST_TO_DOUBLE),
+        (None, "weight_out_of_range") => Some(FILTER_INVALID_VALUES),
+        (None, "weight_sum_overflow") => Some(SCALE_DOWN_VALUES),
+        (None, "positions_not_finite") => Some(REDUCE_LAYOUT_VALUES),
+        (None, _) => None,
+    }
+}
+
 pub(super) const fn cost_remedy(reason: NativePlanCostReason) -> QueryGpuRemedy {
     match reason {
         NativePlanCostReason::NoColumnData => QueryGpuRemedy::new(
@@ -72,7 +114,7 @@ pub(super) const fn cost_remedy(reason: NativePlanCostReason) -> QueryGpuRemedy 
 /// Every remedy that a rejected query or candidate can have. A cost decision
 /// rejects nothing, so its remedies are left out.
 #[cfg(test)]
-pub(super) fn rejection_remedies() -> Vec<QueryGpuRemedy> {
+pub(crate) fn rejection_remedies() -> Vec<QueryGpuRemedy> {
     let of_reasons = CapabilityReason::ALL.iter().map(|reason| reason.facts().remedy);
     of_reasons
         .chain([
@@ -85,6 +127,7 @@ pub(super) fn rejection_remedies() -> Vec<QueryGpuRemedy> {
             MATCH_VERTEX_TYPES,
             ALIAS_EACH_CALL,
         ])
+        .chain(RUN_TIME_REMEDIES)
         .collect()
 }
 

@@ -78,15 +78,21 @@ The columns `blocking.column`, `data_type` and `role` of a `column_type` subject
 have the keys `x-algeon-unsupported-column`, `x-algeon-unsupported-column-type`
 and `x-algeon-unsupported-column-role`.
 
-cuGraph checks the values of the `weight` column of `edges` while the call runs.
-Its rejection has the code `graph_input_invalid`, the subject and the facts of a
-relation field, and one of these reasons.
+cuGraph checks the `weight` column of `edges`, the `value` column of
+`personalization` and the ForceAtlas2 positions while the call runs, so
+`EXPLAIN GPU` does not report these rejections. They have the code
+`graph_input_invalid`, `x-algeon-function-name` and one of the reasons below.
+Unless the reason is `positions_not_finite`, they also have the subject, the
+relation and the field.
 
-| `x-algeon-reason` | Meaning |
-| --- | --- |
-| `weight_out_of_range` | A weight is negative, NaN or infinite, and the function [does not accept it](../cugraph/graph-inputs.mdx#weight-range). |
-| `weight_sum_overflow` | The sum of the weights, or of their squares for cosine similarity, is too large for the type of the column. |
-| `distance_step_too_small` | An SSSP step is [too small to change a distance](../cugraph/graph-inputs.mdx#sssp-weights). |
+| `x-algeon-reason` | Meaning | `x-algeon-remedy-code` |
+| --- | --- | --- |
+| `weight_out_of_range` | A weight or value is negative, NaN or infinite, and the function [does not accept it](../cugraph/graph-inputs.mdx#weight-range). | `filter_invalid_values` |
+| `weight_sum_overflow` | The sum of the weights or values, or of the squared weights for cosine similarity, is too large for the type in which the function adds them. | `cast_to_double` if a cast is enough, otherwise `scale_down_values` |
+| `distance_step_too_small` | An SSSP step can be [too small to change a distance](../cugraph/graph-inputs.mdx#sssp-weights). | None. The change depends on the weights, and the error message names it. |
+| `positions_not_finite` | ForceAtlas2 computed a position that is NaN or infinite. | `reduce_layout_values` |
+
+`x-algeon-remedy` has the sentence for the code.
 
 A remedy is advice for changing the query. For a query that started, follow
 the [sealed retry advice](../integration/handling-errors.mdx#retry-and-recovery-are-evidence-based).

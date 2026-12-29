@@ -7,11 +7,12 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use arrow::datatypes::DataType;
+use query_planning::error::QueryError;
 use serde_json::{Value, json};
 
 use super::{ClientDetail, Error, client::client_actionable_kind};
 use crate::{
-    gpu_coverage::{CAST_PARAMETER, QueryGpuRemedy},
+    gpu_coverage::{CAST_PARAMETER, QueryGpuRemedy, remedy_of_rejected_values},
     report::Blocking,
 };
 
@@ -126,19 +127,42 @@ impl Error {
     }
 
     /// The code, the kind or the sentence of the remedy, by the name of its
-    /// fact. A native error states all three as facts, which a `remedy` fact
-    /// alone does not make a remedy of the rejection.
+    /// fact. The `remedy` fact of a native error is a part of the message, and
+    /// not a remedy that every query rejected for this reason has.
     #[cfg(feature = "server")]
-    pub(crate) fn remedy_fact(&self, key: &str) -> Option<&str> {
-        if let Some(remedy) = self.remedy() {
-            return match key {
-                "remedy_code" => Some(remedy.code),
-                "remedy_kind" => Some(remedy.kind.as_str()),
-                _ => Some(remedy.guidance),
-            };
+    pub(crate) fn remedy_fact(&self, key: &str) -> Option<&'static str> {
+        self.remedy().map(|remedy| match key {
+            "remedy_code" => remedy.code,
+            "remedy_kind" => remedy.kind.as_str(),
+            _ => remedy.guidance,
+        })
+    }
+
+    /// States what `source` rejects about a GPU function call as a planning
+    /// rejection does. `source` names the function when it found the values of
+    /// the call wrong while the call ran.
+    pub(super) fn with_rejected_values(mut self, source: &QueryError) -> Self {
+        let fact = |key| source.wire_fact(key).map(Cow::into_owned);
+        let (Some(function_name), Some(reason)) = (fact("function_name"), fact("reason")) else {
+            return self;
+        };
+        let code = fact("remedy_code");
+        let remedy = remedy_of_rejected_values(&reason, code.as_deref());
+        self.facts.remove("remedy_code");
+        match remedy {
+            Some(remedy) if code.is_some() => self = self.with_remedy(remedy),
+            // The reason alone gives this remedy, so the facts, which are what
+            // the engine stated, have no code.
+            remedy => self.details.get_or_insert_with(Box::default).remedy = remedy,
         }
-        self.fact_value("remedy_code").filter(|_| client_actionable_kind(self))?;
-        self.fact_value(key)
+        match (fact("relation_role"), fact("field")) {
+            (Some(relation_role), Some(field)) => self.with_client_detail(ClientDetail::RelationFieldName {
+                function_name: function_name.into(),
+                relation_role: relation_role.into(),
+                field,
+            }),
+            _ => self,
+        }
     }
 
     /// The facts that the query statistics keep for the query caller: the

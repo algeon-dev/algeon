@@ -77,6 +77,10 @@ const NATIVE_MEMORY_FACT_KEYS: [&str; 4] =
 /// Native facts whose values come from a closed owner-written vocabulary and
 /// are copied into the log-safe projection as they are.
 const NATIVE_LOG_SAFE_FACT_KEYS: [&str; 1] = [RAPIDS_LIBRARY_FACT];
+/// Facts of a native error that names the GPU function whose call it rejects.
+/// The engine takes their values from a closed vocabulary. The `field` is a name
+/// of the caller and stays out of the logs.
+const NATIVE_CALL_FACT_KEYS: [&str; 4] = ["cugraph_operation", "function_name", "reason", "relation_role"];
 const FACT_COLLISION_KEYS: &str = "fact_collision_keys";
 const EMPTY_FACT_KEY: &str = "<empty>";
 const FALLBACK_OPERATION: &str = "algeon_datafusion.error.unspecified_operation";
@@ -1251,6 +1255,7 @@ impl Error {
         error.facts.insert_log_safe("native_operation", source.operation().to_string());
         error.facts.insert("native_message", source.message().to_string());
         let mut collision_keys = Vec::new();
+        let rejects_a_call = source.wire_fact("function_name").is_some();
         for (key, value) in source.wire_facts() {
             if key == NATIVE_FACT_COLLISION_KEYS || error.facts.get(key).is_some() {
                 collision_keys.push(key);
@@ -1261,7 +1266,10 @@ impl Error {
                 // so a raw fact cannot leak non-numeric text or format twice.
                 continue;
             }
-            if NATIVE_LOG_SAFE_FACT_KEYS.contains(&key) || memory.byte_value(key).is_some() {
+            if NATIVE_LOG_SAFE_FACT_KEYS.contains(&key)
+                || (rejects_a_call && NATIVE_CALL_FACT_KEYS.contains(&key))
+                || memory.byte_value(key).is_some()
+            {
                 error.facts.insert_log_safe(key, value.into_owned());
             } else {
                 error.facts.insert(key, value.into_owned());
@@ -1274,22 +1282,7 @@ impl Error {
             error.facts.insert_log_safe("requested_allocation_bytes", bytes.to_string());
         }
         set_memory_diagnostics(&mut error.details, (!memory.is_empty()).then_some(memory));
-        // A GPU function that rejects the values of a relation column while it
-        // runs names the column as planning does.
-        let field = |key| source.wire_fact(key).map(Cow::into_owned);
-        let detail = match (field("function_name"), field("relation_role"), field("field")) {
-            (Some(function_name), Some(relation_role), Some(field)) => Some(ClientDetail::RelationFieldName {
-                function_name: function_name.into(),
-                relation_role: relation_role.into(),
-                field,
-            }),
-            _ => None,
-        };
-        let error = match detail {
-            Some(detail) => error.with_client_detail(detail),
-            None => error,
-        };
-        error.with_source(source)
+        error.with_rejected_values(&source).with_source(source)
     }
 
     /// [`Self::from_native`] whose adapter message also carries the native
@@ -1364,6 +1357,8 @@ impl Error {
         };
         let error = Self::from_native(operation, message, source);
         match detail {
+            // `from_native` has named the column with its function and relation.
+            Some(_) if error.client_detail().is_some() => error,
             Some(detail) => error.with_client_detail(detail),
             None => error,
         }
