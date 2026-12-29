@@ -15,6 +15,7 @@ use datafusion::{
         expressions::{
             BinaryExpr, CaseExpr, CastExpr, Column, InListExpr, IsNotNullExpr, IsNullExpr, Literal, NotExpr,
         },
+        split_conjunction,
         utils::collect_columns,
     },
     physical_expr_common::physical_expr::is_volatile,
@@ -155,7 +156,9 @@ fn validate_residual<'a>(
         first_post_join_operation: None,
         first_float_null_aware_comparison: None,
     };
-    shape.visit(residual)?;
+    // Lowering takes the conjuncts apart too, so a condition that spans two of
+    // them is no site of its own.
+    split_conjunction(residual).into_iter().try_for_each(|conjunct| shape.visit(conjunct))?;
     // No materialization site can fail, so every checked operation stays in
     // the residual.
     let checked_operation = first_fallible_operation(residual, filter.schema());
@@ -334,6 +337,16 @@ impl ResidualShape<'_> {
             self.materialize(expr, side);
             return Ok(());
         }
+        // An `IN` list with NULL is `x = a OR NULL`, and a negated one is
+        // `x <> a AND NULL`. The AST has no NULL literal, so such an operator
+        // over one input is computed before the join.
+        if keeps_null_literal(expr, schema)
+            && !contains_fallible_operation(expr, schema)
+            && let Some(side) = join_filter_expr_single_side(expr, self.filter)
+        {
+            self.materialize(expr, side);
+            return Ok(());
+        }
         if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
             && matches!(
                 binary.op(),
@@ -488,6 +501,14 @@ fn is_inline_operator(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool 
         || expr.downcast_ref::<IsNullExpr>().is_some()
         || expr.downcast_ref::<IsNotNullExpr>().is_some()
         || expr.downcast_ref::<InListExpr>().is_some_and(|in_list| !in_list.list().iter().any(is_null_literal))
+}
+
+/// Whether `expr` is a NULL literal, or an operator the residual keeps
+/// ([`is_inline_operator`]) with one among its operands, at any depth.
+fn keeps_null_literal(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
+    is_null_literal(expr)
+        || is_inline_operator(expr, schema)
+            && expr.children().into_iter().any(|child| keeps_null_literal(child, schema))
 }
 
 /// Whether `expr` is arithmetic the cuDF AST does not evaluate with

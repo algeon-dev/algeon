@@ -185,7 +185,13 @@ pub(super) fn lower_join_filter(
                 rewrite_case(lowered).ok_or_else(|| oversized_case_rejection(conjunct).into())
             })
             .collect::<Result<Vec<_>, LoweringFailure>>()?;
-        reading_both_inputs(all_of(conjuncts), context, &mut left_required, &mut right_required)?
+        // The join keeps a pair only when every conjunct is true.
+        let predicate = if conjuncts.iter().any(is_never_true) {
+            NativeExpr::literal(NativeLiteralValue::Boolean(false))
+        } else {
+            all_of(conjuncts)
+        };
+        reading_both_inputs(predicate, context, &mut left_required, &mut right_required)?
     };
     debug_assert!(
         predicate.is_none() || (!left_required.is_empty() && !right_required.is_empty()),
@@ -205,6 +211,11 @@ fn all_of(conjuncts: Vec<NativeExpr>) -> NativeExpr {
 
 fn is_true(expr: &NativeExpr) -> bool {
     matches!(expr, NativeExpr::Literal(NativeLiteralValue::Boolean(true)))
+}
+
+/// Whether `expr` is a constant false or NULL.
+fn is_never_true(expr: &NativeExpr) -> bool {
+    matches!(expr, NativeExpr::Literal(NativeLiteralValue::Boolean(false) | NativeLiteralValue::Null(_)))
 }
 
 /// `predicate` as the residual of a native join, which reads a column of each

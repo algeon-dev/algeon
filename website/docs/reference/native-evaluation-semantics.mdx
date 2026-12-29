@@ -180,9 +180,9 @@ that is not negative.
 When they read both inputs, these operations run after matching. So does every
 other expression that a filter evaluates and the join evaluator does not, such
 as `a.s || b.s`, `greatest(a.v, b.v)`, decimal arithmetic, arithmetic on
-integers narrower than 32 bits, a `NULL` literal and most casts. One such part
-moves the whole condition there. Joins that cannot check pairs after matching
-stay on DataFusion.
+integers narrower than 32 bits, a `NULL` literal inside a comparison and most
+casts. One such part moves the whole condition there. Joins that cannot check
+pairs after matching stay on DataFusion.
 
 A `power` that reads both inputs is different. With a literal exponent of 1, 2,
 3 or 4, any native join evaluates it while matching, as a product. For 3 and 4,

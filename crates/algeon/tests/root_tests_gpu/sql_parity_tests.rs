@@ -936,7 +936,7 @@ async fn join_conditions_the_ast_refuses_filter_matched_pairs_or_fall_back() {
         ("l.i8 * r.i8 > r.i8", "`*` over Int8 and Int8"),
         ("l.v IS DISTINCT FROM r.v AND CAST(l.i8 + r.i8 AS BIGINT) > 100", "`+` over Int8 and Int8"),
         ("l.u16 - r.u16 IS DISTINCT FROM l.u16", "`-` over UInt16 and UInt16"),
-        ("l.v IS DISTINCT FROM r.v AND (l.o > r.o OR NULL)", "NULL"),
+        ("l.b = (l.v < r.v OR NULL)", "NULL"),
         // The bounds keep NaN out, which DataFusion compares by its bits.
         (
             "l.v IS DISTINCT FROM r.v AND l.f IS DISTINCT FROM r.f AND l.f < 1e301 AND r.f < 1e301",
@@ -1314,6 +1314,23 @@ async fn in_lists_with_null_match_datafusion() {
             "SELECT k, count(*) FILTER (WHERE (o NOT IN (1, 2, 3, 4, NULL)) IS NOT NULL) AS n FROM {t} GROUP BY k ORDER BY k",
         ])
         .await;
+    // DataFusion turns a short list into `s = 'aaa' OR NULL`. The join AST has
+    // no NULL literal, so the list is computed before the join.
+    let conditions = [
+        "l.v < r.v OR l.s IN ('aaa', NULL)",
+        "l.v < r.v OR l.s IN ('aaa', '', 'banana', 'Apple Pie', NULL)",
+        "l.v < r.v OR r.o NOT IN (1, NULL)",
+        "l.v < r.v AND l.s NOT IN ('aaa', NULL)",
+        "NOT (l.v < r.v AND l.s IN ('aaa', 'banana', NULL))",
+        "NOT (l.v < r.v OR r.o NOT IN (1, NULL))",
+        "CASE WHEN l.o > r.o THEN l.s IN ('aaa', NULL) ELSE r.o NOT IN (3, NULL) END",
+        "(l.o IN (1, NULL)) IS NULL AND l.v < r.v",
+        "l.b = (r.o IN (1, NULL))",
+        "l.v IS DISTINCT FROM r.v AND (l.o > r.o OR NULL)",
+        "((l.o > r.o OR NULL) IS NULL) OR NOT (l.v < r.v AND NULL)",
+    ];
+    let joins = conditions.into_iter().flat_map(joins_on).map(|(sql, _)| sql).collect::<Vec<_>>();
+    sessions.assert_parity(&joins.iter().map(String::as_str).collect::<Vec<_>>()).await;
     sessions.close().await;
 }
 

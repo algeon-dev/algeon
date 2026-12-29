@@ -1,5 +1,5 @@
-//! Rewrites a join condition that holds a `CASE` as a predicate without one,
-//! because the cuDF join AST has no `CASE`.
+//! Rewrites a join condition that holds a `CASE` or a NULL literal as a
+//! predicate without them, because the cuDF join AST has neither.
 //!
 //! The rewrite moves every operator above a `CASE` into its branches and then
 //! combines conditions and results with `AND`, `OR`, `NOT` and null tests:
@@ -38,11 +38,12 @@ enum Outcome {
     Null,
 }
 
-/// `condition`, a residual or one of its `AND` operands, without `CASE`: true
-/// on the same pairs, and false or NULL on every other one. `None` when the
-/// result would exceed [`MAX_CASE_REWRITE_NODES`].
+/// `condition`, a residual or one of its `AND` operands, without `CASE` and
+/// without the NULL operands of `AND` and `OR`: true on the same pairs, and
+/// false or NULL on every other one. `None` when the result would exceed
+/// [`MAX_CASE_REWRITE_NODES`].
 pub(super) fn rewrite_case(condition: Expr) -> Option<Expr> {
-    if !contains_case(&condition) {
+    if !contains_case_or_null(&condition) {
         return Some(condition);
     }
     CaseRewrite { nodes: 0 }.holds(&condition, Outcome::True, NullResult::False)
@@ -68,7 +69,7 @@ impl CaseRewrite {
     /// `expr` has `outcome`.
     fn holds(&mut self, expr: &Expr, outcome: Outcome, null_result: NullResult) -> Option<Expr> {
         self.spend(1)?;
-        if !contains_case(expr) {
+        if !contains_case_or_null(expr) {
             return self.operand_holds(expr, outcome, null_result);
         }
         match (expr, outcome) {
@@ -99,7 +100,9 @@ impl CaseRewrite {
                 })
             },
             _ => {
-                let case = outermost_case(expr)?;
+                let Some(case) = outermost_case(expr) else {
+                    return self.operand_holds(expr, outcome, null_result);
+                };
                 let Expr::Case { branches, else_expr } = case else { unreachable!("outermost_case returns a CASE") };
                 self.spend(node_count(expr) * (branches.len() + 1))?;
                 let branches = branches
@@ -111,7 +114,7 @@ impl CaseRewrite {
         }
     }
 
-    /// [`Self::holds`] for an `expr` without `CASE`.
+    /// [`Self::holds`] for an `expr` that is kept as it is or a constant.
     fn operand_holds(&mut self, expr: &Expr, outcome: Outcome, null_result: NullResult) -> Option<Expr> {
         let value = match expr {
             Expr::Literal(LiteralValue::Null(_)) => Some(Outcome::Null),
@@ -285,6 +288,10 @@ fn contains_case(expr: &Expr) -> bool {
     expr.any(|expr| matches!(expr, Expr::Case { .. }))
 }
 
+fn contains_case_or_null(expr: &Expr) -> bool {
+    expr.any(|expr| matches!(expr, Expr::Case { .. }) || is_null_literal(expr))
+}
+
 fn node_count(expr: &Expr) -> usize {
     let mut nodes = 0;
     expr.any(|_| {
@@ -444,9 +451,10 @@ mod tests {
 
         fn boolean(&mut self, depth: u32) -> Expr {
             if depth == 0 {
-                return match self.pick(4) {
+                return match self.pick(5) {
                     0 => Expr::binary(column(2), BinaryOp::Lt, column(3)),
                     1 => boolean(self.pick(2) == 0),
+                    4 => null(),
                     index => column(index as usize - 2),
                 };
             }
@@ -486,7 +494,7 @@ mod tests {
         let mut rewritten = 0;
         while rewritten < 5_000 {
             let condition = generator.boolean(4);
-            if !contains_case(&condition) {
+            if !contains_case_or_null(&condition) {
                 continue;
             }
             let Some(predicate) = rewrite_case(condition.clone()) else {
