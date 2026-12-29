@@ -570,14 +570,14 @@ impl Facts {
     /// Retained entries for query-caller-visible capture (query stats).
     ///
     /// Combines the log-safe operational projection with the error's
-    /// [`ClientDetail`]. Detail values are raw caller schema identifiers: they
-    /// are redacted and bounded like log-safe values, and keep their white space.
-    /// A value with a control character is left out. The presence of the others
-    /// discloses them to the query caller and does not claim log safety.
-    /// `omitted_facts` lists the ones that are cut or left out, and a single
-    /// `error_facts_truncated` marker covers either projection. Operational logs
-    /// and [`fmt::Debug`] keep using [`Self::log_safe_projection`] without the
-    /// detail.
+    /// [`ClientDetail`]. Detail values are raw caller schema identifiers, and only
+    /// the query caller reads the capture, so they are as the caller wrote them,
+    /// a URI included, and bounded like log-safe values. A value with a control
+    /// character is left out. The presence of the others discloses them to the
+    /// query caller and does not claim log safety. `omitted_facts` lists the
+    /// ones that are cut or left out, and a single `error_facts_truncated` marker
+    /// covers either projection. Operational logs and [`fmt::Debug`] keep using
+    /// [`Self::log_safe_projection`] without the detail.
     pub fn retained_capture_entries(&self, client_detail: Option<&ClientDetail>) -> Vec<(String, String)> {
         let details = client_detail.map(ClientDetail::entries).unwrap_or_default();
         self.capture_with(details.iter().map(|(key, value)| (*key, value.as_ref())))
@@ -652,14 +652,12 @@ impl LogSafeFactProjection {
 ///
 /// Statistics have one line for a fact, so a value with a line break or another
 /// control character is `None`. Replacing the character would name another
-/// column. Credentials and URIs are redacted as in logs.
+/// column.
 fn caller_value(raw: &str) -> (Option<String>, bool) {
     if raw.contains(breaks_line) {
         return (None, false);
     }
-    let sanitized = sanitize_log_text(raw);
-    let collapsed = raw.split_whitespace().eq(sanitized.split_whitespace());
-    let (value, cut) = truncate_with_marker(if collapsed { raw } else { &sanitized }, MAX_LOG_SAFE_FACT_VALUE_BYTES);
+    let (value, cut) = truncate_with_marker(raw, MAX_LOG_SAFE_FACT_VALUE_BYTES);
     (Some(value), !cut)
 }
 

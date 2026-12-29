@@ -610,6 +610,17 @@ async fn a_rejected_summary_states_what_the_corrected_call_needs() {
         assert_eq!(stats.contains("fact.error_facts_truncated=true\n"), omitted, "{sql}: {stats}");
     }
 
+    // Only the caller reads the statistics, so they have what the caller wrote,
+    // as the status does.
+    for name in ["s3://bucket/key", "password=hunter2"] {
+        let (status, _) = rejected_status(&mut client, &format!("SELECT \"{name}\" FROM counted")).await;
+        let column = status.metadata().get(COLUMN_METADATA_KEY).map(|value| value.to_str().unwrap());
+        assert_eq!(column, Some(format!("\"{name}\"").as_str()));
+        let stats = get_query_stats_raw(&mut client, &query_id_from_status(&status)).await;
+        assert!(stats.contains(&format!("\nfact.column=\"{name}\"\n")), "{stats}");
+        assert!(!stats.contains("fact.omitted_facts"), "{stats}");
+    }
+
     // The type of a parameter without a cast is not known, and a cast gives it
     // one.
     let parameter = |weight: &str| {

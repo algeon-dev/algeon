@@ -113,6 +113,8 @@ missing or cut for these reasons. For example, a non-ASCII
 column name can appear in the status message while its key appears there. The
 query statistics cap values too, and have one line for a value. They leave out a
 value with a control character, because a replacement would name another column.
+They do not redact the caller's values, because only the caller reads them and
+they have the statement too. Logs redact URIs and credentials.
 `omitted_facts` lists what is missing or cut there, and `error_facts_truncated`
 marks it.
 

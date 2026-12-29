@@ -2295,13 +2295,13 @@ mod tests {
         assert!(retained.starts_with(&"x".repeat(200)), "{retained}");
         assert!(captured.facts.contains(&("error_facts_truncated".to_string(), "true".to_string())));
 
-        // URI-like detail: metadata carries the ASCII wire value raw while
-        // retained capture sanitizes it like every other retained fact.
+        // Only the caller reads the capture, so it has a URI as the metadata
+        // does.
         let uri = strict_rejection_error("s3://bucket/secret/key", "Utf8");
         let status = adapter_error_to_status(&uri);
         assert_metadata_value(&status, UNSUPPORTED_COLUMN_METADATA_KEY, "s3://bucket/secret/key");
         let captured = CapturedError::from_adapter_error(&uri);
-        assert!(captured.facts.contains(&("unsupported_column".to_string(), "<redacted-uri>".to_string())));
+        assert!(captured.facts.contains(&("unsupported_column".to_string(), "s3://bucket/secret/key".to_string())));
     }
 
     #[test]

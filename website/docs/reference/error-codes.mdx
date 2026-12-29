@@ -77,7 +77,8 @@ the message. One that would need more than 4,096 bytes loses its middle to
 `GetQueryStats` has the same values as `fact.field`, `fact.remedy_code` and so
 on. A statistics value can have non-ASCII text. One with a control character,
 such as a line break in a quoted name, is absent. `fact.omitted_facts` lists the
-absent and the cut values, and `fact.error_facts_truncated=true` marks them.
+absent and the cut values, and `fact.error_facts_truncated=true` marks them. No
+other value differs from the metadata.
 
 The columns `blocking.column`, `data_type` and `role` of a `column_type` subject
 have the keys `x-algeon-unsupported-column`, `x-algeon-unsupported-column-type`
