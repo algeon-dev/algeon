@@ -39,11 +39,23 @@ Messages keep the same redactions and omit the trailing `EXPLAIN GPU` hint.
 its fields. `remedy_code`, `remedy_kind` and `remedy` state the change to make.
 `coverage_json.planning_outcome.rejection` holds the same values.
 
+`detail_json` also has these facts, whether or not `blocking` is null. Each is
+null if the check does not know it. The status and the query statistics of the
+statement have [the same values](./error-codes.mdx#subject-and-remedy).
+
+| Field | Meaning |
+| --- | --- |
+| `reason` | The failed check. For a plan that `native_required` refuses, it is the `reason_code` of the first `not_supported` candidate. A `reason` in `blocking` equals it. |
+| `function_name` | The GPU function whose call was rejected. |
+| `relation_role` | The relation argument that was rejected. |
+| `argument` | The argument that is unknown, missing or has a rejected value. |
+| `required_option` | The option that the call needs for its inputs. |
+
 | Cause of the rejection | `blocking` | Remedy |
 | --- | --- | --- |
 | A GPU function call, or the statement itself, does not plan. There is no candidate row. | A [part of the call or a column name](#rejected-before-a-candidate). | [By reason](#remedies-for-rejected-calls). |
 | `native_required` refuses a plan that needs DataFusion operators. | The subject of the first `not_supported` candidate. The other candidates have their own rows. | The remedy of that candidate. |
-| Any other rejection. | null | null |
+| Any other rejection, such as an option out of its range. | null. The facts beside it name the call. | null |
 
 Each `remedy_code` has one fixed sentence. What differs between two queries
 with the same code is in `detail_json.blocking`. When no sentence is right for
@@ -51,9 +63,10 @@ every query with a reason, the three remedy columns are null and `blocking`
 still names the subject. The summary of a query that plans has null in all four
 columns, whatever its candidate rows say.
 
-The Flight SQL server runs a query that reads only `information_schema` tables,
-`gpu_list_functions`, `gpu_describe_function`, `gpu_validate_call` or
-`algeon_version` on DataFusion in every execution mode. Its summary there has
+The Flight SQL server runs a query on DataFusion in every execution mode if it
+reads only `information_schema` tables, `gpu_list_functions`,
+`gpu_describe_function`, `gpu_validate_call` or `algeon_version`, directly, in a
+subquery or through a CTE. A view over them does not count. Its summary there has
 `gpu_path=cpu`, no candidate rows and an empty `final_plan_requirements`. An
 embedded session under `native_required` rejects the same query, and so does its
 coverage report.
@@ -108,14 +121,14 @@ contains `kind`, `text` and the fields below.
 | `binary_operator` | A binary operator over operand types it does not support natively, such as `%` on decimals. | `operator`, `left_type`, `right_type`, `expression` |
 | `unary_operator` | A unary operator over an operand type it does not support. | `operator`, `operand_type`, `expression` |
 | `literal` | A literal of a type with no native form. | `data_type`, `expression` |
-| `expression` | A rejected expression, or one the contract could not narrow further. | `expression`, `data_type`; `expression_family`, `reason`, `boundary` and `rule` when plan validation or the compiled pipeline contract rejected it |
-| `column_type` | A column whose Arrow type is not native. | `column`, `data_type`, `role` |
+| `expression` | A rejected expression, or one the contract could not narrow further. | `expression`, `data_type`; `expression_family`, `contract_reason`, `boundary` and `rule` when plan validation or the compiled pipeline contract rejected it |
+| `column_type` | A column whose Arrow type is not native. The status and the statistics name the fields `unsupported_column`, `unsupported_column_type` and `unsupported_column_role`. | `column`, `data_type`, `role` |
 | `ordering` | The declared output ordering, or the input ordering a window needs, that the native plan cannot reproduce. | `required_by`, `ordering` |
 | `source` | A Parquet scan the native source contract cannot read. The candidate's `native_source_*` reason names the feature. | `object_store_url`, `object_count` |
-| `compiled_contract` | A rule of the compiled pipeline or plan validation contract, when no operator or expression is the cause. | `reason`, `boundary`, and `rule` when the reason covers several rules |
+| `compiled_contract` | A rule of the compiled pipeline or plan validation contract, when no operator or expression is the cause. | `contract_reason`, `boundary`, and `rule` when the reason covers several rules |
 
 - An `aggregate_function` defect is the function itself, `DISTINCT`,
-  `ORDER BY`, a missing `ORDER BY` in an `array_agg` or `string_agg` beside a
+  `ORDER BY`, `DISTINCT` together with `FILTER` or `ORDER BY`, a missing `ORDER BY` in an `array_agg` or `string_agg` beside a
   call that needs another order, `IGNORE NULLS`, a `FILTER` that differs
   between stages, an argument count, a percentile or delimiter that is not a
   valid constant, a partial stage, a statistical aggregate beside it, grouping
@@ -149,8 +162,12 @@ The summary row of a query that fails before native planning uses these kinds.
 - `precision_loss_possible` is `true` if a cast to at least one expected type can
   change a value and `false` if all of them keep every value. It is absent if no
   type is accepted or the column is not numeric.
+- A statement parameter without a cast has no type when the statement is
+  prepared. A relation field with such a value has the reason
+  `parameter_without_type` and no `actual_type`.
 - `column` has its qualifier and the quotes that SQL needs to keep the name, such
-  as `edges."Src"`. DataFusion folds a name without quotes to lowercase first.
+  as `edges."Src"` or `"null"`. DataFusion folds a name without quotes to
+  lowercase first.
 - A CTE, table or alias with the name of a GPU function is not a repeated call.
   Its rejection has no `blocking`.
 - A field that the rejecting check does not know is absent. `expected_types` is
@@ -193,6 +210,7 @@ These remedies appear on the rejected summary row. All have the kind
 | `column_not_found` in a cuGraph relation | `provide_relation_column` | Give the relation a column with the required name. |
 | `unrecognized_relation_column` | `rename_or_remove_column` | Rename the column to a name that the relation accepts, or remove it from the relation. |
 | `vertex_dtype_mismatch`, for a type that other calls accept | `match_vertex_types` | Give every vertex column and vertex option of the call the same type. |
+| `parameter_without_type` | `cast_parameter` | Cast the parameter to a type that the column accepts. Without a cast, the parameter has no type when the statement is prepared. |
 | `function_alias_required` | `alias_each_call` | Give each call of the GPU function its own alias. |
 
 The other reasons have no remedy. A vertex column that no call accepts, such as
@@ -204,13 +222,21 @@ be wrong.
 ### Remedies for expressions {/* #remedies-for-expressions */}
 
 - `array_agg(x) IGNORE NULLS` has the code `filter_out_nulls`. The same call
-  with `x IS NOT NULL` in its `FILTER` clause returns the same lists.
+  with `x IS NOT NULL` in its `FILTER` clause returns the same lists. A
+  `DISTINCT` call has no native form with a `FILTER` clause, so its
+  `IGNORE NULLS` has the code `rewrite_expression`. The same applies to a call
+  over a column that a subquery groups by.
 - An expression in a condition that a join evaluates while it matches rows has no
   remedy, whether the expression contract or the join contract refuses it.
   Examples are `IS NOT DISTINCT FROM` over floats, a `POWER` by an exponent of 5 and
   `to_hex` over both inputs. `blocking` names the expression.
-- Any other `unsupported_expression` or `unsupported_type` candidate has the
-  code `rewrite_expression` or `cast_or_exclude_type`.
+- An `unsupported_type` candidate has the code `cast_or_exclude_type` if native
+  lowering can cast the operands of the blocking expression, as in
+  `date_part('hour', d)` over a `DATE`.
+- It has the code `exclude_unsupported_type` if the subject is a column or a
+  cast. Native lowering has no cast from a type that it does not support, such as
+  `Binary`, `Decimal256`, `Duration` or a nested list.
+- Any other `unsupported_expression` candidate has the code `rewrite_expression`.
 
 ### Remedies for plan shapes {/* #remedies-for-plan-shapes */}
 
@@ -225,13 +251,16 @@ be wrong.
 | `native_partition_preserving_sort_unsupported`, `native_fragment_parent_contract_unsupported`, `native_ordered_output_unsupported` | `partition_sort_gap`, `fragment_parent_contract_gap`, `ordered_output_gap` (`engine_gap`) | The remedy names the DataFusion operator shape native lowering cannot reproduce. |
 | `native_bounded_join_unsupported`, `native_compiled_pipeline_unsupported` | `compiled_contract_gap` (`engine_gap`) | The blocking subject names the missing contract. A join condition has [no remedy](#remedies-for-expressions). |
 
-In an embedded session, try `SET datafusion.execution.target_partitions = 1`
-for `set_target_partitions_one`. [Flight SQL rejects SET](../integration/execution-modes.mdx).
-`native_required` already sets one partition.
+For `set_target_partitions_one`, run
+`SET datafusion.execution.target_partitions = 1` in an embedded session.
+[Flight SQL rejects SET](../integration/execution-modes.mdx), so start the server
+with `DATAFUSION_EXECUTION_TARGET_PARTITIONS=1`. `native_required` already sets one
+partition.
 
 One partition cannot fix unsupported expressions such as `ORDER BY random()`
 or merge grouping-set stages. `UNION ALL` branches also keep their partitions
 when read directly or on the probe side of a join. The collected side merges them.
+An in-memory table also keeps the partitions it was created with.
 
 ### Remedies for sources {/* #remedies-for-sources */}
 

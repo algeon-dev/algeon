@@ -109,6 +109,11 @@ FROM algeon_explain_coverage('SELECT l_returnflag, sum(l_quantity)
                              FROM lineitem GROUP BY l_returnflag');
 ```
 
+The function call is a DataFusion scan. A Flight SQL server in `native_required`
+mode rejects it like any other CPU operator, so use `EXPLAIN GPU` there.
+`EXPLAIN GPU` of a query that calls `algeon_explain_coverage` returns
+`gpu_path=rejected` with `coverage_validator_recursion_unsupported` in every mode.
+
 Over Flight SQL, write the query directly after `EXPLAIN GPU`.
 
 ```sql

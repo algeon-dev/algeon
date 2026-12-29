@@ -594,7 +594,7 @@ native_required mode rejected a plan that needs DataFusion CPU: GPU execution do
 | `x-algeon-unsupported-column` | `countDetail` |
 | `x-algeon-unsupported-column-type` | `List(Decimal128(10, 2))` |
 | `x-algeon-unsupported-column-role` | `projected` |
-| `x-algeon-remedy-code` | `cast_or_exclude_type` |
+| `x-algeon-remedy-code` | `exclude_unsupported_type` |
 
 Look for `fact.unsupported_column` in `GetQueryStats`. For other failures,
 check `x-algeon-blocking-kind` and `x-algeon-blocking-subject` against

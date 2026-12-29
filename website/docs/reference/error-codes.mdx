@@ -48,8 +48,8 @@ A query rejected during planning states in metadata what the rejected
 [`EXPLAIN GPU` summary](./gpu-coverage-report.mdx#rejected-summary-row) states in
 its columns. The keys are the same whether `GetFlightInfo` or `DoGet` returned
 the status. A key without a value is absent. `x-algeon-omitted-facts` lists the
-facts whose value is absent because it is not ASCII or cut because it is longer
-than 256 bytes. A remedy sentence always fits.
+facts whose value is absent because it is not ASCII or has a control character,
+or cut because it is longer than 256 bytes. A remedy sentence always fits.
 
 | Metadata key | Example value |
 | --- | --- |
@@ -58,6 +58,7 @@ than 256 bytes. A remedy sentence always fits.
 | `x-algeon-blocking-subject` | ``field `edges.weight` of cugraph_personalized_pagerank with Arrow type `Int64` `` |
 | `x-algeon-function-name` | `cugraph_personalized_pagerank` |
 | `x-algeon-relation-role` | `edges` |
+| `x-algeon-argument` | `max_iterations` (a rejected option or argument) |
 | `x-algeon-field` | `weight` |
 | `x-algeon-actual-type` | `Int64` |
 | `x-algeon-expected-types` | `["Float32","Float64"]` |
@@ -69,7 +70,23 @@ than 256 bytes. A remedy sentence always fits.
 | `x-algeon-remedy` | `Cast the input column to DOUBLE if precision loss is acceptable.` |
 
 `GetQueryStats` has the same values as `fact.field`, `fact.remedy_code` and so
-on, and `fact.error_facts_truncated=true` when a value there was cut.
+on. A statistics value can have non-ASCII text. One with a control character,
+such as a line break in a quoted name, is absent. `fact.omitted_facts` lists the
+absent and the cut values, and `fact.error_facts_truncated=true` marks them.
+
+The columns `blocking.column`, `data_type` and `role` of a `column_type` subject
+have the keys `x-algeon-unsupported-column`, `x-algeon-unsupported-column-type`
+and `x-algeon-unsupported-column-role`.
+
+cuGraph checks the values of the `weight` column of `edges` while the call runs.
+Its rejection has the code `graph_input_invalid`, the subject and the facts of a
+relation field, and one of these reasons.
+
+| `x-algeon-reason` | Meaning |
+| --- | --- |
+| `weight_out_of_range` | A weight is negative, NaN or infinite, and the function [does not accept it](../cugraph/graph-inputs.mdx#weight-range). |
+| `weight_sum_overflow` | The sum of the weights, or of their squares for cosine similarity, is too large for the type of the column. |
+| `distance_step_too_small` | An SSSP step is [too small to change a distance](../cugraph/graph-inputs.mdx#sssp-weights). |
 
 A remedy is advice for changing the query. For a query that started, follow
 the [sealed retry advice](../integration/handling-errors.mdx#retry-and-recovery-are-evidence-based).

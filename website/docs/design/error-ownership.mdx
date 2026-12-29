@@ -109,7 +109,14 @@ Each fact uses an `x-algeon-` key with hyphens in place of underscores.
 Values must be ASCII and are capped at 256 bytes. `x-algeon-omitted-facts` lists
 each fact that is missing or cut for these reasons. For example, a non-ASCII
 column name can appear in the status message while its key appears there. The
-query statistics cap values too and then set `error_facts_truncated`.
+query statistics cap values too, and have one line for a value. They leave out a
+value with a control character, because a replacement would name another column.
+`omitted_facts` lists what is missing or cut there, and `error_facts_truncated`
+marks it.
+
+`Error::rejection_fact` gives the reason, the function, the relation and the
+argument of a rejection to the summary, the metadata and the statistics. The
+reason of a refused plan is the `reason_code` of the candidate it names.
 
 ### Which memory number matters? {/* #memory-failure-facts */}
 
@@ -124,6 +131,9 @@ distinguishes the query cap from physical GPU exhaustion.
    from the code. Use typed component errors instead of parsing messages.
 2. Update the [adapter mappings](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/error/code.rs)
    and preserve the original classification and cause.
+   An engine error about the values of a relation column sets the facts
+   `function_name`, `relation_role`, `field`, `reason`, `remedy_code`,
+   `remedy_kind` and `remedy`, which the metadata and the statistics then state.
 3. Attach a remedy only if its sentence is right for every query that reaches
    the error, on every surface that shows it and in every execution mode. The
    candidate row, the rejected summary, the status and the statistics share one
