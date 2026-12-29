@@ -24,7 +24,7 @@ use algeon::{
 use algeon::{cugraph_sql::CugraphSqlConfig, session::AlgeonSessionStateBuilderExt};
 use arrow::{
     array::{
-        Array, ArrayRef, BooleanArray, BooleanBuilder, Date32Array, Decimal64Array, Decimal128Array,
+        Array, ArrayRef, BinaryArray, BooleanArray, BooleanBuilder, Date32Array, Decimal64Array, Decimal128Array,
         FixedSizeListArray, Float64Array, Float64Builder, Int8Array, Int32Array, Int32Builder, Int64Array,
         Int64Builder, LargeListBuilder, ListArray, ListBuilder, RecordBatch, StringArray, StringBuilder, StructArray,
         TimestampMicrosecondArray, UInt16Array,
@@ -1961,6 +1961,115 @@ async fn limits_and_results_follow_an_order_datafusion_plans_without_a_sort() {
         .map(str::to_string),
     );
     sessions.assert_parity(&queries.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    sessions.close().await;
+}
+
+/// Registers one table per declared order over the same rows, which are in all
+/// of these orders: `s3 (g, h, id)`, `sts (ts)`, `sx (x)` and `sb (b)`. `sd` has
+/// them back to front and declares `(g DESC, id DESC)`.
+async fn register_tables_in_several_orders(sessions: &Sessions) {
+    let rows = |ids: Vec<i64>| {
+        let column = |value: fn(&i64) -> i64| Arc::new(ids.iter().map(value).collect::<Int64Array>()) as ArrayRef;
+        let hours = TimestampMicrosecondArray::from_iter_values(ids.iter().map(|id| id * 3_600_000_000));
+        let eighths = Float64Array::from_iter_values(ids.iter().map(|id| *id as f64 / 8.0));
+        let keys = BinaryArray::from_iter_values(ids.iter().map(|id| id.to_be_bytes()));
+        RecordBatch::try_from_iter([
+            ("g", column(|id| id / 500)),
+            ("h", column(|id| id / 50)),
+            ("id", column(|id| *id)),
+            ("o", column(|id| id * 13 % 17)),
+            ("ts", Arc::new(hours) as ArrayRef),
+            ("x", Arc::new(eighths) as ArrayRef),
+            ("b", Arc::new(keys) as ArrayRef),
+        ])
+        .unwrap()
+    };
+    let up = rows((0..1500).collect());
+    let down = rows((0..1500).rev().collect());
+    let asc = |name: &str| col(name).sort(true, false);
+    for (name, batch, order) in [
+        ("s3", &up, vec![asc("g"), asc("h"), asc("id")]),
+        ("sts", &up, vec![asc("ts")]),
+        ("sx", &up, vec![asc("x")]),
+        ("sb", &up, vec![asc("b")]),
+        ("sd", &down, vec![col("g").sort(false, false), col("id").sort(false, false)]),
+    ] {
+        let path = sessions._directory.path().join(format!("{name}.parquet"));
+        write(&path, batch);
+        for context in [&sessions.gpu, &sessions.cpu] {
+            let options = ParquetReadOptions { file_sort_order: vec![order.clone()], ..Default::default() };
+            context.register_parquet(name, path.to_str().unwrap(), options).await.unwrap();
+        }
+    }
+}
+
+/// The order of a result has every key of its `ORDER BY`, with the direction
+/// and the values DataFusion planned. A window in the plan sorts by other keys,
+/// and the output can hold a coarser value of a key than the key itself.
+#[tokio::test]
+async fn results_have_every_key_of_an_order_datafusion_plans_without_a_sort() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = sessions_with_ordered_tables().await;
+    register_tables_in_several_orders(&sessions).await;
+    let mut queries = Vec::new();
+    for limit in ["", " LIMIT 40 OFFSET 9"] {
+        for query in [
+            // The window reads its partitions in another order than the result.
+            "SELECT g, id, row_number() OVER (PARTITION BY g ORDER BY id DESC NULLS LAST) r \
+             FROM (SELECT DISTINCT g, id FROM sd) ORDER BY g DESC NULLS LAST, id DESC NULLS LAST",
+            "SELECT q.g, q.id, sum(q.o) OVER (PARTITION BY q.g ORDER BY q.id DESC NULLS LAST) r \
+             FROM (SELECT id * 2 AS i FROM {t}) y JOIN sd q ON y.i = q.id \
+             ORDER BY q.g DESC NULLS LAST, q.id DESC NULLS LAST",
+            // The window orders by fewer keys than the result.
+            "SELECT g, h, id, rank() OVER (PARTITION BY g ORDER BY h) r \
+             FROM (SELECT DISTINCT g, h, id FROM s3) ORDER BY g, h, id",
+            // The output has a function of the key, which has more ties.
+            "SELECT date_trunc('day', ts) AS d, id FROM (SELECT DISTINCT ts, id FROM sts) ORDER BY ts",
+            "SELECT floor(x) AS f, id FROM (SELECT DISTINCT x, id FROM sx) ORDER BY x",
+            "SELECT z.g, CAST(z.g AS INT) AS g1, z.h, z.o FROM (SELECT DISTINCT g, h, id, o FROM s3) z \
+             ORDER BY z.g, z.h, z.id",
+        ] {
+            queries.push(format!("{query}{limit}"));
+        }
+    }
+    sessions.assert_parity(&queries.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    sessions.close().await;
+}
+
+/// DataFusion also declares an order for a query without an `ORDER BY`. The GPU
+/// plan does not restore it, so it has no sort, reads no key for one, and does
+/// not need the key to have a type that the native sort supports.
+#[tokio::test]
+async fn results_without_an_order_by_are_not_sorted() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = sessions_with_ordered_tables().await;
+    register_tables_in_several_orders(&sessions).await;
+    let join = "SELECT q.o FROM (SELECT id * 2 AS i FROM s1) y JOIN sb q ON y.i = q.id";
+    for (query, ordered) in [
+        (join.to_string(), false),
+        ("SELECT x.o FROM sz x WHERE x.o IN (SELECT id FROM n)".to_string(), false),
+        ("SELECT x.o FROM sz x WHERE x.o IN (SELECT id FROM n) ORDER BY x.id".to_string(), true),
+        ("SELECT DISTINCT id, k FROM so".to_string(), false),
+        ("SELECT DISTINCT id, k FROM so ORDER BY id".to_string(), true),
+    ] {
+        // The attempt and the session alone plan the query the same way.
+        let explain = format!("EXPLAIN {query}");
+        let in_attempt = sessions.on_gpu(&explain).await.unwrap().join("\n");
+        let in_session = render(&sessions.gpu.sql(&explain).await.unwrap().collect().await.unwrap()).join("\n");
+        assert_eq!(in_attempt.contains("Sort: ["), ordered, "{query}\n{in_attempt}");
+        assert_eq!(in_session.contains("Sort: ["), ordered, "{query}\n{in_session}");
+        let plan = sessions.gpu.sql(&query).await.unwrap().create_physical_plan().await.unwrap();
+        assert!(ordered || plan.properties().output_ordering().is_none(), "{query}");
+        let mut actual = sessions.on_gpu(&query).await.unwrap();
+        let mut expected = sessions.on_cpu(&query).await.unwrap();
+        if !ordered {
+            actual.sort();
+            expected.sort();
+        }
+        assert_eq!(actual, expected, "{query}");
+    }
+    let error = sessions.on_gpu(&format!("{join} ORDER BY q.b")).await.unwrap_err();
+    assert!(error.contains("sort_key column `b`"), "{error}");
     sessions.close().await;
 }
 

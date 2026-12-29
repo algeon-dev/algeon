@@ -98,26 +98,23 @@ fn root_operator_is_normalized(plan: &dyn ExecutionPlan) -> bool {
         || gpu_resident_producer_input_name(plan).is_some()
 }
 
-/// The order of the query's rows, restored below a projection that dropped one
-/// of its keys. A sort over the output columns cannot restore that order. An
-/// order that the output reports in full is restored after the native optimizer,
-/// see `reestablish_declared_output_ordering_if_needed`.
-pub(super) fn restore_order_hidden_from_output<'a>(
+/// `normalized` with the row order DataFusion planned for `plan`, the plan it
+/// was normalized from. The sort goes above the native operator that loses the
+/// order, where the rows still have every key, also one that the output lacks
+/// or reports as a coarser value: `SELECT date_trunc('day', ts) ... ORDER BY ts`
+/// reports an order by day only.
+pub(super) fn restore_result_order<'a>(
     normalized: NormalizedNativePlan<'a>,
     plan: &'a dyn ExecutionPlan,
 ) -> NormalizedNativePlan<'a> {
-    let mut input = normalized.input.clone();
-    match restore_row_order(&mut input, plan, None) {
-        Some(restored) if plan.output_ordering().map_or(0, |ordering| ordering.len()) < restored.ordering.len() => {
-            NormalizedNativePlan::new(input, normalized.candidate.output_schema_fields)
-        },
-        _ => normalized,
-    }
+    let output_schema_fields = normalized.candidate.output_schema_fields;
+    let mut input = normalized.input;
+    restore_row_order(&mut input, plan, None);
+    NormalizedNativePlan::new(input, output_schema_fields)
 }
 
 /// A sort that [`restore_row_order`] added.
-struct RestoredOrder<'a> {
-    ordering: &'a LexOrdering,
+struct RestoredOrder {
     /// The sort also applies the requested fetch.
     fetched: bool,
 }
@@ -134,7 +131,7 @@ fn restore_row_order<'a>(
     input: &mut NormalizedNativeInput<'a>,
     rows: &'a dyn ExecutionPlan,
     fetch: Option<NativeLimitSpec>,
-) -> Option<RestoredOrder<'a>> {
+) -> Option<RestoredOrder> {
     if input.keeps_row_order() || !plan_rows_are_ordered(rows) {
         return None;
     }
@@ -142,7 +139,11 @@ fn restore_row_order<'a>(
         NormalizedNativeInput::Projection(node) => Some((&mut node.input, node.projection.input().as_ref(), fetch)),
         NormalizedNativeInput::Filter(node) => Some((&mut node.input, node.filter.input().as_ref(), None)),
         NormalizedNativeInput::Unnest(node) => Some((&mut node.input, node.unnest.input().as_ref(), None)),
-        NormalizedNativeInput::Window(node) => Some((&mut node.input, node.window.input(), None)),
+        // A window that does not read its partitions in the planned order sorts
+        // its input by its own keys, so the planned order goes above it.
+        NormalizedNativeInput::Window(node) if node.window.reads_sorted_input() => {
+            Some((&mut node.input, node.window.input(), None))
+        },
         _ => None,
     };
     if let Some((input, rows, fetch)) = below
@@ -157,7 +158,7 @@ fn restore_row_order<'a>(
         fetch,
         input: Box::new(input.clone()),
     });
-    Some(RestoredOrder { ordering, fetched: fetch.is_some() })
+    Some(RestoredOrder { fetched: fetch.is_some() })
 }
 
 /// Normalizes a merge of sorted partitions. One native sort over the

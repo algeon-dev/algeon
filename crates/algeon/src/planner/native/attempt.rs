@@ -1,7 +1,7 @@
 //! One lowering candidate, from native IR to a decided replacement.
 //!
 //! `replace_lowered_root_or_keep_plan_for_sink` applies the decisions in a
-//! fixed order: native optimizer, ordering reproduction, sink form, plan cost,
+//! fixed order: native optimizer, row orders, sink form, plan cost,
 //! the exact statistical-aggregate partition rule, then capability admission
 //! of the candidate and of every shared producer the optimizer extracted. A
 //! decline at any step returns the original DataFusion plan with
@@ -22,6 +22,7 @@ use datafusion::{
         tree_node::{Transformed, TreeNode},
     },
     physical_expr::EquivalenceProperties,
+    physical_optimizer::output_requirements::OutputRequirementExec,
     physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions},
 };
 use query_engine::{dimension_pruning::local_dimension_pruning_resolver, rapids_backend::rapids_analysis_context};
@@ -46,10 +47,9 @@ use crate::{
     capability::CapabilityReason,
     error::{Error, ErrorCode, Result},
     native::{
-        FooterScope, NativeLoweringResult, NativeOutputOrdering, first_join_operator,
+        FooterScope, NativeLoweringResult, ResultOrder, check_native_row_orders, first_join_operator,
         floating_statistical_aggregate_input_is_partitioned, lower_count_only_physical_plan_to_native,
-        lower_physical_plan_to_native, native_plan_reproduces_declared_output_ordering,
-        reestablish_declared_output_ordering_if_needed, wrap_candidate_with_declared_output_ordering_sort,
+        lower_ordered_physical_plan_to_native,
     },
     native_exec::{
         AlgeonNativeExec, NativeExecutionConfig, NativeOutput, gpu_resident_producer, gpu_resident_producer_input_name,
@@ -112,6 +112,7 @@ pub(super) fn optimize_count_only_native_plan(
 
 pub(super) fn optimize_final_native_plan(
     plan: Arc<dyn ExecutionPlan>,
+    result_order: ResultOrder,
     native_execution_config: &NativeExecutionConfig,
     native_optimizer_options: &NativeOptimizerOptions,
     datafusion_cpu_allowed: bool,
@@ -129,6 +130,7 @@ pub(super) fn optimize_final_native_plan(
     )?;
     let mut attempt = optimize_final_native_root(
         plan,
+        result_order,
         native_execution_config,
         native_optimizer_options,
         datafusion_cpu_allowed,
@@ -186,6 +188,7 @@ fn lower_gpu_resident_producer_relation_inputs(
         },
         None => None,
     };
+    let input_orderings = plan.required_input_ordering();
     let children = plan.children().into_iter().cloned().collect::<Vec<_>>();
     let mut rewritten_children = Vec::with_capacity(children.len());
     let mut children_changed = false;
@@ -200,8 +203,17 @@ fn lower_gpu_resident_producer_relation_inputs(
         if let Some(input_name) = relation_input_names.as_ref().and_then(|names| names.get(index))
             && gpu_resident_producer(rewritten.as_ref()).is_none()
         {
-            let lowering =
-                lower_physical_plan_to_native(Arc::clone(&rewritten), &native_execution_config.source_read_strategy())?;
+            // The function requires an order only for a relation argument with
+            // an `ORDER BY`.
+            let result_order = match input_orderings.get(index) {
+                Some(None) => ResultOrder::NotRequired,
+                Some(Some(_)) | None => ResultOrder::Required,
+            };
+            let lowering = lower_ordered_physical_plan_to_native(
+                Arc::clone(&rewritten),
+                result_order,
+                &native_execution_config.source_read_strategy(),
+            )?;
             let mut attempt = replace_lowered_root_or_keep_plan_for_sink(
                 Arc::clone(&rewritten),
                 lowering,
@@ -238,13 +250,18 @@ fn without_unusable_producer_inputs(plan: Arc<dyn ExecutionPlan>) -> DataFusionR
 
 fn optimize_final_native_root(
     plan: Arc<dyn ExecutionPlan>,
+    result_order: ResultOrder,
     native_execution_config: &NativeExecutionConfig,
     native_optimizer_options: &NativeOptimizerOptions,
     datafusion_cpu_allowed: bool,
     root_sink: &NativeReplacementSink,
     optimizer_options: &OptimizerOptions,
 ) -> DataFusionResult<NativeOptimizationAttempt> {
-    let lowering = lower_physical_plan_to_native(Arc::clone(&plan), &native_execution_config.source_read_strategy())?;
+    let lowering = lower_ordered_physical_plan_to_native(
+        Arc::clone(&plan),
+        result_order,
+        &native_execution_config.source_read_strategy(),
+    )?;
     let attempt = replace_lowered_root_or_keep_plan_for_sink(
         plan,
         lowering,
@@ -277,8 +294,8 @@ pub(super) enum NativeReplacementSink {
 /// that replaces `plan` or `plan` itself with the report of the decline.
 ///
 /// `lowering.plan` being `None` means lowering already reported the decline.
-/// The optimizer runs before the ordering check because it can remove or add
-/// the operators that reproduce the declared ordering.
+/// The row orders are checked after the optimizer, which can move or remove
+/// the operators that establish them.
 pub(super) fn replace_lowered_root_or_keep_plan_for_sink(
     plan: Arc<dyn ExecutionPlan>,
     lowering: NativeLoweringResult,
@@ -300,15 +317,6 @@ pub(super) fn replace_lowered_root_or_keep_plan_for_sink(
         });
     };
     lowering.report.anchor_selected_candidates_to_plan_node(lowered_plan.root_id());
-    let candidate_before_declared_output_sort = lowering
-        .report
-        .single_selected_candidate()
-        .cloned()
-        .ok_or_else(|| native_candidate_error("native rewrite has no rewritten candidate"))?;
-    // Read before the optimizer runs: a scan counts as reproducing its file
-    // order, so an optimized plan that lost a sort by hidden keys would look
-    // ordered.
-    let output_ordering = NativeOutputOrdering::of(plan.as_ref(), &lowered_plan);
     let optimizer_options = native_optimizer_options_for_execution(native_optimizer_options, native_execution_config)?;
     let optimizer_result = optimize_query_plan(
         lowered_plan,
@@ -325,35 +333,22 @@ pub(super) fn replace_lowered_root_or_keep_plan_for_sink(
     })?;
     let native_optimizer = optimizer_result.diagnostics;
     let shared_resident_producers = optimizer_result.shared_resident_producers;
-    let ordered_output_sort_needed = matches!(output_ordering, NativeOutputOrdering::Declared(_))
-        && !native_plan_reproduces_declared_output_ordering(&optimizer_result.plan);
-    let (native_plan, appended_declared_output_sort) =
-        match reestablish_declared_output_ordering_if_needed(optimizer_result.plan, output_ordering) {
-            Ok(native_plan) => native_plan,
-            Err(rejection) => {
-                let candidate = if ordered_output_sort_needed {
-                    wrap_candidate_with_declared_output_ordering_sort(candidate_before_declared_output_sort)
-                } else {
-                    candidate_before_declared_output_sort
-                };
-                let (reason, detail) = rejection.into_detail(None);
-                return Ok(NativeOptimizationAttempt {
-                    plan,
-                    report: native_execution_rejection_report_for_candidate(
-                        candidate,
-                        reason,
-                        detail,
-                        &lowering.report,
-                    ),
-                    native_optimizer,
-                    source_diagnostics: lowering.source_diagnostics,
-                    capability_contract: NativeCapabilityContractDiagnostics::default(),
-                    rewritten: false,
-                });
-            },
-        };
-    if appended_declared_output_sort {
-        lowering.report.wrap_selected_candidates_with_outer_operator("SortExec");
+    let native_plan = optimizer_result.plan;
+    if let Err(rejection) = check_native_row_orders(&native_plan, lowering.row_order.as_ref()) {
+        let candidate = lowering
+            .report
+            .single_selected_candidate()
+            .cloned()
+            .ok_or_else(|| native_candidate_error("native rewrite has no rewritten candidate"))?;
+        let (reason, detail) = rejection.into_detail(None);
+        return Ok(NativeOptimizationAttempt {
+            plan,
+            report: native_execution_rejection_report_for_candidate(candidate, reason, detail, &lowering.report),
+            native_optimizer,
+            source_diagnostics: lowering.source_diagnostics,
+            capability_contract: NativeCapabilityContractDiagnostics::default(),
+            rewritten: false,
+        });
     }
     // The candidate is decided once, on the sink form execution runs; the cost
     // decision, the boundary check and both contract-diagnostics branches read
@@ -433,12 +428,18 @@ pub(super) fn replace_lowered_root_or_keep_plan_for_sink(
 
     let datafusion_shape = candidate.shape.to_string();
     let capability_contract = accepted_plan_contract_diagnostics(candidate, native_execution_config, &admission)?;
+    let mut equivalence_properties = plan.properties().equivalence_properties().clone();
+    if lowering.row_order.is_none() {
+        // DataFusion may declare an order that no parent reads, and the native
+        // plan does not restore it.
+        equivalence_properties.clear_orderings();
+    }
     let plan = native_datafusion_exec_for_plan(
         Arc::clone(&plan),
         admission,
         native_execution_config,
         &datafusion_shape,
-        plan.properties().equivalence_properties().clone(),
+        equivalence_properties,
         shared_producers,
         sink,
     )?;
@@ -732,10 +733,20 @@ fn native_candidate_error(message: &'static str) -> Error {
     Error::new(ErrorCode::InvalidExecutionPlan, "algeon_datafusion.native.pipeline_candidate_diagnostics", message)
 }
 
+/// Whether the query that `plan` computes requires a row order. DataFusion
+/// wraps the plan in an `OutputRequirementExec` for the count-only stage: at
+/// the root and without an order when the query has no `ORDER BY`, otherwise
+/// above the operator that sorts. The wrapper is gone in the final stage.
+pub(super) fn required_result_order(plan: &dyn ExecutionPlan) -> ResultOrder {
+    let orders_nothing =
+        plan.is::<OutputRequirementExec>() && plan.required_input_ordering().iter().all(Option::is_none);
+    if orders_nothing { ResultOrder::NotRequired } else { ResultOrder::Required }
+}
+
 /// `OutputRequirementExec` exists only during optimization; DataFusion removes
 /// it before execution, so the probe lowers what it wraps.
 fn peel_output_requirement_exec(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    if plan.name() == "OutputRequirementExec"
+    if plan.is::<OutputRequirementExec>()
         && let [child] = plan.children().as_slice()
     {
         return Arc::clone(child);
@@ -823,8 +834,12 @@ mod tests {
             Arc::new(EmptyExec::new(schema)),
         ])
         .unwrap();
-        let lowering =
-            NativeLoweringResult { plan: None, report: PlanningReport::new(), source_diagnostics: Vec::new() };
+        let lowering = NativeLoweringResult {
+            plan: None,
+            report: PlanningReport::new(),
+            source_diagnostics: Vec::new(),
+            row_order: None,
+        };
 
         let attempt = rejected_attempt(
             union,
@@ -871,8 +886,12 @@ mod tests {
             panic!("an empty REGEXP_REPLACE pattern has no native form");
         };
         let plan: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema));
-        let lowering =
-            NativeLoweringResult { plan: None, report: PlanningReport::new(), source_diagnostics: Vec::new() };
+        let lowering = NativeLoweringResult {
+            plan: None,
+            report: PlanningReport::new(),
+            source_diagnostics: Vec::new(),
+            row_order: None,
+        };
         let attempt = rejected_attempt(
             Arc::clone(&plan),
             GpuCandidate::new("ProjectionExec", 1),

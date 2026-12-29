@@ -6,11 +6,8 @@
 //! output, or from the scan below. The native join does not keep that order, so
 //! lowering sorts above it and needs the key. Before normalization, each join
 //! whose rows are read in order takes the keys it lost as additional output
-//! columns, and a projection above it drops them again.
-//!
-//! Such a plan is the same as that of a query without the `ORDER BY`, so that
-//! query is sorted too. The rewritten tree exists only for lowering; DataFusion
-//! keeps executing the original.
+//! columns, and a projection above it drops them again. The rewritten tree
+//! exists only for lowering; DataFusion keeps executing the original.
 
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -41,12 +38,15 @@ use datafusion::{
     },
 };
 
-use crate::native_exec::gpu_resident_producer_input_name;
+use crate::{native::ResultOrder, native_exec::gpu_resident_producer_input_name};
 
-/// Rewrites every hash join of `plan` whose rows the query result, a limit or
-/// a window function reads in order.
-pub(super) fn keep_order_keys_of_joins(plan: Arc<dyn ExecutionPlan>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-    rewrite(plan, true)
+/// Rewrites every hash join of `plan` whose rows a limit, a window function or,
+/// under [`ResultOrder::Required`], the parent of `plan` reads in order.
+pub(super) fn keep_order_keys_of_joins(
+    plan: Arc<dyn ExecutionPlan>,
+    result_order: ResultOrder,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+    rewrite(plan, result_order == ResultOrder::Required)
 }
 
 /// Whether `plan` is a window that numbers its input rows without an

@@ -28,7 +28,7 @@ use query_runtime::runtime::IoLifecycle;
 use super::NativePlanningDiagnostics;
 use crate::{
     attempt::InvocationAttempt,
-    native::{FooterCache, FooterScope},
+    native::{FooterCache, FooterScope, ResultOrder},
     native_exec::{
         NativeExecutionConfig,
         admission::{QueryAdmissionSource, QueryAdmissionTicket},
@@ -51,6 +51,10 @@ struct InvocationState {
     #[cfg(feature = "server")]
     execution: Mutex<Option<InvocationExecution>>,
     planning: Mutex<Vec<NativePlanningDiagnostics>>,
+    // Written by the count-only stage and taken by the final stage of the same
+    // planning pass. A plan nested in another query is optimized before the
+    // outer query's first stage runs.
+    result_order: Mutex<Option<ResultOrder>>,
     // Held from the first optimizer stage of a planning pass until the final
     // rewrite ends it, so the count-only probe and the final rewrite parse each
     // footer once without keeping footers alive while the plan executes.
@@ -101,6 +105,7 @@ impl Invocation {
             #[cfg(feature = "server")]
             execution: Mutex::new(None),
             planning: Mutex::new(Vec::new()),
+            result_order: Mutex::new(None),
             footers: Mutex::new(None),
             session_footers: Mutex::new(None),
         }))
@@ -200,6 +205,18 @@ impl Invocation {
     /// pass of the same invocation parses them again.
     pub(crate) fn end_planning_pass(&self) {
         self.0.footers.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+
+    /// Records whether the query of the current planning pass requires a row
+    /// order.
+    pub(crate) fn record_result_order(&self, result_order: ResultOrder) {
+        *self.0.result_order.lock().unwrap_or_else(PoisonError::into_inner) = Some(result_order);
+    }
+
+    /// Takes the requirement recorded in the current planning pass. A pass that
+    /// recorded none requires the order.
+    pub(crate) fn take_result_order(&self) -> ResultOrder {
+        self.0.result_order.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or(ResultOrder::Required)
     }
 
     /// Appends one optimizer stage's planning record to this invocation.

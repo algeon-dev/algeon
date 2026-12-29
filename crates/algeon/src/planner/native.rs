@@ -44,7 +44,7 @@ use crate::{
     capability::CapabilityReason,
     cugraph_sql::is_feature_disabled_execution_plan,
     error::{ClientDetail, Error, ErrorCode, Result},
-    native::LiteralText,
+    native::{LiteralText, ResultOrder},
     native_exec::{
         AlgeonNativeExec, GpuFunctionHostOccurrenceExec, NativeExecutionConfig,
         admission::{QueryAdmissionSource, wrap_plan_with_native_admission},
@@ -68,7 +68,7 @@ mod shared_resident;
 
 use attempt::{
     NativeOptimizationAttempt, NativeReplacementSink, optimize_count_only_native_plan, optimize_final_native_plan,
-    peel_cooperative_native_exec,
+    peel_cooperative_native_exec, required_result_order,
 };
 pub use capability_envelope::{
     NativeCapabilityAcceptedCandidateDiagnostics, NativeCapabilityCompiledGraphDiagnostics,
@@ -403,6 +403,15 @@ impl AlgeonNativePhysicalOptimizerRule {
         invocation: Option<&Invocation>,
         optimizer_options: &OptimizerOptions,
     ) -> DataFusionResult<(Arc<dyn ExecutionPlan>, Option<PlanningReport>)> {
+        let result_order = match (self.stage, invocation) {
+            (NativeOptimizerStage::CountOnlyProbe, Some(invocation)) => {
+                let result_order = required_result_order(plan.as_ref());
+                invocation.record_result_order(result_order);
+                result_order
+            },
+            (NativeOptimizerStage::Final, Some(invocation)) => invocation.take_result_order(),
+            (_, None) => ResultOrder::Required,
+        };
         // A plan already rooted in its admission node is final. DataFusion can
         // run the optimizer pipeline over it again (`optimize_with_diagnostics`,
         // coverage), and the binding below must run once per plan.
@@ -456,6 +465,7 @@ impl AlgeonNativePhysicalOptimizerRule {
             )?,
             (None, true, NativeOptimizerStage::Final) => optimize_final_native_plan(
                 Arc::clone(&plan),
+                result_order,
                 native_execution_config,
                 native_optimizer_options,
                 datafusion_cpu_allowed,
