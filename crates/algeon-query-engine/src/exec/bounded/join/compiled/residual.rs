@@ -19,7 +19,6 @@ use std::{
 };
 
 use cudf::DataFrameJoinIndices;
-use query_planning::expr::CaseWhen;
 
 use super::{
     BoundedExecutionAttempt, BoundedJoinSideFrame, ColumnQualifier, ColumnRef, CompiledJoinIndices, DataFrame, Expr,
@@ -376,175 +375,50 @@ pub(super) fn residual_candidate_side_key(side: JoinSide) -> u8 {
 /// Rewrites input-qualified column references in `expr` to the generated candidate column names,
 /// leaving the rest of the expression unchanged. A column absent from `residual_output_names` is an
 /// invariant violation (`InvalidPlan`).
+///
+/// This runs on an execution thread with an expression as deep as the query nests it, so it visits
+/// the operators from a list and not by recursion.
 pub(super) fn rewrite_join_residual_for_candidate(
     expr: &Expr,
     residual_output_names: &BTreeMap<(u8, String), String>,
 ) -> Result<Expr> {
-    match expr {
-        Expr::Column(column) => {
-            let side = match column.qualifier() {
-                Some(ColumnQualifier::Input { index: 0 }) => JoinSide::Left,
-                Some(ColumnQualifier::Input { index: 1 }) => JoinSide::Right,
-                qualifier => {
-                    return Err(QueryError::new(
-                        QueryErrorCode::UnsupportedExpression,
-                        "query_engine.bounded.join.one_shot_residual_projection",
-                        "one-shot residual predicates require input-qualified column references",
-                    )
-                    .with_fact("column", column.name())
-                    .with_fact("qualifier", qualifier.map(ToString::to_string).unwrap_or_else(|| "none".to_string())));
-                },
-            };
-            let name = residual_output_names
-                .get(&(residual_candidate_side_key(side), column.name().to_string()))
-                .ok_or_else(|| {
-                    QueryError::new(
-                        QueryErrorCode::InvalidPlan,
-                        "query_engine.bounded.join.one_shot_residual_projection",
-                        "one-shot residual predicate column was not materialized into the candidate frame",
-                    )
-                    .with_fact("side", side)
-                    .with_fact("column", column.name())
-                })?;
-            Ok(Expr::column(name.clone()))
-        },
-        Expr::Literal(value) => Ok(Expr::Literal(value.clone())),
-        Expr::Not(input) => Ok(Expr::logical_not(rewrite_join_residual_for_candidate(input, residual_output_names)?)),
-        Expr::IsNull(input) => Ok(Expr::is_null(rewrite_join_residual_for_candidate(input, residual_output_names)?)),
-        Expr::IsNotNull(input) => {
-            Ok(Expr::is_not_null(rewrite_join_residual_for_candidate(input, residual_output_names)?))
-        },
-        Expr::Cast { expr, target_type } => {
-            Ok(Expr::cast(rewrite_join_residual_for_candidate(expr, residual_output_names)?, target_type.clone()))
-        },
-        Expr::TryCast { expr, target_type } => {
-            Ok(Expr::try_cast(rewrite_join_residual_for_candidate(expr, residual_output_names)?, target_type.clone()))
-        },
-        Expr::Binary { left, op, right, output_type } => {
-            let left = rewrite_join_residual_for_candidate(left, residual_output_names)?;
-            let right = rewrite_join_residual_for_candidate(right, residual_output_names)?;
-            Ok(match output_type {
-                Some(output_type) => Expr::binary_with_output_type(left, *op, right, output_type.clone()),
-                None => Expr::binary(left, *op, right),
-            })
-        },
-        Expr::Like { expr, pattern, escape, negated } => Ok(Expr::Like {
-            expr: Box::new(rewrite_join_residual_for_candidate(expr, residual_output_names)?),
-            pattern: pattern.clone(),
-            escape: escape.clone(),
-            negated: *negated,
-        }),
-        Expr::Substring { expr, start, length } => {
-            Ok(Expr::substring(rewrite_join_residual_for_candidate(expr, residual_output_names)?, *start, *length))
-        },
-        Expr::Lower(expr) => Ok(Expr::lower(rewrite_join_residual_for_candidate(expr, residual_output_names)?)),
-        Expr::Upper(expr) => Ok(Expr::upper(rewrite_join_residual_for_candidate(expr, residual_output_names)?)),
-        Expr::Trim { expr, trim_chars } => {
-            Ok(Expr::trim(rewrite_join_residual_for_candidate(expr, residual_output_names)?, trim_chars.clone()))
-        },
-        Expr::LTrim { expr, trim_chars } => {
-            Ok(Expr::ltrim(rewrite_join_residual_for_candidate(expr, residual_output_names)?, trim_chars.clone()))
-        },
-        Expr::RTrim { expr, trim_chars } => {
-            Ok(Expr::rtrim(rewrite_join_residual_for_candidate(expr, residual_output_names)?, trim_chars.clone()))
-        },
-        Expr::StringContains { expr, pattern } => Ok(Expr::string_contains(
-            rewrite_join_residual_for_candidate(expr, residual_output_names)?,
-            pattern.clone(),
-        )),
-        Expr::StartsWith { expr, prefix } => {
-            Ok(Expr::starts_with(rewrite_join_residual_for_candidate(expr, residual_output_names)?, prefix.clone()))
-        },
-        Expr::EndsWith { expr, suffix } => {
-            Ok(Expr::ends_with(rewrite_join_residual_for_candidate(expr, residual_output_names)?, suffix.clone()))
-        },
-        Expr::StringFunction { function, expr, output_type } => Ok(Expr::string_function(
-            function.clone(),
-            rewrite_join_residual_for_candidate(expr, residual_output_names)?,
-            output_type.clone(),
-        )),
-        Expr::ListFunction { function, expr, output_type } => Ok(Expr::list_function(
-            *function,
-            rewrite_join_residual_for_candidate(expr, residual_output_names)?,
-            output_type.clone(),
-        )),
-        Expr::StringLength { expr, unit, output_type } => Ok(Expr::StringLength {
-            expr: Box::new(rewrite_join_residual_for_candidate(expr, residual_output_names)?),
-            unit: *unit,
-            output_type: output_type.clone(),
-        }),
-        Expr::RegexpReplace { expr, pattern, replacement, replace_all, output_type } => {
-            Ok(Expr::regexp_replace_with_mode(
-                rewrite_join_residual_for_candidate(expr, residual_output_names)?,
-                pattern.clone(),
-                replacement.clone(),
-                *replace_all,
-                output_type.clone(),
-            ))
-        },
-        Expr::Abs(expr) => Ok(Expr::abs(rewrite_join_residual_for_candidate(expr, residual_output_names)?)),
-        Expr::UnaryMath { op, expr, output_type } => Ok(Expr::unary_math(
-            *op,
-            rewrite_join_residual_for_candidate(expr, residual_output_names)?,
-            output_type.clone(),
-        )),
-        Expr::Extremum { kind, exprs, output_type } => Ok(Expr::extremum(
-            *kind,
-            exprs
-                .iter()
-                .map(|expr| rewrite_join_residual_for_candidate(expr, residual_output_names))
-                .collect::<Result<Vec<_>>>()?,
-            output_type.clone(),
-        )),
-        Expr::Concat(exprs) => Ok(Expr::concat(
-            exprs
-                .iter()
-                .map(|expr| rewrite_join_residual_for_candidate(expr, residual_output_names))
-                .collect::<Result<Vec<_>>>()?,
-        )),
-        Expr::Round { expr, decimal_places, output_type } => Ok(Expr::round(
-            rewrite_join_residual_for_candidate(expr, residual_output_names)?,
-            *decimal_places,
-            output_type.clone(),
-        )),
-        Expr::InList { expr, list, negated } => Ok(Expr::InList {
-            expr: Box::new(rewrite_join_residual_for_candidate(expr, residual_output_names)?),
-            list: list
-                .iter()
-                .map(|item| rewrite_join_residual_for_candidate(item, residual_output_names))
-                .collect::<Result<Vec<_>>>()?,
-            negated: *negated,
-        }),
-        Expr::IsDistinctFrom { left, right } => Ok(Expr::is_distinct_from(
-            rewrite_join_residual_for_candidate(left, residual_output_names)?,
-            rewrite_join_residual_for_candidate(right, residual_output_names)?,
-        )),
-        Expr::IsNotDistinctFrom { left, right } => Ok(Expr::is_not_distinct_from(
-            rewrite_join_residual_for_candidate(left, residual_output_names)?,
-            rewrite_join_residual_for_candidate(right, residual_output_names)?,
-        )),
-        Expr::Case { branches, else_expr } => Ok(Expr::case(
-            branches
-                .iter()
-                .map(|branch| {
-                    Ok(CaseWhen {
-                        when: rewrite_join_residual_for_candidate(&branch.when, residual_output_names)?,
-                        then: rewrite_join_residual_for_candidate(&branch.then, residual_output_names)?,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?,
-            rewrite_join_residual_for_candidate(else_expr, residual_output_names)?,
-        )),
-        Expr::Extract { field, expr } => {
-            Ok(Expr::extract(*field, rewrite_join_residual_for_candidate(expr, residual_output_names)?))
-        },
-        Expr::DateTrunc { field, expr, output_type } => Ok(Expr::date_trunc(
-            *field,
-            rewrite_join_residual_for_candidate(expr, residual_output_names)?,
-            output_type.clone(),
-        )),
-        Expr::Alias { expr, alias } => {
-            Ok(rewrite_join_residual_for_candidate(expr, residual_output_names)?.alias(alias.clone()))
-        },
+    let mut rewritten = expr.clone();
+    let mut pending = vec![&mut rewritten];
+    while let Some(expr) = pending.pop() {
+        if let Expr::Column(column) = expr {
+            *expr = Expr::column(residual_candidate_name(column, residual_output_names)?);
+        } else {
+            pending.extend(expr.children_mut());
+        }
     }
+    Ok(rewritten)
+}
+
+fn residual_candidate_name(
+    column: &ColumnRef,
+    residual_output_names: &BTreeMap<(u8, String), String>,
+) -> Result<String> {
+    let side = match column.qualifier() {
+        Some(ColumnQualifier::Input { index: 0 }) => JoinSide::Left,
+        Some(ColumnQualifier::Input { index: 1 }) => JoinSide::Right,
+        qualifier => {
+            return Err(QueryError::new(
+                QueryErrorCode::UnsupportedExpression,
+                "query_engine.bounded.join.one_shot_residual_projection",
+                "one-shot residual predicates require input-qualified column references",
+            )
+            .with_fact("column", column.name())
+            .with_fact("qualifier", qualifier.map(ToString::to_string).unwrap_or_else(|| "none".to_string())));
+        },
+    };
+    let name = residual_output_names.get(&(residual_candidate_side_key(side), column.name().to_string()));
+    name.cloned().ok_or_else(|| {
+        QueryError::new(
+            QueryErrorCode::InvalidPlan,
+            "query_engine.bounded.join.one_shot_residual_projection",
+            "one-shot residual predicate column was not materialized into the candidate frame",
+        )
+        .with_fact("side", side)
+        .with_fact("column", column.name())
+    })
 }

@@ -1056,6 +1056,7 @@ pub fn query_planning::expr::Expr::binary_with_output_type(Self, query_planning:
 pub fn query_planning::expr::Expr::case(alloc::vec::Vec<query_planning::expr::CaseWhen>, Self) -> Self
 pub fn query_planning::expr::Expr::cast(Self, arrow_schema::datatype::DataType) -> Self
 pub fn query_planning::expr::Expr::children(&self) -> impl core::iter::traits::iterator::Iterator<Item = &query_planning::expr::Expr>
+pub fn query_planning::expr::Expr::children_mut(&mut self) -> impl core::iter::traits::iterator::Iterator<Item = &mut query_planning::expr::Expr>
 pub fn query_planning::expr::Expr::column(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn query_planning::expr::Expr::columns(&self) -> impl core::iter::traits::iterator::Iterator<Item = &query_planning::expr::ColumnRef>
 pub fn query_planning::expr::Expr::concat(alloc::vec::Vec<Self>) -> Self

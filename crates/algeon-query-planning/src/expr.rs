@@ -420,7 +420,7 @@ impl Expr {
     }
 
     /// Mutable direct child expressions, in [`Self::children`] order.
-    pub(crate) fn children_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+    pub fn children_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
         let children: Vec<&mut Expr> = match self {
             Self::Column(_) | Self::Literal(_) => Vec::new(),
             Self::Not(expr)
