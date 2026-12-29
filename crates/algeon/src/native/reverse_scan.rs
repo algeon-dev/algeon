@@ -8,10 +8,7 @@
 //! the limit of the scan, and a projection that drops the sort keys the scan
 //! did not output. The rewritten tree exists only for lowering.
 
-use std::{
-    fmt::{Display, Formatter, Result as FmtResult},
-    sync::Arc,
-};
+use std::sync::Arc;
 
 use datafusion::{
     common::tree_node::{Transformed, TransformedResult, TreeNode},
@@ -20,26 +17,21 @@ use datafusion::{
         source::DataSourceExec,
     },
     error::Result as DataFusionResult,
-    physical_plan::{
-        DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, projection::ProjectionExec, sorts::sort::SortExec,
-    },
+    execution::memory_pool::{MemoryPool, UnboundedMemoryPool},
+    physical_plan::{ExecutionPlan, ExecutionPlanProperties, projection::ProjectionExec, sorts::sort::SortExec},
 };
 
 use super::order_keys::{leading_columns, scan_with_order_keys};
 
-/// Whether `source` returns the rows of each file in reverse. DataFusion has no
-/// accessor for this and prints it in the display of the source.
+/// Whether `source` returns the rows of each file in reverse.
+///
+/// `ParquetSource::reverse_rows` is private to DataFusion 56.1. A source takes a
+/// memory pool only for the row group that a reversed scan buffers, so taking
+/// one shows the flag. The display of the source also has it, beside the text
+/// of the query's literals.
 pub(crate) fn reads_rows_in_reverse(source: &ParquetSource) -> bool {
-    struct Extra<'a>(&'a ParquetSource);
-    impl Display for Extra<'_> {
-        fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
-            self.0.fmt_extra(DisplayFormatType::Default, f)
-        }
-    }
-    let extra = Extra(source).to_string();
-    // The predicate comes first and can hold any text.
-    let predicate = source.filter().map(|predicate| format!(", predicate={predicate}")).unwrap_or_default();
-    extra.strip_prefix(&predicate).unwrap_or(&extra).contains(", reverse_rows=true")
+    let pool: Arc<dyn MemoryPool> = Arc::new(UnboundedMemoryPool::default());
+    source.with_memory_pool(&pool).is_some()
 }
 
 /// `plan` with a sort above a forward scan in place of every reversed scan. A

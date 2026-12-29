@@ -2207,6 +2207,51 @@ async fn descending_orders_over_a_reversed_scan_return_the_last_rows() {
     sessions.close().await;
 }
 
+/// A literal can hold the text DataFusion prints for a reversed scan. The scan
+/// has it in its predicate, in the predicate it prunes row groups with, and,
+/// with the filter pushed into the scan, in a condition on a partition column.
+#[tokio::test]
+async fn literals_do_not_turn_a_scan_back_to_front() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = sessions_with_ordered_tables().await;
+    let directory = sessions._directory.path().join("sp");
+    let directory = directory.to_str().unwrap();
+    let marker = ", reverse_rows=true";
+    let rows = format!(
+        "SELECT id, CASE WHEN id % 3 = 0 THEN '{marker}' ELSE 'b' END AS s, id % 2 AS p FROM so WHERE id < 300"
+    );
+    let copy = format!("COPY ({rows}) TO '{directory}/' STORED AS PARQUET PARTITIONED BY (p)");
+    sessions.cpu.sql(&copy).await.unwrap().collect().await.unwrap();
+    for pushdown in [false, true] {
+        for context in [&sessions.gpu, &sessions.cpu] {
+            for statement in [
+                "DROP TABLE IF EXISTS sp".to_string(),
+                format!("SET datafusion.execution.parquet.pushdown_filters = {pushdown}"),
+                format!(
+                    "CREATE EXTERNAL TABLE sp (id BIGINT, s VARCHAR, p VARCHAR) STORED AS PARQUET \
+                     PARTITIONED BY (p) LOCATION '{directory}/'"
+                ),
+            ] {
+                context.sql(&statement).await.unwrap().collect().await.unwrap();
+            }
+        }
+        let pruned = format!("SELECT count(*), sum(id) FROM sp WHERE s = '{marker}'");
+        let plan = sessions.cpu.sql(&pruned).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = displayable(plan.as_ref()).indent(false).to_string();
+        assert!(plan.split_once("pruning_predicate=").is_some_and(|(_, text)| text.contains(marker)), "{plan}");
+        sessions
+            .assert_parity(&[
+                &pruned,
+                &format!("SELECT id, s FROM sp WHERE s = '{marker}' ORDER BY id DESC LIMIT 20"),
+                &format!("SELECT count(*), sum(id) FROM sp WHERE s <> '{marker}' AND id > 20"),
+                &format!("SELECT count(*), sum(id) FROM sp WHERE p <> '{marker}'"),
+                &format!("SELECT count(*), sum(id) FROM sp WHERE p = '{marker}' OR id < 40"),
+            ])
+            .await;
+    }
+    sessions.close().await;
+}
+
 /// DataFusion also declares an order for a query without an `ORDER BY`. The GPU
 /// plan does not restore it, so it has no sort, reads no key for one, and does
 /// not need the key to have a type that the native sort supports.
