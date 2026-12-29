@@ -26,7 +26,7 @@ use super::{
     expr::{collect_required_field_indices, lower_physical_expr_with_bindings, physical_expr_field},
     join_output::{
         JoinOutputRequests, cross_join_output_requests, datafusion_join_output_side, hash_join_output_requests,
-        nested_loop_join_output_requests,
+        native_join_output, nested_loop_join_output_requests,
     },
     join_residual::{JoinResidualMaterialization, LoweredJoinResidual, lower_join_filter},
     lower_native_input, projection_outputs,
@@ -544,7 +544,13 @@ pub(super) fn lower_hash_join_input(
         spec = spec.with_at_most_one_match_per_bounded_row(bounded_side);
     }
     let node = builder.add_join(native_left.node, native_right.node, spec, Arc::clone(&output_columns.schema))?;
-    let output = LoweredNativeInput::with_bindings(node, output_columns.schema, output_columns.bindings);
+    let output = native_join_output(
+        builder,
+        node,
+        output_columns.schema,
+        output_columns.bindings,
+        output_columns.mark_output_index,
+    )?;
     if let Some(fetch) = join.fetch {
         let node = builder.add_limit(output.node, fetch)?;
         Ok(LoweredNativeInput::with_bindings(node, output.schema, output.bindings))
@@ -656,7 +662,7 @@ pub(super) fn lower_nested_loop_join_input(
         spec = spec.with_residual_predicate(predicate);
     }
     let node = builder.add_join(native_left.node, native_right.node, spec, Arc::clone(&output_columns.schema))?;
-    Ok(LoweredNativeInput::with_bindings(node, output_columns.schema, output_columns.bindings))
+    native_join_output(builder, node, output_columns.schema, output_columns.bindings, output_columns.mark_output_index)
 }
 
 pub(super) fn lower_cross_join_input(

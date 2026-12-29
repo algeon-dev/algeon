@@ -188,24 +188,28 @@ fn join_with_order_keys(
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     let left = match join.join_type() {
         JoinType::Inner | JoinType::Right => with_order_keys(join.left())?,
-        JoinType::RightSemi | JoinType::RightAnti => Arc::clone(join.left()),
-        // The other types either do not keep the probe order or end in a mark
-        // column that a wider right input would move.
+        JoinType::RightSemi | JoinType::RightAnti | JoinType::RightMark => Arc::clone(join.left()),
         _ => return Ok(Arc::clone(plan)),
     };
-    let left_width = join.left().schema().fields().len();
-    let added_left = left.schema().fields().len() - left_width;
     let right = with_order_keys(join.right())?;
-    let join_outputs = match join.join_type() {
-        JoinType::Inner | JoinType::Right => left_width + join.right().schema().fields().len(),
-        _ => join.right().schema().fields().len(),
+    let left_width = join.left().schema().fields().len();
+    let right_width = join.right().schema().fields().len();
+    // The outputs of the join before its projection, and how many columns the
+    // wider inputs add in front of the outputs from `moved` on.
+    let (join_outputs, moved, added) = match join.join_type() {
+        JoinType::Inner | JoinType::Right => {
+            (left_width + right_width, left_width, left.schema().fields().len() - left_width)
+        },
+        // The mark column follows the columns of the right input.
+        JoinType::RightMark => (right_width + 1, right_width, right.schema().fields().len() - right_width),
+        _ => (right_width, right_width, 0),
     };
     let outputs = join
         .projection
         .as_deref()
         .map_or_else(|| (0..join_outputs).collect(), <[usize]>::to_vec)
         .into_iter()
-        .map(|index| if index < left_width { index } else { index + added_left })
+        .map(|index| if index < moved { index } else { index + added })
         .collect::<Vec<_>>();
     let widened = join.builder().with_new_children(vec![left, right])?.with_projection(None).build()?;
     let projection = with_keys(outputs.clone(), &columns_of(widened.properties().output_ordering()));

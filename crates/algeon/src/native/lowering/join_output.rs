@@ -6,12 +6,16 @@ use datafusion::{
 };
 use query_planning::{
     expr::ColumnRef as NativeColumnRef,
-    plan::{JoinOutputColumn as NativeJoinOutputColumn, JoinSide as NativeJoinSide},
+    plan::{
+        JoinOutputColumn as NativeJoinOutputColumn, JoinSide as NativeJoinSide, NodeId as NativeNodeId,
+        QueryPlanBuilder as NativeQueryPlanBuilder,
+    },
 };
 
 use super::{
     FieldBinding, LoweredNativeInput, RequiredFields, executable_schema_and_bindings,
     join::{CanonicalJoin, CanonicalJoinKind},
+    project_bindings_to_schema,
 };
 use crate::{
     capability::CapabilityReason,
@@ -31,6 +35,28 @@ pub(super) struct JoinOutputColumns {
     /// contains this Boolean column as the last field, but it is not in the
     /// `projection` (the executor constructs it).
     pub(super) mark_column_name: Option<String>,
+    /// The position DataFusion gives the mark column when that is not the last.
+    pub(super) mark_output_index: Option<usize>,
+}
+
+/// The output of the native join `node`, with a mark column back at the
+/// position DataFusion gives it.
+pub(super) fn native_join_output(
+    builder: &mut NativeQueryPlanBuilder,
+    node: NativeNodeId,
+    schema: SchemaRef,
+    bindings: Vec<FieldBinding>,
+    mark_output_index: Option<usize>,
+) -> Result<LoweredNativeInput, LoweringFailure> {
+    let output = LoweredNativeInput::with_bindings(node, Arc::clone(&schema), bindings.clone());
+    let Some(mark) = mark_output_index else {
+        return Ok(output);
+    };
+    let mut fields = schema.fields().to_vec();
+    let mut bindings = bindings;
+    fields[mark..].rotate_right(1);
+    bindings[mark..].rotate_right(1);
+    project_bindings_to_schema(builder, output, Arc::new(Schema::new(fields)), bindings)
 }
 
 /// DataFusion output slots requested from a join before native side remapping.
@@ -89,11 +115,21 @@ impl JoinOutputRequests {
                 Ok(NativeJoinOutputColumn::new(side, column, output_binding.native_name.clone()))
             })
             .collect::<Result<Vec<_>, LoweringFailure>>()?;
+        // The native join appends the mark column to its output.
+        let mark_output_index = self.mark_binding_index.filter(|mark| mark + 1 < self.bindings.len());
+        let (mut schema, mut bindings) = (self.schema, self.bindings);
+        if let Some(mark) = mark_output_index {
+            let mut fields = schema.fields().to_vec();
+            fields[mark..].rotate_left(1);
+            bindings[mark..].rotate_left(1);
+            schema = Arc::new(Schema::new(fields));
+        }
         Ok(JoinOutputColumns {
             projection,
-            schema: self.schema,
-            bindings: self.bindings,
+            schema,
+            bindings,
             mark_column_name: self.mark_column_name,
+            mark_output_index,
         })
     }
 }
@@ -127,7 +163,7 @@ fn hidden_row_count_preserving_output(
         frontend_name: HIDDEN_JOIN_ROW_PRESENCE_COLUMN.to_string(),
         native_name: HIDDEN_JOIN_ROW_PRESENCE_COLUMN.to_string(),
     }];
-    Ok(JoinOutputColumns { projection, schema, bindings, mark_column_name: None })
+    Ok(JoinOutputColumns { projection, schema, bindings, mark_column_name: None, mark_output_index: None })
 }
 
 fn hidden_row_count_input<'a>(

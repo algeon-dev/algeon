@@ -2028,6 +2028,11 @@ async fn results_have_every_key_of_an_order_datafusion_plans_without_a_sort() {
             "SELECT floor(x) AS f, id FROM (SELECT DISTINCT x, id FROM sx) ORDER BY x",
             "SELECT z.g, CAST(z.g AS INT) AS g1, z.h, z.o FROM (SELECT DISTINCT g, h, id, o FROM s3) z \
              ORDER BY z.g, z.h, z.id",
+            // The mark column stands before the key that only the sort reads.
+            "SELECT o, EXISTS (SELECT 1 FROM {t} WHERE {t}.id = q.o AND {t}.v > 0) AS m FROM s1 q ORDER BY id",
+            "SELECT o, EXISTS (SELECT 1 FROM {t} WHERE {t}.id = q.o AND {t}.v > 0) AS m FROM s3 q ORDER BY g, h, id",
+            "SELECT CASE WHEN o IN (SELECT id FROM {t}) THEN o ELSE -1 END AS m FROM s3 q ORDER BY g, h, id",
+            "SELECT o FROM s3 q WHERE o IN (SELECT id FROM {t} WHERE v > 0) OR h = 3 ORDER BY g, h, id",
         ] {
             queries.push(format!("{query}{limit}"));
         }
