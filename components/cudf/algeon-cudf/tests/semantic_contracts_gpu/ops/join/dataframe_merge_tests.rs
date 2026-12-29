@@ -526,8 +526,8 @@ fn test_dataframe_reusable_joins_accept_a_repeated_key_column() {
     for (build, build_on, probe, probe_on) in
         [(&single, ["x", "x"], &pairs, ["a", "b"]), (&pairs, ["a", "b"], &single, ["x", "x"])]
     {
-        build.on(exec).hash_join_pre_build_reservation_size_bytes(build_on, options.clone()).unwrap();
-        let hash_join = build.on(exec).build_hash_join(build_on, options.clone()).unwrap();
+        build.on(exec).hash_join_pre_build_reservation_size_bytes(build_on, options).unwrap();
+        let hash_join = build.on(exec).build_hash_join(build_on, options).unwrap();
         assert_eq!(hash_join.inner_probe_size(probe, probe_on, exec).unwrap(), 1);
         assert_eq!(hash_join.left_probe_size(probe, probe_on, exec).unwrap(), 3);
         assert_eq!(hash_join.full_probe_size(probe, probe_on, exec).unwrap(), 5);
