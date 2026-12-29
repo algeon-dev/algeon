@@ -26,7 +26,7 @@ use datafusion::{
         window::StandardWindowExpr,
     },
     physical_plan::{
-        ChildrenPropertiesMode, ExecutionPlan, ExecutionPlanProperties, InputOrderMode, ReplaceChildrenOptions,
+        ChildrenPropertiesMode, ExecutionPlan, InputOrderMode, ReplaceChildrenOptions,
         aggregates::AggregateExec,
         expressions::Column,
         filter::{FilterExec, FilterExecBuilder},
@@ -145,11 +145,10 @@ fn with_order_keys(plan: &Arc<dyn ExecutionPlan>) -> DataFusionResult<Arc<dyn Ex
         return Ok(Arc::clone(plan));
     };
     let widened = with_order_keys(input)?;
-    let keys = columns_of(widened.output_ordering());
     if let Some(projection) = plan.downcast_ref::<ProjectionExec>() {
         let mut outputs = projection.expr().to_vec();
-        let lost = keys.iter().filter(|key| !outputs.iter().any(|output| is_column(&output.expr, **key)));
-        let lost = lost.map(|key| column(*key, widened.schema().field(*key).name())).collect::<Vec<_>>();
+        let lost = lost_keys(widened.as_ref(), |key| outputs.iter().any(|output| is_column(&output.expr, key)));
+        let lost = lost.into_iter().map(|key| column(key, widened.schema().field(key).name())).collect::<Vec<_>>();
         if lost.is_empty() {
             return Ok(Arc::clone(plan));
         }
@@ -157,11 +156,14 @@ fn with_order_keys(plan: &Arc<dyn ExecutionPlan>) -> DataFusionResult<Arc<dyn Ex
         return Ok(Arc::new(ProjectionExec::try_new(outputs, widened)?));
     }
     if let Some(filter) = plan.downcast_ref::<FilterExec>() {
-        let projection = filter.projection().as_deref().map(|projection| with_keys(projection.to_vec(), &keys));
+        // A builder projection composes with the one before, so clear it first.
+        let unprojected =
+            FilterExecBuilder::from(filter).with_input(Arc::clone(&widened)).apply_projection(None)?.build()?;
+        let projection =
+            filter.projection().as_deref().map(|projection| with_lost_keys(projection.to_vec(), &unprojected));
         if Arc::ptr_eq(input, &widened) && projection.as_deref() == filter.projection().as_deref() {
             return Ok(Arc::clone(plan));
         }
-        // A builder projection composes with the one before, so clear it first.
         let builder = FilterExecBuilder::from(filter).with_input(widened).apply_projection(None)?;
         return Ok(Arc::new(builder.apply_projection(projection)?.build()?));
     }
@@ -179,8 +181,29 @@ fn is_column(expr: &Arc<dyn PhysicalExpr>, index: usize) -> bool {
     expr.downcast_ref::<Column>().is_some_and(|column| column.index() == index)
 }
 
-fn with_keys(mut projection: Vec<usize>, keys: &BTreeSet<usize>) -> Vec<usize> {
-    let lost = keys.iter().copied().filter(|key| !projection.contains(key)).collect::<Vec<_>>();
+/// The columns that order the rows of `plan` and that an output with the
+/// columns `is_output` accepts lacks. The output has a key when it has a column
+/// equal to it in every row: after a join on `d.did = q.id`, DataFusion states
+/// an order by `q.id` as one by `d.did`, and reads it from either.
+fn lost_keys(plan: &dyn ExecutionPlan, is_output: impl Fn(usize) -> bool) -> Vec<usize> {
+    let equal = plan.properties().equivalence_properties().eq_group();
+    let schema = plan.schema();
+    columns_of(plan.properties().output_ordering())
+        .into_iter()
+        .filter(|key| {
+            let key_column: Arc<dyn PhysicalExpr> = Arc::new(Column::new(schema.field(*key).name(), *key));
+            let mut equal_columns = equal
+                .get_equivalence_class(&key_column)
+                .into_iter()
+                .flat_map(|class| class.iter())
+                .filter_map(|expr| expr.downcast_ref::<Column>());
+            !is_output(*key) && !equal_columns.any(|column| is_output(column.index()))
+        })
+        .collect()
+}
+
+fn with_lost_keys(mut projection: Vec<usize>, plan: &dyn ExecutionPlan) -> Vec<usize> {
+    let lost = lost_keys(plan, |key| projection.contains(&key));
     projection.extend(lost);
     projection
 }
@@ -219,7 +242,7 @@ fn join_with_order_keys(
         .map(|index| if index < moved { index } else { index + added })
         .collect::<Vec<_>>();
     let widened = join.builder().with_new_children(vec![left, right])?.with_projection(None).build()?;
-    let projection = with_keys(outputs.clone(), &columns_of(widened.properties().output_ordering()));
+    let projection = with_lost_keys(outputs.clone(), &widened);
     if projection == outputs {
         return Ok(Arc::clone(plan));
     }

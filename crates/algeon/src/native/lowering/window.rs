@@ -13,7 +13,9 @@ use datafusion::{
     physical_expr::{
         PhysicalExpr,
         aggregate::AggregateFunctionExpr,
+        equivalence::EquivalenceGroup,
         expressions::{CaseExpr, Column, Literal},
+        projection::update_expr,
         window::{
             AggregateWindowExpr, PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr, WindowExpr,
         },
@@ -145,6 +147,10 @@ pub(super) fn lower_window_input(
         &window_input_schema,
         input,
         &sorted_keys,
+        &EqualSortKeys {
+            sort_keys: keys_of_sort_below(&window.input),
+            equal: window.window.input().properties().equivalence_properties().eq_group(),
+        },
     )?;
     if window_needs_ordered_input(window.window.window_expr(), &prepared.keys) && !window.input.keeps_row_order() {
         prepared = sort_window_input(builder, prepared)?;
@@ -675,6 +681,7 @@ fn materialize_window_key_expressions(
     input_schema: &SchemaRef,
     input: LoweredNativeInput,
     sorted_keys: &SortedWindowKeys<'_>,
+    equal_keys: &EqualSortKeys<'_>,
 ) -> Result<PreparedWindowInput, LoweringFailure> {
     let mut used_names = input.schema.fields().iter().map(|field| field.name().clone()).collect::<BTreeSet<_>>();
     let mut materialized_keys = Vec::<MaterializedWindowKey>::new();
@@ -685,7 +692,14 @@ fn materialize_window_key_expressions(
             .partition_by()
             .iter()
             .map(|expr| {
-                window_key_expr(expr, input_schema, &input, sorted_keys, &mut used_names, &mut materialized_keys)
+                window_key_expr(
+                    equal_keys.key_for(expr),
+                    input_schema,
+                    &input,
+                    sorted_keys,
+                    &mut used_names,
+                    &mut materialized_keys,
+                )
             })
             .collect::<Result<Vec<_>, _>>()?;
         let order_by = window_expr
@@ -694,7 +708,7 @@ fn materialize_window_key_expressions(
             .map(|sort_expr| {
                 Ok(NativeSortExpr::new(
                     window_key_expr(
-                        &sort_expr.expr,
+                        equal_keys.key_for(&sort_expr.expr),
                         input_schema,
                         &input,
                         sorted_keys,
@@ -764,6 +778,43 @@ struct MaterializedWindowKey {
     name: String,
     field: Field,
     expr: NativeExpr,
+}
+
+/// The keys of the sort below a window, and the columns that are equal in every
+/// row of its input. After a join on `d.did = q.id`, a window over `q.id` can
+/// read rows sorted by `d.did`. The compiled window contract knows no equal
+/// columns, so the native window then reads `d.did` too.
+struct EqualSortKeys<'a> {
+    sort_keys: Vec<Arc<dyn PhysicalExpr>>,
+    equal: &'a EquivalenceGroup,
+}
+
+impl EqualSortKeys<'_> {
+    /// The sort key that equals `key`, or `key` itself when there is none.
+    fn key_for<'a>(&'a self, key: &'a Arc<dyn PhysicalExpr>) -> &'a Arc<dyn PhysicalExpr> {
+        let canonical = self.equal.normalize_expr(Arc::clone(key));
+        let mut sort_keys = self.sort_keys.iter();
+        sort_keys.find(|sort_key| self.equal.normalize_expr(Arc::clone(sort_key)).eq(&canonical)).unwrap_or(key)
+    }
+}
+
+/// The keys of the sort that orders `input`, over the columns of `input`. Above
+/// a window or a projection, only a key that is still a column has one.
+fn keys_of_sort_below(input: &NormalizedNativeInput<'_>) -> Vec<Arc<dyn PhysicalExpr>> {
+    let mut keys = match input {
+        NormalizedNativeInput::Sort(sort) => {
+            return sort.sort.ordering().iter().map(|key| Arc::clone(&key.expr)).collect();
+        },
+        // A window appends its outputs, so a column stays where it is.
+        NormalizedNativeInput::Window(window) => keys_of_sort_below(&window.input),
+        NormalizedNativeInput::Projection(projection) => keys_of_sort_below(&projection.input)
+            .iter()
+            .filter_map(|key| update_expr(key, projection.projection.expr(), false).ok().flatten())
+            .collect(),
+        _ => Vec::new(),
+    };
+    keys.retain(|key| key.is::<Column>());
+    keys
 }
 
 fn window_key_expr(

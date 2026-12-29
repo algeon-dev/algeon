@@ -8,13 +8,16 @@
 //! one. A rejection carries the candidate shape, the blocking operator, and
 //! what one partition would change.
 
+use std::{borrow::Cow, sync::Arc};
+
 use arrow::datatypes::DataType;
 use datafusion::{
     common::{NullHandling, ScalarValue},
     datasource::{memory::MemorySourceConfig, source::DataSourceExec},
     physical_expr::{
-        LexOrdering, PhysicalExpr,
+        LexOrdering, PhysicalExpr, PhysicalSortExpr,
         expressions::{CastExpr, Literal},
+        projection::{ProjectionExpr, ProjectionExprs, update_expr},
     },
     physical_plan::{
         ExecutionPlan, ExecutionPlanProperties, Partitioning,
@@ -112,7 +115,7 @@ pub(super) fn restore_result_order<'a>(
 ) -> NormalizedNativePlan<'a> {
     let output_schema_fields = normalized.candidate.output_schema_fields;
     let mut input = normalized.input;
-    restore_row_order(&mut input, plan, None);
+    restore_row_order(&mut input, plan, None, &[]);
     NormalizedNativePlan::new(input, output_schema_fields)
 }
 
@@ -130,38 +133,85 @@ struct RestoredOrder {
 /// through its `DISTINCT` or the probe side of its hash join. A native operator
 /// that does not keep the order gets that sort above it, below any projection
 /// that drops a key. With only projections in between, the sort takes `fetch`.
+///
+/// `window_keys` are the keys of the windows above, over the columns of `rows`.
+/// After a join on `d.did = q.id`, DataFusion states the order by `d.did` for a
+/// window over `q.id`. The native window needs the column it reads, so the sort
+/// names that one.
 fn restore_row_order<'a>(
     input: &mut NormalizedNativeInput<'a>,
     rows: &'a dyn ExecutionPlan,
     fetch: Option<NativeLimitSpec>,
+    window_keys: &[Arc<dyn PhysicalExpr>],
 ) -> Option<RestoredOrder> {
     if input.keeps_row_order() || !plan_rows_are_ordered(rows) {
         return None;
     }
     let below = match input {
-        NormalizedNativeInput::Projection(node) => Some((&mut node.input, node.projection.input().as_ref(), fetch)),
-        NormalizedNativeInput::Filter(node) => Some((&mut node.input, node.filter.input().as_ref(), None)),
-        NormalizedNativeInput::Unnest(node) => Some((&mut node.input, node.unnest.input().as_ref(), None)),
+        NormalizedNativeInput::Projection(node) => {
+            let keys = keys_below_projection(window_keys, node.projection.expr());
+            Some((&mut node.input, node.projection.input().as_ref(), fetch, keys))
+        },
+        NormalizedNativeInput::Filter(node) => {
+            let below = node.filter.input();
+            let keys = match node.filter.projection().as_deref() {
+                Some(outputs) => {
+                    let outputs = ProjectionExprs::from_indices(outputs, below.schema().as_ref());
+                    keys_below_projection(window_keys, outputs.as_ref())
+                },
+                None => window_keys.to_vec(),
+            };
+            Some((&mut node.input, below.as_ref(), None, keys))
+        },
+        NormalizedNativeInput::Unnest(node) => Some((&mut node.input, node.unnest.input().as_ref(), None, Vec::new())),
         // A window that does not read its partitions in the planned order sorts
         // its input by its own keys, so the planned order goes above it.
         NormalizedNativeInput::Window(node) if node.window.reads_sorted_input() => {
-            Some((&mut node.input, node.window.input(), None))
+            // A window appends its outputs, so a key above it has the same
+            // position below. The keys above come first: a projection between
+            // two windows can drop a column that only the lower one names, and
+            // the lower one reads the sort directly.
+            let keys = node.window.window_expr().iter().flat_map(|expr| {
+                expr.partition_by().iter().chain(expr.order_by().iter().map(|key| &key.expr)).cloned()
+            });
+            let keys = window_keys.iter().cloned().chain(keys).collect();
+            Some((&mut node.input, node.window.input(), None, keys))
         },
         _ => None,
     };
-    if let Some((input, rows, fetch)) = below
-        && let Some(restored) = restore_row_order(input, rows, fetch)
+    if let Some((input, rows, fetch, keys)) = below
+        && let Some(restored) = restore_row_order(input, rows, fetch, &keys)
     {
         return Some(restored);
     }
-    let ordering = rows.properties().output_ordering()?;
+    let ordering = ordering_over_keys(rows, window_keys)?;
     *input = NormalizedNativeInput::Sort(NormalizedNativeSort {
         origin: NormalizedNativeSortOrigin::PlannedRowOrder,
-        sort: NormalizedNativeSortExprs::from_ordering(ordering, rows.schema(), rows.schema()),
+        sort: NormalizedNativeSortExprs::from_ordering(Cow::Owned(ordering), rows.schema(), rows.schema()),
         fetch,
         input: Box::new(input.clone()),
     });
     Some(RestoredOrder { fetched: fetch.is_some() })
+}
+
+/// `keys` over the input of a projection with the outputs `outputs`.
+fn keys_below_projection(keys: &[Arc<dyn PhysicalExpr>], outputs: &[ProjectionExpr]) -> Vec<Arc<dyn PhysicalExpr>> {
+    keys.iter().filter_map(|key| update_expr(key, outputs, true).ok().flatten()).collect()
+}
+
+/// The order of `rows`, with each key that equals one of `keys` in every row
+/// stated as that one.
+fn ordering_over_keys(rows: &dyn ExecutionPlan, keys: &[Arc<dyn PhysicalExpr>]) -> Option<LexOrdering> {
+    let ordering = rows.properties().output_ordering()?;
+    let equal = rows.properties().equivalence_properties().eq_group();
+    let normalized = keys.iter().map(|key| equal.normalize_expr(Arc::clone(key))).collect::<Vec<_>>();
+    let stated = ordering.iter().map(|planned| {
+        let canonical = equal.normalize_expr(Arc::clone(&planned.expr));
+        let position = normalized.iter().position(|key| key.eq(&canonical));
+        let expr = position.map_or(&planned.expr, |position| &keys[position]);
+        PhysicalSortExpr::new(Arc::clone(expr), planned.options)
+    });
+    LexOrdering::new(stated)
 }
 
 /// Normalizes a merge of sorted partitions. One native sort over the
@@ -198,7 +248,11 @@ fn normalize_sort_preserving_merge<'a>(
     let input = normalize_native_input(merge.input().as_ref(), candidate, true)?;
     Ok(NormalizedNativeInput::Sort(NormalizedNativeSort {
         origin: NormalizedNativeSortOrigin::SortPreservingMerge,
-        sort: NormalizedNativeSortExprs::from_ordering(merge.expr(), merge.input().schema(), merge.schema()),
+        sort: NormalizedNativeSortExprs::from_ordering(
+            Cow::Borrowed(merge.expr()),
+            merge.input().schema(),
+            merge.schema(),
+        ),
         fetch: merge_fetch,
         input: Box::new(input),
     }))
@@ -256,7 +310,7 @@ fn with_limit<'a>(
     spec: NativeLimitSpec,
     rows: Option<&'a dyn ExecutionPlan>,
 ) -> NormalizedNativeInput<'a> {
-    let restored = rows.and_then(|rows| restore_row_order(&mut input, rows, Some(spec)));
+    let restored = rows.and_then(|rows| restore_row_order(&mut input, rows, Some(spec), &[]));
     if restored.is_some_and(|restored| restored.fetched) {
         return input;
     }
@@ -498,7 +552,7 @@ fn normalize_native_input(
     if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
         let mut input = normalize_native_input(window.input().as_ref(), candidate, true)?;
         if window_numbers_planned_rows(window) {
-            restore_row_order(&mut input, window.input().as_ref(), None);
+            restore_row_order(&mut input, window.input().as_ref(), None, &[]);
         }
         return Ok(NormalizedNativeInput::Window(NormalizedNativeWindow {
             window: NormalizedNativeWindowExec::Unbounded(window),
@@ -508,7 +562,7 @@ fn normalize_native_input(
     if let Some(window) = plan.downcast_ref::<BoundedWindowAggExec>() {
         let mut input = normalize_native_input(window.input().as_ref(), candidate, true)?;
         if window_numbers_planned_rows(window) {
-            restore_row_order(&mut input, window.input().as_ref(), None);
+            restore_row_order(&mut input, window.input().as_ref(), None, &[]);
         }
         return Ok(NormalizedNativeInput::Window(NormalizedNativeWindow {
             window: NormalizedNativeWindowExec::Bounded(window),
@@ -528,7 +582,7 @@ fn normalize_native_input(
             return Ok(NormalizedNativeInput::HashJoin(normalized));
         };
         let mut ordered = NormalizedNativeInput::HashJoin(normalized.clone());
-        return Ok(match restore_row_order(&mut ordered, join, Some(fetch)) {
+        return Ok(match restore_row_order(&mut ordered, join, Some(fetch), &[]) {
             Some(_) => ordered,
             None => NormalizedNativeInput::HashJoin(NormalizedNativeHashJoin { fetch: Some(fetch), ..normalized }),
         });

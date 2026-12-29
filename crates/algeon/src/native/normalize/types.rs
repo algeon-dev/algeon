@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 use arrow::datatypes::SchemaRef;
 use datafusion::{
@@ -296,18 +296,18 @@ impl NormalizedNativeSort<'_> {
 /// stores it with the schemas it resolves against.
 #[derive(Debug, Clone)]
 pub(in crate::native) struct NormalizedNativeSortExprs<'a> {
-    ordering: &'a LexOrdering,
+    ordering: Cow<'a, LexOrdering>,
     input_schema: SchemaRef,
     output_schema: SchemaRef,
 }
 
 impl<'a> NormalizedNativeSortExprs<'a> {
     pub(in crate::native) fn from_sort_exec(sort: &'a SortExec) -> Self {
-        Self { ordering: sort.expr(), input_schema: sort.input().schema(), output_schema: sort.schema() }
+        Self { ordering: Cow::Borrowed(sort.expr()), input_schema: sort.input().schema(), output_schema: sort.schema() }
     }
 
     pub(in crate::native) fn from_ordering(
-        ordering: &'a LexOrdering,
+        ordering: Cow<'a, LexOrdering>,
         input_schema: SchemaRef,
         output_schema: SchemaRef,
     ) -> Self {
@@ -315,7 +315,7 @@ impl<'a> NormalizedNativeSortExprs<'a> {
     }
 
     pub(in crate::native) fn ordering(&self) -> &LexOrdering {
-        self.ordering
+        &self.ordering
     }
 
     pub(in crate::native) fn input_schema(&self) -> &SchemaRef {

@@ -2039,6 +2039,20 @@ async fn results_have_every_key_of_an_order_datafusion_plans_without_a_sort() {
             // The window needs the leading keys of an order, not the last one.
             "SELECT q.id, rank() OVER (PARTITION BY q.g ORDER BY q.h) r \
              FROM (SELECT id * 2 AS i FROM {t}) y JOIN s3 q ON y.i = q.id ORDER BY q.g, q.h, q.id",
+            // DataFusion states these orders by `y.i`, which equals `q.id`.
+            "SELECT q.g, row_number() OVER (PARTITION BY q.g ORDER BY q.h, q.id) r \
+             FROM (SELECT id * 2 AS i FROM {t}) y JOIN s3 q ON y.i = q.id ORDER BY q.g, q.h, q.id",
+            "SELECT y.i, q.g, row_number() OVER (PARTITION BY q.g ORDER BY q.h, q.id) r \
+             FROM (SELECT id * 2 AS i FROM {t}) y JOIN s3 q ON y.i = q.id ORDER BY q.g, q.h, q.id",
+            "SELECT q.o, y.i + 1 AS n, rank() OVER (ORDER BY q.id) r \
+             FROM (SELECT id * 2 AS i FROM {t}) y JOIN s1 q ON y.i = q.id ORDER BY q.id",
+            "SELECT z.o, row_number() OVER (ORDER BY z.id) r \
+             FROM (SELECT y.i, q.id, q.o FROM (SELECT id * 2 AS i FROM n) y JOIN so q ON y.i = q.id) z \
+             WHERE z.o + z.i > 9 ORDER BY z.id",
+            "SELECT z.n, row_number() OVER (ORDER BY z.id) r, rank() OVER (ORDER BY z.i) s \
+             FROM (SELECT y.i, q.id, q.o + 1 AS n \
+                   FROM (SELECT id * 2 AS i FROM n) y JOIN so q ON y.i = q.id) z \
+             ORDER BY z.id",
         ] {
             queries.push(format!("{query}{limit}"));
         }
