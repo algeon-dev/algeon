@@ -29,9 +29,9 @@ use query_planning::{
 };
 
 use super::{
-    ExpressionCapability, ExpressionRejectionKind, ExpressionRejectionSubject, LiteralText, RenderedSql,
-    ScalarFunctionKind, SupportedBinaryOperator, fallible_operand, native_aggregate_function_kind,
-    validate_join_residual, validate_physical_expr_contract,
+    ExpressionCapability, ExpressionRejectionSubject, LiteralText, RenderedSql, ScalarFunctionKind,
+    SupportedBinaryOperator, fallible_operand, native_aggregate_function_kind, validate_join_residual,
+    validate_physical_expr_contract,
 };
 use crate::{capability::CapabilityReason, native::lowering::lower_physical_expr_for_test};
 
@@ -416,7 +416,7 @@ fn join_residual_keeps_what_the_ast_lacks_only_where_a_filter_runs_on_matched_pa
 }
 
 #[test]
-fn join_residual_keeps_a_null_aware_comparison_of_both_inputs_except_floats_outside_the_pair_filter() {
+fn join_residual_keeps_a_null_aware_comparison_of_both_inputs_in_every_join() {
     let filter = |data_type: DataType, operator: Operator| {
         let field = |name: &str| Field::new(name, data_type.clone(), true);
         let schema = Arc::new(Schema::new(vec![field("l"), field("r")]));
@@ -425,8 +425,9 @@ fn join_residual_keeps_a_null_aware_comparison_of_both_inputs_except_floats_outs
         let filter = JoinFilter::new(residual, sides.map(|side| ColumnIndex { index: 0, side }).to_vec(), schema);
         (filter, Arc::new(Schema::new(vec![field("l")])), Arc::new(Schema::new(vec![field("r")])))
     };
-    let filtering = [KEYED_INNER_JOIN, Some((&NativeJoinType::LeftSemi, NativeJoinSide::Right))];
-    let matching = [
+    let joins = [
+        KEYED_INNER_JOIN,
+        Some((&NativeJoinType::LeftSemi, NativeJoinSide::Right)),
         Some((&NativeJoinType::Left, NativeJoinSide::Right)),
         Some((&NativeJoinType::Full, NativeJoinSide::Right)),
         Some((&NativeJoinType::LEFT_ANTI, NativeJoinSide::Right)),
@@ -434,33 +435,14 @@ fn join_residual_keeps_a_null_aware_comparison_of_both_inputs_except_floats_outs
         None,
     ];
     for operator in [Operator::IsDistinctFrom, Operator::IsNotDistinctFrom] {
-        for data_type in [DataType::Int32, DataType::Utf8, DataType::Decimal128(12, 2)] {
+        for data_type in
+            [DataType::Int32, DataType::Utf8, DataType::Decimal128(12, 2), DataType::Float32, DataType::Float64]
+        {
             let (filter, left, right) = filter(data_type.clone(), operator);
-            for join in filtering.into_iter().chain(matching) {
+            for join in joins {
                 let validated = validate_join_residual(&filter, &left, &right, join)
                     .unwrap_or_else(|error| panic!("{operator} over {data_type} in {join:?}: {error:?}"));
                 assert!(!validated.evaluates_after_matching() && validated.materializations().is_empty());
-            }
-        }
-        for data_type in [DataType::Float32, DataType::Float64] {
-            let (filter, left, right) = filter(data_type.clone(), operator);
-            for join in filtering {
-                validate_join_residual(&filter, &left, &right, join)
-                    .unwrap_or_else(|error| panic!("{operator} over {data_type} in {join:?}: {error:?}"));
-            }
-            for join in matching {
-                let rejection = validate_join_residual(&filter, &left, &right, join).unwrap_err();
-                assert_eq!(rejection.kind(), ExpressionRejectionKind::UnsupportedType, "{join:?}");
-                assert_eq!(rejection.capability(), ExpressionCapability::JoinResidualShape, "{join:?}");
-                assert_eq!(
-                    rejection.subject(),
-                    &ExpressionRejectionSubject::BinaryOperator {
-                        operator,
-                        left: data_type.clone(),
-                        right: data_type.clone()
-                    },
-                    "{join:?}"
-                );
             }
         }
     }

@@ -24,7 +24,7 @@ use datafusion::{
 use query_engine::rapids_backend::rapids_backend;
 use query_planning::{
     capability::keyed_join_filters_matched_pairs,
-    datatypes::{is_ast_arithmetic_type, is_ast_null_aware_comparison_type, is_supported_ast_cast},
+    datatypes::{is_ast_arithmetic_type, is_supported_ast_cast},
     plan::{JoinSide as NativeJoinSide, JoinType as NativeJoinType},
     validation::is_integral_type,
 };
@@ -124,11 +124,9 @@ impl ValidatedJoinResidual<'_> {
 /// ([`keyed_join_filters_matched_pairs`]). For any other join the residual is
 /// rejected with the reason of the first such operation, which names it.
 /// Any other expression over both inputs that the AST does not evaluate, such
-/// as a decimal `+` or a `LIKE`, is admitted only in that filter. A
-/// floating-point null-aware comparison over both inputs is admitted
-/// only for a join that has the filter, because the AST compares `NaN` as
-/// distinct from itself. A `power` over both inputs is admitted for any join
-/// when it is a product ([`product_power_exponent`]).
+/// as a decimal `+` or a `LIKE`, is admitted only in that filter. A `power`
+/// over both inputs is admitted for any join when it is a product
+/// ([`product_power_exponent`]).
 ///
 /// An operation above a `CASE` over both inputs that the AST does not evaluate
 /// first moves into the branches ([`push_operations_into_case`]).
@@ -150,12 +148,7 @@ fn validate_residual<'a>(
     let filter = push_operations_into_case(filter);
     let expression = validate_physical_expr_contract(filter.expression(), filter.schema())?;
     let residual = filter.expression();
-    let mut shape = ResidualShape {
-        filter: &filter,
-        materializations: Vec::new(),
-        first_post_join_operation: None,
-        first_float_null_aware_comparison: None,
-    };
+    let mut shape = ResidualShape { filter: &filter, materializations: Vec::new(), first_post_join_operation: None };
     // Lowering takes the conjuncts apart too, so a condition that spans two of
     // them is no site of its own.
     split_conjunction(residual).into_iter().try_for_each(|conjunct| shape.visit(conjunct))?;
@@ -164,9 +157,6 @@ fn validate_residual<'a>(
     let checked_operation = first_fallible_operation(residual, filter.schema());
     let filters_matched_pairs =
         keyed_join.is_some_and(|(join_type, build_side)| keyed_join_filters_matched_pairs(join_type, build_side));
-    if !filters_matched_pairs && let Some(rejection) = shape.first_float_null_aware_comparison {
-        return Err(rejection);
-    }
     if !filters_matched_pairs {
         if let Some(operation) = checked_operation {
             return Err(checked_operation_rejection(operation, filter.schema()));
@@ -308,12 +298,6 @@ struct ResidualShape<'f> {
     /// but that the AST does not evaluate. The filter over matched pairs
     /// evaluates it, so it is admitted when the join has that filter.
     first_post_join_operation: Option<ExpressionRejection>,
-    /// The rejection of the first null-aware comparison over both inputs that
-    /// the AST does not evaluate as DataFusion does
-    /// ([`is_ast_null_aware_comparison_type`]). Query planning runs a residual
-    /// that has one as the filter over matched pairs, so it is admitted when
-    /// the join has that filter.
-    first_float_null_aware_comparison: Option<ExpressionRejection>,
 }
 
 impl ResidualShape<'_> {
@@ -399,8 +383,8 @@ impl ResidualShape<'_> {
     /// Admits an expression over both inputs that is no AST operator. The filter
     /// over matched pairs evaluates it as any other filter does. A join
     /// without that filter runs three of them: lowering rewrites a `CASE` and a
-    /// `power` that is a product, and the AST evaluates a null-aware comparison
-    /// unless its operands are floating-point. The others are recorded as
+    /// `power` that is a product, and the AST evaluates a null-aware
+    /// comparison. The others are recorded as
     /// [`Self::first_post_join_operation`].
     fn visit_cross_input(&mut self, expr: &Arc<dyn PhysicalExpr>) -> Result<(), ExpressionRejection> {
         let schema = self.filter.schema();
@@ -410,7 +394,10 @@ impl ResidualShape<'_> {
         if let Some(binary) = expr.downcast_ref::<BinaryExpr>()
             && matches!(binary.op(), Operator::IsDistinctFrom | Operator::IsNotDistinctFrom)
         {
-            return self.visit_null_aware_comparison(expr, binary);
+            // The operands are visited one by one, which computes interval
+            // arithmetic before the join: the AST compares it as a difference
+            // of both operands, which loses which of them is NULL.
+            return self.visit_children(expr);
         }
         let is_rewritten = expr.downcast_ref::<CaseExpr>().is_some()
             || expr
@@ -420,30 +407,6 @@ impl ResidualShape<'_> {
             self.first_post_join_operation = Some(cross_input_rejection(expr, schema).at_expression(expr));
         }
         self.visit_children(expr)
-    }
-
-    fn visit_null_aware_comparison(
-        &mut self,
-        expr: &Arc<dyn PhysicalExpr>,
-        binary: &BinaryExpr,
-    ) -> Result<(), ExpressionRejection> {
-        let schema = self.filter.schema();
-        for operand in [binary.left(), binary.right()] {
-            if self.first_float_null_aware_comparison.is_none()
-                && !is_ast_null_aware_comparison_type(&physical_expr_data_type(operand, schema)?)
-            {
-                self.first_float_null_aware_comparison = Some(
-                    ExpressionRejection::unsupported_type(ExpressionCapability::JoinResidualShape)
-                        .named_by_operator(binary_operator_subject(binary, schema))
-                        .at_expression(expr),
-                );
-            }
-            // This computes interval arithmetic before the join: the AST
-            // compares it as a difference of both operands, which loses which
-            // of them is NULL.
-            self.visit(operand)?;
-        }
-        Ok(())
     }
 }
 
@@ -476,8 +439,8 @@ fn is_ast_date_offset(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool 
 /// Whether the residual keeps `expr` as an operator over its operands, because
 /// the cuDF join AST evaluates it. The AST has no concatenation, bit shift or
 /// regular expression.
-/// A null-aware comparison depends on its operand types
-/// ([`ResidualShape::visit_null_aware_comparison`]).
+/// A null-aware comparison stays only when it reads both inputs
+/// ([`ResidualShape::visit_cross_input`]).
 fn is_inline_operator(expr: &Arc<dyn PhysicalExpr>, schema: &SchemaRef) -> bool {
     if let Some(binary) = expr.downcast_ref::<BinaryExpr>() {
         return !matches!(

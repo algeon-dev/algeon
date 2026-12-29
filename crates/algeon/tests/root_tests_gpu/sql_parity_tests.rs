@@ -134,6 +134,15 @@ fn fixture() -> RecordBatch {
     RecordBatch::try_new(Arc::new(schema), columns.into_iter().map(|(_, column)| column).collect()).unwrap()
 }
 
+/// [`fixture`] with `floats` in turn in the column `f`.
+fn fixture_with_floats(floats: &[f64]) -> RecordBatch {
+    let batch = fixture();
+    let floats = (0..ROWS).map(|row| nullable(row, 4, floats[row % floats.len()]));
+    let mut columns = batch.columns().to_vec();
+    columns[batch.schema().index_of("f").unwrap()] = Arc::new(floats.collect::<Float64Array>());
+    RecordBatch::try_new(batch.schema(), columns).unwrap()
+}
+
 /// Rows with list columns of every length from 0 to 6. One list in seven is
 /// NULL, at rows that differ per column, and so is one element in seven.
 fn list_fixture(rows: Range<usize>) -> RecordBatch {
@@ -645,7 +654,6 @@ async fn case_in_join_conditions_matches_datafusion() {
     }
 
     // The error names the expression the join cannot evaluate.
-    let distinct_floats = "`IS DISTINCT FROM` over Float64 and Float64";
     let too_large = "a join condition that takes more than 4096 operations without `CASE`";
     let summand = |label| format!(" + CASE WHEN l.k > r.k + {label} THEN l.o ELSE r.o END");
     let summands = (0..9).map(summand).collect::<String>();
@@ -653,7 +661,6 @@ async fn case_in_join_conditions_matches_datafusion() {
         (many_branches(300).as_str(), "does not support expression in `CASE WHEN o + o > 300 THEN"),
         (many_branches(300).as_str(), too_large),
         (&format!("POWER(l.o{summands}, 4) > 10"), too_large),
-        ("l.f IS DISTINCT FROM CASE WHEN l.k > r.k THEN r.f ELSE l.f END", distinct_floats),
         ("l.v % CASE WHEN l.k > r.k THEN 3 ELSE 5 END = 1", "`%` over Int64 and Int64"),
         // No single value stands for a call that has another one on each row.
         ("round(CASE WHEN l.k > r.k THEN random() ELSE 0.5e0 END) = 1", "random"),
@@ -950,26 +957,140 @@ async fn null_aware_comparisons_in_join_conditions_match_datafusion() {
     }
 
     // The two predicates split every pair between them, so neither is NULL.
-    let mut kept = 0;
-    for condition in ["l.v IS DISTINCT FROM r.v", "(l.v IS NOT DISTINCT FROM r.v OR l.id < 0)"] {
-        let rows =
-            sessions.on_gpu(&format!("SELECT l.id, r.id AS rid FROM t l JOIN t r ON {condition}")).await.unwrap();
-        kept += rows.len() - 1;
-    }
-    assert_eq!(kept, ROWS * ROWS);
-
-    // The AST reads NaN as distinct from itself, which DataFusion does not.
-    let condition = "(l.f IS DISTINCT FROM r.f OR l.id = r.id)";
-    for join in [
-        format!("SELECT l.id FROM t l JOIN t r ON {condition}"),
-        format!("SELECT l.id FROM t l LEFT JOIN t r ON l.k = r.k AND {condition}"),
-        format!("SELECT l.id FROM t l FULL JOIN t r ON l.k = r.k AND {condition}"),
-        format!("SELECT l.id FROM t l WHERE NOT EXISTS (SELECT 1 FROM t r WHERE l.k = r.k AND {condition})"),
-    ] {
-        let error = sessions.on_gpu(&join).await.expect_err(&join);
-        assert!(error.contains("`IS DISTINCT FROM` over Float64 and Float64"), "{join}: {error}");
+    // DataFusion makes the second one a key and keeps the third a condition.
+    for value in ["v", "f"] {
+        let distinct = format!("l.{value} IS DISTINCT FROM r.{value}");
+        let equal = format!("l.{value} IS NOT DISTINCT FROM r.{value}");
+        let mut kept = Vec::new();
+        for condition in [distinct.clone(), equal.clone(), format!("({equal} OR l.id < 0)")] {
+            let sql = format!("SELECT l.id, r.id AS rid FROM t l JOIN t r ON {condition}");
+            kept.push(sessions.on_gpu(&sql).await.unwrap().len() - 1);
+        }
+        assert_eq!([kept[0] + kept[1], kept[2]], [ROWS * ROWS, kept[1]], "{value}: {kept:?}");
+        let both = format!("SELECT l.id FROM t l JOIN t r ON ({distinct}) = ({equal})");
+        assert!(sessions.on_gpu(&both).await.unwrap().is_empty(), "{value}");
     }
     sessions.close().await;
+}
+
+/// A null-aware comparison takes `NaN` as distinct from every value, as native
+/// filters do. DataFusion takes it as equal to a `NaN` with the same bits, so
+/// its query spells the native rule out.
+#[tokio::test]
+async fn null_aware_comparisons_in_joins_take_nan_as_distinct() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    let same = |left: &str, right: &str| {
+        format!("(coalesce({left} = {right} AND NOT isnan({left}), false) OR ({left} IS NULL AND {right} IS NULL))")
+    };
+    let case = "CASE WHEN l.k > r.k THEN r.f ELSE l.f END";
+    let real = ["CAST(l.f AS REAL)", "CAST(r.f AS REAL)"];
+    // DataFusion makes a top-level `IS NOT DISTINCT FROM` a key of a join
+    // without another equality.
+    let conditions = [
+        ("l.f IS DISTINCT FROM r.f".to_string(), format!("NOT {}", same("l.f", "r.f"))),
+        ("l.f IS NOT DISTINCT FROM r.f".to_string(), same("l.f", "r.f")),
+        ("l.f IS NOT DISTINCT FROM r.f AND l.v < r.v".to_string(), format!("{} AND l.v < r.v", same("l.f", "r.f"))),
+        (
+            "l.f IS NOT DISTINCT FROM r.f AND l.o IS NOT DISTINCT FROM r.o".to_string(),
+            format!("{} AND l.o IS NOT DISTINCT FROM r.o", same("l.f", "r.f")),
+        ),
+        ("l.f IS NOT DISTINCT FROM r.f OR l.id = r.id".to_string(), format!("{} OR l.id = r.id", same("l.f", "r.f"))),
+        (format!("{} IS NOT DISTINCT FROM {}", real[0], real[1]), same(real[0], real[1])),
+        (
+            format!("{} IS DISTINCT FROM r.f", real[0]),
+            format!("NOT {}", same("CAST(CAST(l.f AS REAL) AS DOUBLE)", "r.f")),
+        ),
+        ("l.v IS NOT DISTINCT FROM r.f".to_string(), same("CAST(l.v AS DOUBLE)", "r.f")),
+        (format!("l.f IS DISTINCT FROM {case}"), format!("NOT {}", same("l.f", case))),
+    ];
+    let mut cases = Vec::new();
+    for (condition, spelled_out) in &conditions {
+        cases.extend(joins_on(condition).into_iter().map(|(sql, _)| sql).zip(joins_on(spelled_out)));
+    }
+    let mut cases = cases.into_iter().map(|(native, (spelled_out, _))| (native, spelled_out)).collect::<Vec<_>>();
+    for shape in [
+        "SELECT l.id, r.id AS rid FROM {t} l, {t} r WHERE r.id < 40 AND CONDITION ORDER BY 1, 2",
+        "SELECT l.id FROM {t} l WHERE l.id < 9 OR EXISTS (SELECT 1 FROM {t} r WHERE r.id < 40 AND CONDITION) ORDER BY 1",
+    ] {
+        let on = |condition: &str| shape.replace("CONDITION", condition);
+        cases.push((on("l.f IS NOT DISTINCT FROM r.f"), on(&same("l.f", "r.f"))));
+    }
+    sessions.assert_equivalent(&cases.iter().map(|(gpu, cpu)| (gpu.as_str(), cpu.as_str())).collect::<Vec<_>>()).await;
+    // Set operations take every `NaN` as equal, as `GROUP BY` does.
+    let set_operation = |operator: &str| {
+        format!("SELECT count(*) FROM (SELECT f FROM {{t}} {operator} SELECT f FROM {{t}} WHERE id < 40) s")
+    };
+    let mut set_operations = ["INTERSECT", "EXCEPT", "INTERSECT ALL", "EXCEPT ALL"].map(set_operation).to_vec();
+    // DataFusion gives an `EXISTS` that compares every column the same plan.
+    set_operations.push(
+        "SELECT count(*) FROM (SELECT f FROM {t} l WHERE EXISTS \
+         (SELECT 1 FROM {t} r WHERE r.f IS NOT DISTINCT FROM l.f)) s"
+            .to_string(),
+    );
+    sessions.assert_parity(&set_operations.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    sessions.close().await;
+}
+
+#[tokio::test]
+async fn floating_point_null_aware_comparisons_in_joins_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let batch = fixture_with_floats(&[-0.0, 0.0, 2.5, f64::INFINITY, -2.25, 0.0, -0.0, 3.0]);
+    let prices = |rows: &[(i32, Option<&str>, Option<f64>)]| {
+        let columns: [(&str, ArrayRef); 3] = [
+            ("sku", Arc::new(rows.iter().map(|row| Some(row.0)).collect::<Int32Array>())),
+            ("region", Arc::new(rows.iter().map(|row| row.1).collect::<StringArray>())),
+            ("price", Arc::new(rows.iter().map(|row| row.2).collect::<Float64Array>())),
+        ];
+        RecordBatch::try_from_iter_with_nullable(columns.map(|(name, column)| (name, column, true))).unwrap()
+    };
+    let new =
+        prices(&[(1, None, Some(9.5)), (2, None, None), (3, None, Some(0.0)), (4, None, None), (5, None, Some(7.0))]);
+    let old = prices(&[
+        (1, Some("east"), Some(9.5)),
+        (1, Some("north"), Some(9.0)),
+        (1, Some("west"), None),
+        (2, Some("east"), None),
+        (2, Some("north"), Some(4.0)),
+        (3, Some("east"), Some(-0.0)),
+        (4, Some("east"), None),
+    ]);
+    let tables = [
+        ("t", vec![batch.clone()]),
+        ("e", vec![batch.slice(0, 0)]),
+        ("price_list_new", vec![new.project(&[0, 2]).unwrap()]),
+        ("price_list_old", vec![old]),
+    ];
+    let mut joins = [
+        "l.f IS DISTINCT FROM r.f",
+        "l.f IS NOT DISTINCT FROM r.f",
+        "l.f IS NOT DISTINCT FROM r.f AND l.s IS DISTINCT FROM r.s",
+        "l.v IS DISTINCT FROM r.v AND l.f IS DISTINCT FROM r.f AND l.f < r.f + 4",
+        "CAST(l.f AS REAL) IS DISTINCT FROM CAST(r.f AS REAL) OR l.id = r.id",
+        "CAST(l.f AS REAL) IS NOT DISTINCT FROM r.f",
+        "l.o IS NOT DISTINCT FROM r.f OR l.f IS NOT DISTINCT FROM r.v",
+        "(l.f IS DISTINCT FROM r.f) = l.b",
+        "l.f IS DISTINCT FROM CASE WHEN l.k > r.k THEN r.f ELSE l.f END",
+        // A division tells the two zeros apart and the comparison does not.
+        "l.f IS NOT DISTINCT FROM r.f AND l.v <> 0 AND l.v / r.f > 0",
+        "l.f IS DISTINCT FROM r.f AND l.v <> 0 AND l.v / r.f < 0",
+    ]
+    .into_iter()
+    .flat_map(joins_on)
+    .map(|(sql, _)| sql)
+    .collect::<Vec<_>>();
+    joins.push(
+        "SELECT n.sku, n.price AS new_price, o.region AS changed_region, o.price AS old_price FROM price_list_new n \
+         LEFT JOIN price_list_old o ON o.sku = n.sku AND o.price IS DISTINCT FROM n.price ORDER BY n.sku, o.region"
+            .to_string(),
+    );
+    let joins = joins.iter().map(String::as_str).collect::<Vec<_>>();
+    for mode in [GpuExecutionMode::NativeRequired, GpuExecutionMode::NativePreferred] {
+        let builder = GpuBackend::builder().with_execution_mode(mode);
+        let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;
+        sessions.assert_parity(&joins).await;
+        sessions.close().await;
+    }
 }
 
 /// The cuDF join AST refuses one part of each condition, whatever stands beside
@@ -990,11 +1111,6 @@ async fn join_conditions_the_ast_refuses_filter_matched_pairs_or_fall_back() {
         ("l.v IS DISTINCT FROM r.v AND CAST(l.i8 + r.i8 AS BIGINT) > 100", "`+` over Int8 and Int8"),
         ("l.u16 - r.u16 IS DISTINCT FROM l.u16", "`-` over UInt16 and UInt16"),
         ("l.b = (l.v < r.v OR NULL)", "NULL"),
-        // The bounds keep NaN out, which DataFusion compares by its bits.
-        (
-            "l.v IS DISTINCT FROM r.v AND l.f IS DISTINCT FROM r.f AND l.f < 1e301 AND r.f < 1e301",
-            "`IS DISTINCT FROM` over Float64 and Float64",
-        ),
         ("l.v IS DISTINCT FROM r.v AND CAST(l.v AS DOUBLE) % (r.o + 10.5e0) < 1", "`%` over Float64 and Float64"),
         ("(l.v + r.v IN (1, 2, 3, 4, 5, NULL)) IS NULL", "expression in `v + v IN (1, 2, 3, 4, 5, NULL)`"),
         ("l.v + r.v NOT IN (1, 5, NULL) OR l.o > r.o", "`v + v NOT IN (1, 5, NULL)`"),
@@ -1057,12 +1173,7 @@ async fn joins_that_divide_by_signed_zeros_match_datafusion() {
     let _serial = super::root_gpu_fixture::lock();
     // Every key has both zeros, in either order. NaN is left out, because it
     // does not compare as in DataFusion.
-    let batch = fixture();
-    let divisors = [-0.0, 0.0, 2.5, f64::INFINITY, -2.25, 0.0, -0.0];
-    let divisors = (0..ROWS).map(|row| nullable(row, 4, divisors[row % divisors.len()]));
-    let mut columns = batch.columns().to_vec();
-    columns[batch.schema().index_of("f").unwrap()] = Arc::new(divisors.collect::<Float64Array>());
-    let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+    let batch = fixture_with_floats(&[-0.0, 0.0, 2.5, f64::INFINITY, -2.25, 0.0, -0.0]);
     let tables = [("t", vec![batch.clone()]), ("e", vec![batch.slice(0, 0)])];
     let builder = GpuBackend::builder().with_execution_mode(GpuExecutionMode::NativeRequired);
     let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;

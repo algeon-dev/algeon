@@ -12,7 +12,7 @@ use arrow::datatypes::{DataType, Schema};
 
 use super::expr::{expr_family, expr_is_interval_arithmetic};
 use crate::{
-    datatypes::{is_ast_arithmetic_type, is_ast_cast, is_ast_null_aware_comparison_type},
+    datatypes::{is_ast_arithmetic_type, is_ast_cast},
     expr::{BinaryOp, ColumnQualifier, Expr, LiteralValue, fixed_day_date_offset, input_column_type},
     plan::{JoinNode, JoinType},
     validation::{is_integral_type, is_string_type},
@@ -248,9 +248,7 @@ pub(crate) fn ast_residual_type<'e>(
             if [left, right].into_iter().any(|operand| expr_is_interval_arithmetic(operand)) {
                 return Err(refuse("join_residual_null_aware_comparison_takes_no_interval_arithmetic"));
             }
-            if !is_ast_null_aware_comparison_type(&same_type_operands(expr, left, right, inputs)?) {
-                return Err(refuse("join_residual_null_aware_float_comparison_unsupported"));
-            }
+            same_type_operands(expr, left, right, inputs)?;
             Ok(DataType::Boolean)
         },
         Expr::InList { expr: operand, list, .. } => {

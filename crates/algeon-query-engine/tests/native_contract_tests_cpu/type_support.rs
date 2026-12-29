@@ -605,40 +605,6 @@ fn list_string_null_predicates_are_rejected_in_native_join_residuals() {
     }
 }
 
-/// A keyless join has no filter after matching to compare `NaN` in.
-#[test]
-fn floating_point_null_aware_comparisons_are_rejected_in_keyless_join_residuals() {
-    for data_type in [DataType::Float32, DataType::Float64] {
-        let schema = Arc::new(Schema::new(vec![Field::new("score", data_type, true)]));
-        let score = |input| Expr::input_column(input, "score", "score");
-        for residual in [
-            Expr::is_distinct_from(score(0), score(1)),
-            Expr::Not(Box::new(Expr::is_not_distinct_from(score(0), score(1)))),
-        ] {
-            let error = native_validation_error_for_plan(|builder| {
-                let [left, right] = ["left", "right"].map(|name| {
-                    builder.add_source(SourceNode::GpuResident(GpuResidentSource::new(name, Arc::clone(&schema))))
-                });
-                let spec = JoinSpec::new(JoinType::Inner, Vec::new())
-                    .with_residual_predicate(residual.clone())
-                    .with_output_projection(vec![JoinOutputColumn::left(
-                        ColumnRef::input(0, "score", "score"),
-                        "score",
-                    )]);
-                builder.add_join(left, right, spec, Arc::clone(&schema)).unwrap()
-            });
-
-            assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression, "{residual}");
-            assert_eq!(
-                error.fact_value("reason"),
-                Some("join_residual_null_aware_float_comparison_unsupported"),
-                "{residual}"
-            );
-            assert!(error.fact_value("expression").unwrap().contains("DISTINCT FROM"), "{residual}");
-        }
-    }
-}
-
 #[test]
 fn narrow_decimal_carry_types_are_rejected_in_operator_roles_with_structured_local_errors() {
     for amount_type in [DataType::Decimal32(9, 2), DataType::Decimal64(18, 2)] {

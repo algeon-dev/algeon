@@ -565,7 +565,6 @@ pub fn query_planning::datatypes::diagnostic_arrow_type(&arrow_schema::datatype:
 pub fn query_planning::datatypes::is_arrow_fixed_width(&arrow_schema::datatype::DataType) -> bool
 pub fn query_planning::datatypes::is_ast_arithmetic_type(&arrow_schema::datatype::DataType) -> bool
 pub fn query_planning::datatypes::is_ast_cast_target(&arrow_schema::datatype::DataType) -> bool
-pub fn query_planning::datatypes::is_ast_null_aware_comparison_type(&arrow_schema::datatype::DataType) -> bool
 pub fn query_planning::datatypes::is_narrow_decimal_carry_type(&arrow_schema::datatype::DataType) -> bool
 pub fn query_planning::datatypes::is_supported_arrow_cast(&arrow_schema::datatype::DataType, &arrow_schema::datatype::DataType, &dyn query_planning::backend::BackendCapabilities) -> bool
 pub fn query_planning::datatypes::is_supported_arrow_implicit_cast(&arrow_schema::datatype::DataType, &arrow_schema::datatype::DataType, &dyn query_planning::backend::BackendCapabilities) -> bool

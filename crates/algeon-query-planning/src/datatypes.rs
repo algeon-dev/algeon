@@ -266,17 +266,6 @@ pub fn is_ast_cast_target(target_type: &ArrowDataType) -> bool {
     matches!(target_type, ArrowDataType::Int64 | ArrowDataType::UInt64 | ArrowDataType::Float64)
 }
 
-/// Returns whether the cuDF AST evaluates `IS [NOT] DISTINCT FROM` over
-/// operands of `data_type` with DataFusion's result.
-///
-/// Floating-point operands do not qualify. DataFusion compares the bits of
-/// two valid floats after it turns `-0.0` into `0.0`, so a `NaN` is not
-/// distinct from a `NaN` with the same bits. The AST compares valid floats
-/// with IEEE `==`, under which every `NaN` is distinct from every value.
-pub fn is_ast_null_aware_comparison_type(data_type: &ArrowDataType) -> bool {
-    !data_type.is_floating()
-}
-
 /// Returns whether the cuDF AST evaluates arithmetic over operands of
 /// `data_type` with DataFusion's result.
 ///

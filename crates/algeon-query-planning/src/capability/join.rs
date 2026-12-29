@@ -993,6 +993,8 @@ mod tests {
             (DataType::Boolean, Expr::is_distinct_from(left_value(), right_value())),
             (DataType::Date32, Expr::is_not_distinct_from(left_value(), right_value())),
             (DataType::Decimal128(12, 2), Expr::is_distinct_from(left_value(), right_value())),
+            (DataType::Float32, Expr::is_distinct_from(left_value(), right_value())),
+            (DataType::Float64, Expr::is_not_distinct_from(left_value(), right_value())),
             (DataType::Int32, Expr::binary(compare(BinaryOp::Multiply), BinaryOp::Gt, right_value())),
             (
                 DataType::Date32,
@@ -1019,13 +1021,11 @@ mod tests {
     #[test]
     fn residual_the_ast_refuses_filters_matched_pairs_or_rejects_the_join() {
         let arithmetic = |op| Expr::binary(left_value(), op, right_value());
-        let distinct = Expr::is_distinct_from(left_value(), right_value());
         let offset = |interval| Expr::binary(right_value(), BinaryOp::Add, interval);
         let decimal = DataType::Decimal128(12, 2);
         let micros = DataType::Timestamp(TimeUnit::Microsecond, None);
         let arithmetic_type = "join_residual_arithmetic_type_not_supported";
         let date_comparison = "join_residual_interval_requires_a_date_comparison";
-        let float_comparison = "join_residual_null_aware_float_comparison_unsupported";
         for (value_type, refused, comparison, rule) in [
             (decimal, arithmetic(BinaryOp::Add), true, arithmetic_type),
             (DataType::Int8, arithmetic(BinaryOp::Add), true, arithmetic_type),
@@ -1039,8 +1039,6 @@ mod tests {
                 false,
                 "join_residual_null_literal_not_supported",
             ),
-            (DataType::Float32, distinct, false, float_comparison),
-            (DataType::Float64, Expr::is_not_distinct_from(left_value(), right_value()), false, float_comparison),
             (DataType::Date32, offset(interval(1, 0, 0)), true, date_comparison),
             (DataType::Date32, offset(interval(0, 0, 1)), true, date_comparison),
             (DataType::Date32, offset(interval(0, i32::MIN, 0)), true, date_comparison),
