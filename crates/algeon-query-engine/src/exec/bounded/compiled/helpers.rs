@@ -15,6 +15,7 @@ use query_runtime::{native_error::cudf_query_error, runtime::resident::GpuDataFr
 
 use crate::exec::{
     attach_budget_token_failure_facts, bounded::BoundedExecutionAttempt, execution_budget_token_for_boundary,
+    join::select_join_key_columns,
 };
 
 const OPERATION: &str = "query_engine.exec.bounded.compiled.tasks";
@@ -132,7 +133,6 @@ pub(super) fn measure_join_build_key_unique(
             JoinSide::Right => key.right.name().to_string(),
         })
         .collect::<Vec<_>>();
-    let key_refs = key_columns.iter().map(String::as_str).collect::<Vec<_>>();
     let token = execution_budget_token_for_boundary(
         execution.context(),
         execution.device_budget_bytes(),
@@ -142,7 +142,7 @@ pub(super) fn measure_join_build_key_unique(
     )?;
     let overrides = token.exec();
     let timer = Instant::now();
-    let keys = match build_frame.frame().select(key_refs.clone()) {
+    let keys = match select_join_key_columns(build_frame.frame(), &key_columns) {
         Ok(keys) => keys,
         Err(error) => {
             execution.metrics().add_operator_time(timer.elapsed());
@@ -153,9 +153,10 @@ pub(super) fn measure_join_build_key_unique(
             ));
         },
     };
-    let unique_keys = match keys.on(overrides).drop_duplicates(
-        DropDuplicatesOptions::builder().subset(key_refs.as_slice()).keep(DuplicateKeepOption::KeepAny).build(),
-    ) {
+    let unique_keys = match keys
+        .on(overrides)
+        .drop_duplicates(DropDuplicatesOptions::builder().keep(DuplicateKeepOption::KeepAny).build())
+    {
         Ok(unique_keys) => unique_keys,
         Err(error) => {
             execution.metrics().add_operator_time(timer.elapsed());

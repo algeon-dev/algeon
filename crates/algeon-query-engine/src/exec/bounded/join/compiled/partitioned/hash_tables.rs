@@ -53,6 +53,7 @@ use crate::exec::{
         compiled::lanes::{LaneHandoff, LaneOutput},
         join::hash::build_bounded_hash_join,
     },
+    join::select_join_key_columns,
     retry::{is_retryable_resource_error, record_retryable_resource_error},
 };
 
@@ -206,7 +207,7 @@ fn charge_kept_tables(
                 .with_fact("partition", partition)
                 .with_fact("build_side", build_side)
             })?;
-        let key_frame = frame.select(&build_keys).map_err(|error| {
+        let key_frame = select_join_key_columns(frame, &build_keys).map_err(|error| {
             cudf_query_error(
                 "query_engine.bounded.join.partition_hash_table_keys",
                 "failed to select the key columns of a partitioned join build partition",

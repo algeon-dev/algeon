@@ -6,6 +6,7 @@
 use std::{
     error::Error,
     fs::{File, create_dir},
+    num::{NonZeroU64, NonZeroUsize},
     ops::Range,
     path::Path,
     sync::Arc,
@@ -39,6 +40,7 @@ use datafusion::{
     prelude::{ParquetReadOptions, SessionConfig, SessionContext, col},
 };
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+use query_planning::capability::KeyedHashJoinStrategyOptions;
 
 const ROWS: usize = 240;
 const ROW_GROUP_ROWS: usize = 8192;
@@ -717,7 +719,6 @@ fn joins_on(condition: &str) -> Vec<(String, &'static str)> {
 #[tokio::test]
 async fn joins_with_a_repeated_key_column_match_datafusion() {
     let _serial = super::root_gpu_fixture::lock();
-    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
     let mut joins = Vec::new();
     for keys in [
         "l.k = r.k AND l.o = r.k",
@@ -748,7 +749,84 @@ async fn joins_with_a_repeated_key_column_match_datafusion() {
             }
         }
     }
-    sessions.assert_parity(&joins.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    let joins = joins.iter().map(String::as_str).collect::<Vec<_>>();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    sessions.assert_parity(&joins).await;
+    sessions.close().await;
+
+    // The same rows as builds too large for one hash table. An aggregate reads
+    // the join one piece of its probe input at a time, one file here.
+    let sums = joins.iter().filter(|sql| sql.contains(" AS rid ")).map(|sql| {
+        let (_, join) = sql.split_once(" FROM ").unwrap();
+        format!("SELECT count(*), sum(l.id), sum(r.id) FROM {}", join.replace(" ORDER BY 1, 2", ""))
+    });
+    let sums = sums.collect::<Vec<_>>();
+    let one_file_per_chunk = SourceChunking { max_row_groups_per_chunk: NonZeroUsize::MIN, ..Default::default() };
+    let partitioned = NativeExecutionConfig::new(one_file_per_chunk).with_keyed_hash_join_strategy_options(
+        KeyedHashJoinStrategyOptions::default()
+            .with_small_reusable_hash_build_row_threshold(0)
+            .with_small_reusable_hash_build_bytes_threshold(0)
+            .with_large_keyed_hash_build_row_threshold(1),
+    );
+    let builder = GpuBackend::builder()
+        .with_execution_mode(GpuExecutionMode::NativeRequired)
+        .with_native_execution_config(partitioned);
+    let batch = fixture();
+    let files = (0..4).map(|file| batch.slice(file * ROWS / 4, ROWS / 4)).collect();
+    let tables = [("t", files), ("e", vec![batch.slice(0, 0)])];
+    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;
+    sessions.assert_parity(&joins.iter().copied().chain(sums.iter().map(String::as_str)).collect::<Vec<_>>()).await;
+    for kind in ["JOIN", "LEFT JOIN", "FULL JOIN"] {
+        let sql = format!("SELECT l.id, r.id AS rid FROM t l {kind} t r ON l.k = r.k AND l.o = r.k");
+        let executed = sessions.join_strategies(&sql).await;
+        assert_eq!(executed, ["bounded_partitioned_hash_equi_join"], "{sql}");
+    }
+    sessions.close().await;
+}
+
+/// A build above the default thresholds (one million rows and 64 MiB) is
+/// partitioned, and a left join first measures whether its keys are distinct.
+#[tokio::test]
+async fn large_joins_with_a_repeated_key_column_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let table = |rows: i64| {
+        let column = |value: fn(i64) -> i64| {
+            Arc::new((0..rows).map(|row| (row % 9 != 0).then(|| value(row))).collect::<Int64Array>()) as ArrayRef
+        };
+        RecordBatch::try_from_iter([
+            ("k", column(|row| row % 700_000)),
+            ("k2", column(|row| if row % 5 == 0 { row % 13 } else { row % 700_000 })),
+            ("a", column(|row| row)),
+            ("b", column(|row| row * 7 % 1_009)),
+            ("c", column(|row| -row)),
+            ("d", column(|row| row * 31 % 65_537)),
+            ("e", column(|row| row / 3)),
+            ("f", column(|row| row ^ 0x5555)),
+        ])
+        .unwrap()
+    };
+    let tables = [("small", vec![table(1_200_000)]), ("large", vec![table(1_300_000)])];
+    let chunking = SourceChunking { max_source_chunk_bytes: NonZeroU64::new(16 << 20).unwrap(), ..Default::default() };
+    let builder = GpuBackend::builder()
+        .with_execution_mode(GpuExecutionMode::NativeRequired)
+        .with_native_execution_config(NativeExecutionConfig::new(chunking));
+    let sessions = Sessions::over(builder, GpuDeviceProfile::new(0), &tables).await;
+    let sums = ["l", "r"]
+        .map(|side| ["a", "b", "c", "d", "e", "f"].map(|column| format!("sum({side}.{column})")).join(", "))
+        .join(", ");
+    let mut cases = Vec::new();
+    for keys in ["l.k = r.k AND l.k2 = r.k", "l.k = r.k AND l.k = r.k2"] {
+        for kind in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+            for (left, right) in [("large", "small"), ("small", "large")] {
+                cases.push(format!("SELECT count(*), {sums} FROM {left} l {kind} {right} r ON {keys}"));
+            }
+        }
+    }
+    for sql in &cases {
+        assert_eq!(sessions.on_gpu(sql).await.unwrap(), sessions.on_cpu(sql).await.unwrap(), "{sql}");
+        let executed = sessions.join_strategies(sql).await;
+        assert_eq!(executed, ["bounded_partitioned_hash_equi_join"], "{sql}");
+    }
     sessions.close().await;
 }
 
