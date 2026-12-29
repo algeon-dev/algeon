@@ -334,6 +334,12 @@ fn a_join_condition_that_query_planning_refuses_has_no_remedy() {
 
     let codes = outcomes.iter().map(|outcome| outcome.remedy.as_ref().map(|remedy| remedy.code));
     assert_eq!(codes.collect::<Vec<_>>(), [None, Some("compiled_contract_gap")]);
+    // `reason` is the candidate's, so the contract that refused it has another
+    // key.
+    for outcome in &outcomes {
+        let blocking = outcome.blocking.as_ref().unwrap().to_json();
+        assert!(blocking["contract_reason"].is_string() && blocking["reason"].is_null(), "{blocking}");
+    }
 }
 
 #[test]
