@@ -1116,7 +1116,7 @@ async fn unified_gpu_validation_details_locate_the_failing_argument_or_field() {
         ),
         (
             r#"{"relations":{"input":{"table":"canonical_vectors"}},"options":{}}"#,
-            "missing_or_invalid_option",
+            "missing_argument",
             serde_json::json!({"path": "options.n_clusters", "argument": "n_clusters"}),
         ),
         (

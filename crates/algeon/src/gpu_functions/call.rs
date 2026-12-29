@@ -19,7 +19,7 @@ use arrow::datatypes::{DataType, Field};
 use datafusion::{
     common::{DFSchemaRef, DataFusionError, Result as DataFusionResult, tree_node::TreeNode},
     logical_expr::{
-        Expr, Extension, InvariantLevel, LogicalPlan, SortExpr, UserDefinedLogicalNode,
+        Distinct, Expr, Extension, InvariantLevel, LogicalPlan, SortExpr, UserDefinedLogicalNode,
         expr::Placeholder,
         planner::{PlannedRelation, RelationPlanning},
     },
@@ -27,7 +27,7 @@ use datafusion::{
 };
 
 use super::{GpuFunctionInvocation, input_ordering_expressions, input_orderings_with_expressions};
-use crate::error::Error;
+use crate::error::{ClientDetail, DataFusionErrorExt, Error};
 
 /// The planned relation arguments of one call.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Hash)]
@@ -50,6 +50,9 @@ pub(crate) trait GpuFunctionCallSite: fmt::Debug + Send + Sync {
 
     /// The family's rejection of the value supplied for `option`.
     fn invalid_option(&self, option: &'static str, reason: &'static str, message: String) -> Error;
+
+    /// The relation argument that supplies the `input`-th relation of the call.
+    fn relation_role(&self, input: usize) -> Option<&'static str>;
 
     /// Whether planning needs the value of `option` to derive the result
     /// columns, so a value bound later comes too late.
@@ -139,17 +142,84 @@ fn plan_gpu_function_call(
         parameters.push(*name);
         *expression = with_parameter_type(expression.clone(), site.parameter_type(name, &relations.inputs))?;
     }
+    let untyped = untyped_parameter_columns(site.as_ref(), &relations.inputs);
+    let name_parameter = |error| name_untyped_parameter(error, &untyped);
     if parameters.is_empty() {
-        return site.bind(relations, &options);
+        return site.bind(relations, &options).map_err(name_parameter);
     }
-    let schema = site.unbound_schema(&relations, &literals, &parameters)?;
+    let schema = site.unbound_schema(&relations, &literals, &parameters).map_err(name_parameter)?;
     Ok(Arc::new(ParameterizedCall { site, relations, options, parameters, schema }))
 }
 
 fn has_parameter(expression: &Expr) -> bool {
-    expression
-        .exists(|expression| Ok(matches!(expression, Expr::Placeholder(_))))
-        .expect("the search returns no error of its own")
+    contains(expression, |expression| matches!(expression, Expr::Placeholder(_)))
+}
+
+fn contains(expression: &Expr, matches: impl Fn(&Expr) -> bool) -> bool {
+    expression.exists(|expression| Ok(matches(expression))).expect("the search returns no error of its own")
+}
+
+/// The role and the name of each relation column whose type is unknown because
+/// its value is a statement parameter without a cast.
+fn untyped_parameter_columns(site: &dyn GpuFunctionCallSite, inputs: &[LogicalPlan]) -> Vec<(&'static str, String)> {
+    let columns = inputs.iter().enumerate().filter_map(|(input, plan)| Some((site.relation_role(input)?, plan)));
+    columns
+        .flat_map(|(role, plan)| {
+            let fields = plan.schema().fields().iter().enumerate();
+            fields
+                .filter(|(index, field)| has_null_type(field.data_type()) && is_untyped_parameter(plan, *index))
+                .map(move |(_, field)| (role, field.name().clone()))
+        })
+        .collect()
+}
+
+fn has_null_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::List(element) | DataType::LargeList(element) | DataType::FixedSizeList(element, _) => {
+            has_null_type(element.data_type())
+        },
+        data_type => data_type.is_null(),
+    }
+}
+
+/// Whether column `index` of `plan` takes its value from a parameter that has
+/// no type.
+fn is_untyped_parameter(plan: &LogicalPlan, index: usize) -> bool {
+    let untyped = |expression: &Expr| {
+        contains(expression, |expression| matches!(expression, Expr::Placeholder(Placeholder { field: None, .. })))
+    };
+    match plan {
+        LogicalPlan::Projection(projection) => match projection.expr[index].clone().unalias() {
+            Expr::Column(column) => projection
+                .input
+                .schema()
+                .maybe_index_of_column(&column)
+                .is_some_and(|index| is_untyped_parameter(&projection.input, index)),
+            expression => untyped(&expression),
+        },
+        LogicalPlan::Values(values) => values.values.iter().any(|row| untyped(&row[index])),
+        LogicalPlan::SubqueryAlias(_)
+        | LogicalPlan::Filter(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::Limit(_)
+        | LogicalPlan::Distinct(Distinct::All(_))
+        | LogicalPlan::Union(_) => plan.inputs().into_iter().any(|input| is_untyped_parameter(input, index)),
+        _ => false,
+    }
+}
+
+/// `error`, or its rejection for a parameter without a type when it rejects the
+/// type of one of the `untyped` columns.
+fn name_untyped_parameter(error: DataFusionError, untyped: &[(&'static str, String)]) -> DataFusionError {
+    let Some(rejection) = error.find_algeon_error() else { return error };
+    match rejection.client_detail() {
+        Some(ClientDetail::RelationField { relation_role, field, .. })
+            if untyped.iter().any(|(role, name)| role == relation_role && name == field) =>
+        {
+            rejection.of_untyped_parameter().into()
+        },
+        _ => error,
+    }
 }
 
 /// Whether `expression` is a literal once its parameters are bound.

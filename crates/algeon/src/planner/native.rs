@@ -151,10 +151,10 @@ pub(crate) fn final_plan_requirement_error(
                     role: column.role,
                 });
             }
-            error = error
-                .with_plan_blocking(blocking, detail.blocking_with(LiteralText::Masked))
-                .with_log_safe_fact("reason", capability_reason.code());
+            error = error.with_plan_blocking(blocking, detail.blocking_with(LiteralText::Masked));
         }
+        // The `reason_code` of the candidate, as in its row of the report.
+        error = error.with_log_safe_fact("reason", capability_reason.code());
         if let Some(remedy) = capability_reason.remedy(detail) {
             error = error.with_remedy(remedy);
         }

@@ -105,7 +105,11 @@ pub(super) fn relation_column(
         .with_log_safe_fact("cugraph_operation", function_name)
         .with_log_safe_fact("reason", reason)
         .with_log_safe_fact("relation_role", relation_role)
-        .with_client_detail(ClientDetail::RelationFieldName { function_name, relation_role, field: field.to_string() })
+        .with_client_detail(ClientDetail::RelationFieldName {
+            function_name: function_name.into(),
+            relation_role: relation_role.into(),
+            field: field.to_string(),
+        })
 }
 
 /// Rejection of a relation column by its Arrow type. `expected_types` are the
@@ -145,7 +149,7 @@ pub(super) fn unsupported_column_type(
             function_name,
             relation_role,
             field: field.to_string(),
-            actual_type: actual_type.clone(),
+            actual_type: Some(actual_type.clone()),
             expected_types: expected_types.to_vec(),
             precision_loss_possible,
         });

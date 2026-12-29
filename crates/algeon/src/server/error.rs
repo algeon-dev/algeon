@@ -13,7 +13,7 @@ use crate::{
     server::{
         adapter_error::{
             DataFusionErrorExt, Error, ErrorCode, ErrorKind, ErrorLogDiagnostics, ErrorSourceDiagnostics, ErrorStatus,
-            Facts, FailedStatement, classify,
+            Facts, FailedStatement, breaks_line, classify,
             client::{
                 client_actionable_kind, client_datafusion_error_message, client_message, datafusion_error_variant,
                 datafusion_failure,
@@ -78,6 +78,11 @@ pub const FUNCTION_NAME_METADATA_KEY: &str = "x-algeon-function-name";
 ///
 /// Example value: `edges`.
 pub const RELATION_ROLE_METADATA_KEY: &str = "x-algeon-relation-role";
+/// ASCII metadata key for the argument of a GPU function call that was
+/// rejected, required or not declared.
+///
+/// Example value: `metric`.
+pub const ARGUMENT_METADATA_KEY: &str = "x-algeon-argument";
 /// ASCII metadata key for the name of the rejected field.
 ///
 /// Example value: `weight`.
@@ -629,7 +634,8 @@ pub(super) fn status_source_diagnostics(status: &Status) -> (Option<String>, Opt
 /// facts use an explicit per-key allowlist below: values must be transmittable
 /// ASCII metadata and are capped at
 /// [`MAX_CLIENT_FACT_METADATA_VALUE_BYTES`] with a `...` marker. Values that
-/// cannot cross the wire (for example non-ASCII schema details) are omitted.
+/// cannot cross the wire (non-ASCII schema details and control characters) are
+/// omitted.
 /// [`OMITTED_FACTS_METADATA_KEY`] lists the keys of both; the full diagnosis
 /// stays available in the status message. The detail, the subject and the
 /// remedy are absent for an error of a masked kind. The key set is fixed, so
@@ -652,8 +658,6 @@ fn status_with_error_metadata(mut status: Status, error: &Error) -> Status {
         (UNSUPPORTED_COLUMN_METADATA_KEY, "unsupported_column"),
         (UNSUPPORTED_COLUMN_TYPE_METADATA_KEY, "unsupported_column_type"),
         (UNSUPPORTED_COLUMN_ROLE_METADATA_KEY, "unsupported_column_role"),
-        (FUNCTION_NAME_METADATA_KEY, "function_name"),
-        (RELATION_ROLE_METADATA_KEY, "relation_role"),
         (FIELD_METADATA_KEY, "field"),
         (ACTUAL_TYPE_METADATA_KEY, "actual_type"),
         (EXPECTED_TYPES_METADATA_KEY, "expected_types"),
@@ -662,6 +666,15 @@ fn status_with_error_metadata(mut status: Status, error: &Error) -> Status {
     ] {
         let value = detail.and_then(|detail| detail.value(detail_key));
         insert_metadata_value(status.metadata_mut(), metadata_key, detail_key, value.as_deref(), &mut omitted);
+    }
+    for (metadata_key, key) in [
+        (FUNCTION_NAME_METADATA_KEY, "function_name"),
+        (RELATION_ROLE_METADATA_KEY, "relation_role"),
+        (ARGUMENT_METADATA_KEY, "argument"),
+        (REASON_METADATA_KEY, "reason"),
+    ] {
+        let value = error.rejection_fact(key);
+        insert_metadata_value(status.metadata_mut(), metadata_key, key, value.as_deref(), &mut omitted);
     }
     if client_actionable_kind(error) {
         if detail.is_some() {
@@ -683,20 +696,15 @@ fn status_with_error_metadata(mut status: Status, error: &Error) -> Status {
             subject,
             &mut omitted,
         );
-        if let Some(remedy) = error.remedy() {
-            insert_metadata(status.metadata_mut(), REMEDY_CODE_METADATA_KEY, remedy.code);
-            insert_metadata(status.metadata_mut(), REMEDY_KIND_METADATA_KEY, remedy.kind.as_str());
-            insert_metadata_value(
-                status.metadata_mut(),
-                REMEDY_METADATA_KEY,
-                "remedy",
-                Some(remedy.guidance),
-                &mut omitted,
-            );
+        for (metadata_key, key) in [
+            (REMEDY_CODE_METADATA_KEY, "remedy_code"),
+            (REMEDY_KIND_METADATA_KEY, "remedy_kind"),
+            (REMEDY_METADATA_KEY, "remedy"),
+        ] {
+            insert_metadata_value(status.metadata_mut(), metadata_key, key, error.remedy_fact(key), &mut omitted);
         }
     }
     insert_fact_metadata(status.metadata_mut(), PREDICATE_ROLE_METADATA_KEY, error, "predicate_role", &mut omitted);
-    insert_metadata_value(status.metadata_mut(), REASON_METADATA_KEY, "reason", error.rejection_reason(), &mut omitted);
     insert_fact_metadata(status.metadata_mut(), RULE_METADATA_KEY, error, "rule", &mut omitted);
     insert_fact_metadata(status.metadata_mut(), REQUIRED_OPTION_METADATA_KEY, error, "required_option", &mut omitted);
     if client_actionable_kind(error) {
@@ -773,7 +781,7 @@ fn insert_metadata_value(
     let Some(value) = value else {
         return;
     };
-    if !value.is_ascii() {
+    if !value.is_ascii() || value.contains(breaks_line) {
         omitted.push(fact_key);
         return;
     }
@@ -2533,7 +2541,7 @@ mod tests {
                     function_name: "cugraph_pagerank",
                     relation_role: "edges",
                     field: field.to_string(),
-                    actual_type: DataType::Int64,
+                    actual_type: Some(DataType::Int64),
                     expected_types: vec![DataType::Float32, DataType::Float64],
                     precision_loss_possible: Some(true),
                 })
@@ -2587,6 +2595,57 @@ mod tests {
         }
     }
 
+    /// The engine rejects the values of a weight column while the call runs.
+    /// The caller gets the facts that a planning rejection of the column has.
+    #[test]
+    fn a_native_rejection_of_a_relation_column_states_its_facts() {
+        const REMEDY: &str = "Remove the edges with a negative weight.";
+        let native = |code| {
+            QueryError::new(code, "query_engine.graph.edge_weights", "cugraph_sssp: the edges relation has a weight")
+                .with_fact("function_name", "cugraph_sssp")
+                .with_fact("relation_role", "edges")
+                .with_fact("field", "weight")
+                .with_fact("reason", "weight_out_of_range")
+                .with_fact("remedy", REMEDY)
+        };
+        let coded =
+            |code| native(code).with_fact("remedy_code", "remove_edges").with_fact("remedy_kind", "user_action");
+        let subject = "field `edges.weight` of cugraph_sssp";
+        let call = [
+            (REASON_METADATA_KEY, "reason", "weight_out_of_range"),
+            (BLOCKING_KIND_METADATA_KEY, "blocking_kind", "relation_field"),
+            (BLOCKING_SUBJECT_METADATA_KEY, "blocking_subject", subject),
+            (FUNCTION_NAME_METADATA_KEY, "function_name", "cugraph_sssp"),
+            (RELATION_ROLE_METADATA_KEY, "relation_role", "edges"),
+            (FIELD_METADATA_KEY, "field", "weight"),
+        ];
+        let remedy = [
+            (REMEDY_CODE_METADATA_KEY, "remedy_code", "remove_edges"),
+            (REMEDY_KIND_METADATA_KEY, "remedy_kind", "user_action"),
+            (REMEDY_METADATA_KEY, "remedy", REMEDY),
+        ];
+        for (native, visible, has_remedy) in [
+            (coded(QueryErrorCode::GraphInputInvalid), true, true),
+            // A sentence without a code is a part of the message alone.
+            (native(QueryErrorCode::GraphInputInvalid), true, false),
+            (coded(QueryErrorCode::Internal), false, false),
+        ] {
+            let error = Error::from_native("algeon_datafusion.cugraph_sql.execute", "the call failed", native);
+            let status = adapter_error_to_status(&error);
+            let captured = CapturedError::from_adapter_error(&error);
+            let states = call.map(|fact| (fact, visible)).into_iter().chain(remedy.map(|fact| (fact, has_remedy)));
+            for ((metadata_key, key, value), stated) in states {
+                let expected = stated.then_some(value);
+                let metadata = status.metadata().get(metadata_key).map(|value| value.to_str().unwrap());
+                let retained = captured.facts.iter().find(|(fact, _)| fact == key).map(|(_, value)| value.as_str());
+                // The reason of a masked error is a code of the operator's.
+                if visible || key != "reason" {
+                    assert_eq!((metadata, retained), (expected, expected), "{key}: {captured:?}");
+                }
+            }
+        }
+    }
+
     /// An error whose text stays on the server names no part of the query on
     /// any surface, whatever its producer attached.
     #[test]
@@ -2596,13 +2655,13 @@ mod tests {
                 function_name: "cugraph_pagerank",
                 relation_role: "edges",
                 field: "sentinel".to_string(),
-                actual_type: DataType::Int64,
+                actual_type: Some(DataType::Int64),
                 expected_types: vec![DataType::Float64],
                 precision_loss_possible: Some(true),
             },
             ClientDetail::RelationFieldName {
-                function_name: "cuml_dbscan",
-                relation_role: "input",
+                function_name: "cuml_dbscan".into(),
+                relation_role: "input".into(),
                 field: "sentinel".to_string(),
             },
         ];

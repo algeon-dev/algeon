@@ -240,6 +240,10 @@ impl GpuFunctionCallSite for CugraphCallSite {
         invalid_argument(self.algorithm, option, reason, message)
     }
 
+    fn relation_role(&self, input: usize) -> Option<&'static str> {
+        self.roles.get(input).map(|role| role.as_str())
+    }
+
     fn shapes_result(&self, option: &str) -> bool {
         self.algorithm == CugraphAlgorithm::Bfs && option == "output_mode"
     }

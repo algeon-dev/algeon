@@ -112,8 +112,8 @@ impl DenseRelationErrorContext {
             .with_log_safe_fact("reason", reason)
             .with_log_safe_fact("relation_role", relation_role)
             .with_client_detail(ClientDetail::RelationFieldName {
-                function_name: operation,
-                relation_role,
+                function_name: operation.into(),
+                relation_role: relation_role.into(),
                 field: field.to_string(),
             })
     }
@@ -141,7 +141,7 @@ impl DenseRelationErrorContext {
             function_name: operation,
             relation_role,
             field: field.to_string(),
-            actual_type: actual.clone(),
+            actual_type: Some(actual.clone()),
             expected_types: Vec::new(),
             precision_loss_possible: None,
         })

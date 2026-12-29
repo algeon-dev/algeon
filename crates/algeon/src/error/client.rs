@@ -8,8 +8,17 @@
 //! schema identifiers and native diagnostic text join only the caller text,
 //! never the logged one. Embedded callers receive no Flight-specific pointers.
 
+use std::{borrow::Cow, collections::BTreeMap, ops::ControlFlow};
+
 use cudf::ErrorCode as CudfErrorCode;
-use datafusion::common::{DataFusionError, SchemaError, TableReference};
+use datafusion::{
+    common::{Column, DataFusionError, SchemaError, TableReference, utils::quote_identifier},
+    sql::sqlparser::{
+        ast::{Expr as SqlExpr, visit_expressions},
+        dialect::GenericDialect,
+        parser::Parser,
+    },
+};
 use query_planning::error::bytes_with_gib;
 
 use super::{
@@ -62,6 +71,8 @@ pub(crate) struct ClientFailure {
     pub(crate) blocking: Option<Blocking>,
     /// The one change that is right for every query rejected for this reason.
     pub(crate) remedy: Option<QueryGpuRemedy>,
+    /// The reason and the parts of a function call that the status states.
+    pub(crate) facts: BTreeMap<&'static str, String>,
 }
 
 /// The texts a query caller sees for one failure.
@@ -180,6 +191,7 @@ fn render_failure(error: &DataFusionError, statement: FailedStatement, internal_
         text: render_message(adapter, internal_message).text,
         blocking: adapter.blocking(),
         remedy: adapter.remedy(),
+        facts: adapter.summary_facts(),
     }
 }
 
@@ -220,12 +232,42 @@ pub(crate) fn datafusion_failure(
     match schema.as_ref() {
         SchemaError::FieldNotFound { field, .. } => adapter
             .with_log_safe_fact("reason", COLUMN_NOT_FOUND)
-            .with_client_detail(ClientDetail::ColumnReference { column: field.quoted_flat_name(), text }),
+            .with_client_detail(ClientDetail::ColumnReference { column: sql_name(field), text }),
         SchemaError::AmbiguousReference { field } => adapter
             .with_log_safe_fact("reason", AMBIGUOUS_COLUMN)
-            .with_client_detail(ClientDetail::ColumnReference { column: field.quoted_flat_name(), text }),
+            .with_client_detail(ClientDetail::ColumnReference { column: sql_name(field), text }),
         _ => adapter.with_client_detail(ClientDetail::DataFusionText { text }),
     }
+}
+
+/// `column` as SQL that names it, with its qualifier.
+fn sql_name(column: &Column) -> String {
+    let qualifier = column.relation.iter().flat_map(|table| [table.catalog(), table.schema(), Some(table.table())]);
+    let parts = qualifier.flatten().chain([column.name.as_str()]);
+    parts
+        .map(|part| if names_itself(part) { Cow::from(part) } else { quoted(part).into() })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Whether SQL reads `name` without quotes as this name. DataFusion folds an
+/// unquoted name to lowercase, and the parser decides about the words of its
+/// own: `null` is a value, `current_date` a call, and `from` ends the list.
+fn names_itself(name: &str) -> bool {
+    if name.is_empty() || matches!(quote_identifier(name), Cow::Owned(_)) {
+        return false;
+    }
+    let sql = format!("SELECT {name}, {name} FROM t WHERE {name} IS NULL ORDER BY {name}");
+    let mut read = 0;
+    let _ = visit_expressions(&Parser::parse_sql(&GenericDialect {}, &sql).unwrap_or_default(), |expression| {
+        read += usize::from(matches!(expression, SqlExpr::Identifier(identifier) if identifier.value == name));
+        ControlFlow::<()>::Continue(())
+    });
+    read == 4
 }
 
 /// The failure of a statement in which one relation calls `function_name` more
@@ -511,9 +553,12 @@ fn client_schema_detail_message(detail: &ClientDetail, client_message: &str) -> 
         ClientDetail::UnsupportedColumn { name, data_type, role } => {
             format!("GPU execution does not support {role} column `{name}` with Arrow type `{data_type}`")
         },
-        ClientDetail::RelationField { field, actual_type, .. } => {
+        ClientDetail::RelationField { field, actual_type: Some(actual_type), .. } => {
             format!("{client_message} (field '{field}' has Arrow type `{actual_type}`)")
         },
+        ClientDetail::RelationField { field, actual_type: None, .. } => format!(
+            "{client_message} (field '{field}' is a statement parameter without a type; cast the parameter in the SQL)"
+        ),
         // A function names a column it requires in its message, which is not
         // caller text.
         ClientDetail::RelationFieldName { field, .. } if client_message.contains(&format!("'{field}'")) => {

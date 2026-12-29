@@ -1,7 +1,7 @@
 //! Coverage validation context, preflight, and error classification.
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{BTreeMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::Arc,
 };
@@ -52,6 +52,7 @@ pub(super) struct QueryGpuRejection {
     pub(super) detail: String,
     pub(super) blocking: Option<Blocking>,
     pub(super) remedy: Option<QueryGpuRemedy>,
+    pub(super) facts: BTreeMap<&'static str, String>,
     /// Source-chain text for in-process callers. Never serialized.
     pub(super) trusted_diagnostic: String,
 }
@@ -69,6 +70,7 @@ impl QueryGpuRejection {
             source_error_status: None,
             blocking: None,
             remedy: None,
+            facts: BTreeMap::new(),
             trusted_diagnostic: detail.clone(),
             detail,
         }
@@ -79,7 +81,8 @@ impl QueryGpuRejection {
     /// `EXPLAIN GPU`, with the typed subject and remedy the error carries. The
     /// source-chain text of the error stays in `trusted_diagnostic`.
     pub(super) fn from_datafusion_error(phase: QueryGpuRejectionPhase, error: &DataFusionError) -> Self {
-        let ClientFailure { code, text: detail, blocking, remedy } = client_failure(error, FailedStatement::Other);
+        let ClientFailure { code, text: detail, blocking, remedy, facts } =
+            client_failure(error, FailedStatement::Other);
         let adapter_error = error.find_algeon_error();
         let reason_code = adapter_error
             .and_then(|adapter_error| adapter_error.fact_value(GPU_COVERAGE_REJECTION_REASON_FACT))
@@ -97,6 +100,7 @@ impl QueryGpuRejection {
             detail,
             blocking,
             remedy,
+            facts,
             trusted_diagnostic,
         }
     }

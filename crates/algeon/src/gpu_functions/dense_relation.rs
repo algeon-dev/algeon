@@ -397,6 +397,11 @@ impl DenseRelationFunction {
             .ok_or_else(|| self.canonical_options(values).mismatch(option))
     }
 
+    /// The name of the `input`-th relation argument.
+    pub(crate) fn role(&self, input: usize) -> Option<&'static str> {
+        self.relations.get(input).map(|relation| relation.role)
+    }
+
     /// Whether `option` names input columns that the result repeats.
     pub(crate) fn names_passthrough_columns(&self, option: &str) -> bool {
         self.option(option).is_some_and(|option| matches!(option.kind, GpuOptionKind::PassthroughColumns { .. }))

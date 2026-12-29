@@ -792,8 +792,8 @@ async fn supervised_sql_bindings_check_labels_dimensions_and_predict_id_type() {
         assert_eq!(
             typed.client_detail(),
             Some(&ClientDetail::RelationFieldName {
-                function_name: CUML_LOGISTIC_REGRESSION_FUNCTION,
-                relation_role: "training",
+                function_name: CUML_LOGISTIC_REGRESSION_FUNCTION.into(),
+                relation_role: "training".into(),
                 field: field.to_string(),
             }),
             "{statement}"
@@ -1540,7 +1540,7 @@ async fn forest_predict_catalog_validation_binds_models_and_reports_an_unconfigu
     let options = serde_json::json!({"model": "escape/../x.json", "model_format": "xgboost_json"});
     assert_eq!(validate(models.context(), options).await.0.as_deref(), Some("model_path_rejected"));
     let options = serde_json::json!({"model": "xgb_binary_logistic.json"});
-    assert_eq!(validate(models.context(), options).await.0.as_deref(), Some("missing_or_invalid_option"));
+    assert_eq!(validate(models.context(), options).await.0.as_deref(), Some("missing_argument"));
 
     let unconfigured = context();
     let listed = unconfigured

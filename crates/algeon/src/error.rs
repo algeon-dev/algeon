@@ -63,7 +63,7 @@ pub use failure::{QueryFailure, QueryResult};
 /// depending on `algeon-query-planning` itself. A direct dependency on a
 /// different version yields a distinct type that never matches the downcast.
 pub use query_planning::error as native;
-pub(crate) use rejection::{AMBIGUOUS_COLUMN, COLUMN_NOT_FOUND, type_names};
+pub(crate) use rejection::{AMBIGUOUS_COLUMN, COLUMN_NOT_FOUND, REJECTION_SUMMARY_FACTS, type_names};
 
 use crate::{gpu_coverage::QueryGpuRemedy, report::Blocking};
 
@@ -96,6 +96,8 @@ const MAX_LOG_SAFE_FACT_COUNT: usize = 16;
 pub(crate) const MAX_LOG_SAFE_FACT_VALUE_BYTES: usize = 256;
 const MAX_LOG_SAFE_FACTS_RENDERED_BYTES: usize = 2_048;
 pub(crate) const ERROR_FACTS_TRUNCATED_KEY: &str = "error_facts_truncated";
+/// Lists the caller values that a capture leaves out or cuts.
+const OMITTED_FACTS_KEY: &str = "omitted_facts";
 
 /// Caller schema detail an error names.
 ///
@@ -123,8 +125,9 @@ pub enum ClientDetail {
         relation_role: &'static str,
         /// Caller relation-field identifier rejected by a GPU function.
         field: String,
-        /// Arrow type of the field in the caller's relation.
-        actual_type: DataType,
+        /// Arrow type of the field in the caller's relation. `None` for a
+        /// statement parameter without a cast, whose type is not known.
+        actual_type: Option<DataType>,
         /// Arrow types to cast the field to, so that the function accepts it in
         /// this call. Empty when no type fits or when the accepted shapes are
         /// not a list of types; the message describes them.
@@ -135,13 +138,13 @@ pub enum ClientDetail {
         precision_loss_possible: Option<bool>,
     },
     /// A relation field that a GPU function requires and the relation lacks,
-    /// or that the relation has and the function does not declare. The
-    /// `reason` fact tells which.
+    /// that the relation has and the function does not declare, or whose values
+    /// the function rejects while it runs. The `reason` fact tells which.
     RelationFieldName {
         /// SQL name of the GPU function.
-        function_name: &'static str,
+        function_name: Cow<'static, str>,
         /// Relation argument that lacks or supplies the field.
-        relation_role: &'static str,
+        relation_role: Cow<'static, str>,
         /// Name of the field.
         field: String,
     },
@@ -243,8 +246,8 @@ impl ClientDetail {
                     ("function_name", (*function_name).into()),
                     ("relation_role", (*relation_role).into()),
                     ("field", field.into()),
-                    ("actual_type", actual_type.to_string().into()),
                 ];
+                entries.extend(actual_type.as_ref().map(|data_type| ("actual_type", data_type.to_string().into())));
                 if !expected_types.is_empty() {
                     entries.push(("expected_types", type_names(expected_types).to_string().into()));
                 }
@@ -253,8 +256,8 @@ impl ClientDetail {
                 entries
             },
             Self::RelationFieldName { function_name, relation_role, field } => vec![
-                ("function_name", (*function_name).into()),
-                ("relation_role", (*relation_role).into()),
+                ("function_name", function_name.as_ref().into()),
+                ("relation_role", relation_role.as_ref().into()),
                 ("field", field.into()),
             ],
             Self::Field { name } => vec![("field", name.into())],
@@ -477,7 +480,6 @@ impl Facts {
         self.values.iter().map(|(key, fact)| (*key, fact.value.as_str()))
     }
 
-    #[cfg(feature = "server")]
     fn remove(&mut self, key: &str) {
         self.values.remove(key);
     }
@@ -565,28 +567,40 @@ impl Facts {
     ///
     /// Combines the log-safe operational projection with the error's
     /// [`ClientDetail`]. Detail values are raw caller schema identifiers: they
-    /// are sanitized and bounded the same way as log-safe values. Their presence
-    /// here discloses them to the query caller and does not claim log safety.
-    /// A single `error_facts_truncated` marker covers truncation in either
-    /// projection. Operational logs and [`fmt::Debug`] keep using
-    /// [`Self::log_safe_projection`] without the detail.
+    /// are redacted and bounded like log-safe values, and keep their white space.
+    /// A value with a control character is left out. The presence of the others
+    /// discloses them to the query caller and does not claim log safety.
+    /// `omitted_facts` lists the ones that are cut or left out, and a single
+    /// `error_facts_truncated` marker covers either projection. Operational logs
+    /// and [`fmt::Debug`] keep using [`Self::log_safe_projection`] without the
+    /// detail.
     pub fn retained_capture_entries(&self, client_detail: Option<&ClientDetail>) -> Vec<(String, String)> {
+        let details = client_detail.map(ClientDetail::entries).unwrap_or_default();
+        self.capture_with(details.iter().map(|(key, value)| (*key, value.as_ref())))
+    }
+
+    /// The log-safe projection and the `caller_values` it does not have.
+    fn capture_with<'a>(&self, caller_values: impl Iterator<Item = (&'static str, &'a str)>) -> Vec<(String, String)> {
         let safe = self.log_safe_projection();
-        let mut truncated = safe.truncated;
         let mut entries =
             safe.entries.iter().map(|(key, value)| ((*key).to_string(), value.clone())).collect::<Vec<_>>();
-        for (key, raw) in client_detail.map(ClientDetail::entries).unwrap_or_default() {
-            // A producer can approve a part of the detail for logs as well.
-            if safe.entries.iter().any(|(safe_key, _)| *safe_key == key) {
+        let mut omitted = Vec::new();
+        for (key, raw) in caller_values {
+            // A producer can approve a caller value for logs as well.
+            if entries.iter().any(|(entry, _)| entry == key) {
                 continue;
             }
-            let (value, value_truncated) =
-                truncate_with_marker(&sanitize_log_text(&raw), MAX_LOG_SAFE_FACT_VALUE_BYTES);
-            truncated |= value_truncated;
-            entries.push((key.to_string(), value));
+            let (value, whole) = caller_value(raw);
+            if !whole {
+                omitted.push(key);
+            }
+            entries.extend(value.map(|value| (key.to_string(), value)));
         }
-        if truncated {
+        if safe.truncated || !omitted.is_empty() {
             entries.push((ERROR_FACTS_TRUNCATED_KEY.to_string(), "true".to_string()));
+        }
+        if !omitted.is_empty() {
+            entries.push((OMITTED_FACTS_KEY.to_string(), omitted.join(",")));
         }
         entries.sort_by(|left, right| left.0.cmp(&right.0));
         entries
@@ -628,6 +642,26 @@ impl LogSafeFactProjection {
     pub fn truncated(&self) -> bool {
         self.truncated
     }
+}
+
+/// A value for the query caller, which is not logged, and whether it is whole.
+///
+/// Statistics have one line for a fact, so a value with a line break or another
+/// control character is `None`. Replacing the character would name another
+/// column. Credentials and URIs are redacted as in logs.
+fn caller_value(raw: &str) -> (Option<String>, bool) {
+    if raw.contains(breaks_line) {
+        return (None, false);
+    }
+    let sanitized = sanitize_log_text(raw);
+    let collapsed = raw.split_whitespace().eq(sanitized.split_whitespace());
+    let (value, cut) = truncate_with_marker(if collapsed { raw } else { &sanitized }, MAX_LOG_SAFE_FACT_VALUE_BYTES);
+    (Some(value), !cut)
+}
+
+/// Whether `ch` cannot be part of a value that fills one line.
+pub(crate) fn breaks_line(ch: char) -> bool {
+    ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}')
 }
 
 fn sanitize_log_text(value: &str) -> String {
@@ -1106,7 +1140,6 @@ impl Error {
 
     /// Copies classification, facts, client detail and typed memory diagnostics
     /// under a new boundary message without re-parsing facts.
-    #[cfg_attr(not(feature = "server"), expect(dead_code, reason = "only the server boundary rewrites messages"))]
     pub(crate) fn clone_with_message(&self, message: impl Into<String>) -> Self {
         let mut error = Self::new(self.code, self.operation, message);
         error.facts = self.facts.clone();
@@ -1241,6 +1274,21 @@ impl Error {
             error.facts.insert_log_safe("requested_allocation_bytes", bytes.to_string());
         }
         set_memory_diagnostics(&mut error.details, (!memory.is_empty()).then_some(memory));
+        // A GPU function that rejects the values of a relation column while it
+        // runs names the column as planning does.
+        let field = |key| source.wire_fact(key).map(Cow::into_owned);
+        let detail = match (field("function_name"), field("relation_role"), field("field")) {
+            (Some(function_name), Some(relation_role), Some(field)) => Some(ClientDetail::RelationFieldName {
+                function_name: function_name.into(),
+                relation_role: relation_role.into(),
+                field,
+            }),
+            _ => None,
+        };
+        let error = match detail {
+            Some(detail) => error.with_client_detail(detail),
+            None => error,
+        };
         error.with_source(source)
     }
 

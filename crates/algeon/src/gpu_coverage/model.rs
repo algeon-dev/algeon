@@ -1,10 +1,13 @@
 //! Public GPU coverage DTO and JSON surface.
 
+use std::collections::BTreeMap;
+
 use datafusion::physical_plan::ExecutionPlan;
 use serde_json::{Value, json};
 
 use super::preflight::QueryGpuRejection;
 use crate::{
+    error::REJECTION_SUMMARY_FACTS,
     physical_plan::physical_plan_shape,
     planner::{FinalPlanCoverage, FinalPlanDisposition, NativePlanningDiagnostics},
     report::{Blocking, CandidateOutcomeKind},
@@ -37,10 +40,8 @@ impl QueryGpuPlanningOutcome {
                 },
                 "rejection": null,
             }),
-            Self::Rejected(rejection) => json!({
-                "status": "rejected",
-                "final_plan": null,
-                "rejection": {
+            Self::Rejected(rejection) => {
+                let mut object = json!({
                     "phase": rejection.phase.as_str(),
                     "reason_code": &rejection.reason_code,
                     "source_error_status": &rejection.source_error_status,
@@ -49,8 +50,10 @@ impl QueryGpuPlanningOutcome {
                     "remedy_kind": rejection.remedy.map(|remedy| remedy.kind.as_str()),
                     "remedy": rejection.remedy.map(|remedy| remedy.guidance),
                     "blocking": rejection.blocking.as_ref().map(Blocking::to_json),
-                },
-            }),
+                });
+                rejection.insert_facts(&mut object);
+                json!({"status": "rejected", "final_plan": null, "rejection": object})
+            },
         }
     }
 }
@@ -79,6 +82,11 @@ pub struct QueryGpuPlanningRejection {
     /// for every query rejected for this reason. What differs between those
     /// queries is in `blocking`.
     pub remedy: Option<QueryGpuRemedy>,
+    /// What the rejecting site states beside the subject: `reason`,
+    /// `function_name`, `relation_role`, `argument` and `required_option`, with
+    /// the values of the `x-algeon-*` metadata that running the statement ends
+    /// with. A key that the site does not state is absent, and null in JSON.
+    pub facts: BTreeMap<&'static str, String>,
     /// The source-chain text of the failure, for callers in the planning
     /// process, such as a developer tool that plans its own session.
     ///
@@ -88,6 +96,15 @@ pub struct QueryGpuPlanningRejection {
     /// or Flight projection of the coverage carries this field, and it must
     /// not cross a trust boundary that `detail` may cross.
     pub trusted_diagnostic: String,
+}
+
+impl QueryGpuPlanningRejection {
+    /// Adds every fact of [`Self::facts`] to `object`, with null for an absent one.
+    pub(super) fn insert_facts(&self, object: &mut Value) {
+        for key in REJECTION_SUMMARY_FACTS {
+            object[key] = json!(self.facts.get(key));
+        }
+    }
 }
 
 /// Structured answer for "will this query's planned path avoid DataFusion CPU execution?"
@@ -165,6 +182,7 @@ impl QueryGpuCoverage {
             detail: rejection.detail,
             blocking: rejection.blocking,
             remedy: rejection.remedy,
+            facts: rejection.facts,
             trusted_diagnostic: rejection.trusted_diagnostic,
         });
         Self {

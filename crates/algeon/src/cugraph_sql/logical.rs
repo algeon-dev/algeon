@@ -176,7 +176,8 @@ fn call_spec(
     if unbound.is_empty() {
         options::validate_option_combinations(algorithm, &params)?;
     }
-    apply_relation_roles(roles, inputs, &mut params, has_edge_id)?;
+    apply_relation_roles(roles, inputs, &mut params, has_edge_id)
+        .map_err(|error| error.with_log_safe_fact("cugraph_operation", algorithm.function_name()))?;
     options::validate_graph_directedness(algorithm, &graph_options)
         .map_err(|error| error.with_fact("argument", "directed"))?;
     if weight_policy.requires_weight() && !has_weight {
@@ -431,7 +432,8 @@ fn validate_relation_combinations(params: &CugraphAlgorithmParams) -> Result<()>
         CugraphAlgorithmParams::ForceAtlas2(force)
             if force.prevent_overlapping && force.vertex_attributes.as_ref().is_none_or(|input| !input.has_radius) =>
         {
-            return Err(plan("ForceAtlas2 prevent_overlapping=true requires vertex_attributes.radius"));
+            return Err(plan("ForceAtlas2 prevent_overlapping=true requires vertex_attributes.radius")
+                .with_fact("relation_role", CugraphRelationRole::VertexAttributes.as_str()));
         },
         _ => {},
     }

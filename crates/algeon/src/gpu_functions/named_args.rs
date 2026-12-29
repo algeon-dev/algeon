@@ -99,21 +99,24 @@ pub(crate) fn bind_named_arguments(
                 function_name,
                 "unknown_argument",
                 unknown_name_message("argument", &normalized, function_name, definitions.iter().map(|d| d.name)),
-            ));
+            )
+            .with_fact("argument", &normalized));
         };
         if !seen.insert(definition.name) {
             return Err(binding_error(
                 function_name,
                 "duplicate_argument",
                 format!("argument '{}' is specified more than once for {function_name}", definition.name),
-            ));
+            )
+            .with_log_safe_fact("argument", definition.name));
         }
         let FunctionArgExpr::Expr(expression) = arg else {
             return Err(binding_error(
                 function_name,
                 "invalid_argument_shape",
                 format!("argument '{}' must be an expression", definition.name),
-            ));
+            )
+            .with_log_safe_fact("argument", definition.name));
         };
         let value = match (definition.kind, expression) {
             (NamedArgumentKind::Relation, SqlExpr::Subquery(query)) => NamedArgumentValue::Relation(query),
@@ -122,7 +125,8 @@ pub(crate) fn bind_named_arguments(
                     function_name,
                     "relation_argument_not_subquery",
                     format!("relation argument '{}' must be {RELATION_ARGUMENT}", definition.name),
-                ));
+                )
+                .with_log_safe_fact("argument", definition.name));
             },
             (NamedArgumentKind::Value, expression) => NamedArgumentValue::Value(Box::new(expression)),
         };
@@ -138,7 +142,8 @@ pub(crate) fn bind_named_arguments(
                 "required argument '{}' is missing for {function_name}; it must be {}",
                 missing.name, missing.accepted_values
             ),
-        ));
+        )
+        .with_log_safe_fact("argument", missing.name));
     }
     Ok(BoundNamedArguments { values })
 }

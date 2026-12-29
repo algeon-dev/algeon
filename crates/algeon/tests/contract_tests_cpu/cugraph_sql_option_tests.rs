@@ -1343,7 +1343,11 @@ async fn cugraph_rejects_a_column_type_with_typed_facts() {
             panic!("{call}: {typed:?}")
         };
         assert_eq!((*rejecting_function, *relation_role, rejected_field.as_str()), (function_name, role, field));
-        assert_eq!((actual_type, expected_types, precision_loss_possible), (&actual, &expected, &lossy), "{call}");
+        assert_eq!(
+            (actual_type, expected_types, precision_loss_possible),
+            (&Some(actual), &expected, &lossy),
+            "{call}"
+        );
         assert_eq!(typed.message().contains("can change its values"), lossy == Some(true), "{call}");
     }
 }

@@ -85,6 +85,10 @@ impl GpuFunctionCallSite for CumlCallSite {
         invalid_option(self.operation, reason, Some(option), message)
     }
 
+    fn relation_role(&self, input: usize) -> Option<&'static str> {
+        dense_relation_function(self.operation).role(input)
+    }
+
     /// Planning loads the forest model, so it needs every option that names
     /// the model or says how to read it.
     fn shapes_result(&self, option: &str) -> bool {

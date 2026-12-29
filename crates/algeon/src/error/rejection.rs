@@ -4,13 +4,16 @@
 //! metadata and the query statistics all read these facts from the error, so
 //! the producer of an error states them once and no surface parses a message.
 
+use std::{borrow::Cow, collections::BTreeMap};
+
 use arrow::datatypes::DataType;
 use serde_json::{Value, json};
 
 use super::{ClientDetail, Error, client::client_actionable_kind};
-#[cfg(feature = "server")]
-use super::{ERROR_FACTS_TRUNCATED_KEY, MAX_LOG_SAFE_FACT_VALUE_BYTES, sanitize_log_text, truncate_with_marker};
-use crate::{gpu_coverage::QueryGpuRemedy, report::Blocking};
+use crate::{
+    gpu_coverage::{CAST_PARAMETER, QueryGpuRemedy},
+    report::Blocking,
+};
 
 /// `reason` of a column that its relation does not have.
 pub(crate) const COLUMN_NOT_FOUND: &str = "column_not_found";
@@ -18,6 +21,17 @@ pub(crate) const COLUMN_NOT_FOUND: &str = "column_not_found";
 pub(crate) const AMBIGUOUS_COLUMN: &str = "ambiguous_column";
 /// `reason` of a GPU function that one relation calls twice without an alias.
 pub(super) const FUNCTION_ALIAS_REQUIRED: &str = "function_alias_required";
+
+/// `reason` of a relation field that is a statement parameter without a cast.
+const PARAMETER_WITHOUT_TYPE: &str = "parameter_without_type";
+
+/// The facts a rejected `EXPLAIN GPU` summary states beside its subject, by the
+/// names the query statistics use.
+pub(crate) const REJECTION_SUMMARY_FACTS: [&str; 5] =
+    ["argument", "function_name", "reason", "relation_role", "required_option"];
+
+/// The facts in which each function family logs the SQL name of the function.
+const FUNCTION_NAME_FACTS: [&str; 4] = ["function_name", "cugraph_operation", "cuvs_operation", "cuml_operation"];
 
 const RELATION_FIELD: &str = "relation_field";
 const COLUMN_REFERENCE: &str = "column_reference";
@@ -84,31 +98,85 @@ impl Error {
         })
     }
 
-    /// The facts that the query statistics keep for the query caller:
-    /// [`Facts::retained_capture_entries`](super::Facts::retained_capture_entries),
-    /// the reason, the text of [`Self::blocking`] and the sentence of the
-    /// remedy.
+    /// The fact `key` of the rejected statement or function call, as every
+    /// surface states it: from the typed subject, or as the rejecting site
+    /// attached it. `None` for an error of a masked kind, except for the reason.
+    pub(crate) fn rejection_fact(&self, key: &str) -> Option<Cow<'_, str>> {
+        if key == "reason" {
+            return self.rejection_reason().map(Cow::from);
+        }
+        if !client_actionable_kind(self) {
+            return None;
+        }
+        if let Some(value) = self.client_detail().and_then(|detail| detail.value(key)) {
+            return Some(value);
+        }
+        let fact = if key == "function_name" {
+            FUNCTION_NAME_FACTS.iter().find_map(|key| self.fact_value(key))
+        } else {
+            self.fact_value(key)
+        };
+        fact.map(Cow::from)
+    }
+
+    /// The [`REJECTION_SUMMARY_FACTS`] that this error states.
+    pub(crate) fn summary_facts(&self) -> BTreeMap<&'static str, String> {
+        let fact = |key| self.rejection_fact(key).map(|value| (key, value.into_owned()));
+        REJECTION_SUMMARY_FACTS.into_iter().filter_map(fact).collect()
+    }
+
+    /// The code, the kind or the sentence of the remedy, by the name of its
+    /// fact. A native error states all three as facts, which a `remedy` fact
+    /// alone does not make a remedy of the rejection.
+    #[cfg(feature = "server")]
+    pub(crate) fn remedy_fact(&self, key: &str) -> Option<&str> {
+        if let Some(remedy) = self.remedy() {
+            return match key {
+                "remedy_code" => Some(remedy.code),
+                "remedy_kind" => Some(remedy.kind.as_str()),
+                _ => Some(remedy.guidance),
+            };
+        }
+        self.fact_value("remedy_code").filter(|_| client_actionable_kind(self))?;
+        self.fact_value(key)
+    }
+
+    /// The facts that the query statistics keep for the query caller: the
+    /// log-safe facts and what the Flight status states about the rejection.
     #[cfg(feature = "server")]
     pub(crate) fn retained_capture_entries(&self) -> Vec<(String, String)> {
-        let mut entries = self.facts().retained_capture_entries(self.visible_client_detail());
+        let detail = self.visible_client_detail().map(ClientDetail::entries).unwrap_or_default();
+        let facts = REJECTION_SUMMARY_FACTS.map(|key| (key, self.rejection_fact(key)));
+        let subject = self.blocking().map(|blocking| Cow::from(blocking.text().to_string()));
+        let remedy = ["remedy_code", "remedy_kind", "remedy"].map(|key| (key, self.remedy_fact(key).map(Cow::from)));
+        let stated = facts.into_iter().chain([("blocking_subject", subject)]).chain(remedy);
+        let values =
+            detail.into_iter().chain(stated.filter_map(|(key, value)| Some((key, value?)))).collect::<Vec<_>>();
+        let mut entries = self.facts().capture_with(values.iter().map(|(key, value)| (*key, value.as_ref())));
         if !client_actionable_kind(self) {
             entries.retain(|(key, _)| !REJECTION_FACTS.contains(&key.as_str()));
         }
-        let reason = self.rejection_reason().map(str::to_string);
-        let subject = self.blocking().map(|blocking| blocking.text().to_string());
-        let guidance = self.remedy().map(|remedy| remedy.guidance.to_string());
-        let mut any_cut = false;
-        for (key, value) in [("reason", reason), ("blocking_subject", subject), ("remedy", guidance)] {
-            if let Some(value) = value.filter(|_| entries.iter().all(|(entry, _)| entry != key)) {
-                let (value, cut) = truncate_with_marker(&sanitize_log_text(&value), MAX_LOG_SAFE_FACT_VALUE_BYTES);
-                any_cut |= cut;
-                entries.push((key.to_string(), value));
+        entries
+    }
+
+    /// This rejection of a relation field by its type, for a field that is a
+    /// statement parameter without a cast. DataFusion gives such a parameter the
+    /// type `Null`, which is not the type of its value.
+    pub(crate) fn of_untyped_parameter(&self) -> Self {
+        let mut error = self.clone_with_message(self.message());
+        for key in ["reason", "remedy_code", "remedy_kind"] {
+            error.facts.remove(key);
+        }
+        if let Some(details) = error.details.as_mut() {
+            details.remedy = None;
+            if let Some(ClientDetail::RelationField { actual_type, precision_loss_possible, .. }) =
+                details.client_detail.as_mut()
+            {
+                *actual_type = None;
+                *precision_loss_possible = None;
             }
         }
-        if any_cut && entries.iter().all(|(key, _)| key != ERROR_FACTS_TRUNCATED_KEY) {
-            entries.push((ERROR_FACTS_TRUNCATED_KEY.to_string(), "true".to_string()));
-        }
-        entries
+        error.with_log_safe_fact("reason", PARAMETER_WITHOUT_TYPE).with_remedy(CAST_PARAMETER)
     }
 
     /// The part of the query that planning rejected, or `None` when the error
@@ -136,8 +204,8 @@ impl Error {
                     ("function_name", json!(function_name)),
                     ("relation_role", json!(relation_role)),
                     ("field", json!(field)),
-                    ("actual_type", json!(actual_type.to_string())),
                 ]);
+                fields.extend(actual_type.as_ref().map(|data_type| ("actual_type", json!(data_type.to_string()))));
                 if expected_types.is_empty() {
                     // A function that describes the accepted shapes in words.
                     fields.extend(self.fact_value("expected_type").map(|expected| ("expected_type", json!(expected))));
@@ -145,7 +213,14 @@ impl Error {
                     fields.push(("expected_types", type_names(expected_types)));
                 }
                 fields.extend(precision_loss_possible.map(|lossy| ("precision_loss_possible", json!(lossy))));
-                format!("field `{relation_role}.{field}` of {function_name} with Arrow type `{actual_type}`")
+                match actual_type {
+                    Some(actual_type) => {
+                        format!("field `{relation_role}.{field}` of {function_name} with Arrow type `{actual_type}`")
+                    },
+                    None => format!(
+                        "field `{relation_role}.{field}` of {function_name}, a statement parameter without a type"
+                    ),
+                }
             },
             ClientDetail::RelationFieldName { function_name, relation_role, field } => {
                 fields.extend([

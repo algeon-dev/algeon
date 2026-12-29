@@ -76,6 +76,7 @@ pub(crate) fn unknown_gpu_function_error(catalog: &GpuFunctionCatalog, name: &st
         unknown_gpu_function_message(catalog, name),
     )
     .with_log_safe_fact("reason", "unknown_gpu_function")
+    .with_fact("function_name", name)
 }
 
 pub(crate) fn unknown_gpu_function_message(catalog: &GpuFunctionCatalog, name: &str) -> String {

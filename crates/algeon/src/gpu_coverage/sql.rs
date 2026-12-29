@@ -149,7 +149,7 @@ pub fn coverage_batch(
                 )
             },
             QueryGpuPlanningOutcome::Rejected(rejection) => {
-                let detail = serde_json::json!({
+                let mut detail = serde_json::json!({
                     "planning_outcome": "rejected",
                     "reason_code": rejection.reason_code,
                     "detail": rejection.detail,
@@ -157,9 +157,10 @@ pub fn coverage_batch(
                     "confidence": "plan_time_only",
                     "planning_did_io": coverage.planning_did_io,
                     "runtime_caveat_count": coverage.runtime_caveats.len(),
-                })
-                .to_string();
-                ("rejected", None, None, "rejected_before_execution", Some(rejection.reason_code.clone()), detail)
+                });
+                rejection.insert_facts(&mut detail);
+                let reason_code = Some(rejection.reason_code.clone());
+                ("rejected", None, None, "rejected_before_execution", reason_code, detail.to_string())
             },
         };
 
