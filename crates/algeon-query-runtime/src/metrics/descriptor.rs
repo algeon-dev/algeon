@@ -769,7 +769,7 @@ pub(crate) const QUERY_METRIC_DESCRIPTORS: &[MetricDescriptor] = &[
         "one_shot_join_materialization_bytes",
         MetricUnit::DeviceBytes,
         MetricAggregation::Sum,
-        "Upper bound of one-shot join output bytes, summed over the outputs whose column types give one.",
+        "Upper bounds of one-shot join materialization, summed over the joins that have one; a join that materializes a list of strings has none.",
         Some(MetricDirection::LowerIsBetter),
         None,
     ),

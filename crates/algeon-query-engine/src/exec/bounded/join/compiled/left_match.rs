@@ -20,7 +20,8 @@ use super::{
     JoinType, NodeId, ResidentFrameStreamPayload, ResidentGpuFrame, Result, compiled_join_input_columns,
     dataframe_mixed_join_options, join_index_error, lower_join_residual_predicate, lower_null_equality,
     materialize_left_only_join_output_projection, observe_device_memory_bytes,
-    prepare_bounded_join_side_input_from_resident_frame, reported_join_side_output_bound_bytes, residual_input_columns,
+    prepare_bounded_join_side_input_from_resident_frame, reported_join_output_upper_bound_bytes,
+    residual_input_columns,
 };
 
 enum LeftMatchState {
@@ -194,8 +195,13 @@ pub(super) fn execute_compiled_left_match_join_materialize(
     let exec_runtime = execution.context().runtime()?;
     let overrides = exec_runtime.exec();
     let output_rows = finalized.output_size() as u64;
-    let output_reservation_bytes =
-        reported_join_side_output_bound_bytes(&left.frame, output_rows, &node.spec.output_projection, JoinSide::Left);
+    let output_reservation_bytes = reported_join_output_upper_bound_bytes(
+        execution,
+        node_id,
+        &[(&left.frame, JoinSide::Left)],
+        output_rows,
+        &node.spec.output_projection,
+    )?;
     let timer = Instant::now();
     let indices = finalized.materialize_indices().map_err(|error| join_index_error(error, node))?;
     let gather_map_bytes = indices.device_allocated_size_bytes().map_err(|error| join_index_error(error, node))? as u64;

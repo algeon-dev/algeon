@@ -23,8 +23,8 @@ use query_planning::expr::CaseWhen;
 
 use super::{
     BoundedExecutionAttempt, BoundedJoinSideFrame, ColumnQualifier, ColumnRef, CompiledJoinIndices, DataFrame, Expr,
-    GpuDataFrame, JoinMaterializationTxn, JoinNode, JoinOutputColumn, JoinSide, JoinType, OneShotJoinChunkMetrics,
-    QueryError, QueryErrorCode, ResidentGpuFrame, Result, attach_budget_token_failure_facts,
+    GpuDataFrame, JoinMaterializationTxn, JoinNode, JoinOutputColumn, JoinSide, JoinType, NodeId,
+    OneShotJoinChunkMetrics, QueryError, QueryErrorCode, ResidentGpuFrame, Result, attach_budget_token_failure_facts,
     bounded_invariant_violation, cudf_query_error, datafusion_order_columns, execution_budget_token_for_boundary,
     lower_expr, observe_device_memory_bytes, probe_side, residual_input_columns, side_metric,
 };
@@ -48,6 +48,7 @@ use super::{
 )]
 pub(super) fn materialize_compiled_one_shot_residual_output(
     execution: &mut BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
     node: &JoinNode,
     left: BoundedJoinSideFrame,
     right: BoundedJoinSideFrame,
@@ -76,12 +77,20 @@ pub(super) fn materialize_compiled_one_shot_residual_output(
     };
     debug_assert_eq!(gather_map_bytes, expected_index_bytes);
     let (left, right) = txn.sides();
-    let candidate_reservation_bytes = txn.indices().reported_output_bound_bytes(
+    let candidate_reservation_bytes = match txn.indices().output_upper_bound_size_bytes(
+        execution,
+        node_id,
         &left.frame,
         &right.frame,
         candidate_rows,
         &residual_candidate.projection,
-    );
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            txn.rollback();
+            return Err(error);
+        },
+    };
     let (left, right) = txn.sides();
     // The candidate holds every key-matched pair, for a semi join too, so it
     // is gathered with an inner join's order-column layout.

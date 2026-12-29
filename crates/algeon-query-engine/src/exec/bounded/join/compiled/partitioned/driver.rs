@@ -293,6 +293,7 @@ pub(super) fn run_partitioned_join_driver<F>(
 where
     F: FnMut(
         &mut BoundedExecutionAttempt<'_>,
+        NodeId,
         &JoinNode,
         BoundedJoinSideFrame,
         BoundedJoinSideFrame,
@@ -363,6 +364,7 @@ pub(super) fn materialize_partitioned_join_partition_with_retry<F>(
 where
     F: FnMut(
         &mut BoundedExecutionAttempt<'_>,
+        NodeId,
         &JoinNode,
         BoundedJoinSideFrame,
         BoundedJoinSideFrame,
@@ -644,6 +646,7 @@ fn materialize_partitioned_join_work_once<F>(
 where
     F: FnMut(
         &mut BoundedExecutionAttempt<'_>,
+        NodeId,
         &JoinNode,
         BoundedJoinSideFrame,
         BoundedJoinSideFrame,
@@ -665,11 +668,12 @@ where
             return Err(error);
         },
     };
-    materialize_partition(execution, plan.node, left_part, right_part, work.whole_build_partition).map_err(|error| {
-        error
-            .with_fact_if_absent("partition", work.root_partition)
-            .with_fact_if_absent("logical_partition_count", work.logical_partition_count)
-    })
+    materialize_partition(execution, plan.node_id, plan.node, left_part, right_part, work.whole_build_partition)
+        .map_err(|error| {
+            error
+                .with_fact_if_absent("partition", work.root_partition)
+                .with_fact_if_absent("logical_partition_count", work.logical_partition_count)
+        })
 }
 
 fn partitioned_join_retry_policy(context: &ExecutionContext) -> PartitionedJoinRetryPolicy {

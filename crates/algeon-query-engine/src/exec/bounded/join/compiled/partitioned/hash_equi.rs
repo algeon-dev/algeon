@@ -152,9 +152,18 @@ fn execute_compiled_partitioned_hash_equi_join_materialize_output(
         partition_target_bytes: partitioned_join_target_bytes_for_context(execution.context()),
     };
     let mut hash_table_builds = 0;
-    let mut result = run_partitioned_join_driver(execution, plan, left, right, |execution, node, left, right, _| {
-        materialize_partitioned_hash_equi_join_partition(execution, node, left, right, None, &mut hash_table_builds)
-    })?;
+    let mut result =
+        run_partitioned_join_driver(execution, plan, left, right, |execution, node_id, node, left, right, _| {
+            materialize_partitioned_hash_equi_join_partition(
+                execution,
+                node_id,
+                node,
+                left,
+                right,
+                None,
+                &mut hash_table_builds,
+            )
+        })?;
     result.summary.hash_table_build_count = hash_table_builds;
     let mut stream_outputs = Some(result.outputs);
     let output = if preserve_stream {
@@ -181,14 +190,15 @@ fn execute_compiled_partitioned_hash_equi_join_materialize_output(
 /// full shares its columns with the stored partition and any other slice is a copy. The transaction
 /// therefore releases only this call's references, and the stored partitions stay intact for a
 /// retry after a retryable resource error. Every failure path rolls the transaction back before the
-/// error returns. `output_reservation_bytes` is the output bound recorded for observation, when the
-/// dtypes give one; nothing is reserved.
+/// error returns. `output_reservation_bytes` is an upper bound recorded for observation; nothing is
+/// reserved.
 ///
 /// `kept_table` is the table kept over the whole build partition that the build slice is. Without
 /// one, a table is built over the build slice for this pair, counted in `hash_table_builds` and
 /// the query's hash-join build count, and dropped on return.
 fn materialize_partitioned_hash_equi_join_partition(
     execution: &mut BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
     node: &JoinNode,
     left: BoundedJoinSideFrame,
     right: BoundedJoinSideFrame,
@@ -251,8 +261,20 @@ fn materialize_partitioned_hash_equi_join_partition(
     let CompiledEqualityJoinPreflightIndices { indices, index_bytes, output_rows } = preflight_indices;
     txn.set_indices(indices);
     let (left, right) = txn.sides();
-    let output_reservation_bytes =
-        txn.indices().reported_output_bound_bytes(&left.frame, &right.frame, output_rows, &node.spec.output_projection);
+    let output_reservation_bytes = match txn.indices().output_upper_bound_size_bytes(
+        execution,
+        node_id,
+        &left.frame,
+        &right.frame,
+        output_rows,
+        &node.spec.output_projection,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            txn.rollback();
+            return Err(error);
+        },
+    };
     let (left, right) = txn.sides();
     let output = match txn.indices().materialize_output(
         &left.frame,
@@ -352,12 +374,14 @@ fn join_partitioned_probe_piece<T>(
             continue;
         }
         let mut materialize = |execution: &mut BoundedExecutionAttempt<'_>,
+                               node_id: NodeId,
                                node: &JoinNode,
                                left: BoundedJoinSideFrame,
                                right: BoundedJoinSideFrame,
                                whole_build_partition: Option<usize>| {
             materialize_partitioned_hash_equi_join_partition(
                 execution,
+                node_id,
                 node,
                 left,
                 right,
@@ -443,11 +467,20 @@ fn join_deferred_probe_batch(
         right_partitioned,
         partition,
         &mut |execution: &mut BoundedExecutionAttempt<'_>,
+              node_id: NodeId,
               node: &JoinNode,
               left: BoundedJoinSideFrame,
               right: BoundedJoinSideFrame,
               _whole_build_partition: Option<usize>| {
-            materialize_partitioned_hash_equi_join_partition(execution, node, left, right, None, hash_table_builds)
+            materialize_partitioned_hash_equi_join_partition(
+                execution,
+                node_id,
+                node,
+                left,
+                right,
+                None,
+                hash_table_builds,
+            )
         },
     );
     release_partitioned_join_side(probe_partitioned);

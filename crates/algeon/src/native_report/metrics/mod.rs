@@ -221,8 +221,9 @@ pub struct NativeDataFusionExecutionMetrics {
     pub mixed_join_size_data_bytes: usize,
     /// Device bytes retained by one-shot join index maps.
     pub one_shot_join_index_bytes: usize,
-    /// Upper bound of one-shot join output bytes, summed over the outputs whose column types give
-    /// one. An output with a string or list column adds none, and no bytes are reserved.
+    /// Upper bounds of the bytes one-shot joins materialize, summed over the joins that have a
+    /// bound. A join that materializes a list of strings has none and is not in the sum. No bytes
+    /// are reserved.
     pub one_shot_join_materialization_bytes: usize,
     /// Observed device bytes of one-shot join output frames.
     pub one_shot_join_output_bytes: usize,

@@ -5,7 +5,7 @@
 //! dtypes and an output row count. The hash join uses those bounds to cut its output into
 //! slices before any output column is allocated. A bound is an estimate for slicing and
 //! metrics. The grant itself is enforced by the query allocator. The joins that gather their
-//! output whole only report a bound, and compute it without touching the device.
+//! output whole only report a bound.
 
 use std::collections::BTreeMap;
 
@@ -85,35 +85,43 @@ pub(super) fn sum_bounds(left: Option<u64>, right: Option<u64>) -> Option<u64> {
     left.zip(right).map(|(left, right)| left.saturating_add(right))
 }
 
-/// The bound a join reports for its output when it gathers the output whole and sizes nothing from
-/// the bound: the bytes the `side` columns of `projection` retain after a gather of `output_rows`
-/// rows, or `None` when the dtypes and the row count do not give them.
+/// Upper bound on the bytes a gather of `expected_output_rows` rows retains, summed over the
+/// `projection` columns of each side in `sides`, for a join that gathers its output whole and only
+/// reports the bound. `None` when a column has no closed-form bound.
 ///
-/// Reads no column data and allocates nothing, so a query cannot fail for a number that is only
-/// reported. The bound of a string or list column needs device reductions
-/// ([`JoinSideOutputBound::new`]), so an output with such a column has none here. A column that
-/// cannot be read also gives `None`; the gather that follows reports the error.
-pub(super) fn reported_join_side_output_bound_bytes(
-    frame: &DataFrame,
-    output_rows: u64,
+/// A side's bound has the cost and the errors of [`JoinSideOutputBound::new`], with one exception:
+/// an output with a list of strings or of nested elements has no bound here, and no device work is
+/// done for it.
+pub(super) fn reported_join_output_upper_bound_bytes(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
+    sides: &[(&DataFrame, JoinSide)],
+    expected_output_rows: u64,
     projection: &[JoinOutputColumn],
-    side: JoinSide,
-) -> Option<u64> {
-    let mut columns = projected_output_columns_for_retained_sizing(projection, side);
-    join_side_projection_with_order(frame, &mut columns);
-    let inputs = columns
+) -> Result<Option<u64>> {
+    let sides = sides
         .iter()
-        .map(|column| {
-            let dtype = frame.series(column).ok()?.dtype().ok()?;
-            let data_type = arrow_type_from_cudf_dtype(dtype).ok()?;
-            dtype.id().is_fixed_width().then_some(JoinOutputColumnUpperBoundInput {
-                data_type,
-                input_max_string_length_bytes: None,
-                input_total_string_bytes: None,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    join_output_upper_bound_bytes(output_rows, &inputs).ok().flatten()
+        .map(|&(frame, side)| (frame, side, projected_output_columns_for_retained_sizing(projection, side)))
+        .collect::<Vec<_>>();
+    if sides.iter().any(|(frame, _, columns)| columns.iter().any(|column| is_variable_width_list(frame, column))) {
+        return Ok(None);
+    }
+    let mut total = Some(0);
+    for (frame, side, columns) in sides {
+        let bound = JoinSideOutputBound::new(execution, node_id, frame, &columns, side)?;
+        total = sum_bounds(total, bound.bytes(expected_output_rows)?);
+    }
+    Ok(total)
+}
+
+/// Whether `column` is a list whose elements have no fixed width. A column that cannot be read is
+/// not one; the bound that is computed next reports the error.
+fn is_variable_width_list(frame: &DataFrame, column: &str) -> bool {
+    let Ok(series) = frame.series(column) else {
+        return false;
+    };
+    series.dtype().is_ok_and(|dtype| dtype.id() == TypeId::List)
+        && series.list_element_dtype().is_ok_and(|element| !element.id().is_fixed_width())
 }
 
 /// What bounds the bytes a gather of one join side retains, read from the side's frame once and
@@ -576,11 +584,11 @@ mod tests {
         }
     }
 
-    /// A join that gathers its output whole sizes nothing from the output bound, so it reports one
-    /// only when the column types give it. An output with a string or list column reports no bound
-    /// rather than one that takes device memory to find.
+    /// A join that gathers its output whole only reports the output bound. A string column is
+    /// bounded by its longest value. An output with a list of strings reports no bound, whatever its
+    /// other columns are.
     #[test]
-    fn a_join_that_gathers_its_output_whole_reports_a_bound_only_for_fixed_width_columns() {
+    fn a_join_that_gathers_its_output_whole_reports_no_bound_for_a_list_of_strings() {
         const ROWS: usize = 1000;
         let ids = Arc::new(Int64Array::from_iter_values(0..ROWS as i64)) as ArrayRef;
         let name = |row: usize| format!("name-{row}");
@@ -593,6 +601,14 @@ mod tests {
             ("names", lists),
         ])
         .unwrap();
+        let bound_of = |data_type, input_max_string_length_bytes| {
+            let column = JoinOutputColumnUpperBoundInput {
+                data_type,
+                input_max_string_length_bytes,
+                input_total_string_bytes: None,
+            };
+            join_output_upper_bound_bytes(ROWS as u64, &[column]).unwrap().unwrap()
+        };
         let strategies = [
             (JoinType::Inner, JoinSide::Right, JoinForm::KeyedEqui, JoinStrategy::OneShotEqui),
             (JoinType::Inner, JoinSide::Right, JoinForm::KeyedEqui, JoinStrategy::PartitionedHashEqui),
@@ -600,13 +616,22 @@ mod tests {
             (JoinType::LeftSemi, JoinSide::Left, JoinForm::KeyedLeftMatch, JoinStrategy::HashLeftMatch),
         ];
         for (join_type, build_side, form, strategy) in strategies {
-            for (column, bounded) in [("id", true), ("name", false), ("names", false)] {
+            for (columns, expected) in [
+                (vec!["id"], Some(bound_of(ArrowDataType::Int64, None))),
+                (vec!["name"], Some(bound_of(ArrowDataType::Utf8, Some("name-999".len() as u64)))),
+                (vec!["names"], None),
+                (vec!["name", "names"], None),
+            ] {
+                let projection = columns
+                    .iter()
+                    .map(|column| JoinOutputColumn::left(ColumnRef::input(0, *column, *column), *column))
+                    .collect();
                 let spec = JoinSpec::new(
                     join_type.clone(),
                     vec![JoinKey::new(ColumnRef::input(0, "k", "k"), ColumnRef::input(1, "k", "k"))],
                 )
                 .with_build_side(build_side)
-                .with_output_projection(vec![JoinOutputColumn::left(ColumnRef::input(0, column, column), column)]);
+                .with_output_projection(projection);
                 let node = JoinNode { inputs: [NodeId::from_index_for_test(0), NodeId::from_index_for_test(1)], spec };
                 let fixture = CapFixture::new(1 << 30, "reported_join_output_bound");
                 let mut execution = fixture.attempt();
@@ -638,10 +663,14 @@ mod tests {
                 assert_eq!(output.frame.frame().num_rows(), ROWS);
                 let snapshot = fixture.metrics().snapshot();
                 let joins = snapshot.operators.iter().filter_map(|operator| operator.join.as_ref()).collect::<Vec<_>>();
-                let [join] = joins.as_slice() else { panic!("{strategy:?}, {column}: {joins:?}") };
-                let bound = join.output_reservation_bytes;
-                assert_eq!(bound.is_some(), bounded, "{strategy:?}, {column}: {bound:?}");
-                assert!(bound.is_none_or(|bytes| bytes >= join.output_bytes), "{strategy:?}, {column}: {join:?}");
+                let [join] = joins.as_slice() else { panic!("{strategy:?}, {columns:?}: {joins:?}") };
+                let mut bound = join.output_reservation_bytes;
+                assert!(bound.is_none_or(|bytes| bytes >= join.output_bytes), "{strategy:?}, {columns:?}: {join:?}");
+                if strategy == JoinStrategy::PartitionedHashEqui {
+                    // The sum over the partitions, each with its own padding.
+                    bound = bound.zip(expected).map(|(sum, whole)| if sum - whole < 1024 { whole } else { sum });
+                }
+                assert_eq!(bound, expected, "{strategy:?}, {columns:?}");
             }
         }
     }

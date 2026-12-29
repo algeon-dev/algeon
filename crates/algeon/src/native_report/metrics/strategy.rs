@@ -387,16 +387,16 @@ pub struct NativeJoinStrategyMetricRow {
     pub one_shot_join_count: usize,
     /// Device bytes retained by one-shot join index maps.
     pub one_shot_join_index_bytes: usize,
-    /// Upper bound of one-shot join output bytes, summed over the outputs whose column types give
-    /// one. An output with a string or list column adds none, and no bytes are reserved.
+    /// Output bounds of the one-shot joins at this site, summed over the joins that have one: a
+    /// join whose `join_output_reservation_bytes` is `None` is not in the sum. No bytes are
+    /// reserved.
     pub one_shot_join_materialization_bytes: usize,
     /// Observed device bytes of one-shot join output frames.
     pub one_shot_join_output_bytes: usize,
     /// Device bytes retained by join gather maps.
     pub join_gather_map_bytes: usize,
     /// Upper bound of the join output bytes, or `None` when a join at this site had no bound. The
-    /// joins that do not cut their output into slices have none for string and list columns. No
-    /// bytes are reserved.
+    /// joins that gather their output whole have none for a list of strings. No bytes are reserved.
     pub join_output_reservation_bytes: Option<usize>,
     /// Join output row count.
     pub join_output_rows: usize,
