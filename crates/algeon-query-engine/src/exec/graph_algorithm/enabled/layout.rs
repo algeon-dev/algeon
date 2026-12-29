@@ -121,9 +121,9 @@ fn ensure_finite_positions(runtime: &Runtime, spec: &GraphAlgorithmSpec, layout:
                 spec,
                 OPERATION,
                 "positions_not_finite",
-                "the layout has positions that are not finite. Very large weights, a large edge_weight_influence, \
-                 gravity or jitter_tolerance, a negative mass, and a mass, mobility, radius or initial position that \
-                 is very large or not finite can cause this",
+                "the layout has positions that are not finite. The cause can be very large weights, \
+                 edge_weight_influence, gravity or jitter_tolerance, a negative mass, or a vertex attribute or initial \
+                 position that is very large or not finite",
                 Remedy::sentence(
                     "divide every weight by the same number, pass finite vertex attributes and initial positions of \
                      moderate size, or lower the option",

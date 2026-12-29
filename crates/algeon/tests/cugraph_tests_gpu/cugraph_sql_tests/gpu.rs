@@ -2833,6 +2833,7 @@ async fn cugraph_sql_gpu_force_atlas2_rejects_positions_that_are_not_finite() {
         for (key, value) in [("reason", "positions_not_finite"), ("function_name", "cugraph_force_atlas2")] {
             assert_eq!(typed.fact_value(key), Some(value), "{weight}{options}");
         }
+        assert_message_fits_the_status(typed);
         let client = failure.client_message();
         for part in ["cugraph_force_atlas2: the layout has positions", "divide every weight by the same number"] {
             assert!(client.contains(part), "{client}");
@@ -2840,6 +2841,14 @@ async fn cugraph_sql_gpu_force_atlas2_rejects_positions_that_are_not_finite() {
         let finite = run(followed_weight, &followed_options).await.expect(&followed_options);
         assert_eq!(finite, 3, "{followed_weight}{followed_options}");
     }
+}
+
+/// The Flight SQL status cuts a longer `x-algeon-native-message`. The caller
+/// cannot make these messages shorter, because they name no value of the call.
+fn assert_message_fits_the_status(error: &Error) {
+    const LONGEST_METADATA_VALUE: usize = 256;
+    let message = error.fact_value("native_message").expect("native message");
+    assert!(message.len() <= LONGEST_METADATA_VALUE, "{} bytes: {message}", message.len());
 }
 
 /// A rejection of the values of a relation field has the facts of a planning
@@ -2868,6 +2877,7 @@ fn assert_values_rejected(
     ] {
         assert_eq!(typed.fact_value(key), value, "{function} {key}: {typed:?}");
     }
+    assert_message_fits_the_status(typed);
     let client = failure.client_message();
     let problem = format!("{function_name}: the {relation_role} relation has {rule}");
     for part in [problem, format!("(field '{field}')")] {
