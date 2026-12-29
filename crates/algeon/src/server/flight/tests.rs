@@ -512,6 +512,12 @@ fn statement_execution_domain_classifier_is_fail_closed() {
              WHERE i.table_name IS NOT NULL \
              ORDER BY g.function_name"
         ),
+        "SELECT (SELECT count(*) FROM information_schema.tables) AS n",
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM gpu_list_functions())",
+        "WITH c AS (SELECT table_name FROM information_schema.columns) SELECT * FROM C",
+        "WITH a AS (SELECT * FROM gpu_list_functions()), b AS (SELECT * FROM a) SELECT * FROM b JOIN a ON true",
+        "WITH a AS (SELECT * FROM gpu_list_functions()) SELECT * FROM (WITH b AS (SELECT * FROM a) SELECT * FROM b)",
+        "SELECT t.table_name FROM information_schema.tables t, UNNEST([1]) u",
     ];
     for sql in metadata_queries {
         let statement = service.parse_flight_statement(sql).unwrap();
@@ -528,6 +534,15 @@ fn statement_execution_domain_classifier_is_fail_closed() {
         "SELECT * FROM gpu_list_functions",
         "SELECT * FROM unknown_gpu_metadata_udtf()",
         "SELECT g.function_name, u.id FROM gpu_list_functions() g JOIN user_table u ON true",
+        "SELECT (SELECT count(*) FROM gpu_list_functions()), id FROM user_table",
+        "SELECT table_name FROM information_schema.tables WHERE EXISTS (SELECT 1 FROM user_table)",
+        "WITH c AS (SELECT * FROM user_table) SELECT * FROM c JOIN gpu_list_functions() ON true",
+        "WITH \"C\" AS (SELECT * FROM gpu_list_functions()) SELECT * FROM c",
+        // The name is a table where no common table expression has it yet.
+        "WITH a AS (SELECT * FROM b), b AS (SELECT * FROM gpu_list_functions()) SELECT * FROM a",
+        "SELECT * FROM (WITH c AS (SELECT * FROM gpu_list_functions()) SELECT * FROM c) JOIN c ON true",
+        "WITH RECURSIVE r AS (SELECT * FROM gpu_list_functions() UNION ALL SELECT * FROM r) SELECT * FROM r",
+        "SELECT * FROM UNNEST([1])",
     ];
     for sql in data_queries {
         let statement = service.parse_flight_statement(sql).unwrap();

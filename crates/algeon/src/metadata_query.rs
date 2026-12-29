@@ -7,17 +7,15 @@
 use std::{ops::ControlFlow, sync::Arc};
 
 use datafusion::{
-    common::{
-        TableReference,
-        tree_node::{TreeNode, TreeNodeRecursion},
-    },
+    common::{TableReference, tree_node::TreeNodeRecursion},
     execution::{SessionState, SessionStateBuilder},
     logical_expr::LogicalPlan,
     prelude::SessionContext,
     sql::{
         parser::Statement,
         sqlparser::ast::{
-            ObjectName, ObjectNamePart, Query as SqlQuery, Statement as SqlStatement, TableFactor, Visit, Visitor,
+            Ident, ObjectName, ObjectNamePart, Query as SqlQuery, Statement as SqlStatement, TableFactor, Visit,
+            Visitor,
         },
     },
 };
@@ -68,8 +66,8 @@ pub(crate) fn metadata_session_state(state: SessionState) -> SessionState {
     SessionStateBuilder::new_from_existing(state).with_physical_optimizer_rules(rules).build()
 }
 
-/// Checks that `plan` does nothing but scan metadata. A table can have the name
-/// of a metadata function, so the planned sources decide.
+/// Checks that `plan` and its subqueries read no source but metadata. A table
+/// can have the name of a metadata function, so the planned sources decide.
 pub(crate) fn verify_metadata_query(plan: &LogicalPlan, operation: &'static str) -> Result<()> {
     metadata_scan_rejection(plan).map_or(Ok(()), |reason| Err(metadata_proof_error(operation, reason)))
 }
@@ -85,16 +83,12 @@ pub(crate) fn metadata_proof_error(operation: &'static str, reason: &'static str
 
 fn metadata_scan_rejection(plan: &LogicalPlan) -> Option<&'static str> {
     let mut rejection = None;
-    let mut saw_metadata_scan = false;
-    plan.apply(|node| {
+    plan.apply_with_subqueries(|node| {
         match node {
             LogicalPlan::TableScan(scan)
                 if table_reference_is_information_schema(&scan.table_name)
                     || is_builtin_gpu_metadata_table_source(&scan.source)
-                    || is_algeon_version_table_source(&scan.source) =>
-            {
-                saw_metadata_scan = true;
-            },
+                    || is_algeon_version_table_source(&scan.source) => {},
             LogicalPlan::TableScan(_) => rejection = Some("non_metadata_scan"),
             LogicalPlan::Dml(_) => rejection = Some("dml"),
             LogicalPlan::Copy(_) => rejection = Some("copy"),
@@ -106,38 +100,85 @@ fn metadata_scan_rejection(plan: &LogicalPlan) -> Option<&'static str> {
     })
     .expect("metadata logical-plan inspection is infallible");
 
-    rejection.or((!saw_metadata_scan).then_some("missing_metadata_scan"))
+    rejection
 }
 
+/// Whether `query` reads metadata and no other source, in its subqueries and
+/// common table expressions too. The name of a view does not tell what it reads,
+/// so a query over a view is not a metadata query.
 pub(crate) fn query_sources_are_metadata(query: &SqlQuery) -> bool {
     let mut proof = MetadataSourceCandidateProof::default();
     let _ = query.visit(&mut proof);
-    proof.saw_source && !proof.rejected
+    proof.saw_metadata && !proof.rejected
 }
 
 #[derive(Default)]
 struct MetadataSourceCandidateProof {
-    saw_source: bool,
+    saw_metadata: bool,
     rejected: bool,
+    /// The queries around the visited node, the innermost one last.
+    enclosing: Vec<EnclosingQuery>,
+}
+
+/// The common table expressions of one query. The visitor walks their bodies
+/// before the rest of the query, and a body sees only the ones before it.
+struct EnclosingQuery {
+    names: Vec<String>,
+    visited: usize,
+}
+
+impl MetadataSourceCandidateProof {
+    /// Whether `name` stands for a common table expression, whose body the
+    /// visitor has checked. A recursive reference has no checked body.
+    fn names_a_cte(&self, name: &ObjectName) -> bool {
+        let [ObjectNamePart::Identifier(name)] = name.0.as_slice() else {
+            return false;
+        };
+        let name = normalized(name);
+        self.enclosing.iter().any(|query| query.names.iter().take(query.visited).any(|cte| *cte == name))
+    }
+}
+
+/// The name by which DataFusion finds a common table expression.
+fn normalized(name: &Ident) -> String {
+    if name.quote_style.is_some() { name.value.clone() } else { name.value.to_ascii_lowercase() }
 }
 
 impl Visitor for MetadataSourceCandidateProof {
     type Break = ();
 
+    fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<Self::Break> {
+        let ctes = query.with.iter().flat_map(|with| &with.cte_tables);
+        let names = ctes.map(|cte| normalized(&cte.alias.name)).collect();
+        self.enclosing.push(EnclosingQuery { names, visited: 0 });
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &SqlQuery) -> ControlFlow<Self::Break> {
+        self.enclosing.pop();
+        if let Some(parent) = self.enclosing.last_mut() {
+            parent.visited += 1;
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
         let source_is_metadata = match factor {
+            TableFactor::Table { name, args: None, .. } if self.names_a_cte(name) => return ControlFlow::Continue(()),
             TableFactor::Table { name, args: None, .. } => object_name_is_information_schema(name),
             TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. } => {
                 object_name_is_builtin_metadata_function(name)
             },
+            // Their queries and expressions are visited on their own.
             TableFactor::Derived { .. }
+            | TableFactor::UNNEST { .. }
             | TableFactor::NestedJoin { .. }
             | TableFactor::Pivot { .. }
             | TableFactor::Unpivot { .. } => return ControlFlow::Continue(()),
             _ => false,
         };
-        self.saw_source = true;
         if source_is_metadata {
+            self.saw_metadata = true;
             ControlFlow::Continue(())
         } else {
             self.rejected = true;
@@ -174,5 +215,27 @@ fn table_reference_is_information_schema(reference: &TableReference) -> bool {
             schema.as_ref() == "information_schema"
         },
         TableReference::Bare { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::prelude::{SessionConfig, SessionContext};
+
+    use super::verify_metadata_query;
+
+    #[tokio::test]
+    async fn a_table_in_a_subquery_is_not_metadata() {
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_information_schema(true));
+        ctx.sql("CREATE TABLE t AS VALUES (1)").await.unwrap().collect().await.unwrap();
+        for (sql, metadata) in [
+            ("SELECT (SELECT count(*) FROM information_schema.tables) AS n", true),
+            ("SELECT 1 WHERE EXISTS (SELECT 1 FROM information_schema.tables)", true),
+            ("SELECT table_name FROM information_schema.tables WHERE EXISTS (SELECT 1 FROM t)", false),
+            ("SELECT table_name, (SELECT count(*) FROM t) FROM information_schema.tables", false),
+        ] {
+            let plan = ctx.sql(sql).await.unwrap().into_unoptimized_plan();
+            assert_eq!(verify_metadata_query(&plan, "test").is_ok(), metadata, "{sql}: {plan}");
+        }
     }
 }
