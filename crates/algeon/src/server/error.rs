@@ -144,15 +144,30 @@ pub const BUDGET_BYTES_METADATA_KEY: &str = "x-algeon-budget-bytes";
 pub const BUDGET_CURRENT_BYTES_METADATA_KEY: &str = "x-algeon-budget-current-bytes";
 pub const BUDGET_PEAK_BYTES_METADATA_KEY: &str = "x-algeon-budget-peak-bytes";
 /// Lists the fact keys, joined by commas, whose metadata is not the full value:
-/// a value that is not transmittable ASCII is absent, and a longer value than
-/// the size limit is cut.
+/// a value that is not transmittable ASCII or that exceeds the bound of the
+/// whole status is absent, and a longer value than the size limit is cut. The
+/// key `message` stands for a cut status message.
 pub const OMITTED_FACTS_METADATA_KEY: &str = "x-algeon-omitted-facts";
 
 /// Maximum bytes for one client-detail metadata value. Longer ASCII values
 /// are truncated with a `...` marker and listed under
-/// [`OMITTED_FACTS_METADATA_KEY`]. A fixed remedy sentence fits. The fact-metadata key set is fixed, so
-/// this per-value bound is also a fixed total bound by construction.
+/// [`OMITTED_FACTS_METADATA_KEY`]. A fixed remedy sentence fits.
 const MAX_CLIENT_FACT_METADATA_VALUE_BYTES: usize = 256;
+
+/// Maximum bytes of a status message on the wire. gRPC sends the message as a
+/// percent-encoded header, so a space has three bytes and a Chinese character
+/// has nine.
+const MAX_CLIENT_STATUS_MESSAGE_BYTES: usize = 4_096;
+
+/// Maximum bytes of the status message and all error metadata, counted like an
+/// HTTP/2 header list. A gRPC client drops the whole status of a response with
+/// more than 8 KB of metadata by default. The remaining 1 KB is for the query
+/// and correlation ids, the list of omitted facts and gRPC's own headers.
+const MAX_CLIENT_STATUS_BYTES: usize = 7 * 1_024;
+
+/// Bytes that HTTP/2 adds to the name and the value of a header when it counts
+/// a header list.
+const HEADER_LIST_ENTRY_BYTES: usize = 32;
 
 /// Server lifecycle result type carrying [`ServerError`].
 pub type Result<T> = std::result::Result<T, ServerError>;
@@ -487,7 +502,7 @@ pub(crate) fn adapter_error_to_status(error: &Error) -> Status {
     // Caller schema identifiers reach the wire status only: the logged client
     // message is the text without them, like `error_message`.
     let client = client_message(error);
-    let message = client.status_message();
+    let (message, message_cut) = bounded_status_message(client.status_message());
     let log_message = client.logged;
     let diagnostics = ErrorLogDiagnostics::from_error(error);
     // Caller SQL can put an object-store URI into DataFusion's text; the log
@@ -544,7 +559,44 @@ pub(crate) fn adapter_error_to_status(error: &Error) -> Status {
             | ErrorKind::Internal => Status::internal(message),
         },
     };
-    status_with_error_metadata(status, error)
+    status_with_error_metadata(status, error, message_cut)
+}
+
+/// `message` and whether it was cut to [`MAX_CLIENT_STATUS_MESSAGE_BYTES`]. The
+/// middle goes: a long caller name stands between the sentence that says what
+/// is wrong and the one that says what to do.
+fn bounded_status_message(message: String) -> (String, bool) {
+    const MARKER: &str = "...";
+    if status_message_wire_bytes(&message) <= MAX_CLIENT_STATUS_MESSAGE_BYTES {
+        return (message, false);
+    }
+    let half = (MAX_CLIENT_STATUS_MESSAGE_BYTES - MARKER.len()) / 2;
+    let mut left = half;
+    let start: String = message.chars().take_while(|character| fits(&mut left, *character)).collect();
+    let mut left = half;
+    let end: String = message.chars().rev().take_while(|character| fits(&mut left, *character)).collect();
+    (format!("{start}{MARKER}{}", end.chars().rev().collect::<String>()), true)
+}
+
+/// Takes the wire bytes of `character` from `left`, or returns false.
+fn fits(left: &mut usize, character: char) -> bool {
+    let remaining = left.checked_sub(status_character_wire_bytes(character));
+    *left = remaining.unwrap_or(*left);
+    remaining.is_some()
+}
+
+fn status_message_wire_bytes(message: &str) -> usize {
+    message.chars().map(status_character_wire_bytes).sum()
+}
+
+/// Bytes of `character` in the `grpc-message` header, whose encoder escapes
+/// these characters and every byte outside printable ASCII.
+fn status_character_wire_bytes(character: char) -> usize {
+    match character {
+        '"' | '#' | '%' | '<' | '>' | '`' | '?' | '{' | '}' => 3,
+        '!'..='~' => 1,
+        _ => 3 * character.len_utf8(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -634,25 +686,45 @@ pub(super) fn status_source_diagnostics(status: &Status) -> (Option<String>, Opt
 /// facts use an explicit per-key allowlist below: values must be transmittable
 /// ASCII metadata and are capped at
 /// [`MAX_CLIENT_FACT_METADATA_VALUE_BYTES`] with a `...` marker. Values that
-/// cannot cross the wire (non-ASCII schema details and control characters) are
-/// omitted.
-/// [`OMITTED_FACTS_METADATA_KEY`] lists the keys of both; the full diagnosis
-/// stays available in the status message. The detail, the subject and the
-/// remedy are absent for an error of a masked kind. The key set is fixed, so
-/// the per-value bound is also a fixed total bound by construction.
-fn status_with_error_metadata(mut status: Status, error: &Error) -> Status {
-    insert_metadata(status.metadata_mut(), ERROR_CODE_METADATA_KEY, error.code().as_str());
-    insert_metadata(status.metadata_mut(), ERROR_KIND_METADATA_KEY, error.kind().as_str());
-    insert_metadata(status.metadata_mut(), ERROR_STATUS_METADATA_KEY, error.status().as_str());
-    insert_metadata(status.metadata_mut(), ERROR_OPERATION_METADATA_KEY, error.operation());
-    let diagnostics = ErrorSourceDiagnostics::from_source(error.source_error());
-    if diagnostics.chain().is_some() || diagnostics.root_cause().is_some() {
-        status.set_source(Arc::new(StatusSourceDiagnostics {
-            source_chain: diagnostics.chain().map(str::to_string),
-            root_cause: diagnostics.root_cause().map(str::to_string),
-        }));
+/// cannot cross the wire (non-ASCII schema details and control characters) and
+/// values past [`MAX_CLIENT_STATUS_BYTES`] are omitted.
+/// [`OMITTED_FACTS_METADATA_KEY`] lists the keys of all of them. The detail, the
+/// subject and the remedy are absent for an error of a masked kind.
+fn status_with_error_metadata(mut status: Status, error: &Error, message_cut: bool) -> Status {
+    let message_bytes = status_message_wire_bytes(status.message());
+    let mut wire = ClientMetadata {
+        metadata: status.metadata_mut(),
+        remaining: MAX_CLIENT_STATUS_BYTES.saturating_sub(message_bytes),
+        omitted: Vec::new(),
+    };
+    for (metadata_key, fact_key, value) in [
+        (ERROR_CODE_METADATA_KEY, "error_code", error.code().as_str()),
+        (ERROR_KIND_METADATA_KEY, "error_kind", error.kind().as_str()),
+        (ERROR_STATUS_METADATA_KEY, "error_status", error.status().as_str()),
+        (ERROR_OPERATION_METADATA_KEY, "error_operation", error.operation()),
+    ] {
+        wire.insert(metadata_key, fact_key, Some(value));
     }
-    let mut omitted: Vec<&'static str> = Vec::new();
+    // The facts that decide what the caller does next come first, so a status
+    // near its bound keeps them.
+    for (metadata_key, key) in [
+        (REASON_METADATA_KEY, "reason"),
+        (FUNCTION_NAME_METADATA_KEY, "function_name"),
+        (RELATION_ROLE_METADATA_KEY, "relation_role"),
+        (ARGUMENT_METADATA_KEY, "argument"),
+    ] {
+        wire.insert(metadata_key, key, error.rejection_fact(key).as_deref());
+    }
+    let actionable = client_actionable_kind(error);
+    if actionable {
+        for (metadata_key, key) in [
+            (REMEDY_CODE_METADATA_KEY, "remedy_code"),
+            (REMEDY_KIND_METADATA_KEY, "remedy_kind"),
+            (REMEDY_METADATA_KEY, "remedy"),
+        ] {
+            wire.insert(metadata_key, key, error.remedy_fact(key));
+        }
+    }
     let detail = error.visible_client_detail();
     for (metadata_key, detail_key) in [
         (UNSUPPORTED_COLUMN_METADATA_KEY, "unsupported_column"),
@@ -664,71 +736,37 @@ fn status_with_error_metadata(mut status: Status, error: &Error) -> Status {
         (PRECISION_LOSS_POSSIBLE_METADATA_KEY, "precision_loss_possible"),
         (COLUMN_METADATA_KEY, "column"),
     ] {
-        let value = detail.and_then(|detail| detail.value(detail_key));
-        insert_metadata_value(status.metadata_mut(), metadata_key, detail_key, value.as_deref(), &mut omitted);
+        wire.insert(metadata_key, detail_key, detail.and_then(|detail| detail.value(detail_key)).as_deref());
+    }
+    if actionable {
+        if detail.is_some() {
+            wire.insert_fact(EXPECTED_TYPE_METADATA_KEY, error, "expected_type");
+        }
+        wire.insert_fact(BLOCKING_KIND_METADATA_KEY, error, "blocking_kind");
+        let blocking = error.blocking();
+        wire.insert(BLOCKING_SUBJECT_METADATA_KEY, "blocking_subject", blocking.as_ref().map(Blocking::text));
     }
     for (metadata_key, key) in [
-        (FUNCTION_NAME_METADATA_KEY, "function_name"),
-        (RELATION_ROLE_METADATA_KEY, "relation_role"),
-        (ARGUMENT_METADATA_KEY, "argument"),
-        (REASON_METADATA_KEY, "reason"),
+        (PREDICATE_ROLE_METADATA_KEY, "predicate_role"),
+        (RULE_METADATA_KEY, "rule"),
+        (REQUIRED_OPTION_METADATA_KEY, "required_option"),
     ] {
-        let value = error.rejection_fact(key);
-        insert_metadata_value(status.metadata_mut(), metadata_key, key, value.as_deref(), &mut omitted);
+        wire.insert_fact(metadata_key, error, key);
     }
-    if client_actionable_kind(error) {
-        if detail.is_some() {
-            insert_fact_metadata(
-                status.metadata_mut(),
-                EXPECTED_TYPE_METADATA_KEY,
-                error,
-                "expected_type",
-                &mut omitted,
-            );
-        }
-        insert_fact_metadata(status.metadata_mut(), BLOCKING_KIND_METADATA_KEY, error, "blocking_kind", &mut omitted);
-        let blocking = error.blocking();
-        let subject = blocking.as_ref().map(Blocking::text);
-        insert_metadata_value(
-            status.metadata_mut(),
-            BLOCKING_SUBJECT_METADATA_KEY,
-            "blocking_subject",
-            subject,
-            &mut omitted,
-        );
-        for (metadata_key, key) in [
-            (REMEDY_CODE_METADATA_KEY, "remedy_code"),
-            (REMEDY_KIND_METADATA_KEY, "remedy_kind"),
-            (REMEDY_METADATA_KEY, "remedy"),
-        ] {
-            insert_metadata_value(status.metadata_mut(), metadata_key, key, error.remedy_fact(key), &mut omitted);
-        }
+    if actionable {
+        wire.insert_fact(NATIVE_MESSAGE_METADATA_KEY, error, "native_message");
     }
-    insert_fact_metadata(status.metadata_mut(), PREDICATE_ROLE_METADATA_KEY, error, "predicate_role", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), RULE_METADATA_KEY, error, "rule", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), REQUIRED_OPTION_METADATA_KEY, error, "required_option", &mut omitted);
-    if client_actionable_kind(error) {
-        insert_fact_metadata(status.metadata_mut(), NATIVE_MESSAGE_METADATA_KEY, error, "native_message", &mut omitted);
+    for (metadata_key, key) in [
+        (ALGORITHM_METADATA_KEY, "algorithm"),
+        (ITERATIONS_METADATA_KEY, "iterations"),
+        (MAX_ITERATIONS_METADATA_KEY, "max_iterations"),
+        (TOLERANCE_METADATA_KEY, "tolerance"),
+    ] {
+        wire.insert_fact(metadata_key, error, key);
     }
-    insert_fact_metadata(status.metadata_mut(), ALGORITHM_METADATA_KEY, error, "algorithm", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), ITERATIONS_METADATA_KEY, error, "iterations", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), MAX_ITERATIONS_METADATA_KEY, error, "max_iterations", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), TOLERANCE_METADATA_KEY, error, "tolerance", &mut omitted);
     if error.kind() == ErrorKind::ResourceExhausted {
-        insert_fact_metadata(
-            status.metadata_mut(),
-            NATIVE_OPERATION_METADATA_KEY,
-            error,
-            "native_operation",
-            &mut omitted,
-        );
-        insert_fact_metadata(
-            status.metadata_mut(),
-            BUDGET_OPERATION_METADATA_KEY,
-            error,
-            "budget_operation",
-            &mut omitted,
-        );
+        wire.insert_fact(NATIVE_OPERATION_METADATA_KEY, error, "native_operation");
+        wire.insert_fact(BUDGET_OPERATION_METADATA_KEY, error, "budget_operation");
         // Byte counts come directly from typed `MemoryDiagnostics`, so native
         // numbers are formatted once at the wire boundary and never re-parsed.
         if let Some(memory) = error.memory_diagnostics() {
@@ -742,56 +780,59 @@ fn status_with_error_metadata(mut status: Status, error: &Error) -> Status {
                 (BUDGET_CURRENT_BYTES_METADATA_KEY, "budget_current_bytes", memory.budget_current_bytes),
                 (BUDGET_PEAK_BYTES_METADATA_KEY, "budget_peak_bytes", memory.budget_peak_bytes),
             ] {
-                let value = value.map(|bytes| bytes.to_string());
-                insert_metadata_value(status.metadata_mut(), metadata_key, fact_key, value.as_deref(), &mut omitted);
+                wire.insert(metadata_key, fact_key, value.map(|bytes| bytes.to_string()).as_deref());
             }
         }
+    }
+    let mut omitted = wire.omitted;
+    if message_cut {
+        omitted.push("message");
     }
     if !omitted.is_empty()
         && let Ok(marker) = MetadataValue::try_from(omitted.join(","))
     {
         status.metadata_mut().insert(OMITTED_FACTS_METADATA_KEY, marker);
     }
+    let diagnostics = ErrorSourceDiagnostics::from_source(error.source_error());
+    if diagnostics.chain().is_some() || diagnostics.root_cause().is_some() {
+        status.set_source(Arc::new(StatusSourceDiagnostics {
+            source_chain: diagnostics.chain().map(str::to_string),
+            root_cause: diagnostics.root_cause().map(str::to_string),
+        }));
+    }
     status
 }
 
-fn insert_metadata(metadata: &mut MetadataMap, key: &'static str, value: &'static str) {
-    if let Ok(value) = MetadataValue::try_from(value) {
-        metadata.insert(key, value);
-    }
+/// The error metadata of one status, up to [`MAX_CLIENT_STATUS_BYTES`].
+struct ClientMetadata<'a> {
+    metadata: &'a mut MetadataMap,
+    remaining: usize,
+    omitted: Vec<&'static str>,
 }
 
-fn insert_fact_metadata(
-    metadata: &mut MetadataMap,
-    metadata_key: &'static str,
-    error: &Error,
-    fact_key: &'static str,
-    omitted: &mut Vec<&'static str>,
-) {
-    insert_metadata_value(metadata, metadata_key, fact_key, error.fact_value(fact_key), omitted);
-}
+impl ClientMetadata<'_> {
+    fn insert_fact(&mut self, metadata_key: &'static str, error: &Error, fact_key: &'static str) {
+        self.insert(metadata_key, fact_key, error.fact_value(fact_key));
+    }
 
-fn insert_metadata_value(
-    metadata: &mut MetadataMap,
-    metadata_key: &'static str,
-    fact_key: &'static str,
-    value: Option<&str>,
-    omitted: &mut Vec<&'static str>,
-) {
-    let Some(value) = value else {
-        return;
-    };
-    if !value.is_ascii() || value.contains(breaks_line) {
-        omitted.push(fact_key);
-        return;
-    }
-    let (value, cut) = truncate_metadata_value(value, MAX_CLIENT_FACT_METADATA_VALUE_BYTES);
-    let value = MetadataValue::try_from(value.as_str());
-    if cut || value.is_err() {
-        omitted.push(fact_key);
-    }
-    if let Ok(value) = value {
-        metadata.insert(metadata_key, value);
+    fn insert(&mut self, metadata_key: &'static str, fact_key: &'static str, value: Option<&str>) {
+        let Some(value) = value else {
+            return;
+        };
+        if !value.is_ascii() || value.contains(breaks_line) {
+            self.omitted.push(fact_key);
+            return;
+        }
+        let (value, cut) = truncate_metadata_value(value, MAX_CLIENT_FACT_METADATA_VALUE_BYTES);
+        let entry_bytes = metadata_key.len() + value.len() + HEADER_LIST_ENTRY_BYTES;
+        let wire_value = MetadataValue::try_from(value.as_str()).ok().zip(self.remaining.checked_sub(entry_bytes));
+        if cut || wire_value.is_none() {
+            self.omitted.push(fact_key);
+        }
+        if let Some((value, remaining)) = wire_value {
+            self.metadata.insert(metadata_key, value);
+            self.remaining = remaining;
+        }
     }
 }
 

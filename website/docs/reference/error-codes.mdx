@@ -51,6 +51,11 @@ the status. A key without a value is absent. `x-algeon-omitted-facts` lists the
 facts whose value is absent because it is not ASCII or has a control character,
 or cut because it is longer than 256 bytes. A remedy sentence always fits.
 
+The message and the metadata of one status stay below 7 KB together, because a
+gRPC client drops a status with more than 8 KB by default. gRPC percent-encodes
+the message. One that would need more than 4,096 bytes loses its middle to
+`...`, and `x-algeon-omitted-facts` lists `message`.
+
 | Metadata key | Example value |
 | --- | --- |
 | `x-algeon-reason` | `unsupported_weight_dtype` |

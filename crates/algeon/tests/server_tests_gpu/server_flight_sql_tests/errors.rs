@@ -403,3 +403,65 @@ async fn assert_failed_checked_operations(mode: &str, division: ClientFailure, p
     }
     server.abort();
 }
+
+/// A default gRPC client drops the whole status of a response whose metadata
+/// exceeds its limit, so a caller's name of any length has to leave the code,
+/// the reason and the facts of the rejection in it.
+#[cfg(feature = "cugraph")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_very_long_name_leaves_the_rejection_within_the_metadata_limit_of_a_grpc_client() {
+    use tonic::metadata::KeyAndValueRef;
+
+    /// The soft limit of gRPC's C core, which counts 32 bytes more for each entry.
+    const GRPC_METADATA_SOFT_LIMIT: usize = 8 * 1024;
+    let (listener, addr) = free_local_addr();
+    let env = std::collections::BTreeMap::from([("ALGEON_SERVER_CUGRAPH_ENABLED", "true".to_string())]);
+    let mut config = test_server_config_with_env(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+
+    const EDGES: &str = "(SELECT * FROM (VALUES (1, 2)) AS t(src, dst))";
+    for name in ["n".repeat(70_000), "訂".repeat(3_000)] {
+        for (sql, reason, cut) in [
+            (
+                format!("SELECT * FROM cugraph_pagerank(edges => {EDGES}, \"{name}\" => 1)"),
+                Some("unknown_argument"),
+                "argument",
+            ),
+            (format!("SELECT * FROM \"cugraph_{name}\"(edges => {EDGES})"), Some("unknown_gpu_function"), "message"),
+            (
+                format!(
+                    "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, 1.0 AS \"{name}\" FROM {EDGES} AS e))"
+                ),
+                Some("unrecognized_relation_column"),
+                "message",
+            ),
+            (
+                format!("SELECT \"{name}\" FROM cugraph_pagerank(edges => {EDGES}) AS p"),
+                Some("column_not_found"),
+                "column",
+            ),
+        ] {
+            let status = unwrap_flight_status(client.execute(sql, None).await.unwrap_err());
+            let metadata = |key| status.metadata().get(key).map(|value| value.to_str().unwrap());
+            assert!(metadata("x-algeon-error-code").is_some(), "{status:?}");
+            assert!(metadata("x-algeon-query-id").is_some(), "{status:?}");
+            assert_eq!(metadata("x-algeon-reason"), reason, "{status:?}");
+            let omitted = metadata("x-algeon-omitted-facts").unwrap_or_default();
+            assert!(omitted.split(',').any(|fact| fact == cut), "{cut}: {status:?}");
+            assert!(status.message().contains("..."), "{status:?}");
+
+            // Percent encoding gives a byte at most three.
+            let entries = status.metadata().iter().map(|entry| match entry {
+                KeyAndValueRef::Ascii(key, value) => key.as_str().len() + value.len() + 32,
+                KeyAndValueRef::Binary(key, value) => key.as_str().len() + value.as_encoded_bytes().len() + 32,
+            });
+            let escaped = |byte: u8| if byte.is_ascii_graphic() { 1 } else { 3 };
+            let message: usize = status.message().bytes().map(escaped).sum();
+            assert!(entries.sum::<usize>() + message < GRPC_METADATA_SOFT_LIMIT, "{message}: {status:?}");
+        }
+    }
+    server.abort();
+}

@@ -106,8 +106,10 @@ accessors of the error return nothing for these kinds, so a new surface cannot
 skip the rule.
 
 Each fact uses an `x-algeon-` key with hyphens in place of underscores.
-Values must be ASCII and are capped at 256 bytes. `x-algeon-omitted-facts` lists
-each fact that is missing or cut for these reasons. For example, a non-ASCII
+Values must be ASCII and are capped at 256 bytes. The status message is capped
+at 4,096 encoded bytes, and the message and all keys at 7 KB, so that a default
+gRPC client receives them. `x-algeon-omitted-facts` lists each fact that is
+missing or cut for these reasons. For example, a non-ASCII
 column name can appear in the status message while its key appears there. The
 query statistics cap values too, and have one line for a value. They leave out a
 value with a control character, because a replacement would name another column.
