@@ -1,6 +1,7 @@
 //! Plan element blocking a native candidate, and the shared description
 //! rendered across report projections.
 
+use arrow::datatypes::DataType;
 use datafusion::logical_expr::WindowFrame;
 use query_planning::{capability::Reason, datatypes::diagnostic_arrow_type};
 use serde_json::{Map, Value};
@@ -14,6 +15,9 @@ use crate::{
     },
 };
 
+/// DataFusion's name of the file format that native lowering reads.
+const PARQUET: &str = "parquet";
+
 /// Plan element, outside the expression contract, that blocked a candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PlanBlocker {
@@ -22,6 +26,11 @@ pub(crate) enum PlanBlocker {
     /// A DataFusion operator that keeps a contract the native fragment below
     /// it would break.
     ParentOperator(String),
+    /// A table function over metadata, whose rows DataFusion holds.
+    MetadataFunction(&'static str),
+    /// A join without conditions whose output columns the query does not read.
+    /// The native join has no column to count its rows by.
+    JoinWithoutColumns,
     Aggregate {
         function: String,
         defect: AggregateDefect,
@@ -42,9 +51,11 @@ pub(crate) enum PlanBlocker {
         required_by: &'static str,
         ordering: Option<RenderedSql>,
     },
-    /// A Parquet scan that the native source contract cannot read; the
-    /// candidate's `NativeSource*` reason names the feature.
+    /// A file scan that the native source contract cannot read. The format is
+    /// the cause if it is not Parquet, and otherwise the candidate's
+    /// `NativeSource*` reason names the feature.
     Source {
+        file_format: String,
         object_store_url: String,
         object_count: usize,
     },
@@ -99,6 +110,9 @@ pub(crate) enum AggregateDefect {
     /// DataFusion reads the aggregate input through more than one partition,
     /// so its floating-point result depends on partition arrival order.
     PartitionedInput,
+    /// The function returns this type for its argument, and the type has no
+    /// native form. `AVG` of a wide decimal returns a `Decimal256`.
+    ResultType(DataType),
 }
 
 impl AggregateDefect {
@@ -118,6 +132,7 @@ impl AggregateDefect {
             Self::WholeGroupWithStatistical => "whole_group_with_statistical",
             Self::GroupingSets => "grouping_sets",
             Self::PartitionedInput => "partitioned_input",
+            Self::ResultType(_) => "result_type",
         }
     }
 }
@@ -232,7 +247,7 @@ impl Blocking {
         Self { kind, text, fields }
     }
 
-    /// Stable machine kind: `operator`, `parent_operator`, `aggregate_function`,
+    /// Stable machine kind: `operator`, `parent_operator`, `metadata_function`, `aggregate_function`,
     /// `distributed_aggregate`, `window_function`, `unnest`, `scalar_function`, `cast`,
     /// `binary_operator`, `unary_operator`, `literal`, `expression`,
     /// `column_type`, `ordering`, `source`, or `compiled_contract` for a
@@ -352,6 +367,28 @@ impl NotSupportedDetail {
             )
     }
 
+    /// Whether the blocker is a scan of files that are not Parquet.
+    pub(crate) fn blocks_file_format(&self) -> bool {
+        self.named_expression().is_none()
+            && self.column.is_none()
+            && matches!(self.blocker.as_deref(), Some(PlanBlocker::Source { file_format, .. }) if file_format != PARQUET)
+    }
+
+    /// Whether the report names a column or an expression whose type is the
+    /// cause.
+    pub(crate) fn names_a_type(&self) -> bool {
+        self.column.is_some() || self.expression.is_some()
+    }
+
+    /// Whether the blocker is an aggregate over decimals whose result is wider
+    /// than native lowering supports. Over `DOUBLE`, it returns a `DOUBLE`.
+    pub(crate) fn blocks_decimal_result(&self) -> bool {
+        matches!(
+            self.blocker.as_deref(),
+            Some(PlanBlocker::Aggregate { defect: AggregateDefect::ResultType(data_type), .. }) if data_type.is_decimal()
+        )
+    }
+
     fn named_expression(&self) -> Option<&ExpressionRejection> {
         self.expression
             .as_deref()
@@ -444,7 +481,18 @@ fn plan_blocking(blocker: &PlanBlocker, literals: LiteralText) -> Blocking {
             format!("a native fragment below operator {name}"),
             vec![("operator", name.clone())],
         ),
+        PlanBlocker::MetadataFunction(name) => Blocking::new(
+            "metadata_function",
+            format!("metadata function {name}"),
+            vec![("function", (*name).to_string())],
+        ),
+        PlanBlocker::JoinWithoutColumns => Blocking::new(
+            "operator",
+            "a cross join of which the query reads no column".to_string(),
+            vec![("operator", "CrossJoinExec".to_string())],
+        ),
         PlanBlocker::Aggregate { function, defect } => {
+            let mut fields = vec![("function", function.clone()), ("defect", defect.code().to_string())];
             let text = match defect {
                 AggregateDefect::UnsupportedFunction => format!("aggregate function {function}"),
                 AggregateDefect::Distinct => format!("aggregate function {function} with DISTINCT"),
@@ -482,12 +530,13 @@ fn plan_blocking(blocker: &PlanBlocker, literals: LiteralText) -> Blocking {
                 AggregateDefect::PartitionedInput => {
                     format!("aggregate function {function} over input that DataFusion reads in several partitions")
                 },
+                AggregateDefect::ResultType(data_type) => {
+                    let data_type = diagnostic_arrow_type(data_type);
+                    fields.push(("data_type", data_type.clone()));
+                    format!("aggregate function {function} with the result type {data_type}")
+                },
             };
-            Blocking::new(
-                "aggregate_function",
-                text,
-                vec![("function", function.clone()), ("defect", defect.code().to_string())],
-            )
+            Blocking::new("aggregate_function", text, fields)
         },
         PlanBlocker::DistributedAggregate(difference) => Blocking::new(
             "distributed_aggregate",
@@ -547,12 +596,18 @@ fn plan_blocking(blocker: &PlanBlocker, literals: LiteralText) -> Blocking {
             };
             Blocking::new("ordering", text, fields)
         },
-        PlanBlocker::Source { object_store_url, object_count } => {
+        PlanBlocker::Source { file_format, object_store_url, object_count } => {
             let objects = if *object_count == 1 { "object" } else { "objects" };
+            // Parquet is a name, and the other formats are acronyms.
+            let format = if file_format == PARQUET { "Parquet".to_string() } else { file_format.to_uppercase() };
             Blocking::new(
                 "source",
-                format!("Parquet scan of {object_count} {objects} in `{object_store_url}`"),
-                vec![("object_store_url", object_store_url.clone()), ("object_count", object_count.to_string())],
+                format!("{format} scan of {object_count} {objects} in `{object_store_url}`"),
+                vec![
+                    ("file_format", file_format.clone()),
+                    ("object_store_url", object_store_url.clone()),
+                    ("object_count", object_count.to_string()),
+                ],
             )
         },
     }

@@ -1,3 +1,6 @@
+#[cfg(all(feature = "cugraph", feature = "cuvs", feature = "cuml"))]
+use arrow::{array::Float32Array, datatypes::Float32Type};
+
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1118,6 +1121,37 @@ async fn a_required_native_plan_states_its_subject_and_remedy_on_every_surface()
         assert_eq!(metadata(REMEDY_CODE_METADATA_KEY), remedy, "{sql}");
     }
 
+    // The type that the rejection states prepares a call that runs.
+    let vector = ListArray::from_iter_primitive::<Float32Type, _, _>([Some([Some(1.0), Some(0.5)])]);
+    for (dataset, expected, cast, value) in [
+        (
+            "SELECT CAST(1 AS BIGINT) AS id, CAST([1.0, 0.5] AS FLOAT[]) AS v",
+            "FixedSizeList, List, or LargeList with Float32 elements",
+            "FLOAT[]",
+            Arc::new(vector) as ArrayRef,
+        ),
+        (
+            "SELECT src AS id, CAST(dst AS REAL) AS v FROM edges",
+            "Float32",
+            "FLOAT",
+            Arc::new(Float32Array::from(vec![1.0])) as ArrayRef,
+        ),
+    ] {
+        let sql = format!(
+            "SELECT neighbor_id FROM cuvs_brute_force_knn(dataset => ({dataset}), \
+             queries => (SELECT CAST(0 AS BIGINT) AS id, $1 AS v), k => 1, metric => 'sqeuclidean')"
+        );
+        let status = unwrap_flight_status(client.prepare(sql.clone(), None).await.unwrap_err());
+        let metadata = |key| status.metadata().get(key).and_then(|value| value.to_str().ok());
+        assert_eq!(metadata(EXPECTED_TYPE_METADATA_KEY), Some(expected), "{sql}");
+        let sql = sql.replace("$1", &format!("CAST($1 AS {cast})"));
+        let mut prepared = client.prepare(sql, None).await.unwrap();
+        prepared.set_parameters(RecordBatch::try_from_iter([("$1", value)]).unwrap()).unwrap();
+        let info = prepared.execute().await.unwrap();
+        let (_, batches) = execute_flight_info_with_stream_schema(&mut client, info).await;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1, "{dataset}");
+    }
+
     // A call that names no field, and a plan that query planning refuses.
     for (sql, reason, argument) in [
         (
@@ -1186,6 +1220,16 @@ async fn a_required_native_plan_states_its_subject_and_remedy_on_every_surface()
         assert_eq!(coverage["validated_under"]["final_plan_requirements"], serde_json::json!([]), "{coverage}");
         let rows = execute_batches(&mut client, sql).await.iter().map(RecordBatch::num_rows).sum::<usize>();
         assert!(rows > 0, "{sql}");
+    }
+    // `INTO` makes it a statement that creates a table, which has the
+    // requirements of the mode.
+    for writes in
+        ["SELECT * INTO copied FROM gpu_list_functions()", "CREATE TABLE copied AS SELECT * FROM gpu_list_functions()"]
+    {
+        let (status, _) = rejected_status(&mut client, writes).await;
+        let metadata = |key| status.metadata().get(key).and_then(|value| value.to_str().ok());
+        assert_eq!(metadata(REASON_METADATA_KEY), Some("unsupported_operator"), "{writes}: {status:?}");
+        assert_eq!(metadata(BLOCKING_SUBJECT_METADATA_KEY), Some("metadata function gpu_list_functions"), "{writes}");
     }
     for mixed in [
         "SELECT f.function_name FROM gpu_list_functions() AS f JOIN edges ON true",

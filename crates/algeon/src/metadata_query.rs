@@ -14,8 +14,8 @@ use datafusion::{
     sql::{
         parser::Statement,
         sqlparser::ast::{
-            Ident, ObjectName, ObjectNamePart, Query as SqlQuery, Statement as SqlStatement, TableFactor, Visit,
-            Visitor,
+            Ident, ObjectName, ObjectNamePart, Query as SqlQuery, Select, Statement as SqlStatement, TableFactor,
+            Visit, Visitor,
         },
     },
 };
@@ -78,7 +78,7 @@ pub(crate) fn metadata_proof_error(operation: &'static str, reason: &'static str
         operation,
         "statement no longer satisfies the metadata execution-domain proof",
     )
-    .with_log_safe_fact("metadata_proof_rejection", reason)
+    .with_log_safe_fact("reason", reason)
 }
 
 fn metadata_scan_rejection(plan: &LogicalPlan) -> Option<&'static str> {
@@ -108,7 +108,7 @@ fn metadata_scan_rejection(plan: &LogicalPlan) -> Option<&'static str> {
 }
 
 /// Whether `query` reads metadata and no other source, in its subqueries and
-/// common table expressions too. The name of a view does not tell what it reads,
+/// common table expressions too, and writes no table. The name of a view does not tell what it reads,
 /// so a query over a view is not a metadata query.
 pub(crate) fn query_sources_are_metadata(query: &SqlQuery) -> bool {
     let mut proof = MetadataSourceCandidateProof::default();
@@ -155,6 +155,15 @@ impl Visitor for MetadataSourceCandidateProof {
         let ctes = query.with.iter().flat_map(|with| &with.cte_tables);
         let names = ctes.map(|cte| normalized(&cte.alias.name)).collect();
         self.enclosing.push(EnclosingQuery { names, visited: 0 });
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+        // `SELECT ... INTO` creates a table.
+        if select.into.is_some() {
+            self.rejected = true;
+            return ControlFlow::Break(());
+        }
         ControlFlow::Continue(())
     }
 

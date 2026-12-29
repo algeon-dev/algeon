@@ -128,7 +128,7 @@ impl TableProvider for AlgeonVersionProvider {
         )?;
         let input =
             MemTable::try_new(version_schema(), vec![vec![batch]])?.scan(state, projection, filters, limit).await?;
-        Ok(cpu_physical_boundary(input))
+        Ok(cpu_physical_boundary(input, ALGEON_VERSION_FUNCTION))
     }
 }
 

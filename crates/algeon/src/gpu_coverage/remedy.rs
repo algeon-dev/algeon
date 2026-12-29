@@ -10,7 +10,7 @@ use query_planning::plan::NativePlanCostReason;
 
 use super::model::{QueryGpuRemedy, QueryGpuRemedyKind};
 #[cfg(test)]
-use crate::capability::{CapabilityReason, EXCLUDE_UNSUPPORTED_TYPE, FILTER_OUT_NULLS};
+use crate::capability::{CapabilityReason, EXCLUDE_UNSUPPORTED_TYPE, FILTER_OUT_NULLS, STORE_AS_PARQUET};
 
 /// A numeric relation column whose accepted types include `Float64`.
 pub(crate) const CAST_TO_DOUBLE: QueryGpuRemedy = QueryGpuRemedy::new(
@@ -115,11 +115,12 @@ pub(super) const fn cost_remedy(reason: NativePlanCostReason) -> QueryGpuRemedy 
 /// rejects nothing, so its remedies are left out.
 #[cfg(test)]
 pub(crate) fn rejection_remedies() -> Vec<QueryGpuRemedy> {
-    let of_reasons = CapabilityReason::ALL.iter().map(|reason| reason.facts().remedy);
+    let of_reasons = CapabilityReason::ALL.iter().filter_map(|reason| reason.facts().remedy);
     of_reasons
         .chain([
             FILTER_OUT_NULLS,
             EXCLUDE_UNSUPPORTED_TYPE,
+            STORE_AS_PARQUET,
             CAST_TO_DOUBLE,
             CAST_PARAMETER,
             PROVIDE_RELATION_COLUMN,
@@ -136,16 +137,7 @@ mod tests {
     use query_planning::plan::NativePlanCostReason;
 
     use super::{cost_remedy, rejection_remedies};
-    use crate::{capability::CapabilityReason, error::MAX_LOG_SAFE_FACT_VALUE_BYTES};
-
-    #[test]
-    fn every_capability_reason_has_a_stable_nonempty_remedy() {
-        for reason in CapabilityReason::ALL {
-            let remedy = reason.facts().remedy;
-            assert!(!remedy.code.is_empty(), "{reason:?}");
-            assert!(!remedy.guidance.is_empty(), "{reason:?}");
-        }
-    }
+    use crate::error::MAX_LOG_SAFE_FACT_VALUE_BYTES;
 
     /// The status metadata and the statistics have the same limit, and show
     /// the remedy of a refused plan under `native_required`, without the
@@ -154,6 +146,7 @@ mod tests {
     fn every_remedy_is_whole_and_true_on_every_surface() {
         for remedy in rejection_remedies() {
             let (code, guidance) = (remedy.code, remedy.guidance);
+            assert!(!code.is_empty() && !guidance.is_empty(), "{code}: {guidance}");
             assert!(guidance.len() <= MAX_LOG_SAFE_FACT_VALUE_BYTES, "{code} has {} bytes", guidance.len());
             assert!(guidance.is_ascii(), "{code}");
             let lower = guidance.to_lowercase();

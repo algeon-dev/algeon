@@ -79,7 +79,7 @@ impl TableProvider for GpuCoverageProvider {
             vec![vec![coverage_batch(&coverage, ExplainGpuOutputMode::Rows, None)?]],
         )?;
         let input = table.scan(state, projection, filters, limit).await?;
-        Ok(cpu_physical_boundary(input))
+        Ok(cpu_physical_boundary(input, ALGEON_EXPLAIN_COVERAGE_FUNCTION))
     }
 }
 

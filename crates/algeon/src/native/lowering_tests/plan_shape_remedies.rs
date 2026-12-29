@@ -276,7 +276,7 @@ fn exact_statistical_mode_names_the_aggregate_over_partitioned_input() {
     let single = stddev_over(vec![vec![batch]]);
     assert_eq!(floating_statistical_aggregate_input_is_partitioned(single.as_ref()), None);
 
-    let remedy = CapabilityReason::NativeExactStatisticalInputPartitioned.facts().remedy;
+    let remedy = CapabilityReason::NativeExactStatisticalInputPartitioned.facts().remedy.unwrap();
     assert_eq!(remedy.kind, QueryGpuRemedyKind::ConfigAction);
     assert!(remedy.guidance.contains("gpu_native_tolerant"), "{}", remedy.guidance);
 }

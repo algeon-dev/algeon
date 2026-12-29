@@ -313,10 +313,9 @@ fn candidate_outcomes_retain_shape_families_for_unsupported_candidates() {
     assert_eq!(outcomes[0].reason_kind, Some(QueryGpuCandidateReasonKind::Expression));
 }
 
-/// Query planning refuses the condition of a join after native lowering
-/// accepted its expressions. That candidate has no remedy either.
+/// The contract names a limit, and no one change to the query avoids it.
 #[test]
-fn a_join_condition_that_query_planning_refuses_has_no_remedy() {
+fn a_plan_that_a_compiled_contract_refuses_has_no_remedy() {
     let refused = |reason| CandidateOutcome::NotSupported {
         candidate: GpuCandidate::new("HashJoinExec", 1),
         capability_reason: CapabilityReason::NativeCompiledPipelineUnsupported,
@@ -333,7 +332,7 @@ fn a_join_condition_that_query_planning_refuses_has_no_remedy() {
     let outcomes = candidate_outcomes_from_report(&report);
 
     let codes = outcomes.iter().map(|outcome| outcome.remedy.as_ref().map(|remedy| remedy.code));
-    assert_eq!(codes.collect::<Vec<_>>(), [None, Some("compiled_contract_gap")]);
+    assert_eq!(codes.collect::<Vec<_>>(), [None, None]);
     // `reason` is the candidate's, so the contract that refused it has another
     // key.
     for outcome in &outcomes {
@@ -1107,6 +1106,18 @@ mod cugraph {
             }
             ctx.register_parquet(table, path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
         }
+        std::fs::write(directory.join("one.csv"), "a,b\n1,2\n").unwrap();
+        std::fs::write(directory.join("one.json"), "{\"a\": 1, \"b\": 2}\n").unwrap();
+        let files = directory.display();
+        for statement in [
+            format!("CREATE EXTERNAL TABLE one_csv STORED AS CSV LOCATION '{files}/one.csv'"),
+            format!("CREATE EXTERNAL TABLE one_json STORED AS JSON LOCATION '{files}/one.json'"),
+            format!("CREATE EXTERNAL TABLE sorted STORED AS PARQUET WITH ORDER (a) LOCATION '{files}/one_schema'"),
+            format!("COPY (SELECT 1 AS a, '7' AS p) TO '{files}/parts/' STORED AS PARQUET PARTITIONED BY (p)"),
+            format!("CREATE EXTERNAL TABLE parts STORED AS PARQUET PARTITIONED BY (p) LOCATION '{files}/parts/'"),
+        ] {
+            ctx.sql(&statement).await.unwrap().collect().await.unwrap();
+        }
         ctx.sql("COPY (SELECT 1 AS a, 2 AS b) TO 'memory://staged/remote.parquet' STORED AS PARQUET")
             .await
             .unwrap()
@@ -1138,14 +1149,6 @@ mod cugraph {
     #[tokio::test]
     async fn a_query_that_follows_its_remedy_is_not_rejected_again() {
         const PAGERANK: &str = "SELECT * FROM cugraph_pagerank(edges => (SELECT {columns} FROM edges))";
-        // No query below gets these.
-        const NAMES_NO_CHANGE: [&str; 5] = [
-            "compiled_contract_gap",
-            "engine_gap",
-            "fragment_parent_contract_gap",
-            "ordered_output_gap",
-            "partition_sort_gap",
-        ];
         const NEEDS_A_REMOTE_STORE: [&str; 1] = ["cache_remote_footers"];
         // DataFusion pushes only filters that native lowering reads or that it
         // rejects by their expression.
@@ -1198,6 +1201,13 @@ mod cugraph {
                 same,
             ),
             ("unify_file_schemas", edited("SELECT a FROM two_schemas", "SELECT a FROM one_schema"), same, same),
+            ("store_as_parquet", edited("SELECT a FROM one_csv", "SELECT a FROM one_schema"), same, same),
+            (
+                "engine_gap",
+                edited("SELECT a FROM sorted ORDER BY a LIMIT 1", "SELECT a FROM one_schema ORDER BY a LIMIT 1"),
+                same,
+                same,
+            ),
             ("stage_local_parquet", edited("SELECT a FROM remote", "SELECT a FROM one_schema"), same, same),
             (
                 "cast_to_double",
@@ -1250,9 +1260,96 @@ mod cugraph {
         // The engine rejects the values of these calls while they run, and the
         // Flight SQL tests follow the remedies.
         let followed = followed.chain(RUN_TIME_REMEDIES.map(|remedy| remedy.code));
-        let known =
-            followed.chain(NAMES_NO_CHANGE).chain(NEEDS_A_REMOTE_STORE).chain(NO_SQL_REACHES).collect::<BTreeSet<_>>();
+        let known = followed.chain(NEEDS_A_REMOTE_STORE).chain(NO_SQL_REACHES).collect::<BTreeSet<_>>();
         assert_eq!(known, declared, "a new remedy needs a query here that follows it");
+    }
+
+    /// The subject is what the query has to change, by the name that the user
+    /// knows, and the remedy is right for it.
+    #[tokio::test]
+    async fn a_rejection_names_the_part_of_the_query_that_blocks_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut defects = Vec::new();
+        for (sql, subject, remedy, corrected) in [
+            (
+                "SELECT * FROM one_csv",
+                "CSV scan of 1 object in `file:///`",
+                Some("store_as_parquet"),
+                "SELECT * FROM one_schema",
+            ),
+            (
+                "SELECT * FROM one_json",
+                "JSON scan of 1 object in `file:///`",
+                Some("store_as_parquet"),
+                "SELECT * FROM one_schema",
+            ),
+            (
+                "SELECT CAST(p AS BIGINT) FROM parts",
+                "source column `p` with Arrow type `Dictionary(UInt16, Utf8)`",
+                Some("exclude_unsupported_type"),
+                "SELECT a FROM parts",
+            ),
+            (
+                "SELECT 1 FROM items, edges",
+                "a cross join of which the query reads no column",
+                Some("unsupported_operator_gap"),
+                "SELECT items.k FROM items, edges",
+            ),
+            (
+                "SELECT count(*) FROM items CROSS JOIN edges WHERE v > 1",
+                "a cross join of which the query reads no column",
+                Some("unsupported_operator_gap"),
+                "SELECT count(k) FROM items CROSS JOIN edges WHERE v > 1",
+            ),
+            (
+                "SELECT avg(CAST(v AS DECIMAL(38, 10))) FROM items",
+                "aggregate function avg with the result type Decimal256(42, 14)",
+                Some("cast_or_exclude_type"),
+                "SELECT avg(CAST(v AS DOUBLE)) FROM items",
+            ),
+            (
+                "SELECT k, median(v) FROM items GROUP BY ROLLUP(k)",
+                "aggregate function median in a grouping set aggregate",
+                Some("unsupported_operator_gap"),
+                "SELECT k, median(v) FROM items GROUP BY k",
+            ),
+            (
+                "SELECT count(DISTINCT bin) FROM items",
+                "source column `bin` with Arrow type `BinaryView`",
+                Some("exclude_unsupported_type"),
+                "SELECT count(DISTINCT v) FROM items",
+            ),
+            (
+                "SELECT count(k) FROM items, gpu_list_functions() WHERE v > 1",
+                "metadata function gpu_list_functions",
+                Some("unsupported_operator_gap"),
+                "SELECT count(k) FROM items WHERE v > 1",
+            ),
+            (
+                "(SELECT k FROM items ORDER BY k LIMIT 3) UNION ALL (SELECT src FROM edges ORDER BY src LIMIT 2)",
+                "declared output ordering `k ASC NULLS LAST`",
+                None,
+                "(SELECT k FROM items ORDER BY k LIMIT 3) UNION ALL (SELECT src FROM edges ORDER BY src LIMIT 2) ORDER BY k",
+            ),
+        ] {
+            let coverage = validate_query(&remedy_context(ONE_PARTITION, directory.path()).await, sql).await.unwrap();
+            let blocked = coverage
+                .candidate_outcomes
+                .iter()
+                .find(|outcome| outcome.selection == CandidateOutcomeKind::NotSupported);
+            let text =
+                blocked.and_then(|outcome| outcome.blocking.as_ref()).map(|blocking| blocking.text().to_string());
+            let code = blocked.and_then(|outcome| outcome.remedy).map(|remedy| remedy.code);
+            if (text.as_deref(), code) != (Some(subject), remedy) {
+                defects.push(format!("{sql}: {text:?}, {code:?}"));
+            }
+            let coverage =
+                validate_query(&remedy_context(ONE_PARTITION, directory.path()).await, corrected).await.unwrap();
+            if coverage.gpu_path() != "native" {
+                defects.push(format!("{corrected}: {}", coverage.to_json()));
+            }
+        }
+        assert!(defects.is_empty(), "{defects:#?}");
     }
 
     /// An in-memory table keeps its partitions, so the setting does not remove

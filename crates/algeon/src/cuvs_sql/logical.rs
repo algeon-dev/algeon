@@ -21,7 +21,7 @@ use crate::{
     error::Result,
     gpu_functions::{
         GpuFunctionInvocation,
-        dense_relation::{RelationPassthrough, known_row_count},
+        dense_relation::{RelationPassthrough, feature_column_types, feature_list_types, known_row_count},
         fmt_input_orderings, input_ordering_expressions, input_orderings_with_expressions,
     },
 };
@@ -232,7 +232,8 @@ pub(super) fn relation_facts(
                 "cuVS options binding order does not match the relation arguments",
             ));
         }
-        let (id_type, dimension, element) = validate_relation_binding(operation, input.schema(), binding)?;
+        let first = bindings.first().filter(|first| first.relation_role() != role);
+        let (id_type, dimension, element) = validate_relation_binding(operation, input.schema(), binding, first)?;
         id_types.push(id_type);
         dimensions.push(dimension);
         elements.push(element);
@@ -321,6 +322,7 @@ fn validate_relation_binding(
     operation: CuvsOperation,
     schema: &DFSchema,
     binding: &CuvsVectorRelationBinding,
+    first: Option<&CuvsVectorRelationBinding>,
 ) -> Result<(DataType, Option<usize>, VectorElementType)> {
     let role = binding.relation_role().as_str();
     let id = relation_field(operation, role, schema, binding.id())?;
@@ -337,10 +339,12 @@ fn validate_relation_binding(
 
     match binding.vector() {
         DenseVectorBinding::Columns(columns) => {
+            let first = first.map(CuvsVectorRelationBinding::vector);
+            let expected = feature_column_types(&supported_vector_elements(operation), columns, first);
             let mut element = None;
             for column in columns {
                 let field = relation_field(operation, role, schema, column)?;
-                let current = require_supported_vector_element(operation, role, column, field)?;
+                let current = require_supported_vector_element(operation, role, field, field, &expected)?;
                 if element.is_some_and(|element| element != current) {
                     return Err(invalid_call(
                         operation,
@@ -356,22 +360,17 @@ fn validate_relation_binding(
         },
         DenseVectorBinding::VectorColumn(column) => {
             let field = relation_field(operation, role, schema, column)?;
+            let expected = feature_list_types(&supported_vector_elements(operation));
             match field.data_type() {
                 DataType::FixedSizeList(element, dimension) if *dimension > 0 => {
-                    let element = require_supported_vector_element(operation, role, column, element)?;
+                    let element = require_supported_vector_element(operation, role, field, element, &expected)?;
                     Ok((id_type, Some(*dimension as usize), element))
                 },
                 DataType::List(element) | DataType::LargeList(element) => {
-                    let element = require_supported_vector_element(operation, role, column, element)?;
+                    let element = require_supported_vector_element(operation, role, field, element, &expected)?;
                     Ok((id_type, None, element))
                 },
-                actual => Err(unsupported_type(
-                    operation,
-                    role,
-                    column,
-                    actual,
-                    format!("FixedSizeList, List, or LargeList with {} elements", supported_vector_elements(operation)),
-                )),
+                actual => Err(unsupported_type(operation, role, column, actual, expected)),
             }
         },
     }
@@ -387,17 +386,18 @@ fn supported_vector_elements(operation: CuvsOperation) -> String {
         .join(", ")
 }
 
+/// The element type of the feature column `field`, whose elements have the type
+/// of `element`: the column itself, or the values of its lists.
 fn require_supported_vector_element(
     operation: CuvsOperation,
     role: &'static str,
-    name: &str,
     field: &FieldRef,
+    element: &FieldRef,
+    expected: &str,
 ) -> Result<VectorElementType> {
-    let element = VectorElementType::from_data_type(field.data_type())
+    let element = VectorElementType::from_data_type(element.data_type())
         .filter(|element| operation.descriptor().element_support(*element).is_some())
-        .ok_or_else(|| {
-            unsupported_type(operation, role, name, field.data_type(), supported_vector_elements(operation))
-        })?;
+        .ok_or_else(|| unsupported_type(operation, role, field.name(), field.data_type(), expected))?;
     Ok(element)
 }
 

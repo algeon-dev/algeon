@@ -40,8 +40,12 @@ use std::sync::Arc;
 use arrow::datatypes::{FieldRef as ArrowFieldRef, SchemaRef as ArrowSchemaRef};
 use cudf::interop::arrow_host::is_supported_arrow_type;
 use datafusion::{
+    datasource::{physical_plan::FileScanConfig, source::DataSourceExec},
     physical_expr::{LexOrdering, PhysicalExpr},
-    physical_plan::ExecutionPlan,
+    physical_plan::{
+        ExecutionPlan,
+        aggregates::{AggregateExec, AggregateMode},
+    },
 };
 use excluded_rows::attach_excluded_rows;
 pub(crate) use expression_contract::{
@@ -82,12 +86,12 @@ pub(crate) use source::{
 };
 use struct_fields::read_struct_fields_as_columns;
 pub(crate) use validate::floating_statistical_aggregate_input_is_partitioned;
-use validate::native_zero_column_count_source_is_safe;
+use validate::{native_zero_column_count_source_is_safe, written_function_name};
 
 use crate::{
     capability::CapabilityReason,
     error::{Error, ErrorCode, Result},
-    report::{NotSupportedDetail, PlanBlocker, PlanningReport, UnsupportedColumnDetail},
+    report::{AggregateDefect, NotSupportedDetail, PlanBlocker, PlanningReport, UnsupportedColumnDetail},
 };
 
 /// Rejection raised while lowering a normalized candidate.
@@ -385,10 +389,13 @@ fn lower_physical_plan_to_native_with_mode(
                     error,
                 )),
                 Err(LoweringFailure::Rejected(rejection)) => {
-                    let column = (rejection.reason() == CapabilityReason::UnsupportedType)
+                    let of_type = rejection.reason() == CapabilityReason::UnsupportedType;
+                    let aggregate = of_type.then(|| unsupported_aggregate_result(plan.as_ref())).flatten();
+                    let column = (of_type && aggregate.is_none())
                         .then(|| unsupported_column_for_normalized_plan(&normalized, plan.schema()))
                         .flatten();
-                    let (reason, detail) = rejection.into_detail(column);
+                    let (reason, mut detail) = rejection.into_detail(column);
+                    detail.blocker = aggregate.map(Box::new).or(detail.blocker);
                     let mut report = PlanningReport::new();
                     report.push_not_supported_with_detail(normalized.candidate.clone(), reason, detail);
                     Ok(NativeLoweringResult {
@@ -444,6 +451,30 @@ fn unsupported_column_for_normalized_plan(
         .or_else(|| unsupported_column_for_input(&normalized.input))
 }
 
+/// An aggregate of `plan` that returns a type without a native form for an
+/// argument that has one. The columns above it have the type of its result,
+/// but a change to them removes nothing.
+fn unsupported_aggregate_result(plan: &dyn ExecutionPlan) -> Option<PlanBlocker> {
+    // A partial stage returns state columns in place of results.
+    let aggregate =
+        plan.downcast_ref::<AggregateExec>().filter(|aggregate| *aggregate.mode() != AggregateMode::Partial);
+    let of_node = aggregate.and_then(|aggregate| {
+        let schema = aggregate.schema();
+        let results = schema.fields().iter().skip(schema.fields().len().checked_sub(aggregate.aggr_expr().len())?);
+        let mut calls = aggregate.aggr_expr().iter().zip(results).filter(|(call, result)| {
+            let arguments = call.expressions();
+            let mut types = arguments.iter().map(|argument| argument.data_type(&aggregate.input_schema()));
+            !is_supported_arrow_type(result.data_type())
+                && types.all(|data_type| data_type.is_ok_and(|data_type| is_supported_arrow_type(&data_type)))
+        });
+        calls.next().map(|(call, result)| PlanBlocker::Aggregate {
+            function: written_function_name(call).to_string(),
+            defect: AggregateDefect::ResultType(result.data_type().clone()),
+        })
+    });
+    of_node.or_else(|| plan.children().into_iter().find_map(|child| unsupported_aggregate_result(child.as_ref())))
+}
+
 /// The aggregate below the root projections, sorts and limits.
 fn root_aggregate<'n, 'a>(input: &'n NormalizedNativeInput<'a>) -> Option<&'n NormalizedNativeAggregate<'a>> {
     match input {
@@ -465,6 +496,7 @@ fn unsupported_column_for_input(input: &NormalizedNativeInput<'_>) -> Option<Uns
                 return Some(detail);
             }
             unsupported_column_for_schema(&source.scan.schema(), "source")
+                .or_else(|| unsupported_column_for_scan_projection(source.scan))
         },
         NormalizedNativeInput::GpuResidentSource(source) => {
             unsupported_column_for_schema(&source.source_exec.schema(), "source")
@@ -488,8 +520,10 @@ fn unsupported_column_for_input(input: &NormalizedNativeInput<'_>) -> Option<Uns
         },
         NormalizedNativeInput::Limit(limit) => unsupported_column_for_input(&limit.input),
         NormalizedNativeInput::Aggregate(aggregate) => {
-            unsupported_column_for_schema(&aggregate.aggregate_output_schema, "aggregate")
-                .or_else(|| unsupported_column_for_input(&aggregate.input))
+            // DataFusion renames the keys of a grouping that it adds for a
+            // `DISTINCT` call, and the input has the name of the table.
+            unsupported_column_for_input(&aggregate.input)
+                .or_else(|| unsupported_column_for_schema(&aggregate.aggregate_output_schema, "aggregate"))
         },
         NormalizedNativeInput::Sort(sort) => sort
             .sort
@@ -512,6 +546,15 @@ fn unsupported_column_for_input(input: &NormalizedNativeInput<'_>) -> Option<Uns
         NormalizedNativeInput::Union(union) => unsupported_column_for_schema(&union.union.schema(), "union")
             .or_else(|| union.inputs.iter().find_map(unsupported_column_for_input)),
     }
+}
+
+/// A column of the table, such as a partition column, that the expressions of a
+/// scan read and its output does not have.
+fn unsupported_column_for_scan_projection(scan: &DataSourceExec) -> Option<UnsupportedColumnDetail> {
+    let file_source = scan.data_source().downcast_ref::<FileScanConfig>()?.file_source();
+    let table = file_source.table_schema().table_schema();
+    let projection = file_source.projection()?;
+    projection.iter().find_map(|output| unsupported_column_for_expression(&output.expr, table, "source"))
 }
 
 fn unsupported_column_for_expression(

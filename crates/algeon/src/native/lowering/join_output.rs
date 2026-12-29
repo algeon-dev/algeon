@@ -20,9 +20,10 @@ use super::{
 use crate::{
     capability::CapabilityReason,
     native::{
-        LoweringFailure,
+        LoweringFailure, LoweringRejection,
         normalize::{NormalizedNativeCrossJoin, NormalizedNativeHashJoin, NormalizedNativeNestedLoopJoin},
     },
+    report::PlanBlocker,
 };
 
 /// Join output projection plus the exact DataFusion output schema requested by
@@ -140,8 +141,9 @@ fn hidden_row_count_preserving_output(
     canonical: CanonicalJoin,
 ) -> Result<JoinOutputColumns, LoweringFailure> {
     const HIDDEN_JOIN_ROW_PRESENCE_COLUMN: &str = "__algeon_native_join_row_presence";
-    let (datafusion_side, input, input_binding) =
-        hidden_row_count_input(left, right, canonical).ok_or(CapabilityReason::UnsupportedExpression)?;
+    let (datafusion_side, input, input_binding) = hidden_row_count_input(left, right, canonical).ok_or_else(|| {
+        LoweringRejection::blocked_by(CapabilityReason::UnsupportedOperator, PlanBlocker::JoinWithoutColumns)
+    })?;
     let native_side = canonical.native_side_for_datafusion_side(datafusion_side)?;
     let input_ordinal = match native_side {
         NativeJoinSide::Left => 0,

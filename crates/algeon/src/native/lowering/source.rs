@@ -6,7 +6,10 @@ use std::{
 use arrow::datatypes::{Schema, SchemaRef};
 use datafusion::{
     common::Constraint,
-    datasource::{physical_plan::ParquetSource, source::DataSourceExec},
+    datasource::{
+        physical_plan::{FileScanConfig, ParquetSource},
+        source::DataSourceExec,
+    },
     physical_expr::{PhysicalExpr, expressions::Column, projection::ProjectionExprs},
     physical_plan::{ExecutionPlan, filter::FilterExec},
 };
@@ -50,7 +53,8 @@ pub(super) fn lower_source_input(
             // A source rejection names the scan, so a `NativeRequired` error
             // carries the reason and its subject.
             LoweringFailure::Rejected(rejection)
-                if rejection.reason().facts().triage == TriageCode::UnsupportedSource =>
+                if rejection.reason().facts().triage == TriageCode::UnsupportedSource
+                    || source.scan.downcast_to_file_source::<ParquetSource>().is_none() =>
             {
                 LoweringFailure::Rejected(rejection.or_blocked_by(|| source_blocker(source.scan)))
             },
@@ -60,8 +64,8 @@ pub(super) fn lower_source_input(
 }
 
 fn source_blocker(scan: &DataSourceExec) -> PlanBlocker {
-    match scan.downcast_to_file_source::<ParquetSource>() {
-        Some((file_scan, _)) => {
+    match scan.data_source().downcast_ref::<FileScanConfig>() {
+        Some(file_scan) => {
             let objects = file_scan
                 .file_groups
                 .iter()
@@ -69,6 +73,7 @@ fn source_blocker(scan: &DataSourceExec) -> PlanBlocker {
                 .map(|file| &file.object_meta.location)
                 .collect::<BTreeSet<_>>();
             PlanBlocker::Source {
+                file_format: file_scan.file_source().file_type().to_string(),
                 object_store_url: file_scan.object_store_url.as_str().to_string(),
                 object_count: objects.len(),
             }

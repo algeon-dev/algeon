@@ -26,7 +26,9 @@ use crate::{
     error::{ClientDetail, Result},
     gpu_functions::{
         GpuFunctionInvocation,
-        dense_relation::{RelationPassthrough, known_row_count, passthrough_names},
+        dense_relation::{
+            RelationPassthrough, feature_column_types, feature_list_types, known_row_count, passthrough_names,
+        },
         fmt_input_orderings, input_ordering_expressions, input_orderings_with_expressions,
     },
 };
@@ -215,7 +217,8 @@ pub(super) fn relation_facts(
         if role == "predict" && (binding.label().is_some() || has_label) {
             return Err(invalid_call(operation, "predict_relation_has_label", "cuML predict relation must omit label"));
         }
-        let dimension = feature_dimension(operation, input, role, binding.features())?;
+        let first = bindings.first().map(CumlRelationBinding::features).filter(|_| !dimensions.is_empty());
+        let dimension = feature_dimension(operation, input, role, binding.features(), first)?;
         if operation == CumlOperation::Tsvd && matches!(dimension, Some(0 | 1)) {
             return Err(invalid_call(
                 operation,
@@ -251,33 +254,30 @@ fn feature_dimension(
     input: &LogicalPlan,
     role: &'static str,
     features: &DenseVectorBinding,
+    first: Option<&DenseVectorBinding>,
 ) -> Result<Option<usize>> {
     match features {
         DenseVectorBinding::Columns(columns) => {
+            let expected = feature_column_types(&supported_elements(operation), columns, first);
             for column in columns {
                 let field = relation_field(operation, role, input.schema(), column)?;
-                require_feature_element(operation, role, column, field)?;
+                require_feature_element(operation, role, field, field, &expected)?;
             }
             Ok(Some(columns.len()))
         },
         DenseVectorBinding::VectorColumn(column) => {
             let field = relation_field(operation, role, input.schema(), column)?;
+            let expected = feature_list_types(&supported_elements(operation));
             match field.data_type() {
                 DataType::FixedSizeList(element, dimension) if *dimension > 0 => {
-                    require_feature_element(operation, role, column, element)?;
+                    require_feature_element(operation, role, field, element, &expected)?;
                     Ok(Some(*dimension as usize))
                 },
                 DataType::List(element) | DataType::LargeList(element) => {
-                    require_feature_element(operation, role, column, element)?;
+                    require_feature_element(operation, role, field, element, &expected)?;
                     Ok(None)
                 },
-                actual => Err(unsupported_type(
-                    operation,
-                    role,
-                    column,
-                    actual,
-                    format!("FixedSizeList, List, or LargeList with {} elements", supported_elements(operation)),
-                )),
+                actual => Err(unsupported_type(operation, role, column, actual, expected)),
             }
         },
     }
@@ -424,13 +424,20 @@ fn bind_forest_features(
     options.with_feature_columns(operation, binding.relation_role(), names)
 }
 
-/// Accepts a wide feature column, or a list column's element field, of an
-/// element type the operation declares. The descriptor's `feature_conversion`
-/// says how execution converts these features for the native call.
-fn require_feature_element(operation: CumlOperation, role: &'static str, name: &str, field: &FieldRef) -> Result<()> {
+/// Accepts the feature column `field` if its elements have a type that the
+/// operation declares. `element` is the column itself or the values of its
+/// lists. The descriptor's `feature_conversion` says how execution converts
+/// these features for the native call.
+fn require_feature_element(
+    operation: CumlOperation,
+    role: &'static str,
+    field: &FieldRef,
+    element: &FieldRef,
+    expected: &str,
+) -> Result<()> {
     let supported = operation.descriptor().vector_element_support;
-    if VectorElementType::from_data_type(field.data_type()).is_none_or(|element| !supported.contains(&element)) {
-        return Err(unsupported_type(operation, role, name, field.data_type(), supported_elements(operation)));
+    if VectorElementType::from_data_type(element.data_type()).is_none_or(|element| !supported.contains(&element)) {
+        return Err(unsupported_type(operation, role, field.name(), field.data_type(), expected));
     }
     Ok(())
 }

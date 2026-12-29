@@ -110,9 +110,10 @@ contains `kind`, `text` and the fields below.
 
 | `kind` | Names | Fields |
 | --- | --- | --- |
-| `operator` | A physical operator with no native counterpart, such as `ScalarSubqueryExec`. | `operator` |
+| `operator` | A physical operator with no native counterpart, such as `ScalarSubqueryExec`, or a cross join of which the query reads no column, as in `SELECT 1 FROM a, b`. | `operator` |
+| `metadata_function` | A metadata function, such as `gpu_list_functions`, in a query that also reads a table. | `function` |
 | `parent_operator` | A DataFusion operator that keeps a contract the native fragment below it would change. | `operator` |
-| `aggregate_function` | An aggregate function and the unsupported part of its use (listed below the table). | `function`, `defect` |
+| `aggregate_function` | An aggregate function and the unsupported part of its use (listed below the table). | `function`, `defect`; `data_type` for a result type |
 | `distributed_aggregate` | Partial and final aggregate stages that differ in group keys, arguments, state fields or output type. | `difference` |
 | `window_function` | A window function and the unsupported part of its use (listed below the table). | `function`, `defect`, `frame` |
 | `unnest` | The part of an `unnest` with no native form (listed below the table). | `defect` |
@@ -125,7 +126,7 @@ contains `kind`, `text` and the fields below.
 | `expression` | A rejected expression, or one the contract could not narrow further. | `expression`, `data_type`; `expression_family`, `contract_reason`, `boundary` and `rule` when plan validation or the compiled pipeline contract rejected it |
 | `column_type` | A column whose Arrow type is not native. The status and the statistics name the fields `unsupported_column`, `unsupported_column_type` and `unsupported_column_role`. | `column`, `data_type`, `role` |
 | `ordering` | The declared output ordering, or the input ordering a window needs, that the native plan cannot reproduce. | `required_by`, `ordering` |
-| `source` | A Parquet scan the native source contract cannot read. The candidate's `native_source_*` reason names the feature. | `object_store_url`, `object_count` |
+| `source` | A file scan that has no native form. Either `file_format` is not `parquet`, or the candidate's `native_source_*` reason names the feature. | `file_format`, `object_store_url`, `object_count` |
 | `compiled_contract` | A rule of the compiled pipeline or plan validation contract, when no operator or expression is the cause. | `contract_reason`, `boundary`, and `rule` when the reason covers several rules |
 
 - An `aggregate_function` defect is the function itself, `DISTINCT`,
@@ -133,7 +134,8 @@ contains `kind`, `text` and the fields below.
   call that needs another order, `IGNORE NULLS`, a `FILTER` that differs
   between stages, an argument count, a percentile or delimiter that is not a
   valid constant, a partial stage, a statistical aggregate beside it, grouping
-  sets, or a partitioned input.
+  sets, a partitioned input, or a result type without a native form. `AVG` of
+  a `DECIMAL(38, 10)` returns a `Decimal256`.
 - A `window_function` defect is the function, a missing `ORDER BY`, a frame,
   `IGNORE NULLS`, or a non-constant offset or default.
 - An `unnest` defect is several list columns, a nested list, a struct column, a
@@ -234,7 +236,9 @@ be wrong.
 - An `unsupported_type` candidate has the code `cast_or_exclude_type` if native
   lowering can cast the operands of the blocking expression, as in
   `date_part('hour', d)` over a `DATE`.
-- It has the code `exclude_unsupported_type` if the subject is a column or a
+- `AVG` of a decimal whose result is too wide has the code
+  `cast_or_exclude_type` too. `AVG(CAST(x AS DOUBLE))` runs.
+- An `unsupported_type` candidate has the code `exclude_unsupported_type` if the subject is a column or a
   cast. Native lowering has no cast from a type that it does not support, such as
   `Binary`, `Decimal256`, `Duration` or a nested list.
 - Any other `unsupported_expression` candidate has the code `rewrite_expression`.
@@ -249,8 +253,16 @@ be wrong.
 | `native_distributed_aggregate_unsupported` | `unsupported_operator_gap` (`engine_gap`) | The stages remain at one partition, or the single-stage aggregate fails native validation. |
 | `native_sort_preserving_merge_unsupported` | `unsupported_operator_gap` (`engine_gap`) | The merge remains at one partition over union branches, or a sort key fails native validation. |
 | `native_exact_statistical_input_partitioned` | `use_tolerant_statistical_mode` (`config_action`) | The remedy names the [`statistical_aggregate_execution_mode`](./server-configuration.mdx#native-settings) setting. |
-| `native_partition_preserving_sort_unsupported`, `native_fragment_parent_contract_unsupported`, `native_ordered_output_unsupported` | `partition_sort_gap`, `fragment_parent_contract_gap`, `ordered_output_gap` (`engine_gap`) | The remedy names the DataFusion operator shape native lowering cannot reproduce. |
-| `native_bounded_join_unsupported`, `native_compiled_pipeline_unsupported` | `compiled_contract_gap` (`engine_gap`) | The blocking subject names the missing contract. A join condition has [no remedy](#remedies-for-expressions). |
+
+The reasons below have no remedy, because the change that helps differs
+between queries.
+
+| `reason_code` | Meaning |
+| --- | --- |
+| `native_partition_preserving_sort_unsupported` | DataFusion sorts each partition separately and does not merge the sorted partitions. One native sort cannot reproduce that order. |
+| `native_fragment_parent_contract_unsupported` | The DataFusion operator above the fragment relies on the schema, boundedness, ordering or distribution of its input, and the native fragment would change it. |
+| `native_ordered_output_unsupported` | The subtree declares an output ordering that native execution cannot restore after a limit, window, union or graph step, or a window needs an input ordering that an aggregate, join or union breaks. |
+| `native_bounded_join_unsupported`, `native_compiled_pipeline_unsupported` | No compiled pipeline contract covers the plan. `blocking.contract_reason` names the missing contract. |
 
 For `set_target_partitions_one`, run
 `SET datafusion.execution.target_partitions = 1` in an embedded session.
@@ -267,6 +279,7 @@ An in-memory table also keeps the partitions it was created with.
 
 | `reason_code` | `remedy_code` (`remedy_kind`) | When it applies |
 | --- | --- | --- |
+| `unsupported_operator` | `store_as_parquet` (`user_action`) | The table has CSV, JSON or other files that are not Parquet. |
 | `native_source_file_schema_mismatch` | `unify_file_schemas` (`user_action`) | The scan's files differ in column names, order or Arrow types, or a file declares optional a column the table declares non-null. |
 | `native_source_remote_footer_unavailable` | `cache_remote_footers` (`config_action`) | Planning found no usable footer in the session's file metadata cache for an `s3://` object. |
 

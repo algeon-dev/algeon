@@ -52,6 +52,7 @@ use crate::{
         gpu_resident_producer_hard_output_row_upper_bound, gpu_resident_producer_input_name,
         gpu_resident_producer_unique_output_key,
     },
+    physical_plan::DataFusionCpuBoundaryExec,
     report::{GpuCandidate, PlanBlocker, SinglePartitionOutcome, UNSUPPORTED_NATIVE_PLAN_OPERATOR, UnnestDefect},
 };
 
@@ -651,10 +652,14 @@ fn normalize_native_input(
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(NormalizedNativeInput::Union(NormalizedNativeUnion { union, inputs }));
     }
+    let blocker = match plan.downcast_ref::<DataFusionCpuBoundaryExec>() {
+        Some(boundary) => PlanBlocker::MetadataFunction(boundary.function()),
+        None => PlanBlocker::Operator(plan.name().to_string()),
+    };
     Err(NativePlanRejection {
         candidate,
         reason: CapabilityReason::UnsupportedOperator,
-        blocker: Box::new(PlanBlocker::Operator(plan.name().to_string())),
+        blocker: Box::new(blocker),
         single_partition: SinglePartitionOutcome::Lowers,
     })
 }

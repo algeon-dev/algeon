@@ -1159,15 +1159,19 @@ async fn unsupported_vector_elements_report_the_operation_support_subset() {
     let table = MemTable::try_new(schema, vec![vec![batch]]).expect("list fixture");
     ctx.register_table("float64_list_vectors", Arc::new(table)).expect("register list fixture");
     let cases = [
-        "SELECT item_id AS id, CAST(d0 AS DOUBLE) AS d0, CAST(d1 AS DOUBLE) AS d1 FROM dataset_vectors",
-        "SELECT id, vector FROM float64_list_vectors",
+        ("SELECT item_id AS id, CAST(d0 AS DOUBLE) AS d0, CAST(d1 AS DOUBLE) AS d1 FROM dataset_vectors", "Float32"),
+        (
+            "SELECT item_id AS id, CAST(d0 AS DOUBLE) AS d0 FROM dataset_vectors",
+            "Float32; FixedSizeList, List, or LargeList with Float32 elements",
+        ),
+        ("SELECT id, vector FROM float64_list_vectors", "FixedSizeList, List, or LargeList with Float32 elements"),
     ];
-    for input in cases {
+    for (input, expected) in cases {
         let sql = format!("SELECT * FROM {CUVS_TOP_K_FUNCTION}(input => ({input}), k => 1, select => 'min')");
         let error = ctx.state().create_logical_plan(&sql).await.expect_err(&sql);
         let typed = error.find_algeon_error().expect("structured unsupported vector element error");
         assert_eq!(typed.code(), ErrorCode::UnsupportedType, "{sql}: {typed:?}");
-        assert_eq!(typed.facts().get("expected_type"), Some("Float32"), "{sql}");
+        assert_eq!(typed.facts().get("expected_type"), Some(expected), "{sql}");
         assert!(typed.message().contains("Float32"), "{sql}: {typed}");
     }
 }

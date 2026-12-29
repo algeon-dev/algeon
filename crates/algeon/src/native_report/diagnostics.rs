@@ -136,6 +136,8 @@ pub(super) fn unsupported_category(reason: CapabilityReason, detail: &NotSupport
 fn plan_blocker_category(blocker: &PlanBlocker) -> Option<String> {
     match blocker {
         PlanBlocker::Operator(name) => Some(format!("operator_{}", stable_operator_identifier(name))),
+        PlanBlocker::MetadataFunction(_) => Some("metadata_function".to_string()),
+        PlanBlocker::JoinWithoutColumns => Some("operator_crossjoin".to_string()),
         PlanBlocker::Aggregate { function, defect } => Some(match defect {
             AggregateDefect::Distinct | AggregateDefect::DistinctWithFilter | AggregateDefect::DistinctWithOrderBy => {
                 "aggregate_distinct".to_string()
@@ -150,7 +152,8 @@ fn plan_blocker_category(blocker: &PlanBlocker) -> Option<String> {
             AggregateDefect::UnsupportedFunction
             | AggregateDefect::PartialStage
             | AggregateDefect::WholeGroupWithStatistical
-            | AggregateDefect::GroupingSets => format!("aggregate_{}", stable_identifier(function)),
+            | AggregateDefect::GroupingSets
+            | AggregateDefect::ResultType(_) => format!("aggregate_{}", stable_identifier(function)),
         }),
         PlanBlocker::Window { function, defect } => match defect {
             WindowDefect::UnsupportedFunction => Some(format!("window_function_{}", stable_identifier(function))),

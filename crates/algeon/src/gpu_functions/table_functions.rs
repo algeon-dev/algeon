@@ -109,6 +109,16 @@ enum MetadataKind {
     Validate { function_name: String, call_json: String },
 }
 
+impl MetadataKind {
+    const fn function(&self) -> &'static str {
+        match self {
+            Self::List => GPU_LIST_FUNCTIONS_FUNCTION,
+            Self::Describe { .. } => GPU_DESCRIBE_FUNCTION_FUNCTION,
+            Self::Validate { .. } => GPU_VALIDATE_CALL_FUNCTION,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct GpuMetadataProvider {
     catalog: Arc<GpuFunctionCatalog>,
@@ -154,7 +164,7 @@ impl TableProvider for GpuMetadataProvider {
         };
         let input =
             MemTable::try_new(self.schema(), vec![vec![batch]])?.scan(state, projection, filters, limit).await?;
-        Ok(cpu_physical_boundary(input))
+        Ok(cpu_physical_boundary(input, self.kind.function()))
     }
 }
 

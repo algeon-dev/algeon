@@ -660,6 +660,27 @@ impl DenseRelationFunction {
     }
 }
 
+/// The types that the feature column `columns` of a relation accepts, for a
+/// function that computes with `elements`.
+///
+/// Several columns are one scalar each. A single column can also be a list,
+/// and has to be one if the relation before it in the call, `first`, has a list
+/// or several columns.
+pub(crate) fn feature_column_types(elements: &str, columns: &[String], first: Option<&DenseVectorBinding>) -> String {
+    let list = feature_list_types(elements);
+    match (columns, first) {
+        ([_], None) => format!("{elements}; {list}"),
+        ([_], Some(DenseVectorBinding::Columns(first))) if first.len() == 1 => elements.to_string(),
+        ([_], Some(_)) => list,
+        _ => elements.to_string(),
+    }
+}
+
+/// The types that one list column with all features of a relation accepts.
+pub(crate) fn feature_list_types(elements: &str) -> String {
+    format!("FixedSizeList, List, or LargeList with {elements} elements")
+}
+
 /// Types that GPU operators keep unchanged, as the data type reference lists them.
 const PASSTHROUGH_TYPES: &str = "Boolean, integers, Float32, Float64, Decimal32, Decimal64, Decimal128, strings, dates, times, timestamps, durations, and lists of Booleans, numbers or strings";
 

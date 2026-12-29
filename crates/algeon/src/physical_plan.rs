@@ -9,8 +9,8 @@ use datafusion::{
     physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream},
 };
 
-pub(crate) fn cpu_physical_boundary(input: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
-    Arc::new(DataFusionCpuBoundaryExec::new(input))
+pub(crate) fn cpu_physical_boundary(input: Arc<dyn ExecutionPlan>, function: &'static str) -> Arc<dyn ExecutionPlan> {
+    Arc::new(DataFusionCpuBoundaryExec::new(input, function))
 }
 
 /// Transparent node marking a subtree native planning leaves on DataFusion.
@@ -21,12 +21,19 @@ pub(crate) fn cpu_physical_boundary(input: Arc<dyn ExecutionPlan>) -> Arc<dyn Ex
 #[derive(Debug)]
 pub(crate) struct DataFusionCpuBoundaryExec {
     input: Arc<dyn ExecutionPlan>,
+    /// The SQL name of the table function, which a report names in place of
+    /// this operator.
+    function: &'static str,
     properties: Arc<PlanProperties>,
 }
 
 impl DataFusionCpuBoundaryExec {
-    pub(crate) fn new(input: Arc<dyn ExecutionPlan>) -> Self {
-        Self { properties: Arc::clone(input.properties()), input }
+    pub(crate) fn new(input: Arc<dyn ExecutionPlan>, function: &'static str) -> Self {
+        Self { properties: Arc::clone(input.properties()), input, function }
+    }
+
+    pub(crate) fn function(&self) -> &'static str {
+        self.function
     }
 
     #[cfg(test)]
@@ -65,7 +72,7 @@ impl ExecutionPlan for DataFusionCpuBoundaryExec {
         let [input] = children.try_into().map_err(|children: Vec<Arc<dyn ExecutionPlan>>| {
             DataFusionError::Internal(format!("coverage CPU boundary expected one child, got {}", children.len()))
         })?;
-        Ok(Arc::new(Self::new(input)))
+        Ok(Arc::new(Self::new(input, self.function)))
     }
 
     fn execute(&self, partition: usize, task_context: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
@@ -110,7 +117,7 @@ mod tests {
         let schema = Arc::new(Schema::new(vec![Field::new("a", DataType::Int32, false)]));
         let table = EmptyTable::new(schema);
         let input = table.scan(&ctx.state(), None, &[], None).await.unwrap();
-        let boundary = cpu_physical_boundary(Arc::clone(&input));
+        let boundary = cpu_physical_boundary(Arc::clone(&input), "gpu_list_functions");
 
         assert_eq!(boundary.name(), "DataFusionCpuBoundaryExec");
         assert_eq!(boundary.children().len(), 1);

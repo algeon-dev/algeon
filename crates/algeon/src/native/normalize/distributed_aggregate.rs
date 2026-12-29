@@ -176,10 +176,19 @@ fn distributed_aggregate_pair_defect(
             return Some(aggregate(distinct_defect(partial_expr, partial_filter.is_some())));
         }
         if !kinds_match || !distributed_aggregate_function_is_native_safe(kind) {
-            return Some(aggregate(AggregateDefect::UnsupportedFunction));
+            // Without the grouping sets, the function runs in a single stage.
+            return Some(aggregate(if kind.is_some() && partial_aggregate.group_expr().has_grouping_set() {
+                AggregateDefect::GroupingSets
+            } else {
+                AggregateDefect::UnsupportedFunction
+            }));
         }
         if !distributed_final_output_is_native_safe(final_aggregate, final_expr.name(), kind) {
-            return stages("the final output type has no native form");
+            let schema = final_aggregate.schema();
+            return Some(match schema.field_with_name(final_expr.name()) {
+                Ok(result) => aggregate(AggregateDefect::ResultType(result.data_type().clone())),
+                Err(_) => PlanBlocker::DistributedAggregate("the final output has no such column".to_string()),
+            });
         }
         if final_ordering != partial_ordering {
             return Some(aggregate(AggregateDefect::OrderBy));
