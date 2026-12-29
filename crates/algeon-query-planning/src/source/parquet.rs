@@ -474,6 +474,13 @@ impl LocalParquetSource {
         self.scan_limit.is_none() && !self.count_star_probe
     }
 
+    /// Whether a predicate evaluated above this source may also skip rows or
+    /// row groups in it. A scan limit keeps the first rows the source reads, so
+    /// skipping some lets it keep rows that the predicate should never see.
+    pub(crate) fn selection_can_narrow(&self) -> bool {
+        self.scan_limit.is_none()
+    }
+
     /// Replaces the reader predicate. `max_rows` is a bound proven from the
     /// previous predicate, so it is cleared; diagnostics are rebuilt.
     pub(crate) fn replace_reader_predicate(&mut self, predicate: Option<Expr>) {

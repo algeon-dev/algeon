@@ -261,7 +261,7 @@ where
 
 /// `plan` with each source's static row predicate on the source: a filter
 /// that is a source's only consumer, over a source without a reader
-/// predicate, lends the source its predicate when the source accepts it as a
+/// predicate or a scan limit, lends the source its predicate when the source accepts it as a
 /// reader predicate. Source predicate placement leaves each placed predicate
 /// in such a filter. The filters stay, and node ids are unchanged, so the
 /// view only answers reads.
@@ -279,7 +279,10 @@ fn source_selection_view(plan: &QueryPlan, ctx: AnalysisContext<'_>) -> Result<Q
         let Some(source) = mutable_local_parquet_source(&mut nodes, filter.input) else {
             continue;
         };
-        if source.reader_predicate.is_none() && source.reader_predicate_is_supported(&filter.predicate, ctx) {
+        if source.reader_predicate.is_none()
+            && source.selection_can_narrow()
+            && source.reader_predicate_is_supported(&filter.predicate, ctx)
+        {
             source.reader_predicate = Some(filter.predicate.clone());
             lent = true;
         }

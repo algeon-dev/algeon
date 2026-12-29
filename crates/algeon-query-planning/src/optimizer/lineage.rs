@@ -100,7 +100,8 @@ pub(super) fn lineages_for_column(
     match &node.kind {
         PlanNode::Source(source) => match source.as_ref() {
             SourceNode::LocalParquet(source)
-                if source.scan_limit.is_some() && aggregate_group_key_lineage == AggregateGroupKeyLineage::Consumer =>
+                if !source.selection_can_narrow()
+                    && aggregate_group_key_lineage == AggregateGroupKeyLineage::Consumer =>
             {
                 Vec::new()
             },
@@ -371,7 +372,7 @@ fn local_parquet_lineages_for_column(
     match &node.kind {
         PlanNode::Source(source) => match source.as_ref() {
             SourceNode::LocalParquet(source)
-                if source.scan_limit.is_none() && source.source_column_ref(column_name).is_some() =>
+                if source.selection_can_narrow() && source.source_column_ref(column_name).is_some() =>
             {
                 vec![SourceColumnLineage {
                     source_node_id: node_id,

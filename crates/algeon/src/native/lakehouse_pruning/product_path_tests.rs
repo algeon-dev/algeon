@@ -346,15 +346,21 @@ async fn product_pruning_reads_a_placed_predicate_from_the_filter_above_its_sour
     let mut source = prunable_object_store_source("s3://lakehouse/table/data.parquet", bytes.len(), None);
     let predicate = source.reader_predicate.take().expect("the fixture source has a predicate");
     source.refresh_diagnostics();
-    let mut builder = QueryPlanBuilder::new();
-    let source_node_id = builder.add_source(SourceNode::LocalParquet(source));
-    let filter = builder.add_filter(source_node_id, predicate).unwrap();
-    let plan = builder.finish_with_host_sink(filter).unwrap();
+    // The first row of the limited source is in row group 0, which the filter
+    // rejects. Without that row group the limit would keep a row the filter
+    // admits.
+    for (scan_limit, row_groups) in [(None, Some(&[1][..])), (Some(1), None)] {
+        let mut builder = QueryPlanBuilder::new();
+        let source = source.clone().with_scan_limit(scan_limit);
+        let source_node_id = builder.add_source(SourceNode::LocalParquet(source));
+        let filter = builder.add_filter(source_node_id, predicate.clone()).unwrap();
+        let plan = builder.finish_with_host_sink(filter).unwrap();
 
-    let pruned = prune_native_query_plan(plan, &runtime_env, PlanningPolicy::default()).await.unwrap();
-    let pruned_source = local_parquet_source(&pruned, source_node_id).expect("pruned source should remain present");
-    assert_eq!(pruned_source.files[0].row_groups.as_deref(), Some(&[1][..]));
-    assert_eq!(pruned_source.reader_predicate, None);
+        let pruned = prune_native_query_plan(plan, &runtime_env, PlanningPolicy::default()).await.unwrap();
+        let pruned_source = local_parquet_source(&pruned, source_node_id).expect("pruned source should remain present");
+        assert_eq!(pruned_source.files[0].row_groups.as_deref(), row_groups, "scan limit {scan_limit:?}");
+        assert_eq!(pruned_source.reader_predicate, None);
+    }
     remove_fixture(dir);
 }
 
