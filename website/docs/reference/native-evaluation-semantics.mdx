@@ -81,14 +81,12 @@ fails on DataFusion.
 | Projections, filters and join conditions | Equal to no value, itself included, and neither less nor greater than any value. `NaN IS DISTINCT FROM NaN` is true. | Equal to a `NaN` with the same bits. A `NaN` sorts above every number, or below every number if its sign bit is set. |
 | Equality keys of a join, `GROUP BY` keys, `INTERSECT` and `EXCEPT` | Equal to every `NaN`. | Equal to a `NaN` with the same bits. |
 
-In every join, `IS [NOT] DISTINCT FROM` follows the first row, also where the
-plan uses `IS NOT DISTINCT FROM` as an equality key. With
+DataFusion makes a top-level `IS NOT DISTINCT FROM` an equality key when the
+join has no `=` between its two inputs. The comparison then follows the second
+row, as `=` does. Elsewhere in a join, `IS [NOT] DISTINCT FROM` is a condition
+and follows the first row. With
 `a LEFT JOIN b ON a.k = b.k AND a.x IS DISTINCT FROM b.x`, a `NaN` in `a.x`
 matches a `NaN` in `b.x`. On DataFusion it does not if both have the same bits.
-
-An `EXISTS` or `NOT EXISTS` follows the second row if its only conditions are
-`IS NOT DISTINCT FROM` and they compare every column that the plan reads from
-both inputs. DataFusion plans it as it does `INTERSECT ALL` or `EXCEPT ALL`.
 
 ## Percentiles, collected and selected values {/* #percentiles-and-collected-values */}
 

@@ -304,6 +304,18 @@ impl Sessions {
         strategies
     }
 
+    /// Whether DataFusion plans the null-aware comparisons of the one join of
+    /// `sql` as equality keys, rather than as part of the join condition.
+    async fn null_aware_comparison_is_key(&self, sql: &str) -> bool {
+        let plan = self.cpu.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = displayable(plan.as_ref()).indent(false).to_string();
+        let joins = plan.lines().filter(|line| line.contains("JoinExec")).collect::<Vec<_>>();
+        assert_eq!(joins.len(), 1, "{sql}: {plan}");
+        let is_key = joins[0].contains("NullsEqual: true");
+        assert_ne!(is_key, joins[0].contains("DISTINCT FROM"), "{sql}: {plan}");
+        is_key
+    }
+
     async fn close(self) {
         self.backend.close_and_wait_async(Duration::from_secs(10)).await.unwrap();
     }
@@ -957,27 +969,28 @@ async fn null_aware_comparisons_in_join_conditions_match_datafusion() {
     }
 
     // The two predicates split every pair between them, so neither is NULL.
-    // DataFusion makes the second one a key and keeps the third a condition.
     for value in ["v", "f"] {
         let distinct = format!("l.{value} IS DISTINCT FROM r.{value}");
         let equal = format!("l.{value} IS NOT DISTINCT FROM r.{value}");
-        let mut kept = Vec::new();
-        for condition in [distinct.clone(), equal.clone(), format!("({equal} OR l.id < 0)")] {
+        let mut kept = 0;
+        for condition in [&distinct, &format!("({equal} OR l.id < 0)")] {
             let sql = format!("SELECT l.id, r.id AS rid FROM t l JOIN t r ON {condition}");
-            kept.push(sessions.on_gpu(&sql).await.unwrap().len() - 1);
+            kept += sessions.on_gpu(&sql).await.unwrap().len() - 1;
         }
-        assert_eq!([kept[0] + kept[1], kept[2]], [ROWS * ROWS, kept[1]], "{value}: {kept:?}");
+        assert_eq!(kept, ROWS * ROWS, "{value}");
         let both = format!("SELECT l.id FROM t l JOIN t r ON ({distinct}) = ({equal})");
         assert!(sessions.on_gpu(&both).await.unwrap().is_empty(), "{value}");
     }
     sessions.close().await;
 }
 
-/// A null-aware comparison takes `NaN` as distinct from every value, as native
-/// filters do. DataFusion takes it as equal to a `NaN` with the same bits, so
-/// its query spells the native rule out.
+/// A join condition takes `NaN` as distinct from every value, as native filters
+/// do, and an equality key takes it as equal to every `NaN`. DataFusion takes it
+/// as equal to a `NaN` with the same bits, and the data has one bit pattern. The
+/// expected rows of a key are therefore DataFusion's own, and those of a
+/// condition come from a query that spells the native rule out.
 #[tokio::test]
-async fn null_aware_comparisons_in_joins_take_nan_as_distinct() {
+async fn null_aware_comparisons_take_nan_as_distinct_in_join_conditions_and_equal_in_keys() {
     let _serial = super::root_gpu_fixture::lock();
     let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
     let same = |left: &str, right: &str| {
@@ -986,49 +999,73 @@ async fn null_aware_comparisons_in_joins_take_nan_as_distinct() {
     let case = "CASE WHEN l.k > r.k THEN r.f ELSE l.f END";
     let real = ["CAST(l.f AS REAL)", "CAST(r.f AS REAL)"];
     // DataFusion makes a top-level `IS NOT DISTINCT FROM` a key of a join
-    // without another equality.
-    let conditions = [
-        ("l.f IS DISTINCT FROM r.f".to_string(), format!("NOT {}", same("l.f", "r.f"))),
+    // without an `=` between its inputs. The others are always conditions.
+    let equalities = [
         ("l.f IS NOT DISTINCT FROM r.f".to_string(), same("l.f", "r.f")),
         ("l.f IS NOT DISTINCT FROM r.f AND l.v < r.v".to_string(), format!("{} AND l.v < r.v", same("l.f", "r.f"))),
         (
             "l.f IS NOT DISTINCT FROM r.f AND l.o IS NOT DISTINCT FROM r.o".to_string(),
             format!("{} AND l.o IS NOT DISTINCT FROM r.o", same("l.f", "r.f")),
         ),
-        ("l.f IS NOT DISTINCT FROM r.f OR l.id = r.id".to_string(), format!("{} OR l.id = r.id", same("l.f", "r.f"))),
         (format!("{} IS NOT DISTINCT FROM {}", real[0], real[1]), same(real[0], real[1])),
+        ("l.v IS NOT DISTINCT FROM r.f".to_string(), same("CAST(l.v AS DOUBLE)", "r.f")),
+    ];
+    let conditions = [
+        ("l.f IS DISTINCT FROM r.f".to_string(), format!("NOT {}", same("l.f", "r.f"))),
+        ("l.f IS NOT DISTINCT FROM r.f OR l.id = r.id".to_string(), format!("{} OR l.id = r.id", same("l.f", "r.f"))),
         (
             format!("{} IS DISTINCT FROM r.f", real[0]),
             format!("NOT {}", same("CAST(CAST(l.f AS REAL) AS DOUBLE)", "r.f")),
         ),
-        ("l.v IS NOT DISTINCT FROM r.f".to_string(), same("CAST(l.v AS DOUBLE)", "r.f")),
         (format!("l.f IS DISTINCT FROM {case}"), format!("NOT {}", same("l.f", case))),
     ];
-    let mut cases = Vec::new();
-    for (condition, spelled_out) in &conditions {
-        cases.extend(joins_on(condition).into_iter().map(|(sql, _)| sql).zip(joins_on(spelled_out)));
+    // The query, the query with the rule spelled out, and whether the
+    // comparison is a key.
+    let mut joins = Vec::new();
+    for (comparisons, become_keys) in [(&equalities[..], true), (&conditions[..], false)] {
+        for (comparison, spelled_out) in comparisons {
+            let shapes = joins_on(comparison).into_iter().zip(joins_on(spelled_out));
+            joins.extend(shapes.map(|((sql, strategy), (spelled_out, _))| {
+                (sql, spelled_out, become_keys && strategy.starts_with("bounded_keyless_"))
+            }));
+        }
     }
-    let mut cases = cases.into_iter().map(|(native, (spelled_out, _))| (native, spelled_out)).collect::<Vec<_>>();
     for shape in [
         "SELECT l.id, r.id AS rid FROM {t} l, {t} r WHERE r.id < 40 AND CONDITION ORDER BY 1, 2",
         "SELECT l.id FROM {t} l WHERE l.id < 9 OR EXISTS (SELECT 1 FROM {t} r WHERE r.id < 40 AND CONDITION) ORDER BY 1",
+        "SELECT l.id, EXISTS (SELECT 1 FROM {t} r WHERE r.id < 40 AND CONDITION) AS m FROM {t} l ORDER BY 1",
+        "SELECT count(*) FROM {t} l WHERE EXISTS (SELECT 1 FROM {t} r WHERE r.id < 40 AND CONDITION)",
+        "SELECT count(*) FROM (SELECT DISTINCT l.f FROM {t} l JOIN {t} r ON CONDITION) s",
+        "SELECT count(*) FROM {t} l LEFT ANTI JOIN {t} r ON CONDITION",
     ] {
         let on = |condition: &str| shape.replace("CONDITION", condition);
-        cases.push((on("l.f IS NOT DISTINCT FROM r.f"), on(&same("l.f", "r.f"))));
+        joins.push((on("l.f IS NOT DISTINCT FROM r.f"), on(&same("l.f", "r.f")), true));
     }
-    sessions.assert_equivalent(&cases.iter().map(|(gpu, cpu)| (gpu.as_str(), cpu.as_str())).collect::<Vec<_>>()).await;
-    // Set operations take every `NaN` as equal, as `GROUP BY` does.
-    let set_operation = |operator: &str| {
-        format!("SELECT count(*) FROM (SELECT f FROM {{t}} {operator} SELECT f FROM {{t}} WHERE id < 40) s")
-    };
-    let mut set_operations = ["INTERSECT", "EXCEPT", "INTERSECT ALL", "EXCEPT ALL"].map(set_operation).to_vec();
-    // DataFusion gives an `EXISTS` that compares every column the same plan.
-    set_operations.push(
-        "SELECT count(*) FROM (SELECT f FROM {t} l WHERE EXISTS \
-         (SELECT 1 FROM {t} r WHERE r.f IS NOT DISTINCT FROM l.f)) s"
-            .to_string(),
-    );
-    sessions.assert_parity(&set_operations.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    for (sql, _, is_key) in &joins {
+        assert_eq!(sessions.null_aware_comparison_is_key(&sql.replace("{t}", "t")).await, *is_key, "{sql}");
+    }
+    let mut cases = joins
+        .iter()
+        .map(|(sql, spelled_out, is_key)| (sql.as_str(), if *is_key { sql } else { spelled_out }.as_str()))
+        .collect::<Vec<_>>();
+
+    // Set operations compare rows by keys. A column whose type differs between
+    // the two inputs is cast in one of them.
+    let set_operations = [
+        "SELECT f FROM {t} INTERSECT SELECT f FROM {t} WHERE id < 40",
+        "SELECT f FROM {t} EXCEPT SELECT f FROM {t} WHERE id < 40",
+        "SELECT f FROM {t} INTERSECT ALL SELECT f FROM {t} WHERE id < 40",
+        "SELECT f FROM {t} EXCEPT ALL SELECT f FROM {t} WHERE id < 40",
+        "SELECT f FROM {t} EXCEPT ALL SELECT CAST(f AS REAL) FROM {t} WHERE id < 40",
+        "SELECT f FROM {t} INTERSECT ALL SELECT CAST(f AS REAL) FROM {t} WHERE id < 40",
+        "SELECT o, f FROM {t} INTERSECT SELECT v, f FROM {t}",
+        "SELECT o, f FROM {t} EXCEPT ALL SELECT v, f FROM {t}",
+        "SELECT f, o FROM {t} EXCEPT SELECT f, 1 FROM {t}",
+        "SELECT f, s FROM {t} INTERSECT SELECT f, 'aaa' FROM {t}",
+    ]
+    .map(|sql| format!("SELECT count(*) FROM ({sql}) s"));
+    cases.extend(set_operations.iter().map(|sql| (sql.as_str(), sql.as_str())));
+    sessions.assert_equivalent(&cases).await;
     sessions.close().await;
 }
 

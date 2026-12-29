@@ -7,13 +7,13 @@ use datafusion::{
     physical_expr::{PhysicalExpr, expressions::Column},
     physical_plan::{
         ExecutionPlan,
-        joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode, utils::JoinFilter},
+        joins::{NestedLoopJoinExec, PartitionMode, utils::JoinFilter},
     },
 };
 use query_planning::{
     datatypes::is_supported_list_carry_type,
     error::{QueryError, QueryErrorCode},
-    expr::{BinaryOp as NativeBinaryOp, ColumnRef as NativeColumnRef, Expr as NativeExpr},
+    expr::{ColumnRef as NativeColumnRef, Expr as NativeExpr},
     plan::{
         AdvisoryOutputStatistics, JoinKey as NativeJoinKey, JoinNullEquality as NativeJoinNullEquality,
         JoinSide as NativeJoinSide, JoinSpec as NativeJoinSpec, JoinType as NativeJoinType,
@@ -533,25 +533,7 @@ pub(super) fn lower_hash_join_input(
     };
     let keys = lower_prepared_join_keys(&prepared_keys.keys, &left, &right, canonical)?;
     let inferred_lookup_side = unique_lookup_bounded_side(builder, join, canonical, &left, &right, &keys);
-    let (native_left, mut native_right) = canonical.order_inputs(left, right);
-    let without_nan = keys_that_match_no_nan(join.join, &keys);
-    let mut key_condition = None;
-    if canonical.kind == CanonicalJoinKind::Full {
-        // This join returns the right rows that match nothing, so they stay.
-        key_condition = conjunction(without_nan.into_iter().map(|key| {
-            NativeExpr::is_not_distinct_from(
-                NativeExpr::Column(key.left.clone()),
-                NativeExpr::Column(key.right.clone()),
-            )
-        }));
-    } else if let Some(predicate) = conjunction(without_nan.into_iter().map(|key| {
-        // The other joins only look the right rows up, so one that can match
-        // nothing is dropped. This is false for `NaN` alone.
-        let value = NativeExpr::column(key.right.name());
-        NativeExpr::is_not_distinct_from(value.clone(), value)
-    })) {
-        native_right.node = builder.add_filter(native_right.node, predicate)?;
-    }
+    let (native_left, native_right) = canonical.order_inputs(left, right);
     let datafusion_order_preserved_side = datafusion_hash_join_order_preserved_side(join, build_side);
     let mut spec = NativeJoinSpec::new(join_type, keys)
         .with_output_projection(output_columns.projection)
@@ -561,9 +543,7 @@ pub(super) fn lower_hash_join_input(
     if let Some(statistics) = datafusion_join_advisory_output_statistics(join.join) {
         spec = spec.with_advisory_output_statistics(statistics);
     }
-    if let Some(predicate) =
-        conjunction(key_condition.into_iter().chain(residual.and_then(|residual| residual.predicate)))
-    {
+    if let Some(predicate) = residual.and_then(|residual| residual.predicate) {
         spec = spec.with_residual_predicate(predicate);
     }
     if matches!(canonical.kind, CanonicalJoinKind::Inner | CanonicalJoinKind::Left)
@@ -585,42 +565,6 @@ pub(super) fn lower_hash_join_input(
     } else {
         Ok(output)
     }
-}
-
-/// The floating-point keys of `join` that DataFusion made from an
-/// `IS NOT DISTINCT FROM`, as it does when the join has no other equality.
-///
-/// A hash key treats every `NaN` as equal to every `NaN`, and the comparison
-/// treats it as distinct from every value. Such a key must not match a `NaN`,
-/// so that the join has the same rows as when DataFusion keeps the comparison
-/// a condition.
-fn keys_that_match_no_nan<'k>(join: &HashJoinExec, keys: &'k [NativeJoinKey]) -> Vec<&'k NativeJoinKey> {
-    if join.null_equality() != NullEquality::NullEqualsNull || compares_whole_rows(join) {
-        return Vec::new();
-    }
-    let schema = join.left().schema();
-    let is_floating =
-        |key: &Arc<dyn PhysicalExpr>| key.data_type(&schema).is_ok_and(|data_type| data_type.is_floating());
-    join.on().iter().zip(keys).filter(|((left, _), _)| is_floating(left)).map(|(_, key)| key).collect()
-}
-
-fn conjunction(conditions: impl IntoIterator<Item = NativeExpr>) -> Option<NativeExpr> {
-    conditions.into_iter().reduce(|left, right| NativeExpr::binary(left, NativeBinaryOp::And, right))
-}
-
-/// Whether `join` is a semi or anti join whose keys are all the columns of both
-/// inputs, the plan of `INTERSECT` and `EXCEPT`. These treat every `NaN` as
-/// equal, as `GROUP BY` does. An `EXISTS` that compares every column has the
-/// same plan.
-fn compares_whole_rows(join: &HashJoinExec) -> bool {
-    let covers = |keys: BTreeSet<Option<usize>>, input: &dyn ExecutionPlan| {
-        (0..input.schema().fields().len()).all(|index| keys.contains(&Some(index)))
-    };
-    let index = |key: &Arc<dyn PhysicalExpr>| key.downcast_ref::<Column>().map(Column::index);
-    matches!(join.join_type(), JoinType::LeftSemi | JoinType::RightSemi | JoinType::LeftAnti | JoinType::RightAnti)
-        && join.filter().is_none()
-        && covers(join.on().iter().map(|(left, _)| index(left)).collect(), join.left().as_ref())
-        && covers(join.on().iter().map(|(_, right)| index(right)).collect(), join.right().as_ref())
 }
 
 fn unique_lookup_bounded_side(
