@@ -2636,13 +2636,16 @@ mod tests {
             let error = Error::from_native_with_blocking_diagnostics(TEST_OPERATION, "the call failed", native);
             let (status, logs) = with_captured_logs(|| adapter_error_to_status(&error));
             let captured = CapturedError::from_adapter_error(&error);
+            let log_safe =
+                error.facts().log_safe_projection().retained_entries().into_iter().collect::<BTreeMap<_, _>>();
+            let role = column.then_some("edges");
             let failure = client_failure(&DataFusionError::from(error), FailedStatement::Other);
             for (metadata_key, key, expected) in [
                 (REASON_METADATA_KEY, "reason", Some(reason)),
                 (BLOCKING_KIND_METADATA_KEY, "blocking_kind", column.then_some("relation_field")),
                 (BLOCKING_SUBJECT_METADATA_KEY, "blocking_subject", column.then_some(subject)),
                 (FUNCTION_NAME_METADATA_KEY, "function_name", Some("cugraph_sssp")),
-                (RELATION_ROLE_METADATA_KEY, "relation_role", column.then_some("edges")),
+                (RELATION_ROLE_METADATA_KEY, "relation_role", role),
                 (FIELD_METADATA_KEY, "field", column.then_some("kilometers")),
                 (REMEDY_CODE_METADATA_KEY, "remedy_code", remedy.map(|remedy| remedy.code)),
                 (REMEDY_KIND_METADATA_KEY, "remedy_kind", remedy.map(|remedy| remedy.kind.as_str())),
@@ -2659,8 +2662,8 @@ mod tests {
             assert_eq!(failure.remedy, remedy, "{reason}");
             // The message states what the engine advises for these values.
             assert!(status.message().contains(SENTENCE), "{}", status.message());
-            for logged in [reason, "cugraph_sssp"].into_iter().chain(column.then_some("edges")) {
-                assert!(logs.contains(logged), "{logged}: {logs}");
+            for fact in [("reason", Some(reason)), ("function_name", Some("cugraph_sssp")), ("relation_role", role)] {
+                assert_eq!((fact.0, log_safe.get(fact.0).map(String::as_str)), fact, "{reason}: {log_safe:?}");
             }
             assert!(!logs.contains("kilometers"), "{logs}");
         }

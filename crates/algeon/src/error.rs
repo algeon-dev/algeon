@@ -1357,8 +1357,6 @@ impl Error {
         };
         let error = Self::from_native(operation, message, source);
         match detail {
-            // `from_native` has named the column with its function and relation.
-            Some(_) if error.client_detail().is_some() => error,
             Some(detail) => error.with_client_detail(detail),
             None => error,
         }
