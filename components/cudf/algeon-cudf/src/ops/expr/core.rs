@@ -253,10 +253,11 @@ impl Expr {
     ///
     /// - A result that `Float64` represents is exact, such as 2048 for `2^11`
     ///   and 3 for `81^0.25`.
-    /// - A result that one multiplication, division or square root gives from
-    ///   exact powers of the base is correctly rounded. This holds for the
-    ///   exponents 2, 0.5, 1 and -1 with any base, and `10^-2` is the `Float64`
-    ///   nearest to 0.01.
+    /// - A result that one multiplication or division gives from exact powers
+    ///   of the base is correctly rounded. So is the square root of a power of
+    ///   the base that is itself a `Float64`. This holds for the exponents 2,
+    ///   0.5, 1 and -1 with any base, and `10^-2` is the `Float64` nearest to
+    ///   0.01.
     /// - Every other result is the one of the CUDA `pow`, for which NVIDIA
     ///   documents a maximum error of 2 units in the last place.
     ///

@@ -802,6 +802,13 @@ fn pow_checked_is_exact_where_float64_represents_the_result() {
         (2.0, 0.5, 2.0_f64.sqrt()),
         (0.5, -0.5, 2.0_f64.sqrt()),
         (2.0, 1.5, 8.0_f64.sqrt()),
+        // Subnormal results that a second rounding would change.
+        (f64::from_bits(0x1ff1_a3bf_a29a_fff2), 2.0, f64::from_bits(0x0004_dca0_c4c4_6dab)),
+        (26_388_279_066_624.0, -23.0, f64::from_bits(0x0001_75bb_89a6_7c1b)),
+        // The odd part of 6668^5 has more than 53 bits, so this is no product of two exact powers.
+        (6668.0, 10.0, 6668_u128.pow(10) as f64),
+        // Five exact square roots of 3^32, then a rounded one.
+        (1_853_020_188_851_841.0, 1.0 / 64.0, 3.0_f64.sqrt()),
         (-1.0, 4097.0, -1.0),
         (-0.0, 3.0, -0.0),
         (-0.0, 0.5, 0.0),

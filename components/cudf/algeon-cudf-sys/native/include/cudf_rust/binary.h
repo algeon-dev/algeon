@@ -91,9 +91,10 @@ cudf_status_t cudf_decimal_scaled_divide_ex(cudf_column_view_handle lhs,
 /// Raises a FLOAT64 column to a FLOAT64 column. Zeros, infinities and NaN follow
 /// IEEE 754, and a row is null where either operand is null. A result that a
 /// FLOAT64 represents is exact. A result is correctly rounded where one
-/// multiplication, division or square root gives it from exact powers of the
-/// base, which includes the exponents 2, 0.5, 1 and -1. The CUDA `pow` gives
-/// every other result.
+/// multiplication or division gives it from exact powers of the base, or where
+/// it is the square root of a power of the base that is itself a FLOAT64. This
+/// includes the exponents 2, 0.5, 1 and -1. The CUDA `pow` gives every other
+/// result.
 /// Sets `out_zero_to_negative` to 1 and returns no column when a row with two
 /// valid operands raises a zero to a negative exponent.
 /// `options` must name an explicit valid device and non-NULL stream/MR.

@@ -1409,7 +1409,7 @@ unsafe extern "C" {
         out: *mut cudf_column_handle,
         options: *const cudf_exec_options_t,
     ) -> cudf_status_t;
-    #[doc = " Raises a FLOAT64 column to a FLOAT64 column. Zeros, infinities and NaN follow\n IEEE 754, and a row is null where either operand is null. A result that a\n FLOAT64 represents is exact. A result is correctly rounded where one\n multiplication, division or square root gives it from exact powers of the\n base, which includes the exponents 2, 0.5, 1 and -1. The CUDA `pow` gives\n every other result.\n Sets `out_zero_to_negative` to 1 and returns no column when a row with two\n valid operands raises a zero to a negative exponent.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
+    #[doc = " Raises a FLOAT64 column to a FLOAT64 column. Zeros, infinities and NaN follow\n IEEE 754, and a row is null where either operand is null. A result that a\n FLOAT64 represents is exact. A result is correctly rounded where one\n multiplication or division gives it from exact powers of the base, or where\n it is the square root of a power of the base that is itself a FLOAT64. This\n includes the exponents 2, 0.5, 1 and -1. The CUDA `pow` gives every other\n result.\n Sets `out_zero_to_negative` to 1 and returns no column when a row with two\n valid operands raises a zero to a negative exponent.\n `options` must name an explicit valid device and non-NULL stream/MR.\n `options->mr` must outlive the returned column."]
     pub fn cudf_float64_power_vv_ex(
         base: cudf_column_view_handle,
         exponent: cudf_column_view_handle,
