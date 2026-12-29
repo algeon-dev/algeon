@@ -190,6 +190,7 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
             "radius, mobility, mass, x, and y side-input columns must be Float32",
             "prevent_overlapping=true requires a radius binding",
             "edge_weight_influence=0 ignores edges.weight, so the call accepts every weight",
+            "a call fails when a returned position is not finite, which very large weights, vertex attributes, initial positions or options can cause",
         ]);
     }
     if is_similarity(algorithm) {
@@ -206,8 +207,13 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
     if algorithm == CugraphAlgorithm::Sssp {
         limitations.extend([
             "omitting edges.weight assigns unit cost 1 to every edge",
-            "a call fails when its edges.weight values are all zero, or too far apart for the search to end in their type",
+            "a call fails when its edges.weight values are all zero, when a FLOAT weight is above zero and below the smallest normal FLOAT, or when the search threshold cannot reach the largest weight below the cutoff; the check can reject a search that would end, and a path of several such edges can still keep a FLOAT search from ending; DOUBLE weights avoid both FLOAT limits, but not a long run time when weights are far apart",
         ]);
+    }
+    if algorithm == CugraphAlgorithm::PersonalizedPageRank {
+        limitations.push(
+            "personalization.value must be zero or greater with a finite sum in the type of the edge weights; a negative, NaN or infinite value fails the call",
+        );
     }
     let definition = algorithm.native_algorithm().definition();
     limitations.extend(match definition.weight_domain(&definition.default_params()) {

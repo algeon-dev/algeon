@@ -71,5 +71,5 @@ import Examples from '../../_examples/cugraph_sssp.mdx';
 ## Limits
 
 - omitting edges.weight assigns unit cost 1 to every edge
-- a call fails when its edges.weight values are all zero, or too far apart for the search to end in their type
+- a call fails when its edges.weight values are all zero, when a FLOAT weight is above zero and below the smallest normal FLOAT, or when the search threshold cannot reach the largest weight below the cutoff; the check can reject a search that would end, and a path of several such edges can still keep a FLOAT search from ending; DOUBLE weights avoid both FLOAT limits, but not a long run time when weights are far apart
 - edges.weight must be zero or greater; a negative or NaN weight fails the call

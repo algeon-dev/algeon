@@ -98,6 +98,16 @@ edges.
 `cugraph_minimum_spanning_tree` accepts every weight. ForceAtlas2 with
 `edge_weight_influence => 0` and the other functions ignore the column.
 
+The `value` of `personalization` cannot be negative, NaN or infinite, and its sum
+must fit the type of the edge weights. If the sum is too large, divide every
+value by the same number. The scores stay the same.
+
+ForceAtlas2 computes in `FLOAT` for weights of either type. If a position it
+returns is not finite, the call fails. Very large weights, a large
+`edge_weight_influence`, or a `mass`, `mobility` or initial position that is very
+large or not finite can cause this. Divide every weight by the same number, and
+pass finite attributes of moderate size.
+
 ### SSSP run time {/* #sssp-weights */}
 
 SSSP visits vertices in order of distance, in steps of 32 times the mean weight
@@ -106,9 +116,15 @@ largest weight divided by the mean weight. If an edge has a very large weight
 such as `1e9` to mean "no road", leave the edge out, lower the weight, or set
 `cutoff`.
 
-If a step is too small to change a distance as large as the largest weight, the
-search cannot end, and the call fails. Cast `FLOAT` weights to `DOUBLE` if they
-differ by many orders of magnitude.
+If a step is too small to change a distance as large as the largest weight below
+the `cutoff`, the search may not end, and the call fails. It also fails if a
+`FLOAT` weight is above zero but smaller than the smallest normal `FLOAT`, about
+`1.2e-38`. The error message names a change to make.
+
+The check does not follow paths. It can reject a search that would end, and a
+path of several heavy edges can still keep a `FLOAT` search from ending. `DOUBLE`
+weights avoid both problems, but not a long run time if the weights are far
+apart.
 
 ## Construction options
 
