@@ -345,7 +345,12 @@ async fn rejected_status(client: &mut FlightSqlServiceClient<Channel>, sql: &str
         Err(error) => (unwrap_flight_status(error), true),
         Ok(info) => {
             let ticket = info.endpoint[0].ticket.clone().unwrap();
-            (unwrap_flight_status(client.do_get(ticket).await.expect_err(sql)), false)
+            // A failure while the query runs ends the stream.
+            let status = match client.do_get(ticket).await {
+                Err(error) => unwrap_flight_status(error),
+                Ok(stream) => unwrap_flight_status(stream.try_collect::<Vec<_>>().await.expect_err(sql)),
+            };
+            (status, false)
         },
     }
 }
@@ -621,6 +626,145 @@ async fn a_rejected_summary_states_what_the_corrected_call_needs() {
     let metadata = |key| status.metadata().get(key).and_then(|value| value.to_str().ok());
     assert_eq!(metadata(FIELD_METADATA_KEY), Some("weight"));
     assert_eq!(metadata(REMEDY_CODE_METADATA_KEY), Some("cast_to_double"));
+
+    server.abort();
+}
+
+/// The engine finds the values of these calls wrong while they run, so
+/// `EXPLAIN GPU` plans them. The status of DoGet and the statistics state the
+/// facts of a planning rejection, and the call that follows the remedy returns
+/// rows.
+#[cfg(feature = "cugraph")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_rejected_for_its_values_states_the_facts_of_a_planning_rejection() {
+    struct Case {
+        function: &'static str,
+        options: &'static str,
+        rejected: &'static str,
+        corrected: &'static str,
+        reason: &'static str,
+        names_the_column: bool,
+        /// The code, or a part of the message when no code is right for every
+        /// query with the reason.
+        remedy: Result<(&'static str, &'static str), &'static str>,
+    }
+    let cases = [
+        Case {
+            function: "cugraph_pagerank",
+            options: "",
+            rejected: "CAST(s * 2 - 3 AS DOUBLE) AS weight FROM pairs",
+            corrected: "CAST(s * 2 - 3 AS DOUBLE) AS weight FROM pairs WHERE s * 2 - 3 >= 0",
+            reason: "weight_out_of_range",
+            names_the_column: true,
+            remedy: Ok((
+                "filter_invalid_values",
+                "Filter out or change the rows whose value in the column is negative, NaN or infinite.",
+            )),
+        },
+        Case {
+            function: "cugraph_pagerank",
+            options: "",
+            rejected: "CAST(3e38 AS FLOAT) AS weight FROM pairs",
+            corrected: "CAST(CAST(3e38 AS FLOAT) AS DOUBLE) AS weight FROM pairs",
+            reason: "weight_sum_overflow",
+            names_the_column: true,
+            remedy: Ok(("cast_to_double", "Cast the input column to DOUBLE if precision loss is acceptable.")),
+        },
+        Case {
+            function: "cugraph_pagerank",
+            options: "",
+            rejected: "CAST(1e308 AS DOUBLE) AS weight FROM pairs",
+            corrected: "CAST(1e308 AS DOUBLE) / 1e308 AS weight FROM pairs",
+            reason: "weight_sum_overflow",
+            names_the_column: true,
+            remedy: Ok(("scale_down_values", "Divide every value in the column by the same large number.")),
+        },
+        Case {
+            function: "cugraph_sssp",
+            options: ", source_vertex => 1",
+            rejected: "CAST(0 AS DOUBLE) AS weight FROM pairs",
+            corrected: "CAST(1 AS DOUBLE) AS weight FROM pairs",
+            reason: "distance_step_too_small",
+            names_the_column: true,
+            remedy: Err("use cugraph_bfs"),
+        },
+        // No single input is known to be the cause.
+        Case {
+            function: "cugraph_force_atlas2",
+            options: ", directed => false",
+            rejected: "CAST(1e20 AS FLOAT) AS weight FROM pairs",
+            corrected: "CAST(1 AS FLOAT) AS weight FROM pairs",
+            reason: "positions_not_finite",
+            names_the_column: false,
+            remedy: Ok((
+                "reduce_layout_values",
+                "Use smaller weights, vertex attributes, initial positions and options, with every value finite and \
+                 every mass above zero.",
+            )),
+        },
+    ];
+    let (listener, addr) = free_local_addr();
+    let env = std::collections::BTreeMap::from([
+        ("ALGEON_SERVER_NATIVE_EXECUTION_MODE", "native_required".to_string()),
+        ("ALGEON_SERVER_CUGRAPH_ENABLED", "true".to_string()),
+    ]);
+    let mut config = test_server_config_with_env(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+    client
+        .execute_update(
+            "CREATE VIEW pairs AS SELECT * FROM (VALUES (1, 2), (2, 3), (1, 3)) AS t(s, d)".to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+
+    for Case { function, options, rejected, corrected, reason, names_the_column, remedy } in cases {
+        let call = |weight: &str| {
+            format!(
+                "SELECT * FROM {function}(edges => (SELECT CAST(s AS INT) AS src, CAST(d AS INT) AS dst, {weight})\
+                 {options})"
+            )
+        };
+        let sql = call(rejected);
+        let info = client.execute(format!("EXPLAIN GPU {sql}"), None).await.unwrap();
+        let (schema, batches) = execute_flight_info_with_stream_schema(&mut client, info).await;
+        assert_coverage_summary(&batches[0], &schema, 0, "native");
+
+        let (status, at_flight_info) = rejected_status(&mut client, &sql).await;
+        assert!(!at_flight_info, "{sql}");
+        let stats = get_query_stats_raw(&mut client, &query_id_from_status(&status)).await;
+        let subject = format!("field `edges.weight` of {function}");
+        let of_column = |value| names_the_column.then_some(value);
+        for (key, fact, expected) in [
+            (ERROR_CODE_METADATA_KEY, None, Some("graph_input_invalid")),
+            (REASON_METADATA_KEY, Some("reason"), Some(reason)),
+            (BLOCKING_KIND_METADATA_KEY, Some("blocking_kind"), of_column("relation_field")),
+            (BLOCKING_SUBJECT_METADATA_KEY, Some("blocking_subject"), of_column(&subject)),
+            (FUNCTION_NAME_METADATA_KEY, Some("function_name"), Some(function)),
+            (RELATION_ROLE_METADATA_KEY, Some("relation_role"), of_column("edges")),
+            (FIELD_METADATA_KEY, Some("field"), of_column("weight")),
+            (REMEDY_CODE_METADATA_KEY, Some("remedy_code"), remedy.ok().map(|(code, _)| code)),
+            (REMEDY_KIND_METADATA_KEY, Some("remedy_kind"), remedy.ok().map(|_| "user_action")),
+            (REMEDY_METADATA_KEY, Some("remedy"), remedy.ok().map(|(_, sentence)| sentence)),
+            (OMITTED_FACTS_METADATA_KEY, Some("omitted_facts"), None),
+        ] {
+            let metadata = status.metadata().get(key).map(|value| value.to_str().unwrap());
+            assert_eq!(metadata, expected, "{sql}: {key}: {status:?}");
+            let Some(fact) = fact else { continue };
+            let line = stats.lines().find_map(|line| line.strip_prefix(&format!("fact.{fact}=")));
+            assert_eq!(line, expected, "{sql}: {fact}: {stats}");
+        }
+        if let Err(advice) = remedy {
+            assert!(status.message().contains(advice), "{}", status.message());
+        }
+
+        let rows =
+            execute_batches(&mut client, &call(corrected)).await.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert!(rows > 0, "{corrected}");
+    }
 
     server.abort();
 }
