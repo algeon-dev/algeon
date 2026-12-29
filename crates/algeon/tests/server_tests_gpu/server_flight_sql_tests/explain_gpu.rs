@@ -372,20 +372,29 @@ async fn assert_rejection_surfaces_agree(
     let (status, at_flight_info) = rejected_status(client, sql).await;
     let stats = get_query_stats_raw(client, &query_id_from_status(&status)).await;
     let blocking_text = |key: &str| blocking[key].as_str().map(str::to_string);
+    // The facts of the call are beside the subject, which does not contradict
+    // them.
+    let stated = |key: &str| {
+        let value = detail[key].as_str().map(str::to_string);
+        assert!(blocking[key].is_null() || blocking_text(key) == value, "{sql}: {key}: {detail}");
+        value
+    };
     // The reason of a refused plan is the one of the candidate it names.
     let outcomes = coverage_string_array(&batch, &schema, "outcome");
     let reason = match (1..batch.num_rows()).find(|row| outcomes.value(*row) == "not_supported") {
         Some(candidate) => Some(coverage_string(&batch, &schema, "reason_code", candidate).to_string()),
-        None => blocking_text("reason"),
+        None => stated("reason"),
     };
+    assert_eq!(stated("reason"), reason, "{sql}: {detail}");
     let (expected_types, lossy) = (&blocking["expected_types"], &blocking["precision_loss_possible"]);
     for (key, fact, expected) in [
         (ERROR_CODE_METADATA_KEY, None, summary("reason_code")),
         (REASON_METADATA_KEY, Some("reason"), reason),
         (BLOCKING_KIND_METADATA_KEY, Some("blocking_kind"), blocking_text("kind")),
         (BLOCKING_SUBJECT_METADATA_KEY, Some("blocking_subject"), blocking_text("text")),
-        (FUNCTION_NAME_METADATA_KEY, Some("function_name"), blocking_text("function_name")),
-        (RELATION_ROLE_METADATA_KEY, Some("relation_role"), blocking_text("relation_role")),
+        (FUNCTION_NAME_METADATA_KEY, Some("function_name"), stated("function_name")),
+        (RELATION_ROLE_METADATA_KEY, Some("relation_role"), stated("relation_role")),
+        (ARGUMENT_METADATA_KEY, Some("argument"), stated("argument")),
         (FIELD_METADATA_KEY, Some("field"), blocking_text("field")),
         (ACTUAL_TYPE_METADATA_KEY, Some("actual_type"), blocking_text("actual_type")),
         (
@@ -404,11 +413,14 @@ async fn assert_rejection_surfaces_agree(
         (REMEDY_KIND_METADATA_KEY, Some("remedy_kind"), summary("remedy_kind")),
         (REMEDY_METADATA_KEY, Some("remedy"), summary("remedy")),
     ] {
-        let value = status.metadata().get(key).map(|value| value.to_str().unwrap());
-        assert_eq!(value, expected.as_deref(), "{sql}: {key}");
+        let metadata = |key: &str| status.metadata().get(key).map(|value| value.to_str().unwrap());
+        let line = |fact: &str| stats.lines().find_map(|line| line.strip_prefix(&format!("fact.{fact}=")));
+        let is_omitted = |list: Option<&str>| list.is_some_and(|list| list.split(',').any(|key| Some(key) == fact));
+        let in_status = expected.as_deref().filter(|_| !is_omitted(metadata(OMITTED_FACTS_METADATA_KEY)));
+        assert_eq!(metadata(key), in_status, "{sql}: {key}");
         let Some(fact) = fact else { continue };
-        let line = stats.lines().find_map(|line| line.strip_prefix(&format!("fact.{fact}=")));
-        assert_eq!(line, expected.as_deref(), "{sql}: {fact}: {stats}");
+        let in_statistics = expected.as_deref().filter(|_| !is_omitted(line("omitted_facts")));
+        assert_eq!(line(fact), in_statistics, "{sql}: {fact}: {stats}");
     }
     (batch, blocking, at_flight_info)
 }
@@ -539,6 +551,69 @@ async fn a_rejected_summary_states_what_the_corrected_call_needs() {
         assert_eq!(blocking["column"].as_str(), column.map(|(_, column)| column), "{sql}");
         assert_eq!(blocking.is_null(), sql.contains("cugraph_scores") || sql.contains("cuml_x"), "{sql}: {blocking}");
     }
+
+    // A rejection without a subject states the reason, the function and the
+    // argument or the relation.
+    const EDGES: &str = "edges => (SELECT src, dst FROM counted)";
+    for (call, reason, argument, role) in [
+        (format!("cugraph_pagerank({EDGES}, damping => 0.8)"), Some("unknown_argument"), Some("damping"), None),
+        ("cugraph_pagerank(alpha => 0.8)".to_string(), Some("missing_argument"), Some("edges"), None),
+        (format!("cugraph_page_rank({EDGES})"), Some("unknown_gpu_function"), None, None),
+        (
+            format!("cugraph_pagerank({EDGES}, max_iterations => -1)"),
+            Some("missing_or_invalid_option"),
+            Some("max_iterations"),
+            None,
+        ),
+        (
+            format!(
+                "cugraph_force_atlas2({EDGES}, vertex_attributes => (SELECT src AS vertex, dst AS size FROM counted))"
+            ),
+            None,
+            None,
+            Some("vertex_attributes"),
+        ),
+    ] {
+        let sql = format!("SELECT * FROM {call}");
+        let (batch, blocking, _) = assert_rejection_surfaces_agree(&mut client, &sql).await;
+        assert!(blocking.is_null(), "{sql}: {blocking}");
+        let detail: serde_json::Value =
+            serde_json::from_str(coverage_string(&batch, &batch.schema(), "detail_json", 0)).unwrap();
+        assert_eq!(detail["function_name"].as_str(), call.split('(').next(), "{sql}: {detail}");
+        assert_eq!(detail["reason"].as_str(), reason, "{sql}: {detail}");
+        assert_eq!(
+            (detail["argument"].as_str(), detail["relation_role"].as_str()),
+            (argument, role),
+            "{sql}: {detail}"
+        );
+    }
+
+    // A name that one line cannot hold is left out of the status and of the
+    // statistics, which list it. White space inside a line stays.
+    for (name, omitted) in [("No\nCol", true), ("No\tCol", true), ("No  Col", false)] {
+        let sql = format!("SELECT \"{name}\" FROM counted");
+        let (_, blocking, _) = assert_rejection_surfaces_agree(&mut client, &sql).await;
+        assert_eq!(blocking["column"], format!("\"{name}\""), "{blocking}");
+        let (status, _) = rejected_status(&mut client, &sql).await;
+        let stats = get_query_stats_raw(&mut client, &query_id_from_status(&status)).await;
+        let listed = status.metadata().get(OMITTED_FACTS_METADATA_KEY).map(|value| value.to_str().unwrap());
+        assert_eq!(listed, omitted.then_some("column"), "{sql}");
+        assert_eq!(stats.contains("fact.omitted_facts=column\n"), omitted, "{sql}: {stats}");
+        assert_eq!(stats.contains("fact.error_facts_truncated=true\n"), omitted, "{sql}: {stats}");
+    }
+
+    // The type of a parameter without a cast is not known, and a cast gives it
+    // one.
+    let parameter = |weight: &str| {
+        format!("SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, {weight} AS weight FROM counted))")
+    };
+    let status = unwrap_flight_status(client.prepare(parameter("$1"), None).await.unwrap_err());
+    let metadata = |key| status.metadata().get(key).and_then(|value| value.to_str().ok());
+    assert_eq!(metadata(FIELD_METADATA_KEY), Some("weight"));
+    assert_eq!(metadata(REASON_METADATA_KEY), Some("parameter_without_type"));
+    assert_eq!(metadata(ACTUAL_TYPE_METADATA_KEY), None);
+    assert_eq!(metadata(REMEDY_CODE_METADATA_KEY), Some("cast_parameter"));
+    client.prepare(parameter("CAST($1 AS DOUBLE)"), None).await.unwrap();
 
     // The parameter value reaches no surface, and the facts of the call do.
     let sql = RECOMMEND.replace("p.vertex <> 123", "p.vertex <> $1");
@@ -679,11 +754,81 @@ async fn a_required_native_plan_states_its_subject_and_remedy_on_every_surface()
         assert_eq!(blocking["expected_type"].is_string(), code == "unsupported_type", "{sql}: {blocking}");
     }
 
+    // A parameter without a cast has no type, and NULL has one.
+    for (sql, reason, actual_type, remedy) in [
+        (kmeans("SELECT src AS id, $1 AS d0 FROM edges"), "parameter_without_type", None, Some("cast_parameter")),
+        (kmeans("SELECT src AS id, [$1] AS v FROM edges"), "parameter_without_type", None, Some("cast_parameter")),
+        (
+            regression("SELECT id, d0, CAST(1 AS INT) AS label FROM (SELECT src AS id, $1 AS d0 FROM edges) AS e"),
+            "parameter_without_type",
+            None,
+            Some("cast_parameter"),
+        ),
+        (kmeans("SELECT src AS id, NULL AS d0 FROM edges"), "unsupported_type", Some("Null"), None),
+    ] {
+        let status = unwrap_flight_status(client.prepare(sql.clone(), None).await.unwrap_err());
+        let metadata = |key| status.metadata().get(key).and_then(|value| value.to_str().ok());
+        assert_eq!(metadata(REASON_METADATA_KEY), Some(reason), "{sql}");
+        assert_eq!(metadata(ACTUAL_TYPE_METADATA_KEY), actual_type, "{sql}");
+        assert_eq!(metadata(REMEDY_CODE_METADATA_KEY), remedy, "{sql}");
+    }
+
+    // A call that names no field, and a plan that query planning refuses.
+    for (sql, reason, argument) in [
+        (
+            kmeans("SELECT src AS id, CAST(dst AS REAL) AS d0 FROM edges")
+                .replace("n_clusters => 1", "n_clusters => 0"),
+            "missing_or_invalid_option",
+            Some("n_clusters"),
+        ),
+        (
+            format!("SELECT * FROM cuvs_pairwise_distance(x => {VECTORS}, y => {VECTORS})"),
+            "missing_argument",
+            Some("metric"),
+        ),
+        (kmeans("SELECT src AS id FROM edges"), "missing_vector_features", None),
+        (
+            format!(
+                "SELECT * FROM cuvs_pairwise_distance(metric => 'sqeuclidean', x => {VECTORS},
+                     y => (SELECT src AS id, CAST(dst AS REAL) AS d0, CAST(dst AS REAL) AS d1 FROM edges))"
+            ),
+            "vector_dimension_mismatch",
+            None,
+        ),
+        (
+            format!(
+                "SELECT * FROM cuml_logistic_regression(predict => (SELECT *, 1 AS label FROM {VECTORS}),
+                     training => (SELECT src AS id, CAST(dst AS REAL) AS d0, CAST(src AS INT) AS label FROM edges))"
+            ),
+            "predict_relation_has_label",
+            None,
+        ),
+        (
+            "SELECT l.src FROM edges AS l LEFT JOIN edges AS r ON l.src = r.src AND l.dst / r.dst > 1".to_string(),
+            "unsupported_expression",
+            None,
+        ),
+    ] {
+        let (batch, _, at_flight_info) = assert_rejection_surfaces_agree(&mut client, &sql).await;
+        let detail: serde_json::Value =
+            serde_json::from_str(coverage_string(&batch, &batch.schema(), "detail_json", 0)).unwrap();
+        assert_eq!(
+            (detail["reason"].as_str(), detail["argument"].as_str()),
+            (Some(reason), argument),
+            "{sql}: {detail}"
+        );
+        assert_eq!(detail["function_name"].is_string(), at_flight_info, "{sql}: {detail}");
+    }
+
     // The server runs a metadata query on DataFusion in this mode too, and the
-    // report says so..
-    for sql in
-        ["SELECT * FROM gpu_list_functions()", "SELECT table_name FROM information_schema.tables ORDER BY table_name"]
-    {
+    // report says so.
+    for sql in [
+        "SELECT * FROM gpu_list_functions()",
+        "SELECT table_name FROM information_schema.tables ORDER BY table_name",
+        "SELECT (SELECT count(*) FROM gpu_list_functions()) AS n",
+        "SELECT 1 WHERE EXISTS (SELECT 1 FROM gpu_list_functions())",
+        "WITH c AS (SELECT table_name, column_name FROM information_schema.columns) SELECT * FROM c",
+    ] {
         let info = client.execute(format!("EXPLAIN GPU {sql}"), None).await.unwrap();
         let (schema, batches) = execute_flight_info_with_stream_schema(&mut client, info).await;
         assert_coverage_summary(&batches[0], &schema, 0, "cpu");
@@ -697,8 +842,12 @@ async fn a_required_native_plan_states_its_subject_and_remedy_on_every_surface()
         let rows = execute_batches(&mut client, sql).await.iter().map(RecordBatch::num_rows).sum::<usize>();
         assert!(rows > 0, "{sql}");
     }
-    let mixed = "SELECT f.function_name FROM gpu_list_functions() AS f JOIN edges ON true";
-    assert_rejection_surfaces_agree(&mut client, mixed).await;
+    for mixed in [
+        "SELECT f.function_name FROM gpu_list_functions() AS f JOIN edges ON true",
+        "WITH f AS (SELECT * FROM gpu_list_functions()) SELECT (SELECT count(*) FROM f), src FROM edges",
+    ] {
+        assert_rejection_surfaces_agree(&mut client, mixed).await;
+    }
 
     // `filter_out_nulls` keeps DataFusion's result, NULL for a group without a
     // value included, also when the aggregate has a filter and an order.
