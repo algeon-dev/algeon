@@ -66,8 +66,8 @@ pub(crate) fn metadata_session_state(state: SessionState) -> SessionState {
     SessionStateBuilder::new_from_existing(state).with_physical_optimizer_rules(rules).build()
 }
 
-/// Checks that `plan` and its subqueries read no source but metadata. A table
-/// can have the name of a metadata function, so the planned sources decide.
+/// Checks that `plan` and its subqueries read metadata and no other source. A
+/// table can have the name of a metadata function, so the planned sources decide.
 pub(crate) fn verify_metadata_query(plan: &LogicalPlan, operation: &'static str) -> Result<()> {
     metadata_scan_rejection(plan).map_or(Ok(()), |reason| Err(metadata_proof_error(operation, reason)))
 }
@@ -83,12 +83,16 @@ pub(crate) fn metadata_proof_error(operation: &'static str, reason: &'static str
 
 fn metadata_scan_rejection(plan: &LogicalPlan) -> Option<&'static str> {
     let mut rejection = None;
+    let mut saw_metadata_scan = false;
     plan.apply_with_subqueries(|node| {
         match node {
             LogicalPlan::TableScan(scan)
                 if table_reference_is_information_schema(&scan.table_name)
                     || is_builtin_gpu_metadata_table_source(&scan.source)
-                    || is_algeon_version_table_source(&scan.source) => {},
+                    || is_algeon_version_table_source(&scan.source) =>
+            {
+                saw_metadata_scan = true;
+            },
             LogicalPlan::TableScan(_) => rejection = Some("non_metadata_scan"),
             LogicalPlan::Dml(_) => rejection = Some("dml"),
             LogicalPlan::Copy(_) => rejection = Some("copy"),
@@ -100,7 +104,7 @@ fn metadata_scan_rejection(plan: &LogicalPlan) -> Option<&'static str> {
     })
     .expect("metadata logical-plan inspection is infallible");
 
-    rejection
+    rejection.or((!saw_metadata_scan).then_some("missing_metadata_scan"))
 }
 
 /// Whether `query` reads metadata and no other source, in its subqueries and
@@ -233,6 +237,7 @@ mod tests {
             ("SELECT 1 WHERE EXISTS (SELECT 1 FROM information_schema.tables)", true),
             ("SELECT table_name FROM information_schema.tables WHERE EXISTS (SELECT 1 FROM t)", false),
             ("SELECT table_name, (SELECT count(*) FROM t) FROM information_schema.tables", false),
+            ("SELECT (SELECT 1)", false),
         ] {
             let plan = ctx.sql(sql).await.unwrap().into_unoptimized_plan();
             assert_eq!(verify_metadata_query(&plan, "test").is_ok(), metadata, "{sql}: {plan}");
