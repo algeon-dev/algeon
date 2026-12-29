@@ -596,6 +596,11 @@ async fn case_in_join_conditions_matches_datafusion() {
         // A NULL label equals nothing.
         "CASE l.v WHEN NULL THEN r.b ELSE r.v > 0 END",
         "CASE l.k WHEN 1 THEN l.b WHEN NULL THEN r.b WHEN 2 THEN l.v > r.v ELSE r.v > 0 END",
+        "CASE l.v WHEN NULL THEN r.b END",
+        "CASE l.v WHEN NULL THEN r.b ELSE NULL END",
+        "NOT CASE l.v WHEN NULL THEN r.b END",
+        "l.v < r.v OR CASE l.v WHEN NULL THEN r.b END",
+        "(l.v < CASE l.v WHEN NULL THEN r.v END) IS NULL AND l.o < r.o",
         // An operation the AST does not evaluate runs on each result, which
         // reads one input.
         "CASE WHEN l.k > r.k THEN l.d ELSE r.d END + INTERVAL '1 month' > r.d",
@@ -687,6 +692,33 @@ async fn guarded_operations_in_join_conditions_stay_guarded() {
     // evaluates first.
     let unguarded = "SELECT l.id FROM t l JOIN t r ON l.k = r.k AND POWER(l.o, r.k - 3) > 0.3";
     sessions.on_gpu(unguarded).await.expect_err(unguarded);
+    sessions.close().await;
+}
+
+/// A `NOT IN` subquery joins on one column alone. The rejection of any other
+/// names what the subquery adds.
+#[tokio::test]
+async fn not_in_subqueries_that_do_not_run_natively_name_what_blocks_them() {
+    let _serial = super::root_gpu_fixture::lock();
+    let cases = [
+        (
+            "l.v NOT IN (SELECT r.v FROM {t} r WHERE r.o < l.o)",
+            "NOT IN subquery with the further join condition `o < o`",
+        ),
+        ("l.v NOT IN (SELECT r.v FROM {t} r WHERE r.k = l.k)", "NOT IN subquery joined on 2 columns"),
+        ("(l.v, l.o) NOT IN (SELECT r.v, r.o FROM {t} r)", "NOT IN subquery joined on 2 columns"),
+        ("l.b OR l.v NOT IN (SELECT r.v FROM {t} r)", "NOT IN subquery as an operand of a larger condition"),
+    ];
+    let cases =
+        cases.map(|(condition, blocked)| (format!("SELECT l.id FROM {{t}} l WHERE {condition} ORDER BY 1"), blocked));
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    for (sql, blocked) in &cases {
+        let error = sessions.on_gpu(&sql.replace("{t}", "t")).await.expect_err(sql);
+        assert!(error.contains(blocked), "{sql}: {error}");
+    }
+    sessions.close().await;
+    let sessions = Sessions::new(GpuExecutionMode::NativePreferred).await;
+    sessions.assert_parity(&cases.each_ref().map(|(sql, _)| sql.as_str())).await;
     sessions.close().await;
 }
 

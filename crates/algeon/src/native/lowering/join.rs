@@ -7,7 +7,7 @@ use datafusion::{
     physical_expr::{PhysicalExpr, expressions::Column},
     physical_plan::{
         ExecutionPlan,
-        joins::{NestedLoopJoinExec, PartitionMode},
+        joins::{NestedLoopJoinExec, PartitionMode, utils::JoinFilter},
     },
 };
 use query_planning::{
@@ -34,13 +34,14 @@ use super::{
 use crate::{
     capability::CapabilityReason,
     native::{
-        ExpressionRejection, LoweringFailure, ParquetReadStrategyConfig,
-        expression_contract::validate_join_residual,
+        ExpressionRejection, LoweringFailure, LoweringRejection, ParquetReadStrategyConfig,
+        expression_contract::{RenderedSql, truncate_sql, validate_join_residual},
         normalize::{
             NormalizedNativeCrossJoin, NormalizedNativeHashJoin, NormalizedNativeInput, NormalizedNativeLiteralSource,
             NormalizedNativeNestedLoopJoin,
         },
     },
+    report::{NotInDefect, PlanBlocker},
 };
 
 /// Native join shape after mapping DataFusion-only join variants to the native
@@ -123,10 +124,21 @@ impl CanonicalJoin {
         self,
         null_aware: bool,
         key_count: usize,
+        filter: Option<&JoinFilter>,
         mark_column: Option<&str>,
     ) -> Result<NativeJoinType, LoweringFailure> {
-        if null_aware && (self.kind != CanonicalJoinKind::LeftAnti || key_count != 1) {
-            return Err(CapabilityReason::UnsupportedOperator.into());
+        if null_aware {
+            let defect = if self.kind != CanonicalJoinKind::LeftAnti {
+                Some(NotInDefect::Mark)
+            } else if key_count != 1 {
+                Some(NotInDefect::SeveralKeys(key_count))
+            } else {
+                filter.map(|filter| NotInDefect::Condition(RenderedSql::of(filter.expression()).map(truncate_sql)))
+            };
+            if let Some(defect) = defect {
+                let blocker = PlanBlocker::NotIn(defect);
+                return Err(LoweringRejection::blocked_by(CapabilityReason::UnsupportedOperator, blocker).into());
+            }
         }
         Ok(match self.kind {
             CanonicalJoinKind::Inner => NativeJoinType::Inner,
@@ -429,6 +441,7 @@ pub(super) fn lower_hash_join_input(
     let join_type = canonical.native_join_type(
         join.join.null_aware,
         join.join.on().len(),
+        join.join.filter(),
         output_requests.mark_column_name.as_deref(),
     )?;
     let build_side = native_join_build_side(canonical, join.join.on().len(), join.join.filter().is_some());
@@ -632,7 +645,7 @@ pub(super) fn lower_nested_loop_join_input(
     let (native_left, native_right) = canonical.order_inputs(left, right);
     let has_residual = residual.as_ref().is_some_and(|residual| residual.predicate.is_some());
     let build_side = native_join_build_side(canonical, 0, has_residual);
-    let join_type = canonical.native_join_type(false, 0, output_columns.mark_column_name.as_deref())?;
+    let join_type = canonical.native_join_type(false, 0, None, output_columns.mark_column_name.as_deref())?;
     let mut spec = NativeJoinSpec::new(join_type, Vec::new())
         .with_output_projection(output_columns.projection)
         .with_build_side(build_side);

@@ -160,6 +160,7 @@ fn plan_blocker_category(blocker: &PlanBlocker) -> Option<String> {
             WindowDefect::Arguments => None,
         },
         PlanBlocker::Unnest(defect) => Some(format!("unnest_{}", defect.code())),
+        PlanBlocker::NotIn(defect) => Some(format!("not_in_{}", defect.code())),
         PlanBlocker::ParentOperator(_)
         | PlanBlocker::DistributedAggregate(_)
         | PlanBlocker::Ordering { .. }

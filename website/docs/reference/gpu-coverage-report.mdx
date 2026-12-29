@@ -102,6 +102,7 @@ contains `kind`, `text` and the fields below.
 | `distributed_aggregate` | Partial and final aggregate stages that differ in group keys, arguments, state fields or output type. | `difference` |
 | `window_function` | A window function and the unsupported part of its use (listed below the table). | `function`, `defect`, `frame` |
 | `unnest` | The part of an `unnest` with no native form (listed below the table). | `defect` |
+| `not_in` | The part of a `NOT IN` subquery with no native form (listed below the table). | `defect`, `condition` |
 | `scalar_function` | A scalar function with no native kernel. | `function`, `expression` |
 | `cast` | A `CAST` or `TRY_CAST` between types with no native conversion. | `source_type`, `target_type`, `expression` |
 | `binary_operator` | A binary operator over operand types it does not support natively, such as `%` on decimals. | `operator`, `left_type`, `right_type`, `expression` |
@@ -123,6 +124,9 @@ contains `kind`, `text` and the fields below.
   `IGNORE NULLS`, or a non-constant offset or default.
 - An `unnest` defect is several list columns, a nested list, a struct column, a
   list type, or a null list that keeps a row where an empty list does not.
+- A `not_in` defect is several columns to compare, a further join condition
+  that reads the outer query, or a `NOT IN` that is an operand of a larger
+  condition. An equality with the outer query counts as a column to compare.
 - An `expression` subject includes the type it produced where that type is the
   cause.
 - `expression` holds the rejected expression in SQL form without column

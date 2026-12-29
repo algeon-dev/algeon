@@ -385,7 +385,13 @@ fn lower_join_filter_case_expr(
             NativeExpr::literal(NativeLiteralValue::Null(data_type))
         },
     };
-    Ok(if branches.is_empty() { else_expr } else { NativeExpr::case(branches, else_expr) })
+    // `rewrite_case` folds a `CASE` without branches and what it makes NULL in
+    // the operators above it.
+    Ok(if branches.is_empty() && context.contract.filters_matched_pairs() {
+        else_expr
+    } else {
+        NativeExpr::case(branches, else_expr)
+    })
 }
 
 /// Appends `expr`, which reads only `side`, to that input as a synthetic

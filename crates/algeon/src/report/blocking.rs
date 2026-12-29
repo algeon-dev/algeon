@@ -31,6 +31,8 @@ pub(crate) enum PlanBlocker {
         defect: WindowDefect,
     },
     Unnest(UnnestDefect),
+    /// A `NOT IN` subquery, whose join tells a NULL from an unmatched value.
+    NotIn(NotInDefect),
     /// An ordering the native plan cannot reproduce: the declared output
     /// ordering of the replaced subtree, or the input ordering of a window.
     Ordering {
@@ -123,6 +125,28 @@ impl WindowDefect {
             Self::UnsupportedFrame(_) => "unsupported_frame",
             Self::IgnoreNulls => "ignore_nulls",
             Self::Arguments => "arguments",
+        }
+    }
+}
+
+/// Why the join of a `NOT IN` subquery has no native form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotInDefect {
+    /// The join compares this many columns: several values, or one value and
+    /// the columns the subquery equates with the outer query.
+    SeveralKeys(usize),
+    /// The subquery reads the outer query in this condition.
+    Condition(RenderedSql),
+    /// `NOT IN` is one operand of a larger condition.
+    Mark,
+}
+
+impl NotInDefect {
+    pub(crate) const fn code(&self) -> &'static str {
+        match self {
+            Self::SeveralKeys(_) => "several_keys",
+            Self::Condition(_) => "condition",
+            Self::Mark => "mark",
         }
     }
 }
@@ -467,6 +491,19 @@ fn plan_blocking(blocker: &PlanBlocker, literals: LiteralText) -> Blocking {
                 },
             };
             Blocking::new("unnest", text, vec![("defect", defect.code().to_string())])
+        },
+        PlanBlocker::NotIn(defect) => {
+            let mut fields = vec![("defect", defect.code().to_string())];
+            let text = match defect {
+                NotInDefect::SeveralKeys(count) => format!("NOT IN subquery joined on {count} columns"),
+                NotInDefect::Condition(condition) => {
+                    let condition = condition.text(literals);
+                    fields.push(("condition", condition.to_string()));
+                    format!("NOT IN subquery with the further join condition `{condition}`")
+                },
+                NotInDefect::Mark => "NOT IN subquery as an operand of a larger condition".to_string(),
+            };
+            Blocking::new("not_in", text, fields)
         },
         PlanBlocker::Ordering { required_by, ordering } => {
             let mut fields = vec![("required_by", (*required_by).to_string())];
