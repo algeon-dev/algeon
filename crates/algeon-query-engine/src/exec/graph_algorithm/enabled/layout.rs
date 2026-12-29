@@ -279,6 +279,10 @@ fn force_atlas2_side_input_column(
     Ok(series)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "native cuDF/cuGraph/cuVS call parameters stay explicit at the FFI boundary"
+)]
 fn force_atlas2_with_side_inputs<V>(
     spec: &GraphAlgorithmSpec,
     runtime: &cudf::Runtime,

@@ -195,7 +195,7 @@ pub algeon::capability::ReasonFacts::code: &'static str
 pub algeon::capability::ReasonFacts::flight_class: algeon::capability::FlightSqlNativeNotSupportedClass
 pub algeon::capability::ReasonFacts::kind: algeon::gpu_coverage::QueryGpuCandidateReasonKind
 pub algeon::capability::ReasonFacts::layout_property: core::option::Option<&'static str>
-pub algeon::capability::ReasonFacts::remedy: algeon::gpu_coverage::QueryGpuRemedy
+pub algeon::capability::ReasonFacts::remedy: core::option::Option<algeon::gpu_coverage::QueryGpuRemedy>
 pub algeon::capability::ReasonFacts::triage: query_planning::triage::TriageCode
 pub algeon::capability::ReasonFacts::tsv_category: &'static str
 pub mod algeon::cugraph_sql
