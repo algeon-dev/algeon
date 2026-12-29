@@ -1,4 +1,4 @@
-#[cfg(all(feature = "cugraph", feature = "cuvs", feature = "cuml"))]
+#[cfg(all(feature = "cuvs", feature = "cuml"))]
 use arrow::{array::Float32Array, datatypes::Float32Type};
 
 use super::*;
@@ -1127,6 +1127,7 @@ async fn a_call_rejected_for_its_values_states_the_facts_of_a_planning_rejection
 /// A plan that `native_required` rejects states its first blocking candidate
 /// on the summary row, in the status of DoGet and in the statistics. A remedy
 /// is there only when its sentence is right for every query with that reason.
+#[cfg(all(feature = "cuvs", feature = "cuml"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_required_native_plan_states_its_subject_and_remedy_on_every_surface() {
     const LISTS: &str = "FROM (VALUES (1, 10), (1, NULL), (1, 30), (2, NULL), (3, 5)) AS t(k, v) GROUP BY k ORDER BY k";
