@@ -15,6 +15,7 @@ use super::{
     edge_betweenness_centrality_params, eigenvector_centrality_params, hits_params, katz_centrality_params,
     map_cugraph_error, normalize_graph_result_schema, pagerank_params, personalized_pagerank_params, project_edge_list,
     rename_result_columns, run_with_accounted_resident_cugraph_graph, run_with_cugraph_graph, table_graph_options,
+    validation::validate_personalization_values,
 };
 
 pub(super) fn execute_pagerank(
@@ -604,6 +605,8 @@ where
     let values = personalization_values_series::<W>(personalization_frame, &personalization.value, runtime)?;
     validate_personalization_series(&vertices, "personalization_vertex")?;
     validate_personalization_series(&values, "personalization_value")?;
+    let supplied = personalization_series(personalization_frame, &personalization.value, "personalization_value")?;
+    validate_personalization_values(runtime, spec, &personalization.value, supplied, &values)?;
     let vertex_slice = personalization_device_slice::<V>(&vertices, "personalization_vertex")?;
     let value_slice = personalization_device_slice::<W>(&values, "personalization_value")?;
     let vertex_view = personalization_device_view::<V>(&vertex_slice, "personalization_vertex")?;

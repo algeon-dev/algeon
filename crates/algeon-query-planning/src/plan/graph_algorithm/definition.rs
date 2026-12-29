@@ -476,17 +476,20 @@ impl GraphOperationDefinition {
     ///
     /// - libcugraph's PageRank, SSSP and similarity implementations define
     ///   their results for non-negative weights only.
-    /// - PageRank, Jaccard, Sorensen and overlap divide by sums of weights, so
-    ///   an infinite sum makes their scores NaN. Cosine divides by the square
-    ///   roots of sums of squared weights, so an infinite sum of squares makes
-    ///   its scores NaN.
+    /// - PageRank, Jaccard, Sorensen and overlap divide by the sum of the
+    ///   weights of a vertex, and cosine by the square root of the sum of their
+    ///   squares. An infinite sum at one vertex makes scores NaN or zero. The
+    ///   domain takes the sum over the whole relation, which bounds the sum of
+    ///   every vertex, so it also excludes some weights with correct scores.
     /// - ForceAtlas2 multiplies an attraction by the weight raised to
     ///   `edge_weight_influence`. A negative weight turns the attraction into a
     ///   repulsion that grows without bound, and an infinite one gives NaN
     ///   coordinates. An influence of zero makes the factor 1 for every weight.
+    ///   A finite sum does not guarantee finite coordinates, so the executor
+    ///   also checks the result.
     /// - An infinite weight leaves an SSSP distance infinite, which SSSP
     ///   reports as unreachable. The executor also rejects weights with which
-    ///   the search cannot end, which depends on the size of the graph.
+    ///   the search may not end, which depends on the size of the graph.
     /// - A minimum spanning tree only compares and adds weights.
     pub fn weight_domain(&self, params: &GraphAlgorithmParams) -> GraphWeightDomain {
         match (self.algorithm, params) {

@@ -1,4 +1,4 @@
-use cudf::{TypeId, core::DeviceSlice};
+use cudf::{Runtime, TypeId, core::DeviceSlice};
 use cugraph::{
     cudf_interop::device_array_view_from_slice,
     layout::{ForceAtlas2Params, ForceAtlas2VertexAttrs, InitialPositions, LayoutResult},
@@ -14,6 +14,7 @@ use super::{
     DataFrame, Exec, ExecutionContext, GpuDataFrame, GraphAlgorithmExecutionInputs, GraphAlgorithmExecutionResult,
     QueryError, QueryErrorCode, Result, cudf_query_error, force_atlas2_params, map_cugraph_error,
     normalize_graph_result_schema, project_edge_list, run_with_cugraph_graph, table_graph_options,
+    validation::{Remedy, rejected_call},
 };
 
 pub(super) fn execute_force_atlas2(
@@ -90,6 +91,7 @@ pub(super) fn execute_force_atlas2(
                 "query_engine.graph_algorithm.force_atlas2_result",
                 "failed to convert cuGraph ForceAtlas2 result to cudf DataFrame",
             ))?;
+            ensure_finite_positions(runtime, spec, &frame)?;
             Ok(GraphAlgorithmExecutionResult {
                 frame: normalize_graph_result_schema(frame, &spec.output_schema)?,
                 algorithm_metadata,
@@ -98,6 +100,38 @@ pub(super) fn execute_force_atlas2(
             })
         },
     )
+}
+
+/// Rejects a layout with a position that is NaN or infinite.
+///
+/// cuGraph computes the forces in `FLOAT` for every weight type and returns
+/// the positions unchecked when a force overflows. Whether one does depends on
+/// the graph, the options and the number of iterations, so no rule on the
+/// inputs decides it. The `f64` mean of a `FLOAT` column is finite exactly when
+/// every value is.
+fn ensure_finite_positions(runtime: &Runtime, spec: &GraphAlgorithmSpec, layout: &DataFrame) -> Result<()> {
+    const OPERATION: &str = "query_engine.graph_algorithm.force_atlas2_positions";
+    for column in ["x", "y"] {
+        let mean = layout
+            .series(column)
+            .and_then(|positions| positions.on(runtime.exec()).mean_value())
+            .map_err(|error| cudf_query_error(OPERATION, "failed to check the ForceAtlas2 positions", error))?;
+        if mean.is_some_and(|mean| !mean.is_finite()) {
+            return Err(rejected_call(
+                spec,
+                OPERATION,
+                "positions_not_finite",
+                "the layout has positions that are not finite. Very large weights, a large edge_weight_influence, \
+                 gravity or jitter_tolerance, a negative mass, and a mass, mobility, radius or initial position that \
+                 is very large or not finite can cause this",
+                Remedy::sentence(
+                    "divide every weight by the same number, pass finite vertex attributes and initial positions of \
+                     moderate size, or lower the option",
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 struct ForceAtlas2VertexAttributeSeries {

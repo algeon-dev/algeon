@@ -1394,7 +1394,7 @@ pub(super) fn execute_sssp(
     let source_vertex = sssp_source_vertex(&params.source_vertex, &inputs.side_inputs, vertex_type)?;
     let options = table_graph_options(spec);
     let sssp_p = sssp_params(params)?;
-    let weights = SsspWeights::read(context, spec, &edges)?;
+    let weights = SsspWeights::read(context, spec, &edges, params.cutoff)?;
 
     run_with_cugraph_graph::<cugraph::Forward, _>(
         context,
@@ -1407,7 +1407,7 @@ pub(super) fn execute_sssp(
                     "query_engine.graph_algorithm.sssp",
                     "failed to count the cuGraph SSSP vertices",
                 ))?;
-                weights.ensure_search_ends(spec, vertices, params.cutoff)?;
+                weights.ensure_search_can_end(spec, vertices)?;
             }
             let frame = match vertex_type {
                 TypeId::Int32 => {
