@@ -55,6 +55,7 @@ use structure::{
     execute_weakly_connected_components, rename_result_columns,
 };
 use traversal::{execute_bfs, execute_sssp};
+pub(in crate::exec) use validation::validate_summed_duplicate_weights;
 use validation::{EdgeColumnRole, validate_edge_column, validate_edge_weights};
 #[cfg(test)]
 pub(in crate::exec) use vertex_width::narrow_id_columns;

@@ -95,7 +95,11 @@ edges.
 | Cosine | Negative, NaN or infinite, or a sum of squares too large for the type of the column, such as `FLOAT` weights of `1e20` |
 | SSSP | Negative or NaN, all zero, or [too far apart](#sssp-weights) |
 
-`cugraph_minimum_spanning_tree` accepts every weight. ForceAtlas2 with
+With `duplicate_edges => 'sum'`, a sum of finite weights that is too large for
+the type of the column also fails the call. The error names a change to make,
+such as a cast to `DOUBLE`.
+
+Otherwise, `cugraph_minimum_spanning_tree` accepts every weight. ForceAtlas2 with
 `edge_weight_influence => 0` and the other functions ignore the column.
 
 The `value` of `personalization` cannot be negative, NaN or infinite, and its sum

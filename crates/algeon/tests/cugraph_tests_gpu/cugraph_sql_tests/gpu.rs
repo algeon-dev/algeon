@@ -1469,6 +1469,13 @@ fn gpu_cases_1() {
                 .expect("case runtime")
                 .block_on(cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm())
         }),
+        ("cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input())
+        }),
         ("cugraph_sql_gpu_sssp_rejects_weights_with_which_it_may_not_end", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
@@ -2614,6 +2621,77 @@ async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
         let edges = format!("SELECT src, dst, {weight} AS weight FROM negative WHERE src > 100");
         assert_eq!(run("pagerank", &edges, "").await.unwrap(), 0, "{edges}");
     }
+}
+
+/// Finite weights of duplicate edges whose sum is infinite fail every function
+/// that reads weights, and the remedy gives a call that runs. An infinite weight
+/// of the input is reported as such, or accepted.
+async fn cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let run = async |function: &str, edges: &str, options: &str| {
+        let sql = format!("SELECT * FROM cugraph_{function}(edges => ({edges}), duplicate_edges => 'sum'{options})");
+        match ctx.sql(&sql).await.expect(&sql).collect().await {
+            Ok(batches) => Ok(batches.iter().map(RecordBatch::num_rows).sum::<usize>()),
+            Err(error) => Err(QueryFailure::from(error)),
+        }
+    };
+    // Two edges share a pair, and `repeated` is the direction of the second one.
+    let edges = |repeated: &str, large: &str, data_type: &str, weight: &str| {
+        format!(
+            "SELECT src, dst, {weight} AS weight \
+             FROM (SELECT CAST(s AS INT) AS src, CAST(d AS INT) AS dst, CAST(w AS {data_type}) AS weight \
+                   FROM (VALUES (0, 1, '{large}'), ({repeated}, '{large}'), (1, 2, '1'), (2, 0, '1')) AS v (s, d, w))"
+        )
+    };
+
+    const TO_DOUBLE: &str = "cast the weight column to DOUBLE";
+    const SCALE: &str = "divide every weight by the same number";
+    let rule = |data_type: &str| format!("weights whose sum over duplicate edges is too large for {data_type}");
+    let pairs = ", vertex_pairs => (SELECT CAST(0 AS INT) AS first, CAST(1 AS INT) AS second), directed => false";
+    for (function, options) in [
+        ("sssp", ", source_vertex => 0"),
+        ("pagerank", ""),
+        ("pagerank", ", directed => false"),
+        ("personalized_pagerank", ", personalization => (SELECT CAST(0 AS INT) AS vertex, 1 AS value)"),
+        ("minimum_spanning_tree", ", directed => false"),
+        ("force_atlas2", ", directed => false"),
+        ("jaccard", pairs),
+        ("sorensen", pairs),
+        ("overlap", pairs),
+        ("cosine", pairs),
+    ] {
+        let repeated = if options.contains("directed => false") { "1, 0" } else { "0, 1" };
+        for (data_type, large) in [("FLOAT", "3e38"), ("DOUBLE", "1.5e308")] {
+            let (remedy, followed) = match data_type {
+                "FLOAT" if function != "force_atlas2" => (TO_DOUBLE, "CAST(weight AS DOUBLE)".to_owned()),
+                _ => (SCALE, format!("weight / {large}")),
+            };
+            let outcome = run(function, &edges(repeated, large, data_type, "weight"), options).await;
+            let field = ("edges", "weight");
+            assert_values_rejected(outcome, function, field, "weight_sum_overflow", &rule(data_type), remedy);
+            let followed = edges(repeated, large, data_type, &followed);
+            let rows = run(function, &followed, options).await.expect(&followed);
+            assert!(rows > 0, "{function} on {followed}");
+
+            let outcome = run(function, &edges(repeated, "inf", data_type, "weight"), options).await;
+            if matches!(function, "sssp" | "minimum_spanning_tree") {
+                assert!(outcome.is_ok_and(|rows| rows > 0), "{function} on infinite {data_type}");
+                continue;
+            }
+            let remedy = "filter out or transform the edges whose weight is infinite";
+            assert_values_rejected(outcome, function, field, "weight_out_of_range", "an infinite weight", remedy);
+        }
+    }
+
+    // Negative weights overflow in the other direction, and ForceAtlas2 ignores
+    // the weights with an influence of zero.
+    let directed = ", directed => false";
+    let outcome = run("minimum_spanning_tree", &edges("1, 0", "-3e38", "FLOAT", "weight"), directed).await;
+    let field = ("edges", "weight");
+    assert_values_rejected(outcome, "minimum_spanning_tree", field, "weight_sum_overflow", &rule("FLOAT"), TO_DOUBLE);
+    let ignores_weight = ", directed => false, edge_weight_influence => 0.0";
+    let rows = run("force_atlas2", &edges("1, 0", "3e38", "FLOAT", "weight"), ignores_weight).await.unwrap();
+    assert_eq!(rows, 3);
 }
 
 /// SSSP raises a distance threshold by a multiple of the mean weight until the

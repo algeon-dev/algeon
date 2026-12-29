@@ -256,6 +256,15 @@ impl<'a> SummedColumn<'a> {
         ))
     }
 
+    /// The change after which a sum of these weights fits their type.
+    fn overflow_remedy(&self) -> Remedy {
+        match self.value_type {
+            // ForceAtlas2 computes in FLOAT for weights of either type.
+            WeightType::Float if self.spec.algorithm != GraphAlgorithm::ForceAtlas2 => Remedy::CAST_WEIGHT_TO_DOUBLE,
+            WeightType::Float | WeightType::Double => Remedy::sentence("divide every weight by the same number"),
+        }
+    }
+
     /// The rejection of values whose `total_name` is not finite in `sum_type`,
     /// the type in which the algorithm adds them.
     fn sum_overflow(&self, total_name: &str, sum_type: WeightType, remedy: Remedy) -> Result<QueryError> {
@@ -273,6 +282,44 @@ impl<'a> SummedColumn<'a> {
         let problem = format_args!("{noun}s whose {total_name} is too large for {}", sum_type.sql_name());
         Ok(self.rejected("weight_sum_overflow", problem, remedy))
     }
+}
+
+/// Rejects weights of `summed` that became infinite when duplicate rows of
+/// `edges` were added, for the function of `spec`, which reads them.
+///
+/// The check of the graph input sees only the sums, and would report an
+/// infinite weight that the caller did not supply. One reduction passes weights
+/// whose mean is finite. A minimum spanning tree also accepts negative weights,
+/// whose sum can overflow in the other direction.
+pub(in crate::exec) fn validate_summed_duplicate_weights(
+    runtime: &Runtime,
+    spec: &GraphAlgorithmSpec,
+    edges: &DataFrame,
+    summed: &DataFrame,
+) -> Result<()> {
+    let Some(weight) = spec.edge_columns.weight.as_deref() else {
+        return Ok(());
+    };
+    if summed.num_rows() == edges.num_rows() {
+        return Ok(());
+    }
+    let sums = SummedColumn::weights(runtime, spec, summed, weight)?;
+    if sums.reduce(|values| values.mean_value())?.is_none_or(f64::is_finite) {
+        return Ok(());
+    }
+    let weights = SummedColumn::weights(runtime, spec, edges, weight)?;
+    let too_large = sums.max()? == Some(f64::INFINITY) && weights.max()? != Some(f64::INFINITY);
+    let too_small = || -> Result<bool> {
+        Ok(spec.algorithm == GraphAlgorithm::MinimumSpanningTree
+            && sums.min()? == Some(f64::NEG_INFINITY)
+            && weights.min()? != Some(f64::NEG_INFINITY))
+    };
+    if too_large || too_small()? {
+        let problem =
+            format_args!("weights whose sum over duplicate edges is too large for {}", sums.value_type.sql_name());
+        return Err(sums.rejected("weight_sum_overflow", problem, sums.overflow_remedy()));
+    }
+    Ok(())
 }
 
 fn max_value(values: &SeriesOps<'_>, value_type: WeightType) -> cudf::Result<Option<f64>> {
@@ -311,12 +358,7 @@ pub(super) fn validate_edge_weights(
     if total.is_finite() {
         return Ok(());
     }
-    let remedy = match weights.value_type {
-        // ForceAtlas2 computes in FLOAT for weights of either type.
-        WeightType::Float if spec.algorithm != GraphAlgorithm::ForceAtlas2 => Remedy::CAST_WEIGHT_TO_DOUBLE,
-        WeightType::Float | WeightType::Double => Remedy::sentence("divide every weight by the same number"),
-    };
-    Err(weights.sum_overflow(total_name, weights.value_type, remedy)?)
+    Err(weights.sum_overflow(total_name, weights.value_type, weights.overflow_remedy())?)
 }
 
 /// Checks the personalization `values`, which the caller supplied under the

@@ -6,9 +6,12 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use arrow::datatypes::SchemaRef;
-use query_planning::{plan::EdgeNormalizeNode, source::LiteralBatchSource};
 #[cfg(feature = "cugraph")]
-use query_planning::{plan::GraphAlgorithmNode, plan::GraphAlgorithmSpec};
+use query_planning::plan::GraphAlgorithmNode;
+use query_planning::{
+    plan::{EdgeNormalizeNode, GraphAlgorithmSpec},
+    source::LiteralBatchSource,
+};
 use query_runtime::observability::SourceReadFact;
 
 use super::{
@@ -75,10 +78,11 @@ pub(in crate::exec::bounded) fn execute_bounded_edge_normalize_from_input(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
     edge_normalize: &EdgeNormalizeNode,
+    weight_reader: Option<&GraphAlgorithmSpec>,
     input: ResidentGpuFrame,
 ) -> Result<ResidentGpuFrame> {
     execute_bounded_unary(execution, node_id, input.frame, |context, input, metrics| {
-        execute_edge_normalize(context, node_id, edge_normalize, input, metrics)
+        execute_edge_normalize(context, node_id, edge_normalize, weight_reader, input, metrics)
     })
 }
 
