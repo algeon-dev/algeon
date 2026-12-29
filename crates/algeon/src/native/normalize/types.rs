@@ -143,7 +143,9 @@ impl NormalizedNativeGpuResidentSource<'_> {
 
 /// Local Parquet source recognized by the native path. A directly attached
 /// `FilterExec` is stored here so Parquet pruning and projection analyze scan,
-/// filter, and output columns together.
+/// filter, and output columns together. That filter alone selects the rows. A
+/// scan that has to evaluate its own predicate below the filter is stored
+/// without it, see `scan_applies_its_own_predicate`.
 #[derive(Debug, Clone)]
 pub(in crate::native) struct NormalizedNativeSource<'a> {
     pub(in crate::native) scan: &'a DataSourceExec,

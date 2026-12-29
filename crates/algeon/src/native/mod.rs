@@ -59,7 +59,7 @@ use normalize::{
 };
 pub(crate) use operator_support::first_join_operator;
 use order_keys::keep_order_keys_of_joins;
-pub(crate) use pruning::scan_predicate_exactly_matches_filter;
+pub(crate) use pruning::{scan_applies_its_own_predicate, scan_predicate_exactly_matches_filter};
 use query_planning::{
     datatypes::diagnostic_arrow_type,
     error::QueryError,

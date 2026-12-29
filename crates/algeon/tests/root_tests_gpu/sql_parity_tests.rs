@@ -29,7 +29,7 @@ use arrow::{
         Int64Builder, LargeListBuilder, ListArray, ListBuilder, RecordBatch, StringArray, StringBuilder, StructArray,
         TimestampMicrosecondArray, UInt16Array,
     },
-    datatypes::{DataType, Field, Fields, Float32Type, Int32Type, Schema, TimeUnit},
+    datatypes::{DataType, Field, Fields, Float32Type, Int32Type, Int64Type, Schema, TimeUnit},
     util::display::{ArrayFormatter, FormatOptions},
 };
 use datafusion::{
@@ -1973,6 +1973,8 @@ async fn register_tables_in_several_orders(sessions: &Sessions) {
         let hours = TimestampMicrosecondArray::from_iter_values(ids.iter().map(|id| id * 3_600_000_000));
         let eighths = Float64Array::from_iter_values(ids.iter().map(|id| *id as f64 / 8.0));
         let keys = BinaryArray::from_iter_values(ids.iter().map(|id| id.to_be_bytes()));
+        let lists = ids.iter().map(|id| Some((0..id % 5).map(|element| Some(id + element)).collect::<Vec<_>>()));
+        let lists = ListArray::from_iter_primitive::<Int64Type, _, _>(lists);
         RecordBatch::try_from_iter([
             ("g", column(|id| id / 500)),
             ("h", column(|id| id / 50)),
@@ -1981,6 +1983,7 @@ async fn register_tables_in_several_orders(sessions: &Sessions) {
             ("ts", Arc::new(hours) as ArrayRef),
             ("x", Arc::new(eighths) as ArrayRef),
             ("b", Arc::new(keys) as ArrayRef),
+            ("l", Arc::new(lists) as ArrayRef),
         ])
         .unwrap()
     };
@@ -2051,6 +2054,46 @@ async fn results_have_every_key_of_an_order_datafusion_plans_without_a_sort() {
         .unwrap_err();
     assert!(error.contains("window input ordering") && !error.contains("HashJoinExec"), "{error}");
     sessions.close().await;
+}
+
+/// With filter pushdown on, a scan evaluates the conjuncts that DataFusion gives
+/// it, and the filter above holds only the others.
+#[tokio::test]
+async fn a_scan_applies_its_own_predicate_below_another_filter() {
+    let _serial = super::root_gpu_fixture::lock();
+    for pushdown in [false, true] {
+        let sessions = sessions_with_ordered_tables().await;
+        // A table takes the option when it is registered.
+        for context in [&sessions.gpu, &sessions.cpu] {
+            let option = format!("SET datafusion.execution.parquet.pushdown_filters = {pushdown}");
+            context.sql(&option).await.unwrap().collect().await.unwrap();
+        }
+        register_tables_in_several_orders(&sessions).await;
+        let split = "SELECT count(*), sum(id) FROM s3 WHERE o > 11 AND cardinality(l) = 3";
+        let plan = sessions.cpu.sql(split).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = displayable(plan.as_ref()).indent(false).to_string();
+        let filter = plan.lines().find(|line| line.contains("FilterExec")).unwrap_or_default();
+        assert_eq!(filter.contains("o@"), !pushdown, "{plan}");
+        sessions
+            .assert_parity(&[
+                split,
+                "SELECT id, o + 1 AS p FROM s3 WHERE o > 11 AND cardinality(l) = 3 ORDER BY id",
+                "SELECT cardinality(l) AS c, count(*) FROM s3 WHERE id % 3 = 1 AND o > 3 AND l[1] > 700 \
+                 GROUP BY cardinality(l) ORDER BY c",
+                "SELECT count(*), max(id) FROM s3 WHERE cardinality(l) = 3",
+                // The limit counts the rows that the predicate of the scan admits.
+                "SELECT count(*), max(z.id) FROM (SELECT id, o FROM sts WHERE o > 11 ORDER BY ts LIMIT 50) z \
+                 WHERE z.id > 60",
+                "SELECT count(*), max(z.id) FROM (SELECT id, o FROM sts WHERE o > 11 ORDER BY ts LIMIT 50) z \
+                 WHERE z.o > 11 AND z.id > 60",
+                "SELECT z.id FROM (SELECT id, l FROM sts WHERE o > 11 ORDER BY ts LIMIT 50) z \
+                 WHERE cardinality(z.l) = 3 ORDER BY z.id",
+                "SELECT x.id, y.k FROM {t} y JOIN s3 x ON x.id = y.id WHERE x.o > 11 AND cardinality(x.l) = 3 \
+                 ORDER BY x.id",
+            ])
+            .await;
+        sessions.close().await;
+    }
 }
 
 /// With this option DataFusion reads an ascending table back to front instead of

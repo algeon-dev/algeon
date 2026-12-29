@@ -16,6 +16,7 @@ use datafusion::{
             FileScanConfig, FileSource, ParquetSource,
             parquet::{ParquetAccessPlan, RowGroupAccess},
         },
+        source::DataSourceExec,
     },
     execution::object_store::ObjectStoreUrl,
     logical_expr::Operator,
@@ -357,6 +358,31 @@ pub(super) fn parquet_predicate_disposition(
     } else {
         NativePredicateDisposition::NativePostScanOnly
     }
+}
+
+/// Whether `scan` selects rows by its own predicate and `filter` above it does
+/// not do the same.
+///
+/// By default DataFusion copies the predicate of a filter into the scan for
+/// pruning, and the filter selects the rows. With
+/// `datafusion.execution.parquet.pushdown_filters`, the scan evaluates the
+/// conjuncts that it accepts and only the others stay in the filter. A limit of
+/// the scan then counts the rows that its predicate admits.
+pub(crate) fn scan_applies_its_own_predicate(scan: &DataSourceExec, filter: &FilterExec) -> bool {
+    let Some((file_scan, parquet_source)) = scan.downcast_to_file_source::<ParquetSource>() else {
+        return false;
+    };
+    let Some(scan_predicate) =
+        parquet_source.filter().and_then(|predicate| scan_predicate_without_dynamic_filter_hints(&predicate))
+    else {
+        return false;
+    };
+    let filter_implies_it = || {
+        filter_on_scan_input(parquet_source, filter)
+            .is_some_and(|predicate| scan_predicate_matches_filter(scan_predicate.as_ref(), predicate.as_ref()))
+    };
+    parquet_source.table_parquet_options().global.pushdown_filters
+        && (file_scan.limit.is_some() || !filter_implies_it())
 }
 
 /// A filter reads scan outputs. Footer statistics and the reader predicate

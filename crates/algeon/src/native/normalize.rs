@@ -41,7 +41,10 @@ use query_planning::{
 
 use crate::{
     capability::CapabilityReason,
-    native::{order_keys::window_numbers_planned_rows, validate::validate_sort_ordering},
+    native::{
+        order_keys::window_numbers_planned_rows, pruning::scan_applies_its_own_predicate,
+        validate::validate_sort_ordering,
+    },
     native_exec::{
         gpu_resident_producer_hard_output_row_upper_bound, gpu_resident_producer_input_name,
         gpu_resident_producer_unique_output_key,
@@ -388,6 +391,7 @@ fn normalize_native_input(
             filter.fetch().is_none() && allow_ordered_multi_partition_memory_source;
         let normalized = if let Some(source_exec) = input.downcast_ref::<DataSourceExec>()
             && !data_source_is_memory(source_exec)
+            && !scan_applies_its_own_predicate(source_exec, filter)
         {
             NormalizedNativeInput::Source(NormalizedNativeSource { scan: source_exec, filter: Some(filter) })
         } else {
