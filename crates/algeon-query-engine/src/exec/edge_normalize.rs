@@ -526,6 +526,8 @@ fn reject_duplicate_edges(
         format!("{duplicates} of {edges} graph edges repeat the {pair}"),
     )
     .with_fact("node_id", node_id)
+    .with_fact("reason", "duplicate_edges")
+    .with_fact("relation_role", "edges")
     .with_fact("duplicate_edge_rows", duplicates)
     .with_fact("edge_rows", edges)
     .with_fact("remedy", remedy))

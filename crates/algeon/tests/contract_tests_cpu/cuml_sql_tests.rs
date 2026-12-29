@@ -783,17 +783,21 @@ async fn supervised_sql_bindings_check_labels_dimensions_and_predict_id_type() {
         } else {
             assert_eq!(typed.fact_value("reason"), Some(reason), "{statement}: {error}");
         }
-        let field = match reason {
-            "missing_label" => "label",
-            "ambiguous_column" if statement.contains("b.label") => "label",
-            "ambiguous_column" => "id",
+        let (role, field) = match reason {
+            "missing_label" => ("training", "label"),
+            "ambiguous_column" if statement.contains("b.label") => ("training", "label"),
+            "ambiguous_column" => ("training", "id"),
+            "predict_relation_has_label" => ("predict", "label"),
+            // The relation has one feature column.
+            "feature_dimension_mismatch" => ("predict", "d0"),
             _ => continue,
         };
+        assert_eq!(typed.fact_value("relation_role"), Some(role), "{statement}");
         assert_eq!(
             typed.client_detail(),
             Some(&ClientDetail::RelationFieldName {
                 function_name: CUML_LOGISTIC_REGRESSION_FUNCTION.into(),
-                relation_role: "training".into(),
+                relation_role: role.into(),
                 field: field.to_string(),
             }),
             "{statement}"

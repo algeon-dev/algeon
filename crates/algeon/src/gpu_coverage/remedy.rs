@@ -75,10 +75,29 @@ const REDUCE_LAYOUT_VALUES: QueryGpuRemedy = QueryGpuRemedy::new(
     "Use smaller weights, vertex attributes, initial positions and options, with every value finite and every mass above zero.",
 );
 
+/// Edges that repeat a vertex pair, for a function without a rule for them.
+const RESOLVE_DUPLICATE_EDGES: QueryGpuRemedy = QueryGpuRemedy::new(
+    "resolve_duplicate_edges",
+    QueryGpuRemedyKind::UserAction,
+    "Aggregate the repeated edges to one row, or set duplicate_edges to 'last' to keep the last row of each.",
+);
+
+/// ForceAtlas2 initial positions for a part of the graph.
+const COMPLETE_INITIAL_POSITIONS: QueryGpuRemedy = QueryGpuRemedy::new(
+    "complete_initial_positions",
+    QueryGpuRemedyKind::UserAction,
+    "Give initial_positions one row for each vertex of the graph and no row for another vertex.",
+);
+
 /// The remedies of [`remedy_of_rejected_values`] that no other rejection has.
 #[cfg(test)]
-pub(super) const RUN_TIME_REMEDIES: [QueryGpuRemedy; 3] =
-    [FILTER_INVALID_VALUES, SCALE_DOWN_VALUES, REDUCE_LAYOUT_VALUES];
+pub(super) const RUN_TIME_REMEDIES: [QueryGpuRemedy; 5] = [
+    FILTER_INVALID_VALUES,
+    SCALE_DOWN_VALUES,
+    REDUCE_LAYOUT_VALUES,
+    RESOLVE_DUPLICATE_EDGES,
+    COMPLETE_INITIAL_POSITIONS,
+];
 
 /// The remedy of a call that the engine rejected for `reason` while it ran.
 ///
@@ -92,6 +111,8 @@ pub(crate) fn remedy_of_rejected_values(reason: &str, code: Option<&str>) -> Opt
         (None, "weight_out_of_range") => Some(FILTER_INVALID_VALUES),
         (None, "weight_sum_overflow") => Some(SCALE_DOWN_VALUES),
         (None, "positions_not_finite") => Some(REDUCE_LAYOUT_VALUES),
+        (None, "duplicate_edges") => Some(RESOLVE_DUPLICATE_EDGES),
+        (None, "initial_positions_incomplete") => Some(COMPLETE_INITIAL_POSITIONS),
         (None, _) => None,
     }
 }

@@ -1191,6 +1191,7 @@ fn execute_knn_queries<T: DeviceElement>(
                 "feature_dimension_mismatch",
                 "kNN dataset and query dimensions must match at execution",
             )
+            .with_fact("relation_role", "queries")
             .with_fact("dataset_dimension", dimension)
             .with_fact("query_dimension", query_dimension));
         }
@@ -1236,6 +1237,7 @@ fn execute_knn_queries<T: DeviceElement>(
                     "feature_dimension_mismatch",
                     "kNN dataset and query dimensions must match at execution",
                 )
+                .with_fact("relation_role", "queries")
                 .with_fact("dataset_dimension", dimension)
                 .with_fact("query_dimension", query_dimension));
             }
@@ -1324,7 +1326,8 @@ fn execute_pairwise_distance<E: PairwiseElement>(
                             VectorAlgorithm::PairwiseDistance,
                             "feature_dimension_mismatch",
                             "pairwise dimensions must match",
-                        ));
+                        )
+                        .with_fact("relation_role", "y"));
                     }
                     let mut distances = DeviceBuffer::<E::Distance>::new(resources, rows).map_err(|error| {
                         cuvs_query_error(NATIVE_OPERATION, "failed to allocate pairwise output", error)

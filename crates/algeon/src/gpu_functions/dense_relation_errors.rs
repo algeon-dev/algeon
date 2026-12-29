@@ -31,6 +31,26 @@ impl DenseRelationErrorContext {
         }
     }
 
+    /// Rejection of the relation `relation_role`, and of its one `column` when
+    /// no other column of the relation has the defect.
+    pub(crate) fn invalid_relation(
+        &self,
+        operation: &'static str,
+        relation_role: &'static str,
+        column: Option<&str>,
+        reason: &'static str,
+        message: impl Into<String>,
+    ) -> Error {
+        let error = Error::new(ErrorCode::InvalidRequest, self.validate_operation, message);
+        match column {
+            Some(column) => self.rejected_field(error, operation, relation_role, column, reason),
+            None => error
+                .with_log_safe_fact(self.operation_fact, operation)
+                .with_log_safe_fact("reason", reason)
+                .with_log_safe_fact("relation_role", relation_role),
+        }
+    }
+
     pub(crate) fn invalid_call(
         &self,
         operation: &'static str,

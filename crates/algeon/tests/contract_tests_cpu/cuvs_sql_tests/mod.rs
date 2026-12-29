@@ -1296,6 +1296,19 @@ async fn local_validation_rejects_schema_dimension_option_and_empty_input_contra
     for (sql, expected_code, expected_reason) in cases {
         let error = ctx.state().create_logical_plan(&sql).await.expect_err(&sql);
         let typed = error.find_algeon_error().unwrap_or_else(|| panic!("missing typed error for {sql}: {error:?}"));
+        if let Some("vector_element_type_mismatch" | "vector_dimension_mismatch") = expected_reason {
+            let named =
+                (typed.fact_value("relation_role"), typed.client_detail().and_then(|detail| detail.value("field")));
+            // One column differs from the other column of its relation, or the
+            // second relation differs from the first one.
+            let expected = match () {
+                () if sql.contains("AS d0, d1 FROM dataset_vectors") => (Some("x"), Some("d1")),
+                () if sql.contains("queries => ") => (Some("queries"), Some("d0")),
+                () if sql.contains("one_dim_queries") => (Some("y"), Some("d0")),
+                () => (Some("y"), None),
+            };
+            assert_eq!((named.0, named.1.as_deref()), expected, "{sql}");
+        }
         assert_eq!(typed.code(), expected_code, "{sql}");
         if let Some(reason) = expected_reason {
             assert_eq!(typed.facts().get("reason"), Some(reason), "{sql}");

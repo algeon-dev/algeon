@@ -527,6 +527,16 @@ fn betweenness_input_series(
             "query_engine.graph_algorithm.betweenness_seeds",
             "betweenness seed side input must be non-empty, non-null, and match the graph vertex dtype",
         )
+        .with_fact(
+            "reason",
+            if series.is_empty() {
+                "required_side_input_empty"
+            } else if series.null_count() != 0 {
+                "null_value"
+            } else {
+                "side_input_type_mismatch"
+            },
+        )
         .with_fact("side_input_rows", series.len())
         .with_fact("side_input_null_rows", series.null_count())
         .with_fact("side_input_dtype", format!("{:?}", side_input_dtype.id()))

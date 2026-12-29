@@ -610,7 +610,10 @@ impl DenseRelationFunction {
                 self.errors.relation_field(self.sql_function_name, role, schema, "label")?;
             },
             LabelColumn::Forbidden if has_label => {
-                return Err(self.invalid_call(
+                return Err(self.errors.invalid_relation(
+                    self.sql_function_name,
+                    role,
+                    Some("label"),
                     "predict_relation_has_label",
                     format!("{family} {role} relation must omit 'label'"),
                 ));
@@ -626,7 +629,10 @@ impl DenseRelationFunction {
             })
             .collect::<Vec<_>>();
         if features.is_empty() {
-            return Err(self.invalid_call(
+            return Err(self.errors.invalid_relation(
+                self.sql_function_name,
+                role,
+                None,
                 "missing_vector_features",
                 format!("{family} {role} relation requires at least one feature field after 'id'"),
             ));
@@ -673,6 +679,17 @@ pub(crate) fn feature_column_types(elements: &str, columns: &[String], first: Op
         ([_], Some(DenseVectorBinding::Columns(first))) if first.len() == 1 => elements.to_string(),
         ([_], Some(_)) => list,
         _ => elements.to_string(),
+    }
+}
+
+/// The one column that has all features of a relation.
+pub(crate) fn single_feature(features: &DenseVectorBinding) -> Option<&str> {
+    match features {
+        DenseVectorBinding::VectorColumn(column) => Some(column),
+        DenseVectorBinding::Columns(columns) => match columns.as_slice() {
+            [column] => Some(column),
+            _ => None,
+        },
     }
 }
 

@@ -88,8 +88,7 @@ cuGraph checks the `weight` column of `edges`, the `value` column of
 `personalization` and the ForceAtlas2 positions while the call runs, so
 `EXPLAIN GPU` does not report these rejections. They have the code
 `graph_input_invalid`, `x-algeon-function-name` and one of the reasons below.
-Unless the reason is `positions_not_finite`, they also have the subject, the
-relation and the field.
+The first three reasons also have the subject, the relation and the field.
 
 | `x-algeon-reason` | Meaning | `x-algeon-remedy-code` |
 | --- | --- | --- |
@@ -97,6 +96,12 @@ relation and the field.
 | `weight_sum_overflow` | The sum of the weights or values, or of the squared weights for cosine similarity, is too large for the type in which the function adds them. | `cast_to_double` if a cast is enough, otherwise `scale_down_values` |
 | `distance_step_too_small` | An SSSP step can be [too small to change a distance](../cugraph/graph-inputs.mdx#sssp-weights). | None. The change depends on the weights, and the error message names it. |
 | `positions_not_finite` | ForceAtlas2 computed a position that is NaN or infinite. | `reduce_layout_values` |
+| `duplicate_edges` | Edges repeat a vertex pair, and the call has [no rule for them](../cugraph/graph-inputs.mdx#duplicate-edges). | `resolve_duplicate_edges` |
+| `initial_positions_incomplete` | The ForceAtlas2 `initial_positions` have more or fewer vertices than the graph. | `complete_initial_positions` |
+| `duplicate_vertex` | A ForceAtlas2 vertex relation has a vertex twice. | None. |
+| `null_value` | A vertex or value column of another relation than `edges` has a NULL. | None. |
+| `required_side_input_empty`, `operation_requires_nonempty_graph`, `nonempty_vertex_pairs_require_graph`, `explicit_seed_vertices_require_graph_vertices`, `requested_seed_count_requires_graph_vertices`, `bfs_source_requires_nonempty_graph` | A relation that the function needs has no rows, or `edges` has none after rows with a NULL are dropped. | None. |
+| `predicate_vertices_absent`, `predicate_edges_absent` | A `cugraph_bfs` relation has a vertex or an edge that the graph does not have. `x-algeon-predicate-role` names the relation. | None. |
 
 `x-algeon-remedy` has the sentence for the code.
 

@@ -21,6 +21,16 @@ pub(super) fn invalid_call(operation: CumlOperation, reason: &'static str, messa
     ERRORS.invalid_call(operation.descriptor().sql_function_name, reason, message)
 }
 
+pub(super) fn invalid_relation(
+    operation: CumlOperation,
+    relation_role: &'static str,
+    column: Option<&str>,
+    reason: &'static str,
+    message: impl Into<String>,
+) -> Error {
+    ERRORS.invalid_relation(operation.descriptor().sql_function_name, relation_role, column, reason, message)
+}
+
 pub(super) fn invalid_option(
     operation: CumlOperation,
     reason: &'static str,

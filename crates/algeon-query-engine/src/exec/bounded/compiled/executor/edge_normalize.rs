@@ -7,7 +7,7 @@ use query_planning::{
 use super::{CompiledGpuResource, CompiledGpuTaskExecutor, CompiledPipelineState};
 use crate::exec::bounded::{
     compiled::{
-        helpers::{invalid, plan_node, single_input_resource, single_output_resource},
+        helpers::{attach_function_name, invalid, plan_node, single_input_resource, single_output_resource},
         resource::CompiledGpuResourcePayload,
     },
     execute_bounded_edge_normalize_from_input,
@@ -45,7 +45,17 @@ impl CompiledGpuTaskExecutor<'_> {
             edge_normalize,
             weight_reader,
             *frame,
-        )?;
+        )
+        .map_err(|error| {
+            let algorithm = self.plan.nodes().iter().find_map(|node| match &node.kind {
+                PlanNode::GraphAlgorithm(graph) if graph.edge_input() == node_id => Some(graph.spec.algorithm),
+                _ => None,
+            });
+            match algorithm {
+                Some(algorithm) => attach_function_name(error, "cugraph", algorithm.definition().name),
+                None => error,
+            }
+        })?;
         Ok(vec![(output, CompiledGpuResource::new(frame))])
     }
 }

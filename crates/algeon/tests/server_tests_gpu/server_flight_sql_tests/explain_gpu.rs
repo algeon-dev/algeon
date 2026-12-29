@@ -849,7 +849,7 @@ async fn gpu_validate_call_states_the_facts_that_running_the_call_states() {
 /// `EXPLAIN GPU` plans them. The status of DoGet and the statistics state the
 /// facts of a planning rejection, and the call that follows the remedy returns
 /// rows.
-#[cfg(feature = "cugraph")]
+#[cfg(all(feature = "cugraph", feature = "cuvs", feature = "cuml"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_rejected_for_its_values_states_the_facts_of_a_planning_rejection() {
     struct Case {
@@ -978,6 +978,142 @@ async fn a_call_rejected_for_its_values_states_the_facts_of_a_planning_rejection
 
         let rows =
             execute_batches(&mut client, &call(corrected)).await.iter().map(RecordBatch::num_rows).sum::<usize>();
+        assert!(rows > 0, "{corrected}");
+    }
+
+    // The function name is the one of the statement, also when a RAPIDS library
+    // finds the defect, and a relation or a column is named when it is known.
+    let graph = |call: &str| {
+        let edges = "edges => (SELECT CAST(s AS INT) AS src, CAST(d AS INT) AS dst, CAST(1 AS DOUBLE) AS weight FROM";
+        format!("SELECT * FROM {}", call.replace("EDGES", edges))
+    };
+    let text_source = |function: &str, vertex: &str| {
+        format!(
+            "SELECT * FROM {function}(edges => (SELECT CAST(s AS VARCHAR) AS src, CAST(d AS VARCHAR) AS dst, \
+             CAST(1 AS DOUBLE) AS weight FROM pairs), source_vertex => '{vertex}')"
+        )
+    };
+    let personalized = |value: &str| {
+        graph(&format!(
+            "cugraph_personalized_pagerank(EDGES pairs), \
+             personalization => (SELECT CAST(1 AS INT) AS vertex, CAST({value} AS DOUBLE) AS value))"
+        ))
+    };
+    let layout = |positions: &str| {
+        graph(&format!(
+            "cugraph_force_atlas2(EDGES pairs), directed => false, initial_positions => (SELECT vertex, \
+             CAST(vertex AS FLOAT) AS x, CAST(1 AS FLOAT) AS y FROM (VALUES {positions}) AS p(vertex)))"
+        ))
+    };
+    let positions = |vertices: &[i32]| {
+        layout(&vertices.iter().map(|vertex| format!("(CAST({vertex} AS INT))")).collect::<Vec<_>>().join(", "))
+    };
+    let repeated = |options: &str| {
+        graph(&format!(
+            "cugraph_pagerank(EDGES (SELECT * FROM pairs UNION ALL SELECT d, s FROM pairs) AS b), directed => false{options})"
+        ))
+    };
+    let kmeans = |feature: &str, clusters: u32| {
+        format!(
+            "SELECT * FROM cuvs_kmeans(input => (SELECT CAST(s * 10 + d AS BIGINT) AS id, {feature} AS d0 FROM pairs), \
+             n_clusters => {clusters}, metric => 'sqeuclidean')"
+        )
+    };
+    let regression = |label: &str| {
+        let features = "CAST(s * 10 + d AS BIGINT) AS id, CAST(s AS FLOAT) AS d0, CAST(d AS FLOAT) AS d1";
+        format!(
+            "SELECT * FROM cuml_logistic_regression(training => (SELECT {features}, CAST({label} AS INT) AS label \
+             FROM pairs), predict => (SELECT {features} FROM pairs))"
+        )
+    };
+    let float = "CAST(s AS FLOAT)";
+    for (rejected, corrected, function, reason, relation_role, field, remedy) in [
+        (personalized("0"), personalized("1"), "cugraph_personalized_pagerank", None, None, None, None),
+        (
+            graph("cugraph_bfs(EDGES pairs), source_vertex => 99)"),
+            graph("cugraph_bfs(EDGES pairs), source_vertex => 1)"),
+            "cugraph_bfs",
+            None,
+            None,
+            None,
+            None,
+        ),
+        (text_source("cugraph_sssp", "z"), text_source("cugraph_sssp", "1"), "cugraph_sssp", None, None, None, None),
+        (text_source("cugraph_bfs", "z"), text_source("cugraph_bfs", "1"), "cugraph_bfs", None, None, None, None),
+        (
+            graph("cugraph_triangle_count_all(EDGES pairs), directed => true)"),
+            graph("cugraph_triangle_count_all(EDGES pairs), directed => false)"),
+            "cugraph_triangle_count_all",
+            None,
+            None,
+            None,
+            None,
+        ),
+        (
+            repeated(""),
+            repeated(", duplicate_edges => 'last'"),
+            "cugraph_pagerank",
+            Some("duplicate_edges"),
+            Some("edges"),
+            None,
+            Some("resolve_duplicate_edges"),
+        ),
+        (
+            positions(&[1, 2]),
+            positions(&[1, 2, 3]),
+            "cugraph_force_atlas2",
+            Some("initial_positions_incomplete"),
+            Some("initial_positions"),
+            None,
+            Some("complete_initial_positions"),
+        ),
+        (
+            positions(&[1, 2, 2]),
+            positions(&[1, 2, 3]),
+            "cugraph_force_atlas2",
+            Some("duplicate_vertex"),
+            Some("initial_positions"),
+            None,
+            None,
+        ),
+        (
+            kmeans(float, 200),
+            kmeans(float, 2),
+            "cuvs_kmeans",
+            Some("cluster_count_exceeds_input_rows"),
+            None,
+            None,
+            None,
+        ),
+        (
+            kmeans("CASE WHEN s = 1 THEN CAST('NaN' AS FLOAT) ELSE 0.5 END", 2),
+            kmeans(float, 2),
+            "cuvs_kmeans",
+            Some("non_finite_feature_value"),
+            Some("input"),
+            Some("d0"),
+            None,
+        ),
+        (regression("1"), regression("s - 1"), "cuml_logistic_regression", None, None, None, None),
+    ] {
+        let (status, _) = rejected_status(&mut client, &rejected).await;
+        let stats = get_query_stats_raw(&mut client, &query_id_from_status(&status)).await;
+        for (key, fact, expected) in [
+            (FUNCTION_NAME_METADATA_KEY, "function_name", Some(function)),
+            (RELATION_ROLE_METADATA_KEY, "relation_role", relation_role),
+            (COLUMN_METADATA_KEY, "column", field),
+            (REMEDY_CODE_METADATA_KEY, "remedy_code", remedy),
+        ] {
+            let metadata = status.metadata().get(key).map(|value| value.to_str().unwrap());
+            assert_eq!(metadata, expected, "{rejected}: {key}: {status:?}");
+            let line = stats.lines().find_map(|line| line.strip_prefix(&format!("fact.{fact}=")));
+            assert_eq!(line, expected, "{rejected}: {fact}: {stats}");
+        }
+        if reason.is_some() {
+            let metadata = status.metadata().get(REASON_METADATA_KEY).map(|value| value.to_str().unwrap());
+            assert_eq!(metadata, reason, "{rejected}: {status:?}");
+        }
+        let rows = execute_batches(&mut client, &corrected).await.iter().map(RecordBatch::num_rows).sum::<usize>();
         assert!(rows > 0, "{corrected}");
     }
 

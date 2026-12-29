@@ -2002,6 +2002,8 @@ async fn cugraph_sql_gpu_similarity_rejects_actual_null_pair_values() {
     assert_eq!(algeon.code(), ErrorCode::GraphInputInvalid);
     assert_eq!(algeon.fact_value("algorithm"), Some("jaccard"));
     assert_eq!(algeon.fact_value("input_role"), Some("vertex_pairs"));
+    let facts = ["function_name", "reason", "relation_role", "field"].map(|key| algeon.fact_value(key));
+    assert_eq!(facts, ["cugraph_jaccard", "null_value", "vertex_pairs", "first"].map(Some));
 }
 
 async fn cugraph_sql_gpu_similarity_executes_weighted_jaccard_for_nullable_int64_pairs() {

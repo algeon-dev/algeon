@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 
 use super::{
     CumlOperation, CumlRelationBinding, CumlValidatedOptions, DenseVectorBinding,
-    error::{invalid_call, invalid_option, missing_label, relation_field, unsupported_type},
+    error::{invalid_call, invalid_option, invalid_relation, missing_label, relation_field, unsupported_type},
     model_store::ForestFeatureBinding,
     options::{CumlParams, dense_relation_function, validate_options},
 };
@@ -28,6 +28,7 @@ use crate::{
         GpuFunctionInvocation,
         dense_relation::{
             RelationPassthrough, feature_column_types, feature_list_types, known_row_count, passthrough_names,
+            single_feature,
         },
         fmt_input_orderings, input_ordering_expressions, input_orderings_with_expressions,
     },
@@ -215,7 +216,13 @@ pub(super) fn relation_facts(
         let has_label = input.schema().has_column_with_unqualified_name("label")
             && !passthrough_names(passthrough, role).any(|name| name == "label");
         if role == "predict" && (binding.label().is_some() || has_label) {
-            return Err(invalid_call(operation, "predict_relation_has_label", "cuML predict relation must omit label"));
+            return Err(invalid_relation(
+                operation,
+                role,
+                Some("label"),
+                "predict_relation_has_label",
+                "cuML predict relation must omit label",
+            ));
         }
         let first = bindings.first().map(CumlRelationBinding::features).filter(|_| !dimensions.is_empty());
         let dimension = feature_dimension(operation, input, role, binding.features(), first)?;
@@ -239,8 +246,10 @@ pub(super) fn relation_facts(
     if let [Some(training), Some(predict)] = dimensions.as_slice()
         && training != predict
     {
-        return Err(invalid_call(
+        return Err(invalid_relation(
             operation,
+            "predict",
+            single_feature(bindings[1].features()),
             "feature_dimension_mismatch",
             format!("cuML training dimension {training} differs from predict dimension {predict}"),
         ));

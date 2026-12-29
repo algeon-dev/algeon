@@ -1493,6 +1493,16 @@ fn sssp_source_vertex(
             "query_engine.graph_algorithm.sssp_source",
             "SSSP source side input must contain exactly one non-null row",
         )
+        .with_fact(
+            "reason",
+            if series.is_empty() {
+                "required_side_input_empty"
+            } else if series.null_count() != 0 {
+                "null_value"
+            } else {
+                "multiple_source_vertices"
+            },
+        )
         .with_fact("side_input_rows", series.len())
         .with_fact("side_input_null_rows", series.null_count()));
     }

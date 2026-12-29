@@ -213,6 +213,13 @@ pub(super) fn attach_task_facts(error: QueryError, task: &PipelineTask, node_id:
         .with_fact_if_absent("plan_node_id", node_id)
 }
 
+/// Names the SQL function whose call `error` rejects. A RAPIDS library reports a
+/// native name, which the caller did not write. Every function of `library` is
+/// `<library>_<algorithm>` in SQL.
+pub(super) fn attach_function_name(error: QueryError, library: &str, algorithm: &str) -> QueryError {
+    error.with_fact_if_absent("function_name", format!("{library}_{algorithm}"))
+}
+
 pub(super) fn invalid(message: &'static str) -> QueryError {
     QueryError::new(QueryErrorCode::InvalidPlan, OPERATION, message)
 }

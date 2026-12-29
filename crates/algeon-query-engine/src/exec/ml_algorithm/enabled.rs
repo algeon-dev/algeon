@@ -506,6 +506,7 @@ fn execute_logistic_regression(
     )?;
     if training_dimension != predict_dimension {
         return Err(invalid(node_id, "feature_dimension_mismatch", "training and predict dimensions differ")
+            .with_fact("relation_role", "predict")
             .with_fact("training_dimension", training_dimension)
             .with_fact("predict_dimension", predict_dimension));
     }
@@ -719,6 +720,7 @@ fn execute_random_forest(
     )?;
     if training_dimension != predict_dimension {
         return Err(invalid(node_id, "feature_dimension_mismatch", "training and predict dimensions differ")
+            .with_fact("relation_role", "predict")
             .with_fact("training_dimension", training_dimension)
             .with_fact("predict_dimension", predict_dimension));
     }

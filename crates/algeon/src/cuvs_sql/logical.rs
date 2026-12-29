@@ -14,14 +14,16 @@ use serde_json::{Map, Value};
 
 use super::{
     CuvsOperation, CuvsValidatedOptions, CuvsVectorRelationBinding, DenseVectorBinding,
-    error::{invalid_call, invalid_option, relation_field, unsupported_type},
+    error::{invalid_call, invalid_option, invalid_relation, relation_field, unsupported_type},
     options::{dense_relation_function, validate_options},
 };
 use crate::{
     error::Result,
     gpu_functions::{
         GpuFunctionInvocation,
-        dense_relation::{RelationPassthrough, feature_column_types, feature_list_types, known_row_count},
+        dense_relation::{
+            RelationPassthrough, feature_column_types, feature_list_types, known_row_count, single_feature,
+        },
         fmt_input_orderings, input_ordering_expressions, input_orderings_with_expressions,
     },
 };
@@ -239,8 +241,10 @@ pub(super) fn relation_facts(
         elements.push(element);
     }
     if elements.len() == 2 && elements[0] != elements[1] {
-        return Err(invalid_call(
+        return Err(invalid_relation(
             operation,
+            roles[1].as_str(),
+            single_feature(bindings[1].vector()),
             "vector_element_type_mismatch",
             format!(
                 "{} element {} does not match {} element {}",
@@ -254,8 +258,10 @@ pub(super) fn relation_facts(
     if let [Some(first), Some(second)] = dimensions.as_slice()
         && first != second
     {
-        return Err(invalid_call(
+        return Err(invalid_relation(
             operation,
+            roles[1].as_str(),
+            single_feature(bindings[1].vector()),
             "vector_dimension_mismatch",
             format!("{} dimension {first} does not match {} dimension {second}", roles[0].as_str(), roles[1].as_str()),
         ));
@@ -346,8 +352,10 @@ fn validate_relation_binding(
                 let field = relation_field(operation, role, schema, column)?;
                 let current = require_supported_vector_element(operation, role, field, field, &expected)?;
                 if element.is_some_and(|element| element != current) {
-                    return Err(invalid_call(
+                    return Err(invalid_relation(
                         operation,
+                        role,
+                        Some(column),
                         "vector_element_type_mismatch",
                         format!(
                             "cuVS {role} feature field '{column}' must have the same element type as the other feature fields"

@@ -60,6 +60,7 @@ pub(super) fn execute_force_atlas2(
             ))?;
             let result = match graph.vertex_dtype() {
                 DataType::Int32 => force_atlas2_with_side_inputs::<i32>(
+                    spec,
                     runtime,
                     entered,
                     graph,
@@ -69,6 +70,7 @@ pub(super) fn execute_force_atlas2(
                     initial_positions.as_ref(),
                 )?,
                 DataType::Int64 => force_atlas2_with_side_inputs::<i64>(
+                    spec,
                     runtime,
                     entered,
                     graph,
@@ -132,6 +134,31 @@ fn ensure_finite_positions(runtime: &Runtime, spec: &GraphAlgorithmSpec, layout:
         }
     }
     Ok(())
+}
+
+/// Rejects initial positions for a part of the vertices, which cuGraph does not
+/// accept. The vertices are unique, so their number decides it.
+fn ensure_complete_positions(
+    spec: &GraphAlgorithmSpec,
+    graph: &cugraph::Graph<cugraph::Forward>,
+    vertices: &cudf::Series,
+) -> Result<()> {
+    const OPERATION: &str = "query_engine.graph_algorithm.force_atlas2_positions";
+    let graph_vertices = graph
+        .vertex_count()
+        .map_err(map_cugraph_error(OPERATION, "failed to count the vertices of the ForceAtlas2 graph"))?;
+    if vertices.len() == graph_vertices {
+        return Ok(());
+    }
+    let rows = vertices.len();
+    Err(rejected_call(
+        spec,
+        OPERATION,
+        "initial_positions_incomplete",
+        format_args!("the initial_positions relation has {rows} vertices and the graph has {graph_vertices}"),
+        Remedy::sentence("pass one position for each vertex of the graph, and none for another vertex"),
+    )
+    .with_fact("relation_role", "initial_positions"))
 }
 
 struct ForceAtlas2VertexAttributeSeries {
@@ -206,6 +233,11 @@ fn force_atlas2_side_input_frame<'a>(
     })
 }
 
+/// The relation argument of `role`, which is `<relation>.<column>`.
+fn relation_of(role: &'static str) -> &'static str {
+    role.split_once('.').map_or(role, |(relation, _)| relation)
+}
+
 fn force_atlas2_side_input_column(
     frame: &DataFrame,
     column: &str,
@@ -236,6 +268,9 @@ fn force_atlas2_side_input_column(
             "query_engine.graph_algorithm.force_atlas2_side_input",
             "ForceAtlas2 side-input columns must be non-null and match their declared dtype",
         )
+        .with_fact("reason", if series.null_count() == 0 { "side_input_type_mismatch" } else { "null_value" })
+        .with_fact("relation_role", relation_of(role))
+        .with_fact("field", column)
         .with_fact("side_input_role", role)
         .with_fact("column", column)
         .with_fact("null_rows", series.null_count())
@@ -245,6 +280,7 @@ fn force_atlas2_side_input_column(
 }
 
 fn force_atlas2_with_side_inputs<V>(
+    spec: &GraphAlgorithmSpec,
     runtime: &cudf::Runtime,
     entered: &cugraph::EnteredContext<'_>,
     graph: &mut cugraph::Graph<cugraph::Forward>,
@@ -265,6 +301,7 @@ where
     }
     if let Some(positions) = positions {
         validate_force_atlas2_vertex_series::<V>(&positions.vertex, "initial_positions.vertex", overrides)?;
+        ensure_complete_positions(spec, graph, &positions.vertex)?;
     }
 
     let attribute_vertex_slice = attributes
@@ -361,6 +398,8 @@ fn validate_force_atlas2_vertex_series<V: cudf::CudfType>(
             "query_engine.graph_algorithm.force_atlas2_side_input",
             "ForceAtlas2 side-input vertices must be unique and match the graph vertex dtype",
         )
+        .with_fact("reason", if dtype.id() == V::TYPE_ID { "duplicate_vertex" } else { "side_input_type_mismatch" })
+        .with_fact("relation_role", relation_of(role))
         .with_fact("side_input_role", role)
         .with_fact("rows", series.len())
         .with_fact("dtype", format!("{:?}", dtype.id())));
