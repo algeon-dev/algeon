@@ -205,7 +205,7 @@ fn normalize_sort_preserving_merge<'a>(
 /// plans one sort over one partition, which lowers when native sort validation
 /// accepts the merge's keys.
 fn merge_single_partition_outcome(merge: &SortPreservingMergeExec) -> SinglePartitionOutcome {
-    if reads_union_branches(merge.input().as_ref())
+    if reads_fixed_partitions(merge.input().as_ref())
         || validate_sort_ordering(merge.expr(), &merge.input().schema()).is_err()
     {
         SinglePartitionOutcome::StillRejected
@@ -639,27 +639,31 @@ fn peel_repartition(plan: &dyn ExecutionPlan) -> &dyn ExecutionPlan {
     }
 }
 
-/// Whether `stage` delivers the branches of a `UnionExec` as separate
-/// partitions to the operator above it. Each branch stays a partition at any
-/// `datafusion.execution.target_partitions`. An aggregate over a union keeps
-/// its partial and final stages at one partition, and a sort over a union keeps
-/// the merge of its sorted partitions.
+/// Whether `stage` delivers partitions that DataFusion keeps at any
+/// `datafusion.execution.target_partitions` to the operator above it: the
+/// branches of a `UnionExec`, or the partitions of an in-memory table. An
+/// aggregate over them keeps its partial and final stages at one partition, and
+/// a sort keeps the merge of its sorted partitions.
 ///
-/// The search follows the inputs of `stage` down to a union. A merge of
+/// The search follows the inputs of `stage` down to such a source. A merge of
 /// partitions or a hash repartition on the way ends that path: the partitions
 /// below no longer reach the operator above. DataFusion also merges the
 /// collected side of a join, so a union there ends at the merge and only a
 /// union on the probe side counts. An `InterleaveExec` is not such a union:
 /// each of its partitions combines the same hash partition of every input.
-fn reads_union_branches(stage: &dyn ExecutionPlan) -> bool {
+fn reads_fixed_partitions(stage: &dyn ExecutionPlan) -> bool {
     stage.is::<UnionExec>()
+        || stage
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|source| source.data_source().downcast_ref::<MemorySourceConfig>())
+            .is_some_and(|memory| memory.partitions().len() > 1)
         || stage.children().into_iter().any(|input| {
             let ends_partitions = input.is::<CoalescePartitionsExec>()
                 || input.is::<SortPreservingMergeExec>()
                 || input
                     .downcast_ref::<RepartitionExec>()
                     .is_some_and(|repartition| matches!(repartition.partitioning(), Partitioning::Hash(..)));
-            !ends_partitions && reads_union_branches(input.as_ref())
+            !ends_partitions && reads_fixed_partitions(input.as_ref())
         })
 }
 

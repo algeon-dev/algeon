@@ -150,6 +150,9 @@ impl CapabilityReason {
         if self == Self::UnsupportedExpression && detail.blocks_ignore_nulls() {
             return Some(FILTER_OUT_NULLS);
         }
+        if self == Self::UnsupportedType && !detail.a_cast_can_help() {
+            return Some(EXCLUDE_UNSUPPORTED_TYPE);
+        }
         let remedy = self.facts().remedy;
         Some(if detail.single_partition == SinglePartitionOutcome::StillRejected && remedy == SINGLE_PARTITION_REMEDY {
             OPERATOR_GAP_REMEDY
@@ -190,7 +193,7 @@ impl CapabilityReason {
                 remedy: QueryGpuRemedy::new(
                     "cast_or_exclude_type",
                     QueryGpuRemedyKind::UserAction,
-                    "Cast, exclude, or materialize unsupported column types before running the GPU query.",
+                    "Cast the operands of the blocking expression to types that native lowering supports there, or leave the expression out of the query.",
                 ),
                 tsv_category: "type",
                 layout_property: None,
@@ -266,7 +269,7 @@ impl CapabilityReason {
                 remedy: QueryGpuRemedy::new(
                     "disable_parquet_pushdown",
                     QueryGpuRemedyKind::ConfigAction,
-                    "Disable the unsupported Parquet predicate pushdown for diagnosis or rewrite the query.",
+                    "Set `datafusion.execution.parquet.pushdown_filters` to false in an embedded session, or start the Flight SQL server with `DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=false`.",
                 ),
                 ..source_gap("native_source_pushed_down_parquet_predicate")
             },
@@ -359,6 +362,14 @@ pub(crate) const OPERATOR_GAP_REMEDY: QueryGpuRemedy = QueryGpuRemedy::new(
     "Native lowering does not support the operator, function, or clause that blocks the plan. Rewrite the query without it.",
 );
 
+/// A column or expression whose type has no native form and no native cast to
+/// one, or a cast between types that native lowering does not convert.
+pub(crate) const EXCLUDE_UNSUPPORTED_TYPE: QueryGpuRemedy = QueryGpuRemedy::new(
+    "exclude_unsupported_type",
+    QueryGpuRemedyKind::UserAction,
+    "Leave the column or expression that the rejection names out of the query, or store the data with a supported type. Native lowering has no cast that converts it inside the query.",
+);
+
 /// `array_agg(x) IGNORE NULLS`. The filtered call returns the same lists, and
 /// NULL for a group with only null arguments, as DataFusion does.
 pub(crate) const FILTER_OUT_NULLS: QueryGpuRemedy = QueryGpuRemedy::new(
@@ -374,7 +385,7 @@ pub(crate) const FILTER_OUT_NULLS: QueryGpuRemedy = QueryGpuRemedy::new(
 pub(crate) const SINGLE_PARTITION_REMEDY: QueryGpuRemedy = QueryGpuRemedy::new(
     "set_target_partitions_one",
     QueryGpuRemedyKind::ConfigAction,
-    "DataFusion planned the query for several partitions in a shape that native lowering cannot reproduce. Set `datafusion.execution.target_partitions` to 1 in the session so that DataFusion plans one partition.",
+    "DataFusion planned several partitions in a shape that native lowering cannot reproduce. Set `datafusion.execution.target_partitions` to 1 in an embedded session, or start the Flight SQL server with `DATAFUSION_EXECUTION_TARGET_PARTITIONS=1`.",
 );
 
 const fn plan_shape(code: &'static str, tsv_category: &'static str, remedy: QueryGpuRemedy) -> ReasonFacts {

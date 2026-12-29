@@ -72,8 +72,8 @@ pub(super) fn required_aggregate_input_fields(
             )?;
         }
     } else {
-        for aggregate_expr in aggregate.aggr_expr() {
-            let call = resolve_aggregate_call(aggregate_expr)?;
+        for index in 0..aggregate.aggr_expr().len() {
+            let call = resolve_aggregate_call(aggregate, index)?;
             collect_required_field_indices(&call.argument, &aggregate.input().schema(), &mut required)?;
         }
         for filter in aggregate.filter_expr().iter().flatten() {
@@ -238,8 +238,8 @@ fn number_input_rows(
 }
 
 fn validate_aggregate_scalar_expressions(aggregate: &AggregateExec) -> Result<(), LoweringFailure> {
-    for aggregate_expr in aggregate.aggr_expr() {
-        let call = resolve_aggregate_call(aggregate_expr)?;
+    for index in 0..aggregate.aggr_expr().len() {
+        let call = resolve_aggregate_call(aggregate, index)?;
         validate_physical_expr_contract(&call.argument, &aggregate.input().schema())?;
     }
     for filter in aggregate.filter_expr().iter().flatten() {
@@ -317,7 +317,7 @@ pub(super) fn lower_aggregate_spec(
         .iter()
         .enumerate()
         .map(|(index, expr)| {
-            let call = resolve_aggregate_call(expr)?;
+            let call = resolve_aggregate_call(aggregate, index)?;
             let arg = &call.argument;
             let lowered_arg = prepared.arg_aliases.get(index).and_then(Option::as_ref).map_or_else(
                 || lower_physical_expr_with_bindings(arg, &frontend_schema, Some(&prepared.input.bindings)),
@@ -457,10 +457,8 @@ pub(super) fn prepare_aggregate_input(
     row_position: Option<String>,
 ) -> Result<PreparedAggregateInput, LoweringFailure> {
     let frontend_schema = aggregate.input().schema();
-    let args = aggregate
-        .aggr_expr()
-        .iter()
-        .map(|aggregate_expr| resolve_aggregate_call(aggregate_expr).map(|call| call.argument))
+    let args = (0..aggregate.aggr_expr().len())
+        .map(|index| resolve_aggregate_call(aggregate, index).map(|call| call.argument))
         .collect::<Result<Vec<_>, _>>()?;
     let input_columns = aggregate
         .group_expr()

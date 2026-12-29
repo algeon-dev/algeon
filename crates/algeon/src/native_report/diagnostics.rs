@@ -137,13 +137,15 @@ fn plan_blocker_category(blocker: &PlanBlocker) -> Option<String> {
     match blocker {
         PlanBlocker::Operator(name) => Some(format!("operator_{}", stable_operator_identifier(name))),
         PlanBlocker::Aggregate { function, defect } => Some(match defect {
-            AggregateDefect::Distinct => "aggregate_distinct".to_string(),
+            AggregateDefect::Distinct | AggregateDefect::DistinctWithFilter | AggregateDefect::DistinctWithOrderBy => {
+                "aggregate_distinct".to_string()
+            },
             AggregateDefect::OrderBy => "aggregate_order_by".to_string(),
             AggregateDefect::MissingOrderBy => "aggregate_missing_order_by".to_string(),
             AggregateDefect::Filter => "aggregate_filter".to_string(),
             AggregateDefect::ArgumentCount(_) => "aggregate_argument_count".to_string(),
             AggregateDefect::Arguments => "aggregate_arguments".to_string(),
-            AggregateDefect::IgnoreNulls => "aggregate_ignore_nulls".to_string(),
+            AggregateDefect::IgnoreNulls { .. } => "aggregate_ignore_nulls".to_string(),
             AggregateDefect::PartitionedInput => "aggregate_partitioned_input".to_string(),
             AggregateDefect::UnsupportedFunction
             | AggregateDefect::PartialStage

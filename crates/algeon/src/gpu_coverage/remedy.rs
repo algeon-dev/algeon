@@ -9,6 +9,8 @@
 use query_planning::plan::NativePlanCostReason;
 
 use super::model::{QueryGpuRemedy, QueryGpuRemedyKind};
+#[cfg(test)]
+use crate::capability::{CapabilityReason, EXCLUDE_UNSUPPORTED_TYPE, FILTER_OUT_NULLS};
 
 /// A numeric relation column whose accepted types include `Float64`.
 pub(crate) const CAST_TO_DOUBLE: QueryGpuRemedy = QueryGpuRemedy::new(
@@ -38,6 +40,13 @@ pub(crate) const MATCH_VERTEX_TYPES: QueryGpuRemedy = QueryGpuRemedy::new(
     "Give every vertex column and vertex option of the call the same type.",
 );
 
+/// A relation column that is a statement parameter without a cast.
+pub(crate) const CAST_PARAMETER: QueryGpuRemedy = QueryGpuRemedy::new(
+    "cast_parameter",
+    QueryGpuRemedyKind::UserAction,
+    "Cast the parameter to a type that the column accepts. Without a cast, the parameter has no type when the statement is prepared.",
+);
+
 /// One relation that reads two calls of a GPU function under the same name.
 pub(crate) const ALIAS_EACH_CALL: QueryGpuRemedy = QueryGpuRemedy::new(
     "alias_each_call",
@@ -60,18 +69,31 @@ pub(super) const fn cost_remedy(reason: NativePlanCostReason) -> QueryGpuRemedy 
     }
 }
 
+/// Every remedy that a rejected query or candidate can have. A cost decision
+/// rejects nothing, so its remedies are left out.
+#[cfg(test)]
+pub(super) fn rejection_remedies() -> Vec<QueryGpuRemedy> {
+    let of_reasons = CapabilityReason::ALL.iter().map(|reason| reason.facts().remedy);
+    of_reasons
+        .chain([
+            FILTER_OUT_NULLS,
+            EXCLUDE_UNSUPPORTED_TYPE,
+            CAST_TO_DOUBLE,
+            CAST_PARAMETER,
+            PROVIDE_RELATION_COLUMN,
+            RENAME_OR_REMOVE_COLUMN,
+            MATCH_VERTEX_TYPES,
+            ALIAS_EACH_CALL,
+        ])
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use query_planning::plan::NativePlanCostReason;
 
-    use super::{
-        ALIAS_EACH_CALL, CAST_TO_DOUBLE, MATCH_VERTEX_TYPES, PROVIDE_RELATION_COLUMN, RENAME_OR_REMOVE_COLUMN,
-        cost_remedy,
-    };
-    use crate::{
-        capability::{CapabilityReason, FILTER_OUT_NULLS, OPERATOR_GAP_REMEDY, SINGLE_PARTITION_REMEDY},
-        error::MAX_LOG_SAFE_FACT_VALUE_BYTES,
-    };
+    use super::{cost_remedy, rejection_remedies};
+    use crate::{capability::CapabilityReason, error::MAX_LOG_SAFE_FACT_VALUE_BYTES};
 
     #[test]
     fn every_capability_reason_has_a_stable_nonempty_remedy() {
@@ -87,17 +109,7 @@ mod tests {
     /// columns of a candidate row.
     #[test]
     fn every_remedy_is_whole_and_true_on_every_surface() {
-        let of_rejections = CapabilityReason::ALL.iter().map(|reason| reason.facts().remedy).chain([
-            FILTER_OUT_NULLS,
-            OPERATOR_GAP_REMEDY,
-            SINGLE_PARTITION_REMEDY,
-            CAST_TO_DOUBLE,
-            PROVIDE_RELATION_COLUMN,
-            RENAME_OR_REMOVE_COLUMN,
-            MATCH_VERTEX_TYPES,
-            ALIAS_EACH_CALL,
-        ]);
-        for remedy in of_rejections {
+        for remedy in rejection_remedies() {
             let (code, guidance) = (remedy.code, remedy.guidance);
             assert!(guidance.len() <= MAX_LOG_SAFE_FACT_VALUE_BYTES, "{code} has {} bytes", guidance.len());
             assert!(guidance.is_ascii(), "{code}");

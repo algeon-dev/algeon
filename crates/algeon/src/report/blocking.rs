@@ -6,9 +6,12 @@ use query_planning::{capability::Reason, datatypes::diagnostic_arrow_type};
 use serde_json::{Map, Value};
 
 use super::{NotSupportedDetail, UnsupportedColumnDetail};
-use crate::native::{
-    ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, LiteralText, MAX_CASE_REWRITE_NODES,
-    RenderedSql, truncate_sql,
+use crate::{
+    error::breaks_line,
+    native::{
+        ExpressionCapability, ExpressionRejection, ExpressionRejectionSubject, LiteralText, MAX_CASE_REWRITE_NODES,
+        RenderedSql, truncate_sql,
+    },
 };
 
 /// Plan element, outside the expression contract, that blocked a candidate.
@@ -65,6 +68,12 @@ pub(crate) enum SinglePartitionOutcome {
 pub(crate) enum AggregateDefect {
     UnsupportedFunction,
     Distinct,
+    /// `DISTINCT` in a call with a `FILTER` clause. Without the clause,
+    /// DataFusion can plan the distinct values as a grouping below the
+    /// aggregate, which has a native form.
+    DistinctWithFilter,
+    /// As [`Self::DistinctWithFilter`], for an `ORDER BY` clause.
+    DistinctWithOrderBy,
     OrderBy,
     /// A collected list or string without an `ORDER BY` clause beside a call
     /// whose clause needs the rows in another order.
@@ -74,7 +83,12 @@ pub(crate) enum AggregateDefect {
     ArgumentCount(usize),
     /// A percentile, delimiter or centroid count that is not a valid constant.
     Arguments,
-    IgnoreNulls,
+    IgnoreNulls {
+        /// Whether the argument is a group key of the aggregation below, as
+        /// DataFusion plans a `DISTINCT` call. A `FILTER` clause in place of
+        /// `IGNORE NULLS` then prevents that plan.
+        over_group_key: bool,
+    },
     /// The function has no partial-stage native kernel.
     PartialStage,
     /// An aggregate that reads whole groups, such as `MEDIAN`, next to a
@@ -92,12 +106,14 @@ impl AggregateDefect {
         match self {
             Self::UnsupportedFunction => "unsupported_function",
             Self::Distinct => "distinct",
+            Self::DistinctWithFilter => "distinct_with_filter",
+            Self::DistinctWithOrderBy => "distinct_with_order_by",
             Self::OrderBy => "order_by",
             Self::MissingOrderBy => "missing_order_by",
             Self::Filter => "filter",
             Self::ArgumentCount(_) => "argument_count",
             Self::Arguments => "arguments",
-            Self::IgnoreNulls => "ignore_nulls",
+            Self::IgnoreNulls { .. } => "ignore_nulls",
             Self::PartialStage => "partial_stage",
             Self::WholeGroupWithStatistical => "whole_group_with_statistical",
             Self::GroupingSets => "grouping_sets",
@@ -201,7 +217,6 @@ impl Blocking {
     /// `text` is one line of every report, so a control character of a quoted
     /// identifier or literal is escaped in it. The fields keep the name as it is.
     pub(crate) fn with_values(kind: &'static str, text: String, fields: Vec<(&'static str, Value)>) -> Self {
-        let breaks_line = |ch: char| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}');
         let text = if text.contains(breaks_line) {
             text.chars().fold(String::with_capacity(text.len()), |mut line, ch| {
                 if breaks_line(ch) {
@@ -276,7 +291,8 @@ impl NotSupportedDetail {
         self.admission.as_ref().map(|admission| {
             let reason = admission.reason.as_str();
             let boundary = admission.boundary();
-            let mut fields = vec![("reason", reason.to_string()), ("boundary", boundary.to_string())];
+            // The candidate has a `reason_code` of its own.
+            let mut fields = vec![("contract_reason", reason.to_string()), ("boundary", boundary.to_string())];
             // One reason covers many local rules, and only the rule tells the
             // caller what to change.
             let rule = admission.facts.get("rule").map_or(reason, String::as_str);
@@ -319,12 +335,20 @@ impl NotSupportedDetail {
                 .is_some_and(|admission| admission.reason == Reason::UnsupportedJoinResidualExpressionCapability)
     }
 
-    /// Whether the blocker is the `IGNORE NULLS` clause of an aggregate.
+    /// Whether a cast can remove the blocking type: the plan has no column of
+    /// an unsupported type, for which native lowering has no cast, and it can
+    /// cast the operands of the blocking expression.
+    pub(crate) fn a_cast_can_help(&self) -> bool {
+        self.column.is_none() && self.expression.as_ref().is_some_and(|rejection| rejection.a_cast_can_help())
+    }
+
+    /// Whether the blocker is the `IGNORE NULLS` clause of an aggregate that a
+    /// `FILTER` clause can replace.
     pub(crate) fn blocks_ignore_nulls(&self) -> bool {
         self.named_expression().is_none()
             && matches!(
                 self.blocker.as_deref(),
-                Some(PlanBlocker::Aggregate { defect: AggregateDefect::IgnoreNulls, .. })
+                Some(PlanBlocker::Aggregate { defect: AggregateDefect::IgnoreNulls { over_group_key: false }, .. })
             )
     }
 
@@ -424,6 +448,12 @@ fn plan_blocking(blocker: &PlanBlocker, literals: LiteralText) -> Blocking {
             let text = match defect {
                 AggregateDefect::UnsupportedFunction => format!("aggregate function {function}"),
                 AggregateDefect::Distinct => format!("aggregate function {function} with DISTINCT"),
+                AggregateDefect::DistinctWithFilter => {
+                    format!("aggregate function {function} with DISTINCT and FILTER")
+                },
+                AggregateDefect::DistinctWithOrderBy => {
+                    format!("aggregate function {function} with DISTINCT and ORDER BY")
+                },
                 AggregateDefect::OrderBy => format!("aggregate function {function} with ORDER BY"),
                 AggregateDefect::MissingOrderBy => {
                     format!("aggregate function {function} without ORDER BY beside a call with ORDER BY")
@@ -439,7 +469,7 @@ fn plan_blocking(blocker: &PlanBlocker, literals: LiteralText) -> Blocking {
                         "aggregate function {function} with a second or third argument that is not a valid constant"
                     )
                 },
-                AggregateDefect::IgnoreNulls => format!("aggregate function {function} with IGNORE NULLS"),
+                AggregateDefect::IgnoreNulls { .. } => format!("aggregate function {function} with IGNORE NULLS"),
                 AggregateDefect::PartialStage => {
                     format!("aggregate function {function} in a partial aggregation stage")
                 },

@@ -277,7 +277,7 @@ async fn validate_query_reports_capability_misses_without_terminal_rejection() {
         == CandidateOutcomeKind::NotSupported
         && outcome.reason_code.as_deref() == Some(CapabilityReason::UnsupportedType.code())
         && outcome.reason_kind == Some(QueryGpuCandidateReasonKind::ArrowType)
-        && outcome.remedy.as_ref().is_some_and(|remedy| remedy.code == "cast_or_exclude_type")));
+        && outcome.remedy.as_ref().is_some_and(|remedy| remedy.code == "exclude_unsupported_type")));
 }
 
 #[test]
@@ -647,11 +647,41 @@ async fn unresolved_columns_name_their_subject_without_a_remedy() {
         assert!(rejection["remedy_code"].is_null(), "{sql}");
     }
 
+    // The name pasted into another query names the same column.
+    for (name, column) in [
+        ("null", "\"null\""),
+        ("true", "\"true\""),
+        ("from", "\"from\""),
+        ("current_date", "\"current_date\""),
+        ("interval", "\"interval\""),
+        ("distinct", "\"distinct\""),
+        ("not", "\"not\""),
+        ("all", "\"all\""),
+        ("exists", "\"exists\""),
+        ("Upper", "\"Upper\""),
+        ("a.b", "\"a.b\""),
+        ("in\"side", "\"in\"\"side\""),
+        ("", "\"\""),
+        ("missing", "missing"),
+        ("value", "value"),
+    ] {
+        let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+        for (qualifier, table) in [("", ""), ("l.", ""), ("\"from\".", " JOIN left_ids AS \"from\" ON true")] {
+            let column = format!("{qualifier}{column}");
+            for reference in [&format!("{qualifier}{quoted}"), &column] {
+                let sql = format!("SELECT {reference}, 1 FROM left_ids AS l{table} WHERE {reference} IS NULL");
+                let coverage = validate_query(&ctx, &sql).await.unwrap();
+                let (_, rejection) = rejected_summary(&coverage);
+                assert_eq!(rejection["blocking"]["column"], column.as_str(), "{sql}: {rejection}");
+            }
+        }
+    }
+
     let masked = DataFusionError::External(Box::new(
         Error::new(ErrorCode::Internal, "algeon_datafusion.test", "invariant broke")
             .with_client_detail(ClientDetail::RelationFieldName {
-                function_name: "cugraph_bfs",
-                relation_role: "edges",
+                function_name: "cugraph_bfs".into(),
+                relation_role: "edges".into(),
                 field: "src".to_string(),
             })
             .with_remedy(PROVIDE_RELATION_COLUMN),
@@ -721,13 +751,18 @@ fn generic_cpu_parent_over_native_fragment_is_partial() {
 
 #[cfg(feature = "cugraph")]
 mod cugraph {
+    use std::{collections::BTreeSet, path::Path};
+
     use arrow::array::{ArrayRef, Int64Array};
     use datafusion::{
         common::config::ConfigOptions,
-        datasource::{MemTable, memory::MemorySourceConfig},
+        datasource::{MemTable, memory::MemorySourceConfig, object_store::ObjectStoreUrl},
+        object_store::{ObjectStore, memory::InMemory},
         physical_optimizer::PhysicalOptimizerRule,
         physical_plan::coop::CooperativeExec,
+        prelude::ParquetReadOptions,
     };
+    use query_planning::mode::StatisticalAggregateExecutionMode;
 
     use super::*;
     use crate::{
@@ -737,6 +772,7 @@ mod cugraph {
             result_schema_for_params,
         },
         error::DataFusionErrorExt,
+        gpu_coverage::remedy::rejection_remedies,
         planner::{AlgeonNativePhysicalOptimizerRule, FinalPlanDisposition, classify_final_plan},
     };
 
@@ -999,6 +1035,249 @@ mod cugraph {
         // The summary of the first query names all that its correction needs.
         let corrected = RECOMMEND.replace("{weight}", "CAST(weight AS DOUBLE) AS weight");
         ctx.state().create_logical_plan(&format!("{COUNTED_EDGES} {corrected}")).await.unwrap();
+    }
+
+    /// The settings that a configuration remedy changes.
+    #[derive(Debug, Clone, Copy)]
+    struct Settings {
+        target_partitions: usize,
+        exact_statistics: bool,
+    }
+
+    const FOUR_PARTITIONS: Settings = Settings { target_partitions: 4, exact_statistics: false };
+    const ONE_PARTITION: Settings = Settings { target_partitions: 1, ..FOUR_PARTITIONS };
+
+    /// A session with `items`, the same rows in three partitions, `edges`, and
+    /// the Parquet tables that a source remedy asks to change.
+    async fn remedy_context(settings: Settings, directory: &Path) -> SessionContext {
+        let statistics = if settings.exact_statistics {
+            StatisticalAggregateExecutionMode::DataFusionExactHostWelford
+        } else {
+            StatisticalAggregateExecutionMode::GpuNativeTolerant
+        };
+        let execution = NativeExecutionConfig::default().with_statistical_aggregate_execution_mode(statistics);
+        let mut config = SessionConfig::new().with_target_partitions(settings.target_partitions);
+        // A partitioned join gives a grouping above it several partitions.
+        config.options_mut().optimizer.hash_join_single_partition_threshold = 0;
+        config.options_mut().optimizer.hash_join_single_partition_threshold_rows = 0;
+        let state = SessionStateBuilder::new_with_default_features()
+            .with_config(config)
+            .with_algeon_native(bounded_optimizer_config().with_native_execution_config(execution))
+            .try_with_cugraph_sql(CugraphSqlConfig::default())
+            .unwrap()
+            .build();
+        let ctx = SessionContext::new_with_state(state);
+        let batches = SessionContext::new()
+            .sql(
+                "SELECT k, v, CAST(v AS DOUBLE) AS d, CAST('2026-01-01' AS DATE) AS day,
+                        arrow_cast('x', 'BinaryView') AS bin, CAST(v AS DECIMAL(39, 0)) AS wide
+                 FROM (VALUES (1, 10), (1, 20), (2, 30), (2, NULL)) AS t(k, v)",
+            )
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        for (table, partitions) in [("items", 1), ("partitioned_items", 3)] {
+            let items = MemTable::try_new(batches[0].schema(), vec![batches.clone(); partitions]).unwrap();
+            ctx.register_table(table, Arc::new(items)).unwrap();
+        }
+
+        let memory = ObjectStoreUrl::parse("memory://staged").unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        ctx.register_object_store(memory.as_ref(), store);
+        let writer = SessionContext::new();
+        for (table, files) in [
+            ("edges", ["SELECT 1 AS src, 2 AS dst", "SELECT 2 AS src, 3 AS dst"]),
+            ("one_schema", ["SELECT 1 AS a, 2 AS b", "SELECT 3 AS a, 4 AS b"]),
+            ("two_schemas", ["SELECT 1 AS a, 2 AS b", "SELECT 4 AS b, 3 AS a"]),
+        ] {
+            let path = directory.join(table);
+            std::fs::create_dir_all(&path).unwrap();
+            for (index, rows) in files.into_iter().enumerate() {
+                let file = path.join(format!("part-{index}.parquet"));
+                let copy = format!("COPY ({rows}) TO '{}' STORED AS PARQUET", file.display());
+                writer.sql(&copy).await.unwrap().collect().await.unwrap();
+            }
+            ctx.register_parquet(table, path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+        }
+        ctx.sql("COPY (SELECT 1 AS a, 2 AS b) TO 'memory://staged/remote.parquet' STORED AS PARQUET")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap();
+        ctx.register_parquet("remote", "memory://staged/remote.parquet", ParquetReadOptions::default()).await.unwrap();
+        ctx
+    }
+
+    /// The remedy codes that `EXPLAIN GPU` of `sql` gives, on the summary and
+    /// on the candidates.
+    async fn remedy_codes(settings: Settings, directory: &Path, sql: &str) -> (Vec<&'static str>, QueryGpuCoverage) {
+        let coverage = validate_query(&remedy_context(settings, directory).await, sql).await.unwrap();
+        let candidates = coverage.candidate_outcomes.iter();
+        let codes = candidates
+            .filter(|outcome| outcome.selection == CandidateOutcomeKind::NotSupported)
+            .map(|outcome| outcome.remedy)
+            .chain([coverage.rejection().and_then(|rejection| rejection.remedy)])
+            .flatten()
+            .map(|remedy| remedy.code)
+            .collect();
+        (codes, coverage)
+    }
+
+    /// Each row has a query that gets the remedy, and the query and settings of
+    /// an agent that followed its sentence. The corrected query runs on the
+    /// GPU, so it gets no other remedy either.
+    #[tokio::test]
+    async fn a_query_that_follows_its_remedy_is_not_rejected_again() {
+        const PAGERANK: &str = "SELECT * FROM cugraph_pagerank(edges => (SELECT {columns} FROM edges))";
+        // No query below gets these.
+        const NAMES_NO_CHANGE: [&str; 5] = [
+            "compiled_contract_gap",
+            "engine_gap",
+            "fragment_parent_contract_gap",
+            "ordered_output_gap",
+            "partition_sort_gap",
+        ];
+        const NEEDS_A_REMOTE_STORE: [&str; 1] = ["cache_remote_footers"];
+        // DataFusion pushes only filters that native lowering reads or that it
+        // rejects by their expression.
+        const NO_SQL_REACHES: [&str; 1] = ["disable_parquet_pushdown"];
+        let pagerank = |columns: &str| PAGERANK.replace("{columns}", columns);
+        let unchanged = |sql: &str| (sql.to_string(), sql.to_string());
+        let edited = |rejected: &str, corrected: &str| (rejected.to_string(), corrected.to_string());
+        let same = FOUR_PARTITIONS;
+        let cases = [
+            ("rewrite_expression", edited("SELECT v + 1, to_hex(v) FROM items", "SELECT v + 1 FROM items"), same, same),
+            (
+                "unsupported_operator_gap",
+                edited("SELECT k, corr(d, d) FROM items GROUP BY k", "SELECT k, sum(d) FROM items GROUP BY k"),
+                same,
+                same,
+            ),
+            (
+                "cast_or_exclude_type",
+                edited(
+                    "SELECT date_part('hour', day) FROM items",
+                    "SELECT date_part('hour', CAST(day AS TIMESTAMP)) FROM items",
+                ),
+                same,
+                same,
+            ),
+            ("exclude_unsupported_type", edited("SELECT k + 1, bin FROM items", "SELECT k + 1 FROM items"), same, same),
+            (
+                "exclude_unsupported_type",
+                edited("SELECT k + 1, CAST(wide AS DOUBLE) FROM items", "SELECT k + 1 FROM items"),
+                same,
+                same,
+            ),
+            (
+                "filter_out_nulls",
+                edited(
+                    "SELECT k, array_agg(v) IGNORE NULLS FROM items GROUP BY k",
+                    "SELECT k, array_agg(v) FILTER (WHERE v IS NOT NULL) FROM items GROUP BY k",
+                ),
+                ONE_PARTITION,
+                ONE_PARTITION,
+            ),
+            ("set_target_partitions_one", unchanged("SELECT k, median(d) FROM items GROUP BY k"), same, ONE_PARTITION),
+            (
+                "use_tolerant_statistical_mode",
+                unchanged(
+                    "SELECT x.k, stddev(x.d) FROM items x JOIN (SELECT DISTINCT k FROM items) y ON x.k = y.k
+                     GROUP BY x.k",
+                ),
+                Settings { exact_statistics: true, ..same },
+                same,
+            ),
+            ("unify_file_schemas", edited("SELECT a FROM two_schemas", "SELECT a FROM one_schema"), same, same),
+            ("stage_local_parquet", edited("SELECT a FROM remote", "SELECT a FROM one_schema"), same, same),
+            (
+                "cast_to_double",
+                (pagerank("src, dst, src AS weight"), pagerank("src, dst, CAST(src AS DOUBLE) AS weight")),
+                same,
+                same,
+            ),
+            (
+                "cast_parameter",
+                (pagerank("src, dst, $1 AS weight"), pagerank("src, dst, CAST($1 AS DOUBLE) AS weight")),
+                same,
+                same,
+            ),
+            ("provide_relation_column", (pagerank("src"), pagerank("src, dst")), same, same),
+            (
+                "rename_or_remove_column",
+                (pagerank("src, dst, 0.5 AS wt"), pagerank("src, dst, 0.5 AS weight")),
+                same,
+                same,
+            ),
+            ("match_vertex_types", (pagerank("src, CAST(dst AS VARCHAR) AS dst"), pagerank("src, dst")), same, same),
+            (
+                "alias_each_call",
+                {
+                    let call = pagerank("src, dst").replace("SELECT * FROM cugraph", "cugraph");
+                    edited(
+                        &format!("SELECT count(*) FROM {call} JOIN {call} ON true"),
+                        &format!("SELECT count(*) FROM {call} AS p JOIN {call} AS q ON p.vertex = q.vertex"),
+                    )
+                },
+                same,
+                same,
+            ),
+        ];
+
+        let directory = tempfile::tempdir().unwrap();
+        for (code, (rejected, corrected), before, after) in &cases {
+            let (codes, coverage) = remedy_codes(*before, directory.path(), rejected).await;
+            assert!(codes.contains(code), "{rejected}: {codes:?}: {}", coverage.to_json());
+            let (codes, coverage) = remedy_codes(*after, directory.path(), corrected).await;
+            assert_eq!(codes, [""; 0], "{corrected}: {}", coverage.to_json());
+            // A parameter has a value only when the statement runs.
+            if !corrected.contains('$') {
+                assert_eq!(coverage.gpu_path(), "native", "{corrected}: {}", coverage.to_json());
+            }
+        }
+
+        let declared = rejection_remedies().into_iter().map(|remedy| remedy.code).collect::<BTreeSet<_>>();
+        let followed = cases.iter().map(|(code, ..)| *code);
+        let known =
+            followed.chain(NAMES_NO_CHANGE).chain(NEEDS_A_REMOTE_STORE).chain(NO_SQL_REACHES).collect::<BTreeSet<_>>();
+        assert_eq!(known, declared, "a new remedy needs a query here that follows it");
+    }
+
+    /// An in-memory table keeps its partitions, so the setting does not remove
+    /// the partial stage above it.
+    #[tokio::test]
+    async fn a_partitioned_memory_table_is_not_told_to_set_one_partition() {
+        let directory = tempfile::tempdir().unwrap();
+        let sql = "SELECT k, median(d) FROM partitioned_items GROUP BY k";
+        for settings in [ONE_PARTITION, FOUR_PARTITIONS] {
+            let (codes, coverage) = remedy_codes(settings, directory.path(), sql).await;
+            assert_eq!(codes, ["unsupported_operator_gap"], "{settings:?}: {}", coverage.to_json());
+        }
+    }
+
+    /// A `FILTER` clause does not replace `IGNORE NULLS` in a `DISTINCT` call,
+    /// which has no native form with a filter.
+    #[tokio::test]
+    async fn a_distinct_call_is_not_told_to_use_a_filter() {
+        let directory = tempfile::tempdir().unwrap();
+        for settings in [ONE_PARTITION, FOUR_PARTITIONS] {
+            let sql = "SELECT array_agg(DISTINCT v) IGNORE NULLS FROM items";
+            let (codes, coverage) = remedy_codes(settings, directory.path(), sql).await;
+            assert!(!codes.is_empty() && !codes.contains(&"filter_out_nulls"), "{codes:?}: {}", coverage.to_json());
+
+            let sql = "SELECT array_agg(DISTINCT v) FILTER (WHERE v IS NOT NULL) FROM items";
+            let (_, coverage) = remedy_codes(settings, directory.path(), sql).await;
+            let blocked = coverage.candidate_outcomes.iter().filter_map(|outcome| outcome.blocking.as_ref());
+            let texts = blocked.map(|blocking| blocking.text().to_string()).collect::<Vec<_>>();
+            assert!(
+                texts.iter().any(|text| text.contains("array_agg with DISTINCT and FILTER")),
+                "{settings:?}: {texts:?}: {}",
+                coverage.to_json()
+            );
+        }
     }
 
     /// Float64 keeps every `DECIMAL(10, 0)`, and Float32 rounds 16777217.

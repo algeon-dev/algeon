@@ -120,7 +120,8 @@ pub(in crate::native) fn validate_physical_expr_contract(
 }
 
 fn validate_physical_expr(expr: &Arc<dyn PhysicalExpr>, input_schema: &SchemaRef) -> Result<(), ExpressionRejection> {
-    validate_physical_expr_shape(expr, input_schema).map_err(|rejection| rejection.at_expression(expr))
+    validate_physical_expr_shape(expr, input_schema)
+        .map_err(|rejection| rejection.at_expression_over(expr, input_schema))
 }
 
 fn validate_physical_expr_shape(

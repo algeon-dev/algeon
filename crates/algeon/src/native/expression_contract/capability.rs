@@ -344,6 +344,19 @@ pub(in crate::native) fn is_supported_native_cast(source_type: &DataType, target
     is_supported_arrow_cast(source_type, target_type, rapids_backend())
 }
 
+/// Whether native lowering can cast a value of `data_type` to another type.
+pub(super) fn has_native_cast(data_type: &DataType) -> bool {
+    [
+        DataType::Int64,
+        DataType::Float64,
+        DataType::Decimal128(38, 0),
+        DataType::Utf8View,
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+    ]
+    .iter()
+    .any(|target| data_type != target && is_supported_native_cast(data_type, target))
+}
+
 pub(in crate::native) fn cast_capability(
     expr: &Arc<dyn PhysicalExpr>,
     source_type: &DataType,

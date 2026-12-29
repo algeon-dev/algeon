@@ -87,7 +87,7 @@ pub(super) fn validate_aggregate(aggregate: &AggregateExec, allow_partial: bool)
         ));
     }
     for (index, aggregate_expr) in aggregate.aggr_expr().iter().enumerate() {
-        let call = resolve_aggregate_call(aggregate_expr)?;
+        let call = resolve_aggregate_call(aggregate, index)?;
         // Normalization proves a distributed pair equal to one aggregate over
         // the whole groups only for a first or last value.
         if matches!(aggregate.mode(), AggregateMode::Partial)
@@ -177,13 +177,44 @@ const fn opposite_end(function: NativeAggregateFunction) -> NativeAggregateFunct
     }
 }
 
+/// What names a `DISTINCT` call without a native form. DataFusion turns
+/// `DISTINCT` into a grouping below the aggregate only for a call without the
+/// other two clauses.
+pub(super) fn distinct_defect(expr: &AggregateFunctionExpr, has_filter: bool) -> AggregateDefect {
+    if has_filter {
+        AggregateDefect::DistinctWithFilter
+    } else if !expr.order_bys().is_empty() {
+        AggregateDefect::DistinctWithOrderBy
+    } else {
+        AggregateDefect::Distinct
+    }
+}
+
+/// Whether `argument` is a group key of the first aggregation below `input`.
+/// DataFusion plans `f(DISTINCT x)` that way. A query that groups by the
+/// argument in a subquery has the same plan.
+fn is_group_key_of(argument: &Arc<dyn PhysicalExpr>, input: &Arc<dyn ExecutionPlan>) -> bool {
+    let Some(column) = argument.downcast_ref::<Column>() else {
+        return false;
+    };
+    if let Some(aggregate) = input.downcast_ref::<AggregateExec>() {
+        return column.index() < aggregate.group_expr().expr().len();
+    }
+    matches!(input.children().as_slice(), [child] if child.schema() == input.schema() && is_group_key_of(argument, child))
+}
+
 /// Splits an aggregate call into its native parts, or names what has no
 /// native form. The argument's expression and type are checked separately.
-pub(super) fn resolve_aggregate_call(expr: &AggregateFunctionExpr) -> Result<NativeAggregateCall, LoweringRejection> {
+pub(super) fn resolve_aggregate_call(
+    aggregate: &AggregateExec,
+    index: usize,
+) -> Result<NativeAggregateCall, LoweringRejection> {
+    let expr = &aggregate.aggr_expr()[index];
     let blocked = |reason, defect| aggregate_blocked(reason, written_function_name(expr), defect);
     let (kind, _) = written_aggregate(expr);
     if expr.is_distinct() && kind != Some(NativeAggregateFunction::Count) {
-        return Err(blocked(CapabilityReason::UnsupportedOperator, AggregateDefect::Distinct));
+        let has_filter = aggregate.filter_expr().get(index).is_some_and(Option::is_some);
+        return Err(blocked(CapabilityReason::UnsupportedOperator, distinct_defect(expr, has_filter)));
     }
     let expressions = expr.expressions();
     // `WITHIN GROUP (ORDER BY x)` names the value a percentile sorts, which is
@@ -200,7 +231,8 @@ pub(super) fn resolve_aggregate_call(expr: &AggregateFunctionExpr) -> Result<Nat
         return Err(blocked(CapabilityReason::UnsupportedOperator, AggregateDefect::UnsupportedFunction));
     };
     if function == NativeAggregateFunction::ArrayAgg && expr.ignore_nulls() {
-        return Err(blocked(CapabilityReason::UnsupportedExpression, AggregateDefect::IgnoreNulls));
+        let over_group_key = expressions.first().is_some_and(|argument| is_group_key_of(argument, aggregate.input()));
+        return Err(blocked(CapabilityReason::UnsupportedExpression, AggregateDefect::IgnoreNulls { over_group_key }));
     }
     let parameter = match (function, expressions.as_slice()) {
         (NativeAggregateFunction::Percentile, [_, percentile]) => percentile_parameter(percentile, descending),
@@ -511,7 +543,7 @@ fn validate_grouping_set_aggregate(aggregate: &AggregateExec, allow_partial: boo
     {
         return Err(CapabilityReason::UnsupportedOperator.into());
     }
-    for aggregate_expr in aggregate.aggr_expr() {
+    for (index, aggregate_expr) in aggregate.aggr_expr().iter().enumerate() {
         let function = written_function_name(aggregate_expr);
         if aggregate_expr.is_distinct() {
             return Err(aggregate_blocked(
@@ -520,7 +552,7 @@ fn validate_grouping_set_aggregate(aggregate: &AggregateExec, allow_partial: boo
                 AggregateDefect::Distinct,
             ));
         }
-        let call = resolve_aggregate_call(aggregate_expr)?;
+        let call = resolve_aggregate_call(aggregate, index)?;
         if call.function.reads_whole_group() {
             return Err(aggregate_blocked(
                 CapabilityReason::UnsupportedOperator,
