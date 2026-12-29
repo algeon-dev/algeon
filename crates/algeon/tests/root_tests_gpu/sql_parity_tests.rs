@@ -1075,7 +1075,8 @@ async fn deeply_nested_join_conditions_run_or_are_rejected_at_planning() {
     let nested =
         |depth: usize| (1..depth).fold("l.v - r.v".to_string(), |inner, _| format!("l.v + r.v - ({inner})")) + " > 1";
     let (keyless, keyed) = (21, 24);
-    // The last one is as deep as a filter over one table runs in a debug build.
+    // The last one overflows the stack of a debug build if a step of a join that
+    // filters matched pairs recurses with large frames.
     let depths = [keyless, keyless + 1, keyed, keyed + 1, 120];
     let allow_nesting = |sessions: &Sessions| {
         let contexts = [sessions.gpu.clone(), sessions.cpu.clone()];
