@@ -13,7 +13,7 @@ impl DataFrame {
     {
         let operation = "dataframe::filtered_join_pre_build_reservation_size_bytes";
         let build_keys = build_on.into_iter().map(|key| key.as_ref().to_string()).collect::<Vec<_>>();
-        validate_hash_join_key_names(&build_keys, operation)?;
+        validate_hash_join_keys(&build_keys, operation)?;
 
         let build_key_refs = build_keys.iter().map(|key| key.as_str()).collect::<Vec<_>>();
         let build_key_indices = resolve_column_names(self.columns_map(), &build_key_refs, operation)?;
@@ -38,13 +38,11 @@ impl DataFrame {
     {
         let operation = "dataframe::build_filtered_join";
         let build_keys = build_on.into_iter().map(|key| key.as_ref().to_string()).collect::<Vec<_>>();
-        validate_hash_join_key_names(&build_keys, operation)?;
+        validate_hash_join_keys(&build_keys, operation)?;
 
         let build_key_refs = build_keys.iter().map(|key| key.as_str()).collect::<Vec<_>>();
         resolve_column_names(self.columns_map(), &build_key_refs, operation)?;
-        let build_key_frame = self.select(build_keys.clone()).map_err(|error| error.reanchor(operation))?;
-        let build_key_table =
-            build_key_frame.on(Exec::RETAINED).to_table_copy().map_err(|error| error.reanchor(operation))?;
+        let build_key_table = copy_build_key_table(self, &build_keys, operation)?;
         let join = join::FilteredJoin::new_in(build_key_table, options.to_filtered_join_options(), ctx)
             .map_err(|error| error.reanchor(operation))?;
 

@@ -1,7 +1,7 @@
 use cudf::{
     DataFrame, DataFrameCrossJoinOptions, DataFrameFilteredJoinOptions, DataFrameHashJoinOptions,
-    DataFrameHashJoinPairIndices, DataFrameJoinIndices, DataFrameJoinOptions, DataFrameJoinPairIndices,
-    DataFrameMixedJoinOptions, ErrorCode, ErrorKind, Exec, MergeOptions,
+    DataFrameHashJoinPairIndices, DataFrameHashLeftMatchState, DataFrameJoinIndices, DataFrameJoinOptions,
+    DataFrameJoinPairIndices, DataFrameMixedJoinOptions, ErrorCode, ErrorKind, Exec, MergeOptions,
     frame::dataframe::InfoDetail,
     ops::ast::AstExpression,
     testing::{
@@ -512,6 +512,38 @@ fn test_filtered_join_fixed_width_preflight_matches_built_owner() {
     let owner = build.on(Exec::RETAINED).build_filtered_join(["leftKey", "rightKey"], options).unwrap();
 
     assert_eq!(frame_bytes, owner.device_allocated_size_bytes().unwrap());
+}
+
+/// `a = x AND b = x` matches one left row, with either input as the build side.
+fn test_dataframe_reusable_joins_accept_a_repeated_key_column() {
+    let rt = sample_runtime();
+    let pairs =
+        DataFrame::from_series([("a", rt.series(&[1i32, 2, 3]).unwrap()), ("b", rt.series(&[1i32, 1, 4]).unwrap())])
+            .unwrap();
+    let single = DataFrame::from_series([("x", rt.series(&[1i32, 2, 4]).unwrap())]).unwrap();
+    let (options, exec) = (DataFrameHashJoinOptions::new(), Exec::RETAINED);
+
+    for (build, build_on, probe, probe_on) in
+        [(&single, ["x", "x"], &pairs, ["a", "b"]), (&pairs, ["a", "b"], &single, ["x", "x"])]
+    {
+        build.on(exec).hash_join_pre_build_reservation_size_bytes(build_on, options.clone()).unwrap();
+        let hash_join = build.on(exec).build_hash_join(build_on, options.clone()).unwrap();
+        assert_eq!(hash_join.inner_probe_size(probe, probe_on, exec).unwrap(), 1);
+        assert_eq!(hash_join.left_probe_size(probe, probe_on, exec).unwrap(), 3);
+        assert_eq!(hash_join.full_probe_size(probe, probe_on, exec).unwrap(), 5);
+
+        let filtered = DataFrameFilteredJoinOptions::new();
+        let bytes = build.on(exec).filtered_join_pre_build_reservation_size_bytes(build_on, filtered).unwrap();
+        let filtered_join = build.on(exec).build_filtered_join(build_on, filtered).unwrap();
+        assert_eq!(filtered_join.device_allocated_size_bytes().unwrap(), bytes);
+        assert_eq!(filtered_join.left_semi_probe(probe, probe_on, exec).unwrap().len(), 1);
+        assert_eq!(filtered_join.left_anti_probe(probe, probe_on, exec).unwrap().len(), 2);
+
+        let keys = DataFrameJoinOptions::new().left_on(probe_on).right_on(build_on);
+        let mut state = DataFrameHashLeftMatchState::new(probe, keys, exec).unwrap();
+        state.consume(build).unwrap();
+        assert_eq!(state.seal(false).unwrap().output_size(), 1);
+    }
 }
 
 fn test_dataframe_hash_join_reuses_build_for_projected_inner_probes_with_duplicates() {
@@ -1409,6 +1441,10 @@ pub(super) const CASES: &[(&str, fn())] = &[
     (
         "dataframe_merge_tests::test_filtered_join_fixed_width_preflight_matches_built_owner",
         test_filtered_join_fixed_width_preflight_matches_built_owner,
+    ),
+    (
+        "dataframe_merge_tests::test_dataframe_reusable_joins_accept_a_repeated_key_column",
+        test_dataframe_reusable_joins_accept_a_repeated_key_column,
     ),
     (
         "dataframe_merge_tests::test_dataframe_hash_join_reuses_build_for_projected_inner_probes_with_duplicates",

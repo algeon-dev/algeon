@@ -711,6 +711,45 @@ fn joins_on(condition: &str) -> Vec<(String, &'static str)> {
     joins
 }
 
+/// Two equality keys of a join can read the same column of one input.
+#[tokio::test]
+async fn joins_with_a_repeated_key_column_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
+    let mut joins = Vec::new();
+    for keys in [
+        "l.k = r.k AND l.o = r.k",
+        "l.k = r.k AND l.k = r.o",
+        "l.k = r.k AND l.o = r.k AND l.v = r.k",
+        "l.k = r.k AND l.k = r.o AND l.k = r.v",
+        "l.k = r.k AND l.o = r.k AND l.k = r.o",
+    ] {
+        for condition in [keys.to_string(), format!("{keys} AND (l.id < r.id OR l.b)")] {
+            // Either input can be the smaller one, on which a join builds.
+            for (left, right) in
+                [("{t}", "(SELECT * FROM {t} WHERE id < 40)"), ("(SELECT * FROM {t} WHERE id < 40)", "{t}")]
+            {
+                for kind in ["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"] {
+                    joins.push(format!(
+                        "SELECT l.id, r.id AS rid FROM {left} l {kind} {right} r ON {condition} ORDER BY 1, 2"
+                    ));
+                }
+                for (kept, other) in [("l", "r"), ("r", "l")] {
+                    let (from, probed) = if kept == "l" { (left, right) } else { (right, left) };
+                    for exists in ["EXISTS", "NOT EXISTS"] {
+                        joins.push(format!(
+                            "SELECT {kept}.id FROM {from} {kept} \
+                             WHERE {exists} (SELECT 1 FROM {probed} {other} WHERE {condition}) ORDER BY 1"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    sessions.assert_parity(&joins.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    sessions.close().await;
+}
+
 /// `IS [NOT] DISTINCT FROM` over both inputs runs in the cuDF join AST. The
 /// operands are NULL on one side, both sides or neither.
 #[tokio::test]
