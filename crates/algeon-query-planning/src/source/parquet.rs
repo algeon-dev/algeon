@@ -452,7 +452,7 @@ impl LocalParquetSource {
         self
     }
 
-    /// Sets an order-insensitive source-level scan limit.
+    /// Sets a source-level scan limit, which keeps the first rows in file order.
     pub fn with_scan_limit(mut self, scan_limit: Option<usize>) -> Self {
         self.scan_limit = scan_limit;
         self.refresh_diagnostics();

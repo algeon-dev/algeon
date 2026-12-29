@@ -68,6 +68,7 @@ The [planner](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query
 only sends a filter to an input where the join can discard unmatched rows.
 For `orders LEFT JOIN customers`, every order must survive, even when there's
 no matching customer. Filtering the orders that way would lose results.
+A filter also stays above a `LIMIT`. Below it, the limit would keep other rows.
 
 ## What if the query calls a GPU algorithm? {/* #gpu-algorithms */}
 

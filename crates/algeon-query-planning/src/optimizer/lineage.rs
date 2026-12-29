@@ -7,7 +7,8 @@
 //! node's column can be stated on the source column. The walks differ in what
 //! they cross: [`lineages_for_column`] crosses sorts, limits and aggregate
 //! group keys under an [`AggregateGroupKeyLineage`] policy;
-//! [`simple_lineages_for_column`] stops at aggregates and limits; the walk
+//! [`simple_lineages_for_column`] stops at aggregates and limits, also at the
+//! limit a source applies itself; the walk
 //! below a consumed aggregate crosses only filters, projections, joins and
 //! unions over local Parquet sources, because the keyset it proves is applied
 //! by a Parquet reader.
@@ -42,8 +43,8 @@ pub(super) enum AggregateGroupKeyLineage {
     Producer,
     /// The caller applies a keyset below the aggregate at a Parquet reader:
     /// the group key is followed to its pre-aggregate Parquet column, and a
-    /// limit above the aggregate ends the lineage because the reader sees
-    /// rows the limit has not yet cut.
+    /// limit, also the scan limit of the source, ends the lineage because the
+    /// reader sees rows the limit has not yet cut.
     Consumer,
     /// An aggregate ends the lineage.
     Reject,
@@ -98,6 +99,11 @@ pub(super) fn lineages_for_column(
     };
     match &node.kind {
         PlanNode::Source(source) => match source.as_ref() {
+            SourceNode::LocalParquet(source)
+                if source.scan_limit.is_some() && aggregate_group_key_lineage == AggregateGroupKeyLineage::Consumer =>
+            {
+                Vec::new()
+            },
             SourceNode::LocalParquet(source) if source.source_column_ref(column_name).is_some() => {
                 vec![SourceColumnLineage {
                     source_node_id: node_id,
@@ -364,7 +370,9 @@ fn local_parquet_lineages_for_column(
     };
     match &node.kind {
         PlanNode::Source(source) => match source.as_ref() {
-            SourceNode::LocalParquet(source) if source.source_column_ref(column_name).is_some() => {
+            SourceNode::LocalParquet(source)
+                if source.scan_limit.is_none() && source.source_column_ref(column_name).is_some() =>
+            {
                 vec![SourceColumnLineage {
                     source_node_id: node_id,
                     source_column: column_name.to_string(),
@@ -593,6 +601,29 @@ mod tests {
         },
         source::{LocalParquetSource, SourceNode},
     };
+
+    /// A reader applies a pushed key set before the scan limit counts rows, so
+    /// the limit would keep other rows.
+    #[test]
+    fn a_scan_limit_ends_the_lineage_of_a_reader_filter() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let lineages = |scan_limit| {
+            let mut builder = QueryPlanBuilder::new();
+            let source = LocalParquetSource::new("/tmp/limited.parquet", Arc::clone(&schema), vec!["id".to_string()]);
+            let source = builder.add_source(SourceNode::LocalParquet(source.with_scan_limit(scan_limit)));
+            let plan = builder.finish_with_host_sink(source).unwrap();
+            let parents = parent_counts(&plan);
+            let of = |policy| lineages_for_column(&plan, &parents, source, "id", policy).len();
+            [
+                of(AggregateGroupKeyLineage::Consumer),
+                simple_lineages_for_column(&plan, &parents, source, "id").len(),
+                of(AggregateGroupKeyLineage::Producer),
+            ]
+        };
+
+        assert_eq!(lineages(None), [1, 1, 1]);
+        assert_eq!(lineages(Some(20)), [0, 0, 1]);
+    }
 
     #[test]
     fn vector_algorithm_is_a_source_column_lineage_barrier() {
