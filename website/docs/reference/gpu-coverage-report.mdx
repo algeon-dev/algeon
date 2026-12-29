@@ -239,8 +239,8 @@ be wrong.
   over a column that a subquery groups by.
 - An expression in a condition that a join evaluates while it matches rows has no
   remedy, whether the expression contract or the join contract refuses it.
-  Examples are `IS NOT DISTINCT FROM` over floats, a `POWER` by an exponent of 5 and
-  `to_hex` over both inputs. `blocking` names the expression.
+  Examples are a `POWER` by an exponent of 5 and `to_hex` over both inputs.
+  `blocking` names the expression.
 - An `unsupported_type` candidate has the code `cast_or_exclude_type` if native
   lowering can cast the operands of the blocking expression, as in
   `date_part('hour', d)` over a `DATE`.

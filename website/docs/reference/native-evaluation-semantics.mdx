@@ -79,11 +79,16 @@ fails on DataFusion.
 | Evaluated in | `NaN` on the GPU | `NaN` on DataFusion |
 | --- | --- | --- |
 | Projections, filters and join conditions | Equal to no value, itself included, and neither less nor greater than any value. `NaN IS DISTINCT FROM NaN` is true. | Equal to a `NaN` with the same bits. A `NaN` sorts above every number, or below every number if its sign bit is set. |
-| Equality keys of a join, `GROUP BY` keys | Equal to every `NaN`. | Equal to a `NaN` with the same bits. |
+| Equality keys of a join, `GROUP BY` keys, `INTERSECT` and `EXCEPT` | Equal to every `NaN`. | Equal to a `NaN` with the same bits. |
 
-For `IS [NOT] DISTINCT FROM` between floating-point values of both inputs,
-outer, anti and keyless joins stay on DataFusion, because a `NaN` would change
-which rows they match or leave unmatched.
+In every join, `IS [NOT] DISTINCT FROM` follows the first row, also where the
+plan uses `IS NOT DISTINCT FROM` as an equality key. With
+`a LEFT JOIN b ON a.k = b.k AND a.x IS DISTINCT FROM b.x`, a `NaN` in `a.x`
+matches a `NaN` in `b.x`. On DataFusion it does not if both have the same bits.
+
+An `EXISTS` or `NOT EXISTS` follows the second row if its only conditions are
+`IS NOT DISTINCT FROM` and they compare every column that the plan reads from
+both inputs. DataFusion plans it as it does `INTERSECT ALL` or `EXCEPT ALL`.
 
 ## Percentiles, collected and selected values {/* #percentiles-and-collected-values */}
 
