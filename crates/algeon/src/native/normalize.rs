@@ -45,7 +45,7 @@ use query_planning::{
 use crate::{
     capability::CapabilityReason,
     native::{
-        order_keys::window_numbers_planned_rows, pruning::scan_applies_its_own_predicate,
+        ResultOrder, order_keys::window_numbers_planned_rows, pruning::scan_applies_its_own_predicate,
         validate::validate_sort_ordering,
     },
     native_exec::{
@@ -73,13 +73,26 @@ pub(in crate::native) use types::{
 /// tree. A rejection carries the candidate shape and the operator that blocked
 /// it. When the root itself has no native counterpart, the shape is the
 /// unsupported plan shape and the blocker keeps the root operator's name.
-pub(super) fn normalize_native_plan(plan: &dyn ExecutionPlan) -> Result<NormalizedNativePlan<'_>, NativePlanRejection> {
+pub(super) fn normalize_native_plan(
+    plan: &dyn ExecutionPlan,
+    result_order: ResultOrder,
+) -> Result<NormalizedNativePlan<'_>, NativePlanRejection> {
     let output_schema_fields = plan.schema().fields().len();
     let plan = peel_repartition(plan);
     let root_shape = if root_operator_is_normalized(plan) { plan.name() } else { UNSUPPORTED_NATIVE_PLAN_OPERATOR };
     let candidate = GpuCandidate::new(root_shape, output_schema_fields);
-    let input = normalize_native_input(plan, candidate, false)?;
+    let context = NormalizationContext { candidate, limits_read_order: result_order.limits_read_order() };
+    let input = normalize_native_input(plan, context, false)?;
     Ok(NormalizedNativePlan::new(input, output_schema_fields))
+}
+
+/// What the normalization of every operator of one plan shares.
+#[derive(Clone)]
+struct NormalizationContext {
+    /// The candidate that a rejection reports.
+    candidate: GpuCandidate,
+    /// Whether a limit keeps the first rows of the order DataFusion planned.
+    limits_read_order: bool,
 }
 
 fn root_operator_is_normalized(plan: &dyn ExecutionPlan) -> bool {
@@ -222,10 +235,10 @@ fn ordering_over_keys(rows: &dyn ExecutionPlan, keys: &[Arc<dyn PhysicalExpr>]) 
 /// more rows than each partition kept.
 fn normalize_sort_preserving_merge<'a>(
     merge: &'a SortPreservingMergeExec,
-    candidate: GpuCandidate,
+    context: NormalizationContext,
 ) -> Result<NormalizedNativeInput<'a>, NativePlanRejection> {
     let unsupported = || NativePlanRejection {
-        candidate: candidate.clone(),
+        candidate: context.candidate.clone(),
         reason: CapabilityReason::NativeSortPreservingMergeUnsupported,
         blocker: Box::new(PlanBlocker::Operator(merge.name().to_string())),
         single_partition: merge_single_partition_outcome(merge),
@@ -242,11 +255,11 @@ fn normalize_sort_preserving_merge<'a>(
             _ => {},
         }
         if projection.is_some() || merge.expr() == sort.expr() {
-            let sorted = normalize_native_input(merge.input().as_ref(), candidate, true)?;
+            let sorted = normalize_native_input(merge.input().as_ref(), context, true)?;
             return Ok(with_merge_fetch(sorted, merge_fetch, merge.input().as_ref()));
         }
     }
-    let input = normalize_native_input(merge.input().as_ref(), candidate, true)?;
+    let input = normalize_native_input(merge.input().as_ref(), context, true)?;
     Ok(NormalizedNativeInput::Sort(NormalizedNativeSort {
         origin: NormalizedNativeSortOrigin::SortPreservingMerge,
         sort: NormalizedNativeSortExprs::from_ordering(
@@ -404,39 +417,40 @@ fn partition_preserving_sort_is_supported(sort: &SortExec, allow_multi_partition
 
 fn normalize_native_input(
     plan: &dyn ExecutionPlan,
-    candidate: GpuCandidate,
+    context: NormalizationContext,
     allow_ordered_multi_partition_memory_source: bool,
 ) -> Result<NormalizedNativeInput<'_>, NativePlanRejection> {
+    let limits_read_order = context.limits_read_order;
     // A repartition above a fetch-limited coalesce redistributes the limited
     // rows without changing them, so the limit is found after peeling it.
     let plan = peel_repartition(plan);
     if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>()
         && let Some(fetch) = coalesce.fetch()
     {
-        let input = normalize_native_input(coalesce.input().as_ref(), candidate, false)?;
+        let input = normalize_native_input(coalesce.input().as_ref(), context, false)?;
         // Coalescing partitions keeps no order, so any rows satisfy the fetch.
         return Ok(with_limit("GlobalLimitExec", input, NativeLimitSpec::fetch(fetch), None));
     }
     if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() {
-        return normalize_sort_preserving_merge(merge, candidate);
+        return normalize_sort_preserving_merge(merge, context);
     }
     if let Some(limit) = plan.downcast_ref::<LocalLimitExec>() {
         // A local limit keeps `fetch` rows of every partition; over one
         // partition that is the global fetch the native plan applies.
         if limit.input().output_partitioning().partition_count() != 1 {
             return Err(NativePlanRejection {
-                candidate,
+                candidate: context.candidate,
                 reason: CapabilityReason::NativeLocalLimitPartitionUnsupported,
                 blocker: Box::new(PlanBlocker::Operator(limit.name().to_string())),
                 single_partition: SinglePartitionOutcome::Lowers,
             });
         }
-        let input = normalize_native_input(limit.input().as_ref(), candidate, false)?;
+        let input = normalize_native_input(limit.input().as_ref(), context, false)?;
         return Ok(with_limit(
             "LocalLimitExec",
             input,
             NativeLimitSpec::fetch(limit.fetch()),
-            Some(limit.input().as_ref()),
+            limits_read_order.then(|| limit.input().as_ref()),
         ));
     }
 
@@ -450,14 +464,19 @@ fn normalize_native_input(
         {
             NormalizedNativeInput::Source(NormalizedNativeSource { scan: source_exec, filter: Some(filter) })
         } else {
-            let input = normalize_native_input(input, candidate, child_allows_ordered_multi_partition_memory_source)?;
+            let input = normalize_native_input(input, context, child_allows_ordered_multi_partition_memory_source)?;
             NormalizedNativeInput::Filter(NormalizedNativeFilter { filter, input: Box::new(input) })
         };
         // DataFusion's limit pushdown gives a filter with several partitions
         // a fetch only below a merge that enforces the same fetch on all of
         // them, so the fetch is read as one over the whole result.
         if let Some(fetch) = filter.fetch() {
-            return Ok(with_limit("GlobalLimitExec", normalized, NativeLimitSpec::fetch(fetch), Some(filter)));
+            return Ok(with_limit(
+                "GlobalLimitExec",
+                normalized,
+                NativeLimitSpec::fetch(fetch),
+                limits_read_order.then_some(filter),
+            ));
         }
         return Ok(normalized);
     }
@@ -467,7 +486,7 @@ fn normalize_native_input(
                 && ordered_multi_partition_memory_source_is_unsupported(source_exec)
             {
                 return Err(NativePlanRejection {
-                    candidate,
+                    candidate: context.candidate,
                     reason: CapabilityReason::NativeOrderedOutputUnsupported,
                     blocker: Box::new(PlanBlocker::Operator(source_exec.name().to_string())),
                     single_partition: SinglePartitionOutcome::Lowers,
@@ -495,11 +514,8 @@ fn normalize_native_input(
         if projection_is_list_literal_row(projection) {
             return Ok(NormalizedNativeInput::LiteralSource(NormalizedNativeLiteralSource::ListLiteralRow(projection)));
         }
-        let input = normalize_native_input(
-            projection.input().as_ref(),
-            candidate,
-            allow_ordered_multi_partition_memory_source,
-        )?;
+        let input =
+            normalize_native_input(projection.input().as_ref(), context, allow_ordered_multi_partition_memory_source)?;
         return Ok(NormalizedNativeInput::Projection(NormalizedNativeProjection {
             projection,
             input: Box::new(input),
@@ -510,19 +526,19 @@ fn normalize_native_input(
         // `input_ordered` keeps the sort an offset depends on. DataFusion
         // plans that sort even when a projection hides its keys
         // (apache/datafusion#26488).
-        let input = normalize_native_input(limit.input().as_ref(), candidate, false)?;
+        let input = normalize_native_input(limit.input().as_ref(), context, false)?;
         return Ok(with_limit(
             "GlobalLimitExec",
             input,
             NativeLimitSpec::new(limit.skip(), limit.fetch()),
-            Some(limit.input().as_ref()),
+            limits_read_order.then(|| limit.input().as_ref()),
         ));
     }
     if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
-        let aggregate_peel = peel_distributed_aggregate_pair_if_present(aggregate, candidate.clone())?;
+        let aggregate_peel = peel_distributed_aggregate_pair_if_present(aggregate, context.candidate.clone())?;
         let (pre_aggregate_projection, aggregate_input) =
             peel_root_projection(aggregate_peel.aggregate.input().as_ref());
-        let input = normalize_native_input(peel_repartition(aggregate_input), candidate, false)?;
+        let input = normalize_native_input(peel_repartition(aggregate_input), context, false)?;
         return Ok(NormalizedNativeInput::Aggregate(NormalizedNativeAggregate {
             aggregate: aggregate_peel.aggregate,
             pre_aggregate_projection,
@@ -536,13 +552,13 @@ fn normalize_native_input(
     if let Some(sort) = plan.downcast_ref::<SortExec>() {
         if !partition_preserving_sort_is_supported(sort, allow_ordered_multi_partition_memory_source) {
             return Err(NativePlanRejection {
-                candidate,
+                candidate: context.candidate,
                 reason: CapabilityReason::NativePartitionPreservingSortUnsupported,
                 blocker: Box::new(PlanBlocker::Operator(sort.name().to_string())),
                 single_partition: SinglePartitionOutcome::Lowers,
             });
         }
-        let input = normalize_native_input(sort.input().as_ref(), candidate, true)?;
+        let input = normalize_native_input(sort.input().as_ref(), context, true)?;
         return Ok(NormalizedNativeInput::Sort(NormalizedNativeSort {
             origin: NormalizedNativeSortOrigin::Sort,
             sort: NormalizedNativeSortExprs::from_sort_exec(sort),
@@ -551,7 +567,7 @@ fn normalize_native_input(
         }));
     }
     if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
-        let mut input = normalize_native_input(window.input().as_ref(), candidate, true)?;
+        let mut input = normalize_native_input(window.input().as_ref(), context, true)?;
         if window_numbers_planned_rows(window) {
             restore_row_order(&mut input, window.input().as_ref(), None, &[]);
         }
@@ -561,7 +577,7 @@ fn normalize_native_input(
         }));
     }
     if let Some(window) = plan.downcast_ref::<BoundedWindowAggExec>() {
-        let mut input = normalize_native_input(window.input().as_ref(), candidate, true)?;
+        let mut input = normalize_native_input(window.input().as_ref(), context, true)?;
         if window_numbers_planned_rows(window) {
             restore_row_order(&mut input, window.input().as_ref(), None, &[]);
         }
@@ -571,31 +587,26 @@ fn normalize_native_input(
         }));
     }
     if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
-        let left = normalize_native_input(
-            join.left().as_ref(),
-            candidate.clone(),
-            allow_ordered_multi_partition_memory_source,
-        )?;
+        let left =
+            normalize_native_input(join.left().as_ref(), context.clone(), allow_ordered_multi_partition_memory_source)?;
         let right =
-            normalize_native_input(join.right().as_ref(), candidate, allow_ordered_multi_partition_memory_source)?;
+            normalize_native_input(join.right().as_ref(), context, allow_ordered_multi_partition_memory_source)?;
         let normalized = NormalizedNativeHashJoin { join, fetch: None, left: Box::new(left), right: Box::new(right) };
         let Some(fetch) = join.fetch().map(NativeLimitSpec::fetch) else {
             return Ok(NormalizedNativeInput::HashJoin(normalized));
         };
         let mut ordered = NormalizedNativeInput::HashJoin(normalized.clone());
-        return Ok(match restore_row_order(&mut ordered, join, Some(fetch), &[]) {
+        let restored = limits_read_order.then(|| restore_row_order(&mut ordered, join, Some(fetch), &[])).flatten();
+        return Ok(match restored {
             Some(_) => ordered,
             None => NormalizedNativeInput::HashJoin(NormalizedNativeHashJoin { fetch: Some(fetch), ..normalized }),
         });
     }
     if let Some(join) = plan.downcast_ref::<CrossJoinExec>() {
-        let left = normalize_native_input(
-            join.left().as_ref(),
-            candidate.clone(),
-            allow_ordered_multi_partition_memory_source,
-        )?;
+        let left =
+            normalize_native_input(join.left().as_ref(), context.clone(), allow_ordered_multi_partition_memory_source)?;
         let right =
-            normalize_native_input(join.right().as_ref(), candidate, allow_ordered_multi_partition_memory_source)?;
+            normalize_native_input(join.right().as_ref(), context, allow_ordered_multi_partition_memory_source)?;
         return Ok(NormalizedNativeInput::CrossJoin(NormalizedNativeCrossJoin {
             join,
             left: Box::new(left),
@@ -603,13 +614,10 @@ fn normalize_native_input(
         }));
     }
     if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() {
-        let left = normalize_native_input(
-            join.left().as_ref(),
-            candidate.clone(),
-            allow_ordered_multi_partition_memory_source,
-        )?;
+        let left =
+            normalize_native_input(join.left().as_ref(), context.clone(), allow_ordered_multi_partition_memory_source)?;
         let right =
-            normalize_native_input(join.right().as_ref(), candidate, allow_ordered_multi_partition_memory_source)?;
+            normalize_native_input(join.right().as_ref(), context, allow_ordered_multi_partition_memory_source)?;
         return Ok(NormalizedNativeInput::NestedLoopJoin(NormalizedNativeNestedLoopJoin {
             join,
             left: Box::new(left),
@@ -621,7 +629,7 @@ fn normalize_native_input(
             Ok(native) => native,
             Err(defect) => {
                 return Err(NativePlanRejection {
-                    candidate,
+                    candidate: context.candidate,
                     reason: CapabilityReason::UnsupportedOperator,
                     blocker: Box::new(PlanBlocker::Unnest(defect)),
                     single_partition: SinglePartitionOutcome::StillRejected,
@@ -629,7 +637,7 @@ fn normalize_native_input(
             },
         };
         let input =
-            normalize_native_input(unnest.input().as_ref(), candidate, allow_ordered_multi_partition_memory_source)?;
+            normalize_native_input(unnest.input().as_ref(), context, allow_ordered_multi_partition_memory_source)?;
         return Ok(NormalizedNativeInput::Unnest(NormalizedNativeUnnest {
             unnest,
             list_index,
@@ -647,7 +655,7 @@ fn normalize_native_input(
             .inputs()
             .iter()
             .map(|input| {
-                normalize_native_input(input.as_ref(), candidate.clone(), allow_ordered_multi_partition_memory_source)
+                normalize_native_input(input.as_ref(), context.clone(), allow_ordered_multi_partition_memory_source)
             })
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(NormalizedNativeInput::Union(NormalizedNativeUnion { union, inputs }));
@@ -657,7 +665,7 @@ fn normalize_native_input(
         None => PlanBlocker::Operator(plan.name().to_string()),
     };
     Err(NativePlanRejection {
-        candidate,
+        candidate: context.candidate,
         reason: CapabilityReason::UnsupportedOperator,
         blocker: Box::new(blocker),
         single_partition: SinglePartitionOutcome::Lowers,

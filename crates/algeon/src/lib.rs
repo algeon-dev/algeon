@@ -75,6 +75,7 @@ pub mod observability;
 mod physical_plan;
 pub mod planner;
 pub mod query;
+mod query_order;
 pub mod report;
 mod s3_storage;
 #[cfg(feature = "server")]

@@ -610,6 +610,8 @@ impl QueryAttempt {
         logical: LogicalPlan,
     ) -> DataFusionResult<AttemptStream> {
         let operation = "algeon_datafusion.attempt.execute_dataframe";
+        // DataFusion can have removed an `ORDER BY` from this plan.
+        self.invocation.record_query_can_sort(true);
         let invocation = SessionContext::new_with_state(self.invocation_state(state));
         let plan = self
             .plan_logical(operation, async { DataFrame::new(invocation.state(), logical).create_physical_plan().await })

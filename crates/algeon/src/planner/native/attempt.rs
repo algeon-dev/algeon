@@ -123,6 +123,7 @@ pub(super) fn optimize_final_native_plan(
     let mut relation_inputs = LoweredRelationInputs::default();
     let plan = lower_gpu_resident_producer_relation_inputs(
         plan,
+        result_order,
         native_execution_config,
         native_optimizer_options,
         datafusion_cpu_allowed,
@@ -176,6 +177,7 @@ struct LoweredRelationInputs {
 /// report.
 fn lower_gpu_resident_producer_relation_inputs(
     plan: Arc<dyn ExecutionPlan>,
+    query_order: ResultOrder,
     native_execution_config: &NativeExecutionConfig,
     native_optimizer_options: &NativeOptimizerOptions,
     datafusion_cpu_allowed: bool,
@@ -195,6 +197,7 @@ fn lower_gpu_resident_producer_relation_inputs(
     for (index, child) in children.iter().enumerate() {
         let mut rewritten = lower_gpu_resident_producer_relation_inputs(
             Arc::clone(child),
+            query_order,
             native_execution_config,
             native_optimizer_options,
             datafusion_cpu_allowed,
@@ -206,7 +209,7 @@ fn lower_gpu_resident_producer_relation_inputs(
             // The function requires an order only for a relation argument with
             // an `ORDER BY`.
             let result_order = match input_orderings.get(index) {
-                Some(None) => ResultOrder::NotRequired,
+                Some(None) => query_order.of_unordered_input(),
                 Some(Some(_)) | None => ResultOrder::Required,
             };
             let lowering = lower_ordered_physical_plan_to_native(

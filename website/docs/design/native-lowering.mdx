@@ -60,8 +60,11 @@ Lowering adds a sort by `id` below the limit, which keeps 20 rows. When the
 query does not select `id`, DataFusion can remove it from a join's output or
 from the scan. Lowering then reads the key again and drops it after the sort.
 
-Without the `ORDER BY` and the `LIMIT`, DataFusion still reports the order, but
-no operator needs it, and lowering adds no sort.
+A SQL statement with no `ORDER BY` gets no such sort. DataFusion still reports
+the order of the table, but the limit can return any 20 rows. Lowering keeps
+the order below a limit when the statement reads a view or a custom table
+provider, which can have an `ORDER BY` of its own, and when the application
+passes a `DataFrame` instead of SQL text.
 
 <PlanTranslation />
 

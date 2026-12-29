@@ -29,15 +29,19 @@ use arrow::{
         Int64Builder, LargeListBuilder, ListArray, ListBuilder, RecordBatch, StringArray, StringBuilder, StructArray,
         TimestampMicrosecondArray, UInt16Array,
     },
-    datatypes::{DataType, Field, Fields, Float32Type, Int32Type, Int64Type, Schema, TimeUnit},
+    datatypes::{DataType, Field, Fields, Float32Type, Int32Type, Int64Type, Schema, SchemaRef, TimeUnit},
     util::display::{ArrayFormatter, FormatOptions},
 };
+use async_trait::async_trait;
 use datafusion::{
+    catalog::{Session, TableProvider},
     common::{NullHandling, UnnestOptions},
+    datasource::TableType,
     error::DataFusionError,
     execution::SessionStateBuilder,
-    physical_plan::{ExecutionPlan, collect, displayable},
-    prelude::{ParquetReadOptions, SessionConfig, SessionContext, col},
+    physical_expr::projection::ProjectionExprs,
+    physical_plan::{ExecutionPlan, collect, displayable, projection::ProjectionExec},
+    prelude::{Expr, ParquetReadOptions, SessionConfig, SessionContext, col},
 };
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 use query_planning::capability::KeyedHashJoinStrategyOptions;
@@ -2237,6 +2241,95 @@ async fn results_without_an_order_by_are_not_sorted() {
     }
     let error = sessions.on_gpu(&format!("{join} ORDER BY q.b")).await.unwrap_err();
     assert!(error.contains("sort_key column `b`"), "{error}");
+    sessions.close().await;
+}
+
+/// A table that plans a query of its own session, whose sorts the plan of the
+/// outer query does not show.
+#[derive(Debug)]
+struct PlannedByAnotherSession {
+    schema: SchemaRef,
+    plan: Arc<dyn ExecutionPlan>,
+}
+
+#[async_trait]
+impl TableProvider for PlannedByAnotherSession {
+    fn schema(&self) -> SchemaRef {
+        Arc::clone(&self.schema)
+    }
+
+    fn table_type(&self) -> TableType {
+        TableType::Base
+    }
+
+    async fn scan(
+        &self,
+        _state: &dyn Session,
+        projection: Option<&[usize]>,
+        _filters: &[Expr],
+        _limit: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>, DataFusionError> {
+        let indices = projection.map_or_else(|| (0..self.schema.fields().len()).collect(), <[usize]>::to_vec);
+        let projection = ProjectionExprs::from_indices(&indices, &self.schema);
+        Ok(Arc::new(ProjectionExec::try_new(projection.iter().cloned(), Arc::clone(&self.plan))?))
+    }
+}
+
+/// A limit returns any rows of a statement that sorts nothing. An `ORDER BY`
+/// anywhere in the query, also one DataFusion removes, gives a limit its order.
+#[tokio::test]
+async fn limits_without_an_order_by_are_not_sorted() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = sessions_with_ordered_tables().await;
+    let join = "SELECT q.o, d.v FROM n d JOIN so q ON d.id = q.o";
+    for (query, rows) in [
+        (format!("{join} LIMIT 10"), 10),
+        (format!("{join} LIMIT 10 OFFSET 5"), 10),
+        (format!("SELECT o + 1 AS p FROM ({join} LIMIT 10) l WHERE o >= 0"), 10),
+        ("SELECT DISTINCT id, k FROM so LIMIT 20".to_string(), 20),
+        ("SELECT id, k, sum(o) FROM so GROUP BY id, k LIMIT 20".to_string(), 20),
+        (format!("({join} LIMIT 3) UNION ALL ({join} LIMIT 4)"), 7),
+    ] {
+        let plan = sessions.on_gpu(&format!("EXPLAIN {query}")).await.unwrap().join("\n");
+        assert!(!plan.contains("Sort: ["), "{query}\n{plan}");
+        // The first line has the column types.
+        assert_eq!(sessions.on_gpu(&query).await.unwrap().len(), rows + 1, "{query}");
+    }
+    // Only the query with a sort reads its key, `q.id`.
+    let ordered = format!("{join} ORDER BY q.id LIMIT 10");
+    for (query, sorted) in
+        [(format!("{join} LIMIT 10"), false), (format!("SELECT sum(o), sum(v) FROM ({ordered}) l"), true)]
+    {
+        let plan = sessions.on_gpu(&format!("EXPLAIN {query}")).await.unwrap().join("\n");
+        assert_eq!(plan.contains("Sort: ["), sorted, "{query}\n{plan}");
+        assert_eq!(plan.contains("read_columns=1"), !sorted, "{query}\n{plan}");
+    }
+
+    // The native `DISTINCT` does not keep the order of the scan.
+    let distinct = "SELECT DISTINCT id, o, v FROM so";
+    let first = format!("{distinct} ORDER BY id LIMIT 10");
+    let foreign = sessions.cpu.sql(&first).await.unwrap().create_physical_plan().await.unwrap();
+    assert!(!displayable(foreign.as_ref()).indent(false).to_string().contains("SortExec"));
+    for context in [&sessions.gpu, &sessions.cpu] {
+        let table = PlannedByAnotherSession { schema: foreign.schema(), plan: Arc::clone(&foreign) };
+        context.register_table("foreign_rows", Arc::new(table)).unwrap();
+        context.sql(&format!("CREATE VIEW first_rows AS {first}")).await.unwrap().collect().await.unwrap();
+    }
+    sessions
+        .assert_parity(&[
+            &format!("SELECT sum(o), sum(v), count(*) FROM ({first}) l"),
+            &format!("SELECT count(*), sum(y.v) FROM ({first}) q JOIN {{t}} y ON y.id = q.o"),
+            &format!(
+                "SELECT count(*), sum(o) FROM (({first}) UNION ALL ({distinct} WHERE v > 0 ORDER BY id LIMIT 7)) l"
+            ),
+            &format!("SELECT count(*) FROM {{t}} WHERE id < (SELECT sum(o) FROM ({first}) l)"),
+            &format!("SELECT count(*), sum(v) FROM {{t}} WHERE id IN (SELECT o FROM ({first}) l)"),
+            &format!("WITH q AS ({distinct} ORDER BY id) SELECT sum(o), sum(v) FROM (SELECT * FROM q LIMIT 10) l"),
+            "SELECT sum(o), sum(k) FROM (SELECT DISTINCT ON (id) id, o, k FROM so ORDER BY id LIMIT 10) l",
+            "SELECT sum(o), sum(v), count(*) FROM first_rows",
+            "SELECT sum(o), sum(v), count(*) FROM foreign_rows",
+        ])
+        .await;
     sessions.close().await;
 }
 

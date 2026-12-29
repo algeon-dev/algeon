@@ -41,13 +41,14 @@ use datafusion::{
 
 use crate::{native::ResultOrder, native_exec::gpu_resident_producer_input_name};
 
-/// Rewrites every hash join of `plan` whose rows a limit, a window function or,
-/// under [`ResultOrder::Required`], the parent of `plan` reads in order.
+/// Rewrites every hash join of `plan` whose rows a window function, a limit
+/// unless the query sorts nothing or, under [`ResultOrder::Required`], the
+/// parent of `plan` reads in order.
 pub(super) fn keep_order_keys_of_joins(
     plan: Arc<dyn ExecutionPlan>,
     result_order: ResultOrder,
 ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-    rewrite(plan, result_order == ResultOrder::Required)
+    rewrite(plan, result_order == ResultOrder::Required, result_order.limits_read_order())
 }
 
 /// Whether `plan` is a window that numbers its input rows without an
@@ -67,13 +68,17 @@ pub(super) fn window_numbers_planned_rows(plan: &dyn ExecutionPlan) -> bool {
     window_exprs.iter().any(|expr| expr.order_by().is_empty() && expr.as_any().is::<StandardWindowExpr>())
 }
 
-fn rewrite(plan: Arc<dyn ExecutionPlan>, read_in_order: bool) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+fn rewrite(
+    plan: Arc<dyn ExecutionPlan>,
+    read_in_order: bool,
+    limits_read_order: bool,
+) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     if gpu_resident_producer_input_name(plan.as_ref()).is_some() {
         return Ok(plan);
     }
-    let read_in_order = read_in_order || plan.fetch().is_some();
-    let reads_input = plan.is::<GlobalLimitExec>()
-        || plan.is::<LocalLimitExec>()
+    let read_in_order = read_in_order || (limits_read_order && plan.fetch().is_some());
+    let is_limit = plan.is::<GlobalLimitExec>() || plan.is::<LocalLimitExec>();
+    let reads_input = (limits_read_order && is_limit)
         || window_numbers_planned_rows(plan.as_ref())
         // An aggregate returns the order of its keys, which it outputs. A merge
         // becomes a native sort.
@@ -87,7 +92,7 @@ fn rewrite(plan: Arc<dyn ExecutionPlan>, read_in_order: bool) -> DataFusionResul
     let mut rewritten = Vec::with_capacity(children.len());
     for (index, child) in children.into_iter().enumerate() {
         let maintained = maintained.get(index).copied().unwrap_or(false);
-        let child_rewritten = rewrite(Arc::clone(&child), reads_input && maintained)?;
+        let child_rewritten = rewrite(Arc::clone(&child), reads_input && maintained, limits_read_order)?;
         changed |= !Arc::ptr_eq(&child, &child_rewritten);
         rewritten.push(child_rewritten);
     }

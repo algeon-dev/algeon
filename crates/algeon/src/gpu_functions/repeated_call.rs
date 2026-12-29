@@ -15,19 +15,31 @@ use datafusion::{
 };
 
 use super::{GpuFunctionCatalog, unknown_function::is_installed_gpu_function};
-use crate::error::client::{repeated_call_failure, repeated_qualifier};
+use crate::{
+    error::client::{repeated_call_failure, repeated_qualifier},
+    planner::native::Invocation,
+    query_order::statement_can_sort,
+};
 
 /// Plans `statement` as [`SessionState::statement_to_plan`] does.
 ///
 /// DataFusion reports two relations with the same qualifier as a duplicate
 /// column. When the qualifier is a GPU function that the statement calls twice
 /// without an alias, the error names the function and has a remedy.
+///
+/// The invocation of `state` learns whether the statement can sort rows.
 pub(crate) async fn plan_statement(state: &SessionState, statement: Statement) -> DataFusionResult<LogicalPlan> {
     let parsed = statement.clone();
-    state.statement_to_plan(statement).await.map_err(|error| match repeated_gpu_function(&error, &parsed, state) {
-        Some(function) => repeated_call_failure(error, &function).into(),
-        None => error,
-    })
+    let plan = state.statement_to_plan(statement).await.map_err(|error| {
+        match repeated_gpu_function(&error, &parsed, state) {
+            Some(function) => repeated_call_failure(error, &function).into(),
+            None => error,
+        }
+    })?;
+    if let Some(invocation) = Invocation::of_options(state.config_options()) {
+        invocation.record_query_can_sort(statement_can_sort(state, &parsed, &plan)?);
+    }
+    Ok(plan)
 }
 
 /// Parses and plans `sql` as [`SessionState::create_logical_plan`] does, with

@@ -336,7 +336,7 @@ fn lower_physical_plan_to_native_with_mode(
         NativeLoweringMode::CountOnly => plan,
     };
     let reads_order = result_order == ResultOrder::Required && plan_rows_are_ordered(plan.as_ref());
-    let normalized = normalize_native_plan(plan.as_ref())
+    let normalized = normalize_native_plan(plan.as_ref(), result_order)
         .map(|normalized| if reads_order { restore_result_order(normalized, plan.as_ref()) } else { normalized });
     match normalized {
         // The probe lowers only a root aggregate that reads no column of a
@@ -592,6 +592,24 @@ fn unsupported_column_detail(field: &ArrowFieldRef, role: &'static str) -> Unsup
 pub(crate) enum ResultOrder {
     Required,
     NotRequired,
+    /// The query sorts nothing, so its limits can keep any rows too.
+    Unordered,
+}
+
+impl ResultOrder {
+    /// What the plan of an input requires when its parent reads its rows in no
+    /// order.
+    pub(crate) const fn of_unordered_input(self) -> Self {
+        match self {
+            Self::Required | Self::NotRequired => Self::NotRequired,
+            Self::Unordered => Self::Unordered,
+        }
+    }
+
+    /// Whether a limit keeps the first rows of the order DataFusion planned.
+    pub(crate) const fn limits_read_order(self) -> bool {
+        matches!(self, Self::Required | Self::NotRequired)
+    }
 }
 
 /// What orders the output rows of a native plan.

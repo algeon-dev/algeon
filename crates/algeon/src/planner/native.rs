@@ -1203,6 +1203,23 @@ mod tests {
         );
     }
 
+    /// The limits of a plan lose their order only when every query of the
+    /// invocation is known to sort nothing.
+    #[test]
+    fn limits_keep_their_order_unless_no_query_can_sort() {
+        let order_after = |queries: &[bool]| {
+            let invocation = Invocation::detached();
+            for can_sort in queries {
+                invocation.record_query_can_sort(*can_sort);
+            }
+            invocation.record_result_order(ResultOrder::NotRequired);
+            invocation.take_result_order()
+        };
+        assert_eq!(order_after(&[false, false]), ResultOrder::Unordered);
+        assert_eq!(order_after(&[true, false]), ResultOrder::NotRequired);
+        assert_eq!(order_after(&[]), ResultOrder::NotRequired);
+    }
+
     /// Footers parsed while planning `SELECT SUM(value)` over a registered
     /// local Parquet file `passes` times on one session built over `runtime_env`.
     /// The count-only probe lowers the source before it declines the aggregate,
