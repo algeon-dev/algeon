@@ -699,10 +699,10 @@ async fn guarded_operations_in_join_conditions_stay_guarded() {
     sessions.close().await;
 }
 
-/// A `NOT IN` subquery joins on one column alone. The rejection of any other
-/// names what the subquery adds.
+/// A `NOT IN` subquery joins on one column alone, and a subquery used as a value
+/// joins on equalities alone. The rejection of any other names what blocks it.
 #[tokio::test]
-async fn not_in_subqueries_that_do_not_run_natively_name_what_blocks_them() {
+async fn subqueries_that_do_not_run_natively_name_what_blocks_them() {
     let _serial = super::root_gpu_fixture::lock();
     let cases = [
         (
@@ -711,10 +711,27 @@ async fn not_in_subqueries_that_do_not_run_natively_name_what_blocks_them() {
         ),
         ("l.v NOT IN (SELECT r.v FROM {t} r WHERE r.k = l.k)", "NOT IN subquery joined on 2 columns"),
         ("(l.v, l.o) NOT IN (SELECT r.v, r.o FROM {t} r)", "NOT IN subquery joined on 2 columns"),
-        ("l.b OR l.v NOT IN (SELECT r.v FROM {t} r)", "NOT IN subquery as an operand of a larger condition"),
+        ("l.b OR l.v NOT IN (SELECT r.v FROM {t} r)", "IN or NOT IN subquery used as a value"),
     ];
-    let cases =
-        cases.map(|(condition, blocked)| (format!("SELECT l.id FROM {{t}} l WHERE {condition} ORDER BY 1"), blocked));
+    let values = [
+        ("l.v IN (SELECT r.v FROM {t} r)", "IN or NOT IN subquery used as a value"),
+        ("l.v NOT IN (SELECT r.v FROM {t} r WHERE r.o < l.o)", "IN or NOT IN subquery used as a value"),
+        (
+            "EXISTS (SELECT 1 FROM {t} r WHERE r.o < 3 AND l.id < r.id)",
+            "EXISTS or IN subquery used as a value, with the join condition `id < id`",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM {t} r WHERE r.k = l.k AND r.o < l.o)",
+            "EXISTS or IN subquery used as a value, with the join condition `o < o`",
+        ),
+        (
+            "EXISTS (SELECT 1 FROM {t} r WHERE r.o < 3)",
+            "EXISTS subquery used as a value that reads no column of the outer query",
+        ),
+    ];
+    let filters = cases.map(|(sql, blocked)| (format!("SELECT l.id FROM {{t}} l WHERE {sql} ORDER BY 1"), blocked));
+    let values = values.map(|(sql, blocked)| (format!("SELECT l.id, {sql} AS m FROM {{t}} l ORDER BY 1"), blocked));
+    let cases = filters.into_iter().chain(values).collect::<Vec<_>>();
     let sessions = Sessions::new(GpuExecutionMode::NativeRequired).await;
     for (sql, blocked) in &cases {
         let error = sessions.on_gpu(&sql.replace("{t}", "t")).await.expect_err(sql);
@@ -722,7 +739,7 @@ async fn not_in_subqueries_that_do_not_run_natively_name_what_blocks_them() {
     }
     sessions.close().await;
     let sessions = Sessions::new(GpuExecutionMode::NativePreferred).await;
-    sessions.assert_parity(&cases.each_ref().map(|(sql, _)| sql.as_str())).await;
+    sessions.assert_parity(&cases.iter().map(|(sql, _)| sql.as_str()).collect::<Vec<_>>()).await;
     sessions.close().await;
 }
 

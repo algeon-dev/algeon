@@ -45,6 +45,9 @@ pub(crate) enum PlanBlocker {
     Unnest(UnnestDefect),
     /// A `NOT IN` subquery, whose join tells a NULL from an unmatched value.
     NotIn(NotInDefect),
+    /// An `EXISTS` or `IN` subquery that gives a value instead of filtering
+    /// rows. DataFusion plans it as a mark join.
+    SubqueryValue(SubqueryValueDefect),
     /// An ordering the native plan cannot reproduce: the declared output
     /// ordering of the replaced subtree, or the input ordering of a window.
     Ordering {
@@ -168,8 +171,6 @@ pub(crate) enum NotInDefect {
     SeveralKeys(usize),
     /// The subquery reads the outer query in this condition.
     Condition(RenderedSql),
-    /// `NOT IN` is one operand of a larger condition.
-    Mark,
 }
 
 impl NotInDefect {
@@ -177,7 +178,28 @@ impl NotInDefect {
         match self {
             Self::SeveralKeys(_) => "several_keys",
             Self::Condition(_) => "condition",
-            Self::Mark => "mark",
+        }
+    }
+}
+
+/// Why a mark join has no native form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SubqueryValueDefect {
+    /// The value of the `IN` or `NOT IN` can be NULL. The plan does not tell the
+    /// two apart, because the negation is an expression above the join.
+    NullableIn,
+    /// The join has this condition beside its equality keys, or no key.
+    Condition(RenderedSql),
+    /// The subquery reads nothing of the outer query.
+    Uncorrelated,
+}
+
+impl SubqueryValueDefect {
+    pub(crate) const fn code(&self) -> &'static str {
+        match self {
+            Self::NullableIn => "nullable_in",
+            Self::Condition(_) => "condition",
+            Self::Uncorrelated => "uncorrelated",
         }
     }
 }
@@ -580,9 +602,23 @@ fn plan_blocking(blocker: &PlanBlocker, literals: LiteralText) -> Blocking {
                     fields.push(("condition", condition.to_string()));
                     format!("NOT IN subquery with the further join condition `{condition}`")
                 },
-                NotInDefect::Mark => "NOT IN subquery as an operand of a larger condition".to_string(),
             };
             Blocking::new("not_in", text, fields)
+        },
+        PlanBlocker::SubqueryValue(defect) => {
+            let mut fields = vec![("defect", defect.code().to_string())];
+            let text = match defect {
+                SubqueryValueDefect::NullableIn => "IN or NOT IN subquery used as a value".to_string(),
+                SubqueryValueDefect::Condition(condition) => {
+                    let condition = condition.text(literals);
+                    fields.push(("condition", condition.to_string()));
+                    format!("EXISTS or IN subquery used as a value, with the join condition `{condition}`")
+                },
+                SubqueryValueDefect::Uncorrelated => {
+                    "EXISTS subquery used as a value that reads no column of the outer query".to_string()
+                },
+            };
+            Blocking::new("subquery_value", text, fields)
         },
         PlanBlocker::Ordering { required_by, ordering } => {
             let mut fields = vec![("required_by", (*required_by).to_string())];

@@ -27,7 +27,7 @@ mod blocking;
 
 pub use blocking::Blocking;
 pub(crate) use blocking::{
-    AggregateDefect, NotInDefect, PlanBlocker, SinglePartitionOutcome, UnnestDefect, WindowDefect,
+    AggregateDefect, NotInDefect, PlanBlocker, SinglePartitionOutcome, SubqueryValueDefect, UnnestDefect, WindowDefect,
 };
 
 use crate::{capability::CapabilityReason, native::ExpressionRejection};
