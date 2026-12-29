@@ -35,7 +35,8 @@ use crate::{
     error::Error,
     gpu_functions::{
         GpuCallProblem, GpuCallProblems, GpuCallRequest, GpuCallValidation, GpuFunctionAvailability,
-        GpuFunctionDescriptor, GpuFunctionFamily, GpuFunctionInvocation, REQUIRED_FEATURE_DISABLED, argument_of,
+        GpuFunctionDescriptor, GpuFunctionFamily, GpuFunctionInvocation, REQUIRED_FEATURE_DISABLED,
+        UNKNOWN_GPU_FUNCTION,
     },
 };
 
@@ -84,7 +85,7 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
     ) -> GpuCallValidation {
         let Some(algorithm) = algorithm_for_canonical_name(function_name) else {
             return GpuCallValidation::invalid(
-                "unknown_function",
+                UNKNOWN_GPU_FUNCTION,
                 format!("unknown cuGraph algorithm function '{function_name}'"),
                 function_name,
                 request.normalized_json(),
@@ -156,7 +157,6 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
         }
         let relations_resolved = problems.is_empty();
         let mut values = request.options.as_object().cloned().unwrap_or_default();
-        let failing_option = |error: &DataFusionError, _: &serde_json::Map<String, Value>| argument_of(error);
         let node = if relations_resolved {
             problems.check_options(
                 &mut values,
@@ -173,7 +173,6 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
                         GpuFunctionInvocation::mint("cugraph"),
                     )
                 },
-                failing_option,
                 graph_problem,
             )
         } else {
@@ -182,7 +181,6 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
             problems.check_options(
                 &mut values,
                 |values| Ok(check_value_options(algorithm, &self.config, values)?),
-                failing_option,
                 graph_problem,
             );
             None
@@ -341,7 +339,7 @@ fn normalized_value_options(
 }
 
 fn graph_problem(error: &DataFusionError) -> GpuCallProblem {
-    GpuCallProblem::from_error(error, |error| error.fact_value("reason"), "invalid_argument")
+    GpuCallProblem::from_error(error, "invalid_argument")
 }
 
 fn schema_json(schema: &Schema) -> Value {

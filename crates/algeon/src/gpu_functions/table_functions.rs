@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 
 use super::{
     GpuCallProblem, GpuCallProblems, GpuCallRequest, GpuCallValidation, GpuFunctionCatalog, GpuFunctionDescriptor,
-    unknown_function::{unknown_gpu_function_error, unknown_gpu_function_message},
+    unknown_function::{UNKNOWN_GPU_FUNCTION, unknown_gpu_function_error, unknown_gpu_function_message},
 };
 use crate::{
     error::{Error, ErrorCode, Result},
@@ -253,7 +253,7 @@ async fn validate_batch(
 ) -> DataFusionResult<RecordBatch> {
     let row = match catalog.get(function_name) {
         None => GpuCallValidation::invalid(
-            "unknown_function",
+            UNKNOWN_GPU_FUNCTION,
             unknown_gpu_function_message(catalog, function_name),
             function_name,
             Value::Object(Map::new()),

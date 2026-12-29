@@ -1258,7 +1258,7 @@ async fn local_validation_rejects_schema_dimension_option_and_empty_input_contra
                      n_clusters => 1, metric => 'sqeuclidean', unknown => true)"
             ),
             ErrorCode::InvalidRequest,
-            Some("unknown_argument"),
+            Some("unknown_option"),
         ),
         (
             format!(

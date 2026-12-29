@@ -83,8 +83,8 @@ pub struct QueryGpuPlanningRejection {
     /// queries is in `blocking`.
     pub remedy: Option<QueryGpuRemedy>,
     /// What the rejecting site states beside the subject: `reason`,
-    /// `function_name`, `relation_role`, `argument` and `required_option`, with
-    /// the values of the `x-algeon-*` metadata that running the statement ends
+    /// `function_name`, `relation_role`, `field`, `argument` and
+    /// `required_option`, with the values of the `x-algeon-*` metadata that running the statement ends
     /// with. A key that the site does not state is absent, and null in JSON.
     pub facts: BTreeMap<&'static str, String>,
     /// The source-chain text of the failure, for callers in the planning

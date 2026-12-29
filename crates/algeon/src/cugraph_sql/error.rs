@@ -1,6 +1,6 @@
 use arrow::datatypes::DataType;
 
-use super::{CugraphAlgorithm, input_types::cast_can_change_values};
+use super::{CugraphAlgorithm, CugraphRelationRole, input_types::cast_can_change_values};
 #[cfg(not(feature = "cugraph"))]
 use crate::gpu_functions::REQUIRED_FEATURE_DISABLED;
 use crate::{
@@ -43,6 +43,26 @@ pub(super) fn plan(message: impl Into<String>) -> Error {
 /// `GpuOptionValidationError`, so `gpu_validate_call` reports one vocabulary.
 pub(super) fn invalid_option(message: impl Into<String>) -> Error {
     option_error("missing_or_invalid_option", message)
+}
+
+/// Rejection of a call without an option it requires, with the reason of a SQL
+/// call without the argument.
+pub(super) fn missing_option(message: impl Into<String>) -> Error {
+    option_error("missing_argument", message)
+}
+
+/// Rejection of a relation that does not fit the other arguments of the call,
+/// or that the other arguments require.
+pub(super) fn relation_conflict(
+    algorithm: CugraphAlgorithm,
+    relation_role: CugraphRelationRole,
+    reason: &'static str,
+    message: impl Into<String>,
+) -> Error {
+    plan(message)
+        .with_log_safe_fact("cugraph_operation", algorithm.function_name())
+        .with_log_safe_fact("reason", reason)
+        .with_log_safe_fact("relation_role", relation_role.as_str())
 }
 
 /// Rejection of one supplied option of `algorithm`.

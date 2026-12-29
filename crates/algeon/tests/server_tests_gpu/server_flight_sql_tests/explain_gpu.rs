@@ -400,7 +400,7 @@ async fn assert_rejection_surfaces_agree(
         (FUNCTION_NAME_METADATA_KEY, Some("function_name"), stated("function_name")),
         (RELATION_ROLE_METADATA_KEY, Some("relation_role"), stated("relation_role")),
         (ARGUMENT_METADATA_KEY, Some("argument"), stated("argument")),
-        (FIELD_METADATA_KEY, Some("field"), blocking_text("field")),
+        (FIELD_METADATA_KEY, Some("field"), stated("field")),
         (ACTUAL_TYPE_METADATA_KEY, Some("actual_type"), blocking_text("actual_type")),
         (
             EXPECTED_TYPES_METADATA_KEY,
@@ -561,8 +561,8 @@ async fn a_rejected_summary_states_what_the_corrected_call_needs() {
     // argument or the relation.
     const EDGES: &str = "edges => (SELECT src, dst FROM counted)";
     for (call, reason, argument, role) in [
-        (format!("cugraph_pagerank({EDGES}, damping => 0.8)"), Some("unknown_argument"), Some("damping"), None),
-        ("cugraph_pagerank(alpha => 0.8)".to_string(), Some("missing_argument"), Some("edges"), None),
+        (format!("cugraph_pagerank({EDGES}, damping => 0.8)"), Some("unknown_option"), Some("damping"), None),
+        ("cugraph_pagerank(alpha => 0.8)".to_string(), Some("missing_relation"), None, Some("edges")),
         (format!("cugraph_page_rank({EDGES})"), Some("unknown_gpu_function"), None, None),
         (
             format!("cugraph_pagerank({EDGES}, max_iterations => -1)"),
@@ -574,7 +574,7 @@ async fn a_rejected_summary_states_what_the_corrected_call_needs() {
             format!(
                 "cugraph_force_atlas2({EDGES}, vertex_attributes => (SELECT src AS vertex, dst AS size FROM counted))"
             ),
-            None,
+            Some("missing_vertex_attribute"),
             None,
             Some("vertex_attributes"),
         ),
@@ -627,6 +627,207 @@ async fn a_rejected_summary_states_what_the_corrected_call_needs() {
     assert_eq!(metadata(FIELD_METADATA_KEY), Some("weight"));
     assert_eq!(metadata(REMEDY_CODE_METADATA_KEY), Some("cast_to_double"));
 
+    server.abort();
+}
+
+/// Running an invalid call and `gpu_validate_call` name one defect the same way:
+/// the reason, the function, the place, the types and the remedy.
+#[cfg(all(feature = "cugraph", feature = "cuvs", feature = "cuml"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gpu_validate_call_states_the_facts_that_running_the_call_states() {
+    let (listener, addr) = free_local_addr();
+    let env = std::collections::BTreeMap::from([
+        ("ALGEON_SERVER_NATIVE_EXECUTION_MODE", "native_required".to_string()),
+        ("ALGEON_SERVER_CUGRAPH_ENABLED", "true".to_string()),
+    ]);
+    let mut config = test_server_config_with_env(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+    for view in [
+        "edges AS SELECT * FROM (VALUES (1, 2), (2, 3)) AS t(src, dst)",
+        "one_ended AS SELECT src FROM edges",
+        "real_ids AS SELECT CAST(src AS DOUBLE) AS src, CAST(dst AS DOUBLE) AS dst FROM edges",
+        "counted AS SELECT src, dst, 1 AS weight FROM edges",
+        "labelled AS SELECT src, dst, 1.0 AS label FROM edges",
+        "named AS SELECT CAST(src AS VARCHAR) AS vertex FROM edges",
+        "vertices AS SELECT src AS vertex FROM edges",
+        "edge_ids AS SELECT src AS edge_id FROM edges",
+        "pairs AS SELECT src AS first, dst AS second FROM edges",
+        "vectors AS SELECT src AS id, CAST(dst AS REAL) AS d0, CAST(src AS REAL) AS d1 FROM edges",
+        "lists AS SELECT id, make_array(d0, d1) AS v FROM vectors",
+        "lists_and_more AS SELECT id, make_array(d0, d1) AS v, d0 FROM vectors",
+        "dates AS SELECT id, DATE '2024-01-01' AS day FROM vectors",
+        "bytes AS SELECT id, arrow_cast(v, 'List(Int8)') AS v FROM lists",
+        "bare_ids AS SELECT id FROM vectors",
+    ] {
+        client.execute_update(format!("CREATE VIEW {view}"), None).await.unwrap();
+    }
+
+    let kmeans = |more: &[(&'static str, serde_json::Value)]| {
+        let options = [("n_clusters", serde_json::json!(1)), ("metric", serde_json::json!("sqeuclidean"))];
+        options.into_iter().chain(more.iter().cloned()).collect::<Vec<_>>()
+    };
+    let json = |value: serde_json::Value| value;
+    type Call<'a> = (&'a str, &'a [(&'a str, &'a str)], Vec<(&'a str, serde_json::Value)>, &'a str);
+    let calls: Vec<Call<'_>> = vec![
+        // A name.
+        ("cugraph_page_rank", &[("edges", "edges")], vec![], "unknown_gpu_function"),
+        ("cuvs_kmean", &[("input", "vectors")], vec![], "unknown_gpu_function"),
+        ("cuml_svd", &[("input", "vectors")], vec![], "unknown_gpu_function"),
+        ("cugraph_pagerank", &[("edges", "edges"), ("vertices", "vertices")], vec![], "unknown_relation_role"),
+        ("cuvs_kmeans", &[("input", "vectors"), ("queries", "vectors")], kmeans(&[]), "unknown_relation_role"),
+        ("cugraph_pagerank", &[("edges", "edges")], vec![("damping", json(0.8.into()))], "unknown_option"),
+        ("cuvs_kmeans", &[("input", "vectors")], kmeans(&[("clusters", 1.into())]), "unknown_option"),
+        (
+            "cuml_tsvd",
+            &[("input", "vectors")],
+            vec![("n_components", 1.into()), ("components", 1.into())],
+            "unknown_option",
+        ),
+        // A missing part.
+        ("cugraph_pagerank", &[], vec![], "missing_relation"),
+        ("cugraph_jaccard", &[("edges", "edges")], vec![], "missing_relation"),
+        ("cuvs_kmeans", &[], kmeans(&[]), "missing_relation"),
+        ("cuml_tsvd", &[], vec![("n_components", 1.into())], "missing_relation"),
+        ("cugraph_sssp", &[("edges", "edges")], vec![], "missing_argument"),
+        ("cuvs_kmeans", &[("input", "vectors")], vec![("metric", "sqeuclidean".into())], "missing_argument"),
+        ("cuml_tsvd", &[("input", "vectors")], vec![], "missing_argument"),
+        ("cugraph_bfs", &[("edges", "edges")], vec![], "missing_or_invalid_option"),
+        (
+            "cugraph_bfs",
+            &[("edges", "edges"), ("sources", "vertices")],
+            vec![("source_vertex", 1.into())],
+            "missing_or_invalid_option",
+        ),
+        (
+            "cugraph_bfs",
+            &[("edges", "edges")],
+            vec![("source_vertex", 1.into()), ("output_mode", "path".into())],
+            "missing_relation",
+        ),
+        ("cugraph_force_atlas2", &[("edges", "edges")], vec![("prevent_overlapping", true.into())], "missing_relation"),
+        // Values.
+        ("cugraph_pagerank", &[("edges", "edges")], vec![("alpha", 2.0.into())], "missing_or_invalid_option"),
+        ("cugraph_pagerank", &[("edges", "edges")], vec![("max_iterations", "x".into())], "missing_or_invalid_option"),
+        (
+            "cugraph_pagerank",
+            &[("edges", "edges")],
+            vec![("duplicate_edges", "sum".into())],
+            "missing_or_invalid_option",
+        ),
+        (
+            "cugraph_weakly_connected_components",
+            &[("edges", "edges")],
+            vec![("directed", true.into())],
+            "unsupported_option",
+        ),
+        (
+            "cugraph_jaccard",
+            &[("edges", "edges"), ("vertex_pairs", "pairs")],
+            vec![("directed", true.into())],
+            "unsupported_option",
+        ),
+        (
+            "cuvs_kmeans",
+            &[("input", "vectors")],
+            vec![("n_clusters", 0.into()), ("metric", "sqeuclidean".into())],
+            "missing_or_invalid_option",
+        ),
+        ("cuml_tsvd", &[("input", "vectors")], vec![("n_components", 0.into())], "missing_or_invalid_option"),
+        // Relations that do not go together.
+        (
+            "cugraph_bfs",
+            &[("edges", "edges"), ("target_vertices", "vertices")],
+            vec![("source_vertex", 1.into())],
+            "missing_or_invalid_option",
+        ),
+        (
+            "cugraph_bfs",
+            &[("edges", "edges"), ("include_vertices", "vertices"), ("exclude_vertices", "vertices")],
+            vec![("source_vertex", 1.into())],
+            "conflicting_relations",
+        ),
+        (
+            "cugraph_bfs",
+            &[("edges", "edges"), ("include_edge_ids", "edge_ids")],
+            vec![("source_vertex", 1.into())],
+            "column_not_found",
+        ),
+        (
+            "cugraph_force_atlas2",
+            &[("edges", "edges"), ("vertex_attributes", "vertices")],
+            vec![],
+            "missing_vertex_attribute",
+        ),
+        // Columns.
+        ("cugraph_pagerank", &[("edges", "one_ended")], vec![], "column_not_found"),
+        ("cugraph_pagerank", &[("edges", "labelled")], vec![], "unrecognized_relation_column"),
+        ("cugraph_pagerank", &[("edges", "real_ids")], vec![], "unsupported_vertex_dtype"),
+        ("cugraph_pagerank", &[("edges", "counted")], vec![], "unsupported_weight_dtype"),
+        ("cugraph_bfs", &[("edges", "edges"), ("sources", "named")], vec![], "vertex_dtype_mismatch"),
+        ("cuvs_kmeans", &[("input", "edges")], kmeans(&[]), "column_not_found"),
+        ("cuvs_kmeans", &[("input", "bare_ids")], kmeans(&[]), "missing_vector_features"),
+        ("cuvs_kmeans", &[("input", "dates")], kmeans(&[]), "unsupported_type"),
+        ("cuvs_kmeans", &[("input", "lists_and_more")], kmeans(&[]), "list_vector_with_additional_features"),
+        ("cuml_tsvd", &[("input", "dates")], vec![("n_components", 1.into())], "unsupported_type"),
+        (
+            "cuvs_brute_force_knn",
+            &[("dataset", "lists"), ("queries", "bytes")],
+            vec![("k", 1.into()), ("metric", "sqeuclidean".into())],
+            "unsupported_type",
+        ),
+    ];
+    let mut defects = Vec::new();
+    for (function, relations, options, reason) in &calls {
+        let sql_value = |value: &serde_json::Value| match value {
+            serde_json::Value::String(text) => format!("'{text}'"),
+            other => other.to_string(),
+        };
+        let arguments = relations.iter().map(|(role, view)| format!("{role} => (SELECT * FROM {view})"));
+        let arguments = arguments.chain(options.iter().map(|(name, value)| format!("{name} => {}", sql_value(value))));
+        let sql = format!("SELECT * FROM {function}({})", arguments.collect::<Vec<_>>().join(", "));
+        let (batch, _, _) = assert_rejection_surfaces_agree(&mut client, &sql).await;
+        let summary: serde_json::Value =
+            serde_json::from_str(coverage_string(&batch, &batch.schema(), "detail_json", 0)).unwrap();
+
+        let relations = relations.iter().map(|(role, view)| (role.to_string(), serde_json::json!({ "table": view })));
+        let options = options.iter().map(|(name, value)| (name.to_string(), value.clone()));
+        let call = serde_json::json!({
+            "relations": relations.collect::<serde_json::Map<_, _>>(),
+            "options": options.collect::<serde_json::Map<_, _>>(),
+        });
+        let validate = format!(
+            "SELECT error_code, function_name, details_json, message FROM gpu_validate_call('{function}', '{call}')"
+        );
+        let row = execute_batches(&mut client, &validate).await.remove(0);
+        let cell = |column: usize| array_value_to_string(row.column(column), 0).unwrap();
+        let details: serde_json::Value = serde_json::from_str(&cell(2)).unwrap();
+        assert!(details["other_problems"].is_null(), "{sql}: {details}");
+        if (cell(0), cell(1)) != (reason.to_string(), function.to_string()) {
+            defects.push(format!("{sql}: expected {reason}: {row:?}"));
+        }
+        let mut compare = |fact: &str, stated: &serde_json::Value, validated: &serde_json::Value| {
+            if stated != validated {
+                defects.push(format!("{sql}: {fact}: {stated} when it runs, {validated} when it is validated"));
+            }
+        };
+        compare("reason", &summary["reason"], &cell(0).into());
+        compare("function_name", &summary["function_name"], &cell(1).into());
+        for fact in ["argument", "relation_role", "field", "required_option"] {
+            compare(fact, &summary[fact], &details[fact]);
+        }
+        for fact in ["actual_type", "expected_type", "expected_types", "precision_loss_possible"] {
+            compare(fact, &summary["blocking"][fact], &details[fact]);
+        }
+        let schema = batch.schema();
+        for fact in ["remedy_code", "remedy_kind", "remedy"] {
+            let column = coverage_string_array(&batch, &schema, fact);
+            compare(fact, &serde_json::json!(column.is_valid(0).then(|| column.value(0))), &details[fact]);
+        }
+    }
+    assert!(defects.is_empty(), "{defects:#?}");
     server.abort();
 }
 

@@ -714,7 +714,7 @@ async fn named_binder_accepts_reordering_and_rejects_bad_arguments() {
         ("SELECT * FROM cuml_tsvd(input => (SELECT id, d0, d1 FROM vectors))", "missing_argument"),
         (
             "SELECT * FROM cuml_tsvd(input => (SELECT id, d0, d1 FROM vectors), n_components => 1, bogus => 1)",
-            "unknown_argument",
+            "unknown_option",
         ),
         ("SELECT * FROM cuml_tsvd((SELECT id, d0, d1 FROM vectors), 1)", "positional_argument_not_supported"),
     ] {
@@ -745,7 +745,7 @@ async fn supervised_sql_bindings_check_labels_dimensions_and_predict_id_type() {
     for (statement, reason) in [
         (
             "SELECT * FROM cuml_logistic_regression(training => (SELECT id, d0, d1, label FROM training_vectors))",
-            "missing_argument",
+            "missing_relation",
         ),
         (
             "SELECT * FROM cuml_logistic_regression((SELECT id, d0, d1, label FROM training_vectors), (SELECT id, d0, d1 FROM vectors))",
@@ -828,7 +828,7 @@ async fn random_forest_sql_rejects_wrong_labels_and_classifier_only_criterion() 
     );
     assert_eq!(
         ctx.state().create_logical_plan(&sql).await.unwrap_err().find_algeon_error().unwrap().fact_value("reason"),
-        Some("unknown_argument")
+        Some("unknown_option")
     );
     let schema = cuml_options_json_schema(CumlOperation::RandomForestRegressor);
     assert!(schema["properties"]["max_leaves"].get("default").is_none());

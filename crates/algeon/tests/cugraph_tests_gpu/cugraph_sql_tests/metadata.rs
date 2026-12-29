@@ -594,7 +594,7 @@ async fn cugraph_validation_rejects_invalid_common_envelopes_before_graph_parsin
         .unwrap();
     let unknown = single_batch(&unknown);
     assert!(!bool_value(unknown, 0, 0));
-    assert_eq!(string_value(unknown, 1, 0), "unknown_function");
+    assert_eq!(string_value(unknown, 1, 0), "unknown_gpu_function");
     assert_eq!(string_value(unknown, 2, 0), "bfs");
 }
 

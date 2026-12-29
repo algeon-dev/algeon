@@ -6,7 +6,7 @@ use super::{
     CugraphKCoreDegreeType, CugraphPageRankParams, CugraphSpectralClusteringParams, CugraphSqlConfig,
     CugraphVertexSelector,
     definitions::{CugraphArgumentKind, CugraphArgumentType, CugraphValueDefinition, arguments_for_algorithm},
-    error::{invalid_option, plan, unknown_option, unsupported_option},
+    error::{invalid_option, missing_option, plan, unknown_option, unsupported_option},
 };
 use crate::{
     error::{Error, Result},
@@ -21,7 +21,7 @@ pub(super) fn default_options(
     if algorithm == CugraphAlgorithm::Sssp && source.is_none() {
         let definition = declared_value_definition(algorithm, "source_vertex")?;
         return Err(annotate_option_error(
-            invalid_option(format!(
+            missing_option(format!(
                 "cugraph_sssp option 'source_vertex' is required and must be {}",
                 definition.accepted_values()
             )),
@@ -156,7 +156,7 @@ pub(super) fn require_declared_options(algorithm: CugraphAlgorithm, object: &Map
     Ok(())
 }
 
-fn annotate_option_error(error: Error, algorithm: CugraphAlgorithm, key: &str) -> Error {
+pub(super) fn annotate_option_error(error: Error, algorithm: CugraphAlgorithm, key: &str) -> Error {
     error.with_fact("argument", key).with_log_safe_fact("cugraph_operation", algorithm.function_name())
 }
 
@@ -191,6 +191,7 @@ pub(super) fn take_source(
 
 pub(super) fn exactly_one_source() -> Error {
     invalid_option("cugraph_bfs requires exactly one of source_vertex, source_vertices, or sources")
+        .with_log_safe_fact("cugraph_operation", CugraphAlgorithm::Bfs.function_name())
 }
 
 fn source_vertex(value: &Value) -> Option<CugraphBfsSourceVertex> {

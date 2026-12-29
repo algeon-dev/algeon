@@ -463,7 +463,7 @@ async fn cugraph_bfs_path_name_is_not_registered_or_aliased() {
         .unwrap();
     let batch = single_batch(&batches);
     assert!(!bool_value(batch, 0, 0));
-    assert_eq!(string_value(batch, 1, 0), "unknown_function");
+    assert_eq!(string_value(batch, 1, 0), "unknown_gpu_function");
     assert!(string_value(batch, 2, 0).contains("cugraph_bfs_path"));
 }
 

@@ -159,14 +159,10 @@ impl GpuCallProblem {
         Self { code: code.into(), message: message.into(), details: relation_locator(role) }
     }
 
-    /// Projects a typed rejection. `code` names its reason in the vocabulary of
-    /// the family. An error without an adapter cause has `fallback_code` and
+    /// Projects a typed rejection, with the reason that running the call
+    /// states. An error without an adapter cause has `fallback_code` and
     /// DataFusion's message.
-    pub(crate) fn from_error(
-        error: &DataFusionError,
-        code: impl Fn(&Error) -> Option<&str>,
-        fallback_code: &'static str,
-    ) -> Self {
+    pub(crate) fn from_error(error: &DataFusionError, fallback_code: &'static str) -> Self {
         let Some(adapter) = error.find_algeon_error() else {
             return Self {
                 code: fallback_code.to_string(),
@@ -175,7 +171,7 @@ impl GpuCallProblem {
             };
         };
         Self {
-            code: code(adapter).unwrap_or(fallback_code).to_string(),
+            code: adapter.rejection_reason().unwrap_or(fallback_code).to_string(),
             message: adapter.message().to_string(),
             details: error_locator(adapter),
         }
@@ -270,7 +266,6 @@ impl GpuCallProblems {
         &mut self,
         options: &mut Map<String, Value>,
         mut check: impl FnMut(&Map<String, Value>) -> DataFusionResult<T>,
-        failing_option: impl Fn(&DataFusionError, &Map<String, Value>) -> Option<String>,
         project: impl Fn(&DataFusionError) -> GpuCallProblem,
     ) -> Option<T> {
         loop {
@@ -278,7 +273,7 @@ impl GpuCallProblems {
                 Ok(value) => return Some(value),
                 Err(error) => error,
             };
-            match failing_option(&error, options) {
+            match argument_of(&error) {
                 Some(option) if options.contains_key(&option) => {
                     self.push(project(&error));
                     options.remove(&option);
@@ -318,7 +313,8 @@ impl GpuCallProblems {
     }
 }
 
-pub(crate) fn argument_of(error: &DataFusionError) -> Option<String> {
+/// The option that `error` names.
+fn argument_of(error: &DataFusionError) -> Option<String> {
     error.find_algeon_error().and_then(|error| error.fact_value("argument")).map(str::to_string)
 }
 

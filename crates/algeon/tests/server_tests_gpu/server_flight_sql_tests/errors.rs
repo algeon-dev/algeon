@@ -427,7 +427,7 @@ async fn a_very_long_name_leaves_the_rejection_within_the_metadata_limit_of_a_gr
         for (sql, reason, cut) in [
             (
                 format!("SELECT * FROM cugraph_pagerank(edges => {EDGES}, \"{name}\" => 1)"),
-                Some("unknown_argument"),
+                Some("unknown_option"),
                 "argument",
             ),
             (format!("SELECT * FROM \"cugraph_{name}\"(edges => {EDGES})"), Some("unknown_gpu_function"), "message"),

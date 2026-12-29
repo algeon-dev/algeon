@@ -48,6 +48,7 @@ statement have [the same values](./error-codes.mdx#subject-and-remedy).
 | `reason` | The failed check. For a plan that `native_required` refuses, it is the `reason_code` of the first `not_supported` candidate. A `reason` in `blocking` equals it. |
 | `function_name` | The GPU function whose call was rejected. |
 | `relation_role` | The relation argument that was rejected. |
+| `field` | The column of that relation, as in `blocking`, or a list column that has other features beside it. |
 | `argument` | The argument that is unknown, missing or has a rejected value. |
 | `required_option` | The option that the call needs for its inputs. |
 

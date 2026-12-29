@@ -95,12 +95,15 @@ pub(crate) fn bind_named_arguments(
         }
         let normalized = normalize_ident(name);
         let Some(definition) = definitions_by_name.get(normalized.as_str()) else {
-            return Err(binding_error(
-                function_name,
-                "unknown_argument",
-                unknown_name_message("argument", &normalized, function_name, definitions.iter().map(|d| d.name)),
-            )
-            .with_fact("argument", &normalized));
+            // `gpu_validate_call` takes relations and options apart, so the
+            // form of the value decides which one the name stands for.
+            let (reason, fact) = match &arg {
+                FunctionArgExpr::Expr(SqlExpr::Subquery(_)) => ("unknown_relation_role", "relation_role"),
+                _ => ("unknown_option", "argument"),
+            };
+            let message =
+                unknown_name_message("argument", &normalized, function_name, definitions.iter().map(|d| d.name));
+            return Err(binding_error(function_name, reason, message).with_fact(fact, &normalized));
         };
         if !seen.insert(definition.name) {
             return Err(binding_error(
@@ -135,15 +138,15 @@ pub(crate) fn bind_named_arguments(
 
     if let Some(missing) = definitions.iter().find(|definition| definition.required && !seen.contains(definition.name))
     {
-        return Err(binding_error(
-            function_name,
-            "missing_argument",
-            format!(
-                "required argument '{}' is missing for {function_name}; it must be {}",
-                missing.name, missing.accepted_values
-            ),
-        )
-        .with_log_safe_fact("argument", missing.name));
+        let (reason, fact) = match missing.kind {
+            NamedArgumentKind::Relation => ("missing_relation", "relation_role"),
+            NamedArgumentKind::Value => ("missing_argument", "argument"),
+        };
+        let message = format!(
+            "required argument '{}' is missing for {function_name}; it must be {}",
+            missing.name, missing.accepted_values
+        );
+        return Err(binding_error(function_name, reason, message).with_log_safe_fact(fact, missing.name));
     }
     Ok(BoundNamedArguments { values })
 }

@@ -6,7 +6,7 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use cudf::interop::arrow_host::is_supported_arrow_type;
 use datafusion::{
     catalog::Session,
-    common::{DFSchema, DataFusionError, Result as DataFusionResult, TableReference},
+    common::{DFSchema, Result as DataFusionResult, TableReference},
     datasource::provider_as_source,
     execution::SessionState,
     logical_expr::{FetchType, LogicalPlan, LogicalPlanBuilder, SkipType, planner::RelationPlannerContext},
@@ -16,13 +16,13 @@ use query_planning::plan::{DenseVectorBinding, GpuOptionDefinition, GpuOptionKin
 use serde_json::{Map, Value, json};
 
 use super::{
-    CallOption, CallRelations, GpuCallProblem, NamedArgumentDefinition, NamedArgumentKind, RELATION_ARGUMENT,
-    argument_of, bind_named_arguments,
+    CallOption, CallRelations, NamedArgumentDefinition, NamedArgumentKind, RELATION_ARGUMENT, bind_named_arguments,
     dense_relation_errors::DenseRelationErrorContext,
     resolve_input_ordering,
     scalar_arguments::{literal_json, scalar_json, scalar_literal},
+    unknown_name_message,
 };
-use crate::error::{ClientDetail, DataFusionErrorExt, Error, ErrorCode, Result};
+use crate::error::{ClientDetail, Error, ErrorCode, Result};
 
 /// Descriptor value for relation fields whose Arrow nullability is not checked
 /// and whose values must be null-free: execution fails the query on a null.
@@ -554,30 +554,23 @@ impl DenseRelationFunction {
     ) -> Result<String> {
         for relation in &self.relations {
             if values.contains_key(relation.role) {
-                return Err(self.invalid_call(
-                    "unknown_argument",
-                    format!(
-                        "{} relation role '{}' cannot appear in the value options object",
-                        self.errors.family, relation.role
-                    ),
-                ));
+                let message = format!(
+                    "{} relation role '{}' cannot appear in the value options object",
+                    self.errors.family, relation.role
+                );
+                return Err(self.invalid_option(relation.role, "unknown_option", message));
             }
+        }
+        if let Some(unknown) =
+            values.keys().find(|name| !self.options.iter().any(|option| option.name == name.as_str()))
+        {
+            let declared = self.options.iter().filter(|option| !matches!(option.kind, GpuOptionKind::RelationBinding));
+            let message =
+                unknown_name_message("option", unknown, self.sql_function_name, declared.map(|option| option.name));
+            return Err(self.invalid_call("unknown_option", message).with_fact("argument", unknown));
         }
         values.extend(bindings.iter().map(|(role, binding)| (role.clone(), binding.clone())));
         Ok(Value::Object(values).to_string())
-    }
-
-    /// The value option a validation error is about: its `argument` fact, or
-    /// for an unknown option the first key of `values` this function does not
-    /// declare, which is the key canonicalization rejects.
-    pub(crate) fn failing_option(&self, error: &DataFusionError, values: &Map<String, Value>) -> Option<String> {
-        argument_of(error).or_else(|| {
-            let reason = error.find_algeon_error().and_then(|error| error.fact_value("reason"));
-            (reason == Some("unknown_option"))
-                .then(|| values.keys().find(|key| !self.options.iter().any(|option| option.name == key.as_str())))
-                .flatten()
-                .cloned()
-        })
     }
 
     /// How a call keeps a column of `role` that is no feature.
@@ -776,17 +769,6 @@ pub(crate) fn validation_request_schema<'a>(
             "options": options_schema,
         }
     })
-}
-
-/// Projects a rejection of a dense-relation call for `gpu_validate_call`.
-pub(crate) fn validation_problem(error: &DataFusionError, fallback_code: &'static str) -> GpuCallProblem {
-    fn reason(error: &Error) -> Option<&str> {
-        match error.code() {
-            ErrorCode::UnsupportedType => Some("unsupported_type"),
-            _ => error.fact_value("reason"),
-        }
-    }
-    GpuCallProblem::from_error(error, reason, fallback_code)
 }
 
 pub(crate) fn schema_json(schema: &SchemaRef) -> Value {

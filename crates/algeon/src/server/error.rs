@@ -2780,7 +2780,7 @@ mod tests {
                 }
                 let captured = CapturedError::from_adapter_error(&error);
                 let error = DataFusionError::from(error);
-                let problem = GpuCallProblem::from_error(&error, |_| None, "invalid_call");
+                let problem = GpuCallProblem::from_error(&error, "invalid_call");
                 let failure = QueryFailure::from(error);
                 for output in
                     [format!("{status:?}"), format!("{captured:?}"), format!("{problem:?}"), failure.client_message()]

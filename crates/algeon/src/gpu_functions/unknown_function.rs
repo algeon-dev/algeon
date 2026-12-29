@@ -69,13 +69,16 @@ impl RelationPlanner for UnknownGpuFunctionPlanner {
     }
 }
 
+/// `reason` of a call of a GPU function that is not installed.
+pub(crate) const UNKNOWN_GPU_FUNCTION: &str = "unknown_gpu_function";
+
 pub(crate) fn unknown_gpu_function_error(catalog: &GpuFunctionCatalog, name: &str) -> Error {
     Error::new(
         ErrorCode::ObjectNotFound,
         "algeon_datafusion.gpu_functions.unknown_function",
         unknown_gpu_function_message(catalog, name),
     )
-    .with_log_safe_fact("reason", "unknown_gpu_function")
+    .with_log_safe_fact("reason", UNKNOWN_GPU_FUNCTION)
     .with_fact("function_name", name)
 }
 

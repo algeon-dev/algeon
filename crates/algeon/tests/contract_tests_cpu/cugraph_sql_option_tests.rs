@@ -463,7 +463,7 @@ async fn cugraph_leiden_does_not_offer_the_ignored_theta_argument() {
     assert!(leiden.options_schema["properties"].get("theta").is_none());
     let overrides = Map::from_iter([("theta".to_string(), json!(1.0))]);
     let rejection = plan_rejection(&ctx, &leiden, &overrides).await.expect("theta must not plan");
-    assert_eq!(rejection.reason.as_deref(), Some("unknown_argument"));
+    assert_eq!(rejection.reason.as_deref(), Some("unknown_option"));
     let (valid, code, ..) = validate(&ctx, &leiden, &overrides).await;
     assert!(!valid);
     assert_eq!(code.as_deref(), Some(UNKNOWN_OPTION));
@@ -527,7 +527,7 @@ async fn cugraph_unknown_arguments_suggest_the_nearest_declared_name() {
 
         let rejection = plan_rejection(&ctx, &sssp, &overrides).await.expect("an undeclared argument must not plan");
         assert_eq!(rejection.code, ErrorCode::InvalidRequest, "{guess}");
-        assert_eq!(rejection.reason.as_deref(), Some("unknown_argument"), "{guess}");
+        assert_eq!(rejection.reason.as_deref(), Some("unknown_option"), "{guess}");
         for expected in [format!("unknown argument '{guess}'"), "Did you mean 'source_vertex'?".into(), "cutoff".into()]
         {
             assert!(rejection.message.contains(&expected), "{guess}: {}", rejection.message);
@@ -576,8 +576,8 @@ async fn cugraph_bfs_rejects_retired_output_options_in_sql_and_metadata() {
     for (option, value, expected_reason, expected_code) in [
         ("output_mode", json!("raw"), INVALID_VALUE, INVALID_VALUE),
         ("output_mode", json!("normalized"), INVALID_VALUE, INVALID_VALUE),
-        ("return_target_info", json!(true), "unknown_argument", UNKNOWN_OPTION),
-        ("return_target_info", json!(false), "unknown_argument", UNKNOWN_OPTION),
+        ("return_target_info", json!(true), "unknown_option", UNKNOWN_OPTION),
+        ("return_target_info", json!(false), "unknown_option", UNKNOWN_OPTION),
     ] {
         let overrides = Map::from_iter([(option.to_string(), value.clone())]);
         let rejection = plan_rejection(&ctx, &bfs, &overrides).await.expect("retired BFS option must not plan");

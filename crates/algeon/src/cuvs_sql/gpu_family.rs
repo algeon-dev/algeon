@@ -14,10 +14,9 @@ use super::{
 };
 use crate::gpu_functions::{
     GpuCallProblem, GpuCallProblems, GpuCallRequest, GpuCallValidation, GpuFunctionAvailability, GpuFunctionDescriptor,
-    GpuFunctionFamily, REQUIRED_FEATURE_DISABLED,
+    GpuFunctionFamily, REQUIRED_FEATURE_DISABLED, UNKNOWN_GPU_FUNCTION,
     dense_relation::{
-        NULL_VALUES_CONTRACT, passthrough_schema, resolve_schema_only_input, schema_json, validation_problem,
-        validation_request_schema,
+        NULL_VALUES_CONTRACT, passthrough_schema, resolve_schema_only_input, schema_json, validation_request_schema,
     },
 };
 
@@ -58,7 +57,7 @@ impl GpuFunctionFamily for CuvsGpuFunctionFamily {
     ) -> GpuCallValidation {
         let Some(operation) = CuvsOperation::from_sql_function_name(function_name) else {
             return GpuCallValidation::invalid(
-                "unknown_function",
+                UNKNOWN_GPU_FUNCTION,
                 format!("unknown cuVS operation function '{function_name}'"),
                 function_name,
                 request.normalized_json(),
@@ -100,15 +99,13 @@ impl GpuFunctionFamily for CuvsGpuFunctionFamily {
             function.relation_bindings(&inputs, &values).map_err(|errors| {
                 // The check of the options below reports an invalid option.
                 for error in errors.into_iter().filter(|error| error.fact_value("argument").is_none()) {
-                    problems.push(validation_problem(&error.into(), "cuvs_validation_failed"));
+                    problems.push(GpuCallProblem::from_error(&error.into(), "cuvs_validation_failed"));
                 }
             })
         } else {
             Err(())
         };
-        let failing_option =
-            |error: &DataFusionError, values: &Map<String, Value>| function.failing_option(error, values);
-        let project = |error: &DataFusionError| validation_problem(error, "cuvs_validation_failed");
+        let project = |error: &DataFusionError| GpuCallProblem::from_error(error, "cuvs_validation_failed");
         let node = match &bindings {
             Ok(bindings) => problems.check_options(
                 &mut values,
@@ -116,7 +113,6 @@ impl GpuFunctionFamily for CuvsGpuFunctionFamily {
                     let options_json = function.options_json_with_bindings(bindings, values.clone())?;
                     CuvsLogicalNode::try_new(operation, inputs.clone(), &options_json)
                 },
-                failing_option,
                 project,
             ),
             // Without every relation's binding, the value options are still
@@ -129,7 +125,6 @@ impl GpuFunctionFamily for CuvsGpuFunctionFamily {
                         let options_json = function.options_json_with_bindings(&bindings, values.clone())?;
                         Ok(validate_options(operation, &options_json)?)
                     },
-                    failing_option,
                     project,
                 );
                 None

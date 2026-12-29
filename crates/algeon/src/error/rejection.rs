@@ -28,8 +28,8 @@ const PARAMETER_WITHOUT_TYPE: &str = "parameter_without_type";
 
 /// The facts a rejected `EXPLAIN GPU` summary states beside its subject, by the
 /// names the query statistics use.
-pub(crate) const REJECTION_SUMMARY_FACTS: [&str; 5] =
-    ["argument", "function_name", "reason", "relation_role", "required_option"];
+pub(crate) const REJECTION_SUMMARY_FACTS: [&str; 6] =
+    ["argument", "field", "function_name", "reason", "relation_role", "required_option"];
 
 /// The facts in which each function family logs the SQL name of the function.
 const FUNCTION_NAME_FACTS: [&str; 4] = ["function_name", "cugraph_operation", "cuvs_operation", "cuml_operation"];
