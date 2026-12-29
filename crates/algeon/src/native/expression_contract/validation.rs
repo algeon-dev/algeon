@@ -146,6 +146,9 @@ fn validate_physical_expr_shape(
         return validate_null_predicate_arg(is_not_null.arg(), input_schema, "IS NOT NULL");
     }
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+        if let Some(null) = cast_of_untyped_null(cast) {
+            return validate_literal(&null);
+        }
         let source_type = physical_expr_data_type(cast.expr(), input_schema)?;
         cast_capability(cast.expr(), &source_type, cast.cast_type())?;
         return validate_physical_expr(cast.expr(), input_schema);
@@ -296,6 +299,16 @@ fn validate_regex_pattern(pattern: &str) -> Result<(), ExpressionRejection> {
     libcudf_regex_pattern(pattern)
         .map(|_| ())
         .map_err(|_| ExpressionRejection::unsupported_expression(ExpressionCapability::RegexPattern))
+}
+
+/// The typed NULL that `cast` gives for an untyped one. DataFusion leaves such
+/// a cast for a column of a join input it removed.
+pub(in crate::native) fn cast_of_untyped_null(cast: &CastExpr) -> Option<ScalarValue> {
+    let literal = cast.expr().downcast_ref::<Literal>()?;
+    if *literal.value() != ScalarValue::Null {
+        return None;
+    }
+    ScalarValue::try_from(cast.cast_type()).ok()
 }
 
 /// Whether `expr` is a literal NULL.

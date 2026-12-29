@@ -830,6 +830,38 @@ async fn large_joins_with_a_repeated_key_column_match_datafusion() {
     sessions.close().await;
 }
 
+/// DataFusion replaces a join whose condition is never true. An outer join
+/// becomes a projection, `l.id, NULL AS id` here, and an inner join an empty
+/// relation. Both have two columns of one name.
+#[tokio::test]
+async fn joins_with_a_condition_that_is_never_true_match_datafusion() {
+    let _serial = super::root_gpu_fixture::lock();
+    let mut joins = Vec::new();
+    for (kind, removed) in [("LEFT", "r"), ("RIGHT", "l"), ("INNER", "l")] {
+        for never in ["false", "NULL", &format!("{removed}.v NOT IN (1, NULL)")] {
+            let join = format!("FROM {{t}} l {kind} JOIN {{t}} r ON l.k = r.k AND {never}");
+            joins.extend([
+                format!("SELECT l.id, r.id {join} ORDER BY l.id, r.id"),
+                format!("SELECT l.id, r.id AS other {} ORDER BY 1, 2", join.replace("{t} r", "(SELECT * FROM {t}) r")),
+                format!("SELECT r.v, l.v, l.id, r.id {join} WHERE coalesce(l.o, r.o) > 0 ORDER BY 3, 4"),
+                format!("SELECT sum(l.id), sum(r.id) {join}"),
+                format!("SELECT sum(l.id), count(*) {join}"),
+                format!("SELECT count(r.v), count(*) {join}"),
+                format!("SELECT l.k, r.k, count(*), max(l.v), max(r.v) {join} GROUP BY l.k, r.k ORDER BY 1, 2"),
+            ]);
+        }
+    }
+    let joins = joins.iter().map(String::as_str).collect::<Vec<_>>();
+    for mode in [GpuExecutionMode::NativeRequired, GpuExecutionMode::NativePreferred] {
+        let sessions = Sessions::new(mode).await;
+        sessions.assert_parity(&joins).await;
+        let result = sessions.backend.sql(&sessions.gpu, "SELECT l.id, r.id FROM t l LEFT JOIN t r ON false").collect();
+        let batches = result.await.unwrap().batches;
+        assert!(batches[0].schema().fields().iter().all(|field| field.name() == "id"), "{:?}", batches[0].schema());
+        sessions.close().await;
+    }
+}
+
 /// `IS [NOT] DISTINCT FROM` over both inputs runs in the cuDF join AST. The
 /// operands are NULL on one side, both sides or neither.
 #[tokio::test]

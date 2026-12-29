@@ -379,15 +379,12 @@ pub(super) struct RequiredScanProjectionExpr<'a> {
 
 pub(super) fn required_scan_projection<'a>(
     projection: &'a ProjectionExprs,
-    required_scan_output_columns: &[String],
+    required_scan_output_indices: &BTreeSet<usize>,
 ) -> Vec<RequiredScanProjectionExpr<'a>> {
-    let required_scan_output_columns = required_scan_output_columns.iter().map(String::as_str).collect::<HashSet<_>>();
     projection
         .iter()
         .enumerate()
-        .filter(|(_output_index, projection_expr)| {
-            required_scan_output_columns.contains(projection_expr.alias.as_str())
-        })
+        .filter(|(output_index, _projection_expr)| required_scan_output_indices.contains(output_index))
         .map(|(output_index, projection_expr)| RequiredScanProjectionExpr {
             output_index,
             expr: &projection_expr.expr,
@@ -396,24 +393,35 @@ pub(super) fn required_scan_projection<'a>(
         .collect()
 }
 
+/// The scan projection as native expressions, named by `bindings`, which hold
+/// one binding per projected expression.
 pub(super) fn lower_required_file_source_projection_exprs(
     projection: &[RequiredScanProjectionExpr<'_>],
     input_schema: &SchemaRef,
+    bindings: &[FieldBinding],
 ) -> Result<Vec<NativeExpr>, LoweringFailure> {
     projection
         .iter()
-        .map(|projection_expr| {
+        .zip(bindings)
+        .map(|(projection_expr, binding)| {
+            debug_assert_eq!(projection_expr.output_index, binding.frontend_index);
             let expr = lower_physical_expr(projection_expr.expr, input_schema)?;
-            Ok(alias_if_needed(expr, projection_expr.alias))
+            Ok(alias_if_needed(expr, binding.native_name.as_str()))
         })
         .collect()
 }
 
+/// Whether the projection computes a column, renames one, or gives two outputs
+/// one name.
 pub(super) fn required_scan_projection_requires_native_projection(
     projection: &[RequiredScanProjectionExpr<'_>],
     input_schema: &SchemaRef,
 ) -> bool {
+    let mut names = HashSet::with_capacity(projection.len());
     projection.iter().any(|projection_expr| {
+        if !names.insert(projection_expr.alias) {
+            return true;
+        }
         let Some(column) = projection_expr.expr.downcast_ref::<Column>() else {
             return true;
         };

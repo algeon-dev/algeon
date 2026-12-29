@@ -28,9 +28,10 @@ use crate::{
         LoweringRejection,
         expression_contract::{
             MAX_ACTIVATION_NODES, ResolvedColumn, ScalarFunctionKind, SupportedBinaryOperator, ValidatedPhysicalExpr,
-            contains_fallible_operation, declared_decimal_divide_output_type, fallible_operand, ilike_regex_pattern,
-            is_list_carry_type, is_null_literal, oversized_activation_rejection, physical_expr_data_type,
-            power_operands, regex_match_pattern, resolve_column, validate_physical_expr_contract,
+            cast_of_untyped_null, contains_fallible_operation, declared_decimal_divide_output_type, fallible_operand,
+            ilike_regex_pattern, is_list_carry_type, is_null_literal, oversized_activation_rejection,
+            physical_expr_data_type, power_operands, regex_match_pattern, resolve_column,
+            validate_physical_expr_contract,
         },
         literal::{NativeLiteralContext, literal_i32, literal_string, native_literal_value, parse_yyyy_mm_dd_date32},
         lowering::FieldBinding,
@@ -264,6 +265,9 @@ fn lower_validated_physical_expr(
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
         let source_type = physical_expr_data_type(cast.expr(), input_schema)
             .expect("validated cast source must have a resolved type");
+        if let Some(null) = cast_of_untyped_null(cast) {
+            return lower_literal(&null);
+        }
         if let Some(value) = lower_literal_string_date32_cast(cast.expr(), cast.cast_type()) {
             return Ok(NativeExpr::literal(value));
         }
