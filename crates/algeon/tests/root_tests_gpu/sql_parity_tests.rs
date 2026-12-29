@@ -2033,11 +2033,23 @@ async fn results_have_every_key_of_an_order_datafusion_plans_without_a_sort() {
             "SELECT o, EXISTS (SELECT 1 FROM {t} WHERE {t}.id = q.o AND {t}.v > 0) AS m FROM s3 q ORDER BY g, h, id",
             "SELECT CASE WHEN o IN (SELECT id FROM {t}) THEN o ELSE -1 END AS m FROM s3 q ORDER BY g, h, id",
             "SELECT o FROM s3 q WHERE o IN (SELECT id FROM {t} WHERE v > 0) OR h = 3 ORDER BY g, h, id",
+            // The window needs the leading keys of an order, not the last one.
+            "SELECT q.id, rank() OVER (PARTITION BY q.g ORDER BY q.h) r \
+             FROM (SELECT id * 2 AS i FROM {t}) y JOIN s3 q ON y.i = q.id ORDER BY q.g, q.h, q.id",
         ] {
             queries.push(format!("{query}{limit}"));
         }
     }
     sessions.assert_parity(&queries.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    // Query planning does not take the declared order of a scan as the order a
+    // window needs. The rejection names the window's input, not the join.
+    let error = sessions
+        .on_gpu(
+            "SELECT w.r FROM (SELECT id, rank() OVER (PARTITION BY g ORDER BY h) r FROM s3) w JOIN n ON n.id = w.id",
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("window input ordering") && !error.contains("HashJoinExec"), "{error}");
     sessions.close().await;
 }
 

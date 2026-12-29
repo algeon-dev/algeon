@@ -602,7 +602,7 @@ pub(crate) fn check_native_row_orders(
         _ => true,
     });
     if !windows_read_ordered_rows {
-        return Err(unreproducible_ordering("window input ordering", None));
+        return Err(unreproducible_ordering(WINDOW_INPUT_ORDERING, None));
     }
     if required.is_some() && native_row_order(plan).as_ref() != required {
         return Err(unreproducible_ordering(DECLARED_OUTPUT_ORDERING, None));
@@ -611,6 +611,7 @@ pub(crate) fn check_native_row_orders(
 }
 
 const DECLARED_OUTPUT_ORDERING: &str = "declared output ordering";
+pub(crate) const WINDOW_INPUT_ORDERING: &str = "window input ordering";
 
 fn unreproducible_ordering(required_by: &'static str, ordering: Option<&LexOrdering>) -> LoweringRejection {
     LoweringRejection::blocked_by(

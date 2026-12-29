@@ -28,7 +28,7 @@ use datafusion::{
 use query_engine::{dimension_pruning::local_dimension_pruning_resolver, rapids_backend::rapids_analysis_context};
 use query_planning::{
     admission::{AdmissionDecision, AdmissionRejection, AdmittedPlan},
-    capability::CapabilityRejectionCategory,
+    capability::{CapabilityRejectionCategory, Reason},
     error::QueryError,
     optimizer::{NativeOptimizerDiagnostics, NativeOptimizerOptions, optimize_query_plan},
     plan::{NativePlanCostReason, PlanNode, QueryPlan, QueryPlanBuilder, native_plan_cost_decision},
@@ -47,15 +47,15 @@ use crate::{
     capability::CapabilityReason,
     error::{Error, ErrorCode, Result},
     native::{
-        FooterScope, NativeLoweringResult, ResultOrder, check_native_row_orders, first_join_operator,
-        floating_statistical_aggregate_input_is_partitioned, lower_count_only_physical_plan_to_native,
-        lower_ordered_physical_plan_to_native,
+        FooterScope, NativeLoweringResult, ResultOrder, WINDOW_INPUT_ORDERING, check_native_row_orders,
+        first_join_operator, floating_statistical_aggregate_input_is_partitioned,
+        lower_count_only_physical_plan_to_native, lower_ordered_physical_plan_to_native,
     },
     native_exec::{
         AlgeonNativeExec, NativeExecutionConfig, NativeOutput, gpu_resident_producer, gpu_resident_producer_input_name,
         rewrite_gpu_resident_producer_for_subsumed_composed_consumer,
     },
-    report::{CandidateOutcome, GpuCandidate, NotSupportedDetail, PlanningReport},
+    report::{CandidateOutcome, GpuCandidate, NotSupportedDetail, PlanBlocker, PlanningReport},
 };
 
 #[derive(Debug, Clone)]
@@ -465,9 +465,12 @@ fn rejected_attempt(
     // Lowering accepted every DataFusion operator of the candidate, so naming
     // one for a validation refusal would blame an operator that lowered. The
     // refusal's own rule is the subject; only the join contract points back at
-    // a DataFusion join.
+    // a DataFusion join, and a window can lack the order it needs.
     let blocker = match reason {
         CapabilityReason::NativeBoundedJoinUnsupported => first_join_operator(plan.as_ref()),
+        _ if rejects_window_input_order(rejection) => {
+            Some(PlanBlocker::Ordering { required_by: WINDOW_INPUT_ORDERING, ordering: None })
+        },
         _ => None,
     };
     let report = native_execution_rejection_report_for_candidate(
@@ -490,6 +493,10 @@ fn rejected_attempt(
     })
 }
 
+fn rejects_window_input_order(rejection: &AdmissionRejection) -> bool {
+    rejection.rejection().reason == Reason::WindowInputOrderingNotEstablished
+}
+
 fn rejection_capability_reason(plan: &QueryPlan, rejection: &AdmissionRejection) -> CapabilityReason {
     if rejection.is_execution_mode_refusal() || rejection.validation_error().is_some() {
         return match rejection.rejection().category() {
@@ -498,7 +505,7 @@ fn rejection_capability_reason(plan: &QueryPlan, rejection: &AdmissionRejection)
             _ => CapabilityReason::UnsupportedOperator,
         };
     }
-    if plan.contains_join() {
+    if plan.contains_join() && !rejects_window_input_order(rejection) {
         CapabilityReason::NativeBoundedJoinUnsupported
     } else {
         CapabilityReason::NativeCompiledPipelineUnsupported
