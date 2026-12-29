@@ -76,7 +76,7 @@ const NATIVE_MEMORY_FACT_KEYS: [&str; 4] =
     ["requested_allocation_bytes", "budget_bytes", "budget_peak_bytes", "budget_current_bytes"];
 /// Native facts whose values come from a closed owner-written vocabulary and
 /// are copied into the log-safe projection as they are.
-const NATIVE_LOG_SAFE_FACT_KEYS: [&str; 1] = [RAPIDS_LIBRARY_FACT];
+const NATIVE_LOG_SAFE_FACT_KEYS: [&str; 2] = [RAPIDS_LIBRARY_FACT, "budget_operation"];
 /// Facts of a native error that names the GPU function whose call it rejects.
 /// The engine takes their values from a closed vocabulary. The `field` is a name
 /// of the caller and stays out of the logs.
@@ -1219,7 +1219,7 @@ impl Error {
             error.facts.insert_log_safe("cuda_status", detail.cuda_error.to_string());
         }
         if let Some(detail) = source.budget_exhaustion() {
-            error.facts.insert("budget_operation", detail.operation().to_string());
+            error.facts.insert_log_safe("budget_operation", detail.operation().to_string());
         }
         if let Some(memory) = &memory {
             for (key, bytes) in memory.byte_entries() {

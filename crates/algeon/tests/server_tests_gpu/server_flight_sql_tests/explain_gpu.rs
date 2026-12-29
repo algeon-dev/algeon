@@ -892,7 +892,11 @@ async fn a_call_rejected_for_its_values_states_the_facts_of_a_planning_rejection
             corrected: "CAST(1e308 AS DOUBLE) / 1e308 AS weight FROM pairs",
             reason: "weight_sum_overflow",
             names_the_column: true,
-            remedy: Ok(("scale_down_values", "Divide every value in the column by the same large number.")),
+            remedy: Ok((
+                "scale_down_values",
+                "Divide every value in the column by the same large number. A ForceAtlas2 layout changes with the size \
+                 of its weights.",
+            )),
         },
         Case {
             function: "cugraph_sssp",
@@ -1354,6 +1358,9 @@ async fn a_required_native_plan_states_its_subject_and_remedy_on_every_surface()
         "SELECT (SELECT count(*) FROM gpu_list_functions()) AS n",
         "SELECT 1 WHERE EXISTS (SELECT 1 FROM gpu_list_functions())",
         "WITH c AS (SELECT table_name, column_name FROM information_schema.columns) SELECT * FROM c",
+        "SELECT * FROM GPU_LIST_FUNCTIONS()",
+        "SELECT * FROM \"gpu_list_functions\"()",
+        "SELECT * FROM Algeon_Version()",
     ] {
         let info = client.execute(format!("EXPLAIN GPU {sql}"), None).await.unwrap();
         let (schema, batches) = execute_flight_info_with_stream_schema(&mut client, info).await;
@@ -1365,8 +1372,10 @@ async fn a_required_native_plan_states_its_subject_and_remedy_on_every_surface()
         let coverage: serde_json::Value =
             serde_json::from_str(coverage_string(&batches[0], &schema, "coverage_json", 0)).unwrap();
         assert_eq!(coverage["validated_under"]["final_plan_requirements"], serde_json::json!([]), "{coverage}");
-        let rows = execute_batches(&mut client, sql).await.iter().map(RecordBatch::num_rows).sum::<usize>();
-        assert!(rows > 0, "{sql}");
+        for statement in [sql.to_string(), format!("EXPLAIN {sql}"), format!("EXPLAIN ANALYZE {sql}")] {
+            let rows = execute_batches(&mut client, &statement).await.iter().map(RecordBatch::num_rows).sum::<usize>();
+            assert!(rows > 0, "{statement}");
+        }
     }
     // `INTO` makes it a statement that creates a table, which has the
     // requirements of the mode.
@@ -1383,6 +1392,8 @@ async fn a_required_native_plan_states_its_subject_and_remedy_on_every_surface()
         "WITH f AS (SELECT * FROM gpu_list_functions()) SELECT (SELECT count(*) FROM f), src FROM edges",
     ] {
         assert_rejection_surfaces_agree(&mut client, mixed).await;
+        let (status, _) = rejected_status(&mut client, &format!("EXPLAIN ANALYZE {mixed}")).await;
+        assert!(status.message().starts_with("native_required mode rejected a plan"), "{mixed}: {status:?}");
     }
 
     // `filter_out_nulls` keeps DataFusion's result, NULL for a group without a

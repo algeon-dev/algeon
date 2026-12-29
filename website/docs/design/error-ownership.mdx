@@ -136,8 +136,9 @@ distinguishes the query cap from physical GPU exhaustion.
 2. Update the [adapter mappings](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/error/code.rs)
    and preserve the original classification and cause.
    An engine error about the values of a relation column sets the facts
-   `function_name`, `relation_role`, `field`, `reason`, `remedy_code`,
-   `remedy_kind` and `remedy`, which the metadata and the statistics then state.
+   `function_name`, `relation_role`, `field`, `reason` and, when it chooses the
+   change itself, `remedy_code`. The adapter adds the kind and the sentence from
+   its remedy catalog. The `remedy` fact of the engine is a part of the message.
 3. Attach a remedy only if its sentence is right for every query that reaches
    the error, on every surface that shows it and in every execution mode. The
    candidate row, the rejected summary, the status and the statistics share one

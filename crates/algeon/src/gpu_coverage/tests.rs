@@ -658,6 +658,8 @@ async fn unresolved_columns_name_their_subject_without_a_remedy() {
         ("true", "\"true\""),
         ("from", "\"from\""),
         ("current_date", "\"current_date\""),
+        ("cube", "\"cube\""),
+        ("rollup", "\"rollup\""),
         ("interval", "\"interval\""),
         ("distinct", "\"distinct\""),
         ("not", "\"not\""),
@@ -674,7 +676,9 @@ async fn unresolved_columns_name_their_subject_without_a_remedy() {
         for (qualifier, table) in [("", ""), ("l.", ""), ("\"from\".", " JOIN left_ids AS \"from\" ON true")] {
             let column = format!("{qualifier}{column}");
             for reference in [&format!("{qualifier}{quoted}"), &column] {
-                let sql = format!("SELECT {reference}, 1 FROM left_ids AS l{table} WHERE {reference} IS NULL");
+                let sql = format!(
+                    "SELECT {reference}, 1 FROM left_ids AS l{table} WHERE {reference} IS NULL GROUP BY {reference}"
+                );
                 let coverage = validate_query(&ctx, &sql).await.unwrap();
                 let (_, rejection) = rejected_summary(&coverage);
                 assert_eq!(rejection["blocking"]["column"], column.as_str(), "{sql}: {rejection}");

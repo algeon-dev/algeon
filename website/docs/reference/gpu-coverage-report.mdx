@@ -67,7 +67,7 @@ columns, whatever its candidate rows say.
 The Flight SQL server runs a query on DataFusion in every execution mode if it
 reads only `information_schema` tables, `gpu_list_functions`,
 `gpu_describe_function`, `gpu_validate_call` or `algeon_version`, directly, in a
-subquery or through a CTE. A view over them does not count. Its summary there has
+subquery or through a CTE. `EXPLAIN` and `EXPLAIN ANALYZE` of such a query run there too. A view over them does not count. Its summary there has
 `gpu_path=cpu`, no candidate rows and an empty `final_plan_requirements`. An
 embedded session under `native_required` rejects the same query, and so does its
 coverage report.
@@ -200,7 +200,9 @@ Each entry in `coverage_json.candidate_outcomes` includes a `candidate_family`.
 | `native_no_column_data_not_selected_by_cost` | Literal sources have no rows or columns and there is no GPU algorithm. |
 | `native_host_literal_passthrough_not_selected_by_cost` | The plan only returns literal rows already on the host. |
 
-The last two rules apply only when CPU execution is allowed.
+The last two rules apply only when CPU execution is allowed. They have the codes
+`keep_cpu_without_column_data` and `keep_cpu_for_host_literal_rows` of the kind
+`cpu_preferred`, and need no change.
 
 ### Remedies for rejected calls {/* #remedies-for-rejected-calls */}
 
@@ -216,7 +218,9 @@ These remedies appear on the rejected summary row. All have the kind
 | `parameter_without_type` | `cast_parameter` | Cast the parameter to a type that the column accepts. Without a cast, the parameter has no type when the statement is prepared. |
 | `function_alias_required` | `alias_each_call` | Give each call of the GPU function its own alias. |
 
-The other reasons have no remedy. A vertex column that no call accepts, such as
+The reasons that a call has while it runs, and all others, are on the
+[error code page](./error-codes.mdx#call-reasons). A reason that neither page
+gives a code for has no remedy. A vertex column that no call accepts, such as
 a `DOUBLE`, has the reason `unsupported_vertex_dtype`. A ForceAtlas2 column must
 be `Float32`, so `cast_to_double` does not apply to it. The name of a missing cuVS
 or cuML column can come from an option, so either the relation or the option can
@@ -240,7 +244,7 @@ be wrong.
   `cast_or_exclude_type` too. `AVG(CAST(x AS DOUBLE))` runs.
 - An `unsupported_type` candidate has the code `exclude_unsupported_type` if the subject is a column or a
   cast. Native lowering has no cast from a type that it does not support, such as
-  `Binary`, `Decimal256`, `Duration` or a nested list.
+  `Binary`, `Decimal256` or a nested list.
 - Any other `unsupported_expression` candidate has the code `rewrite_expression`.
 
 ### Remedies for plan shapes {/* #remedies-for-plan-shapes */}
@@ -280,8 +284,24 @@ An in-memory table also keeps the partitions it was created with.
 | `reason_code` | `remedy_code` (`remedy_kind`) | When it applies |
 | --- | --- | --- |
 | `unsupported_operator` | `store_as_parquet` (`user_action`) | The table has CSV, JSON or other files that are not Parquet. |
+| `native_source_non_local_object_store` | `stage_local_parquet` (`user_action`) | The files are in a store other than the local file system or S3. |
+| `native_source_pushed_down_parquet_predicate` | `disable_parquet_pushdown` (`config_action`) | DataFusion moved a filter into the Parquet scan that native row-group pruning cannot translate. |
 | `native_source_file_schema_mismatch` | `unify_file_schemas` (`user_action`) | The scan's files differ in column names, order or Arrow types, or a file declares optional a column the table declares non-null. |
 | `native_source_remote_footer_unavailable` | `cache_remote_footers` (`config_action`) | Planning found no usable footer in the session's file metadata cache for an `s3://` object. |
+
+The other source reasons have the code `engine_gap` (`engine_gap`): rewrite the
+query without the feature, or write the data to a plain local Parquet table.
+
+| `reason_code` | Feature |
+| --- | --- |
+| `native_source_expr_adapter` | The table provider converts columns with its own expression adapter. |
+| `native_source_parquet_file_reader_factory` | The table provider reads Parquet files with its own reader. |
+| `native_source_output_ordering`, `native_source_preserve_order` | The scan has to return its rows in a declared order, as for a table created with `WITH ORDER`. |
+| `native_source_empty` | The scan has no file. |
+| `native_source_partition_values` | A file has no value for a partition column that the query reads, or has two. |
+| `native_source_byte_range` | The scan reads a byte range of a file that does not map to whole row groups. |
+| `native_source_row_selection` | The scan skips rows inside a row group in a way that the reader cannot repeat. |
+| `native_source_schema_mapping` | The columns of a file do not map to the columns of the table, or a local file has no readable footer. |
 
 - The table scan fills the cache while `datafusion.execution.collect_statistics`
   is true. Planning reads it only under an invocation: `QueryAttempt`

@@ -256,18 +256,19 @@ fn quoted(name: &str) -> String {
 
 /// Whether SQL reads `name` without quotes as this name. DataFusion folds an
 /// unquoted name to lowercase, and the parser decides about the words of its
-/// own: `null` is a value, `current_date` a call, and `from` ends the list.
+/// own: `null` is a value, `current_date` a call, `from` ends the list, and
+/// `cube` starts a grouping set.
 fn names_itself(name: &str) -> bool {
     if name.is_empty() || matches!(quote_identifier(name), Cow::Owned(_)) {
         return false;
     }
-    let sql = format!("SELECT {name}, {name} FROM t WHERE {name} IS NULL ORDER BY {name}");
+    let sql = format!("SELECT {name}, {name} FROM t WHERE {name} IS NULL GROUP BY {name} ORDER BY {name}");
     let mut read = 0;
     let _ = visit_expressions(&Parser::parse_sql(&GenericDialect {}, &sql).unwrap_or_default(), |expression| {
         read += usize::from(matches!(expression, SqlExpr::Identifier(identifier) if identifier.value == name));
         ControlFlow::<()>::Continue(())
     });
-    read == 4
+    read == 5
 }
 
 /// The failure of a statement in which one relation calls `function_name` more

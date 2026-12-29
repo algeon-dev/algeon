@@ -1512,7 +1512,10 @@ mod tests {
 
     #[test]
     fn query_memory_cap_message_names_the_operation_request_peak_and_grant() {
-        let status = adapter_error_to_status(&native_memory_failure(QueryErrorCode::QueryMemoryLimitExceeded));
+        let error = native_memory_failure(QueryErrorCode::QueryMemoryLimitExceeded);
+        let status = adapter_error_to_status(&error);
+        let captured = CapturedError::from_adapter_error(&error);
+        assert!(captured.facts.contains(&("budget_operation".to_string(), "dataframe::sort".to_string())));
 
         assert_eq!(status.code(), Code::ResourceExhausted);
         assert_eq!(

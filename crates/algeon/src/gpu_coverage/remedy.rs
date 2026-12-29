@@ -65,7 +65,7 @@ const FILTER_INVALID_VALUES: QueryGpuRemedy = QueryGpuRemedy::new(
 const SCALE_DOWN_VALUES: QueryGpuRemedy = QueryGpuRemedy::new(
     "scale_down_values",
     QueryGpuRemedyKind::UserAction,
-    "Divide every value in the column by the same large number.",
+    "Divide every value in the column by the same large number. A ForceAtlas2 layout changes with the size of its weights.",
 );
 
 /// A ForceAtlas2 layout whose forces are too large for `FLOAT`.
@@ -103,8 +103,8 @@ pub(super) const RUN_TIME_REMEDIES: [QueryGpuRemedy; 5] = [
 ///
 /// `code` is the one the engine chose from this catalog. Without it, the reason
 /// decides when one sentence is right for all its queries. The change for
-/// `distance_step_too_small` depends on the weights, so only the message of the
-/// engine states it.
+/// `distance_step_too_small` depends on the weights, so it has a code only when
+/// the engine chose one, and otherwise the message of the engine states it.
 pub(crate) fn remedy_of_rejected_values(reason: &str, code: Option<&str>) -> Option<QueryGpuRemedy> {
     match (code, reason) {
         (Some(code), _) => (code == CAST_TO_DOUBLE.code).then_some(CAST_TO_DOUBLE),

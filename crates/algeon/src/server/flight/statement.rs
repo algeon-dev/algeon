@@ -58,8 +58,19 @@ impl DatafusionAlgeonFlightSqlService {
         &self,
         datafusion_statement: &DataFusionSqlStatement,
     ) -> StatementExecutionDomain {
-        let DataFusionSqlStatement::Statement(statement) = datafusion_statement else {
-            return StatementExecutionDomain::Data;
+        let statement = match datafusion_statement {
+            DataFusionSqlStatement::Statement(statement) => statement,
+            // `EXPLAIN` of a metadata query explains the plan that runs, and
+            // `EXPLAIN ANALYZE` runs it.
+            DataFusionSqlStatement::Explain(explain) => {
+                return match explain.statement.as_ref() {
+                    DataFusionSqlStatement::Statement(statement) if matches!(statement.as_ref(), SqlStatement::Query(query) if query_sources_are_metadata(query)) => {
+                        StatementExecutionDomain::Metadata
+                    },
+                    _ => StatementExecutionDomain::Data,
+                };
+            },
+            _ => return StatementExecutionDomain::Data,
         };
         match statement.as_ref() {
             SqlStatement::ShowTables {
