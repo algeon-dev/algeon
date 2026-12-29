@@ -11,6 +11,7 @@
 
 use std::{collections::BTreeSet, sync::Arc};
 
+use arrow::datatypes::Schema;
 use datafusion::{
     datasource::{
         physical_plan::{FileScanConfigBuilder, FileSource, ParquetSource},
@@ -98,9 +99,12 @@ fn rewrite(plan: Arc<dyn ExecutionPlan>, read_in_order: bool) -> DataFusionResul
     if Arc::ptr_eq(&plan, &widened) {
         return Ok(plan);
     }
-    let schema = plan.schema();
-    let outputs = schema.fields().iter().enumerate().map(|(index, field)| column(index, field.name()));
-    Ok(Arc::new(ProjectionExec::try_new(outputs, widened)?))
+    Ok(Arc::new(ProjectionExec::try_new(leading_columns(plan.schema().as_ref()), widened)?))
+}
+
+/// The columns of `schema` read from an input that has them first.
+pub(super) fn leading_columns(schema: &Schema) -> Vec<ProjectionExpr> {
+    schema.fields().iter().enumerate().map(|(index, field)| column(index, field.name())).collect()
 }
 
 fn with_children(
@@ -128,7 +132,10 @@ fn columns_of<'a>(orderings: impl IntoIterator<Item = &'a LexOrdering>) -> BTree
 /// its columns. Returns the same plan when it lacks none.
 fn with_order_keys(plan: &Arc<dyn ExecutionPlan>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
     if let Some(scan) = plan.downcast_ref::<DataSourceExec>() {
-        return Ok(scan_with_order_keys(scan)?.unwrap_or_else(|| Arc::clone(plan)));
+        let widened = scan_with_order_keys(scan)?;
+        return Ok(widened
+            .filter(|widened| widened.schema().fields().len() > plan.schema().fields().len())
+            .unwrap_or_else(|| Arc::clone(plan)));
     }
     if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
         return join_with_order_keys(plan, join);
@@ -219,8 +226,9 @@ fn join_with_order_keys(
     widened.builder().with_projection(Some(projection)).build_exec()
 }
 
-/// A Parquet scan that also reads the keys of its declared order.
-fn scan_with_order_keys(scan: &DataSourceExec) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
+/// A Parquet scan that also reads the keys of its declared order, placed behind
+/// its columns. Its source reads each file forward.
+pub(super) fn scan_with_order_keys(scan: &DataSourceExec) -> DataFusionResult<Option<Arc<dyn ExecutionPlan>>> {
     let Some((config, source)) = scan.downcast_to_file_source::<ParquetSource>() else {
         return Ok(None);
     };
@@ -234,9 +242,6 @@ fn scan_with_order_keys(scan: &DataSourceExec) -> DataFusionResult<Option<Arc<dy
         .filter(|key| !outputs.iter().any(|output| is_column(&output.expr, *key)))
         .map(|key| column(key, table.table_schema().field(key).name()))
         .collect::<Vec<_>>();
-    if lost.is_empty() {
-        return Ok(None);
-    }
     outputs.extend(lost);
 
     // A projection composes with the one a source already has, so the wider one

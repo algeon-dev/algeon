@@ -29,6 +29,7 @@ mod normalize;
 mod operator_support;
 mod order_keys;
 mod pruning;
+mod reverse_scan;
 mod source;
 mod struct_fields;
 mod table_format_pruning_policy;
@@ -66,6 +67,8 @@ use query_planning::{
     plan::{NodeId as NativeNodeId, PlanNode as NativePlanNode, QueryPlan as NativeQueryPlan},
     source::{SourceDiagnostics as NativeSourceDiagnostics, SourceNode as NativeSourceNode},
 };
+use reverse_scan::read_reversed_scans_forward;
+pub(crate) use reverse_scan::reads_rows_in_reverse;
 use source::source_diagnostics_for_normalized_plan;
 pub(crate) use source::{
     ParquetReadStrategyConfig, PlannedHostParquetFiles, S3_STORAGE_PROFILE_ID, ambient_s3_endpoint,
@@ -297,6 +300,14 @@ fn lower_physical_plan_to_native_with_mode(
             ErrorCode::Internal,
             "algeon_datafusion.native.lower",
             "failed to attach excluded rows to Parquet scans",
+        )
+        .with_source(error)
+    })?;
+    let plan = read_reversed_scans_forward(plan).map_err(|error| {
+        Error::new(
+            ErrorCode::Internal,
+            "algeon_datafusion.native.lower",
+            "failed to replace a reversed Parquet scan with a sort",
         )
         .with_source(error)
     })?;

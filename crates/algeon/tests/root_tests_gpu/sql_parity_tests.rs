@@ -2053,6 +2053,38 @@ async fn results_have_every_key_of_an_order_datafusion_plans_without_a_sort() {
     sessions.close().await;
 }
 
+/// With this option DataFusion reads an ascending table back to front instead of
+/// sorting it, also below a limit. The native reader reads forward.
+#[tokio::test]
+async fn descending_orders_over_a_reversed_scan_return_the_last_rows() {
+    let _serial = super::root_gpu_fixture::lock();
+    let sessions = sessions_with_ordered_tables().await;
+    // A table takes the option when it is registered.
+    for context in [&sessions.gpu, &sessions.cpu] {
+        let option = "SET datafusion.execution.parquet.enable_exact_reverse_scan = true";
+        context.sql(option).await.unwrap().collect().await.unwrap();
+    }
+    register_tables_in_several_orders(&sessions).await;
+    let reversed = "SELECT id, o FROM sts ORDER BY ts DESC LIMIT 20";
+    let plan = sessions.cpu.sql(reversed).await.unwrap().create_physical_plan().await.unwrap();
+    let plan = displayable(plan.as_ref()).indent(false).to_string();
+    assert!(plan.contains("reverse_rows=true") && !plan.contains("SortExec"), "{plan}");
+    sessions
+        .assert_parity(&[
+            reversed,
+            "SELECT ts, o FROM sts ORDER BY ts DESC",
+            "SELECT o FROM sts ORDER BY ts DESC LIMIT 20 OFFSET 5",
+            "SELECT sum(o), sum(id), count(*) FROM (SELECT o, id FROM sts ORDER BY ts DESC LIMIT 100) q",
+            "SELECT o + 1 AS p, id FROM sx WHERE o > 3 ORDER BY x DESC LIMIT 20",
+            "SELECT o, g FROM s3 ORDER BY g DESC, h DESC, id DESC LIMIT 20",
+            "SELECT o FROM sd ORDER BY g NULLS FIRST, id NULLS FIRST LIMIT 20",
+            "SELECT x.o, x.id FROM {t} y JOIN sts x ON y.id = x.id ORDER BY x.ts DESC LIMIT 20",
+            "SELECT o, rank() OVER (ORDER BY ts DESC) AS r FROM sts ORDER BY ts DESC LIMIT 20",
+        ])
+        .await;
+    sessions.close().await;
+}
+
 /// DataFusion also declares an order for a query without an `ORDER BY`. The GPU
 /// plan does not restore it, so it has no sort, reads no key for one, and does
 /// not need the key to have a type that the native sort supports.

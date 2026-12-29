@@ -56,6 +56,7 @@ use super::{
         coalesced_local_parquet_scan_files, local_object_path_to_filesystem, metadata_row_group_selections,
         scan_predicate_is_dynamic_filter_hint, validate_pruning_only_parquet_predicate,
     },
+    reverse_scan::reads_rows_in_reverse,
 };
 use crate::{capability::CapabilityReason, native_exec::ImmutableFile};
 
@@ -99,7 +100,7 @@ pub(super) fn validate_slice1_parquet_scan(
     if !native_declared_output_ordering_scan_is_supported(file_scan, ordered) {
         return Err(CapabilityReason::NativeSourceOutputOrdering);
     }
-    if !native_preserve_order_scan_is_supported(file_scan, ordered) {
+    if reads_rows_in_reverse(parquet_source) || !native_preserve_order_scan_is_supported(file_scan, ordered) {
         return Err(CapabilityReason::NativeSourcePreserveOrder);
     }
     if parquet_source
