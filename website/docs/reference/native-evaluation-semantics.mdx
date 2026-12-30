@@ -81,6 +81,13 @@ fails on DataFusion.
 | `=`, `<>`, `<` and the like in projections, filters and join conditions | Equal to no value, itself included, and neither less nor greater than any value. | Equal to a `NaN` with the same bits. A `NaN` sorts above every number, or below every number if its sign bit is set. |
 | `IS [NOT] DISTINCT FROM`, equality keys of a join, `GROUP BY` keys, `INTERSECT` and `EXCEPT` | Equal to every `NaN`. | Equal to a `NaN` with the same bits. |
 
+DataFusion also skips Parquet data by statistics that leave `NaN` out. Where a
+file holds `NaN` and ordinary numbers, `x IS NOT DISTINCT FROM CAST('NaN' AS DOUBLE)`
+as a filter returns its `NaN` rows on the GPU and no row on DataFusion.
+
+`NULLIF(x, y)` compares with `=`. For two `NaN` it returns the `NaN` on the GPU
+and, if they have the same bits, `NULL` on DataFusion.
+
 A top-level `=` between the two inputs of a join is an equality key, so
 `a JOIN b ON a.x = b.x` matches a `NaN` to a `NaN`.
 
