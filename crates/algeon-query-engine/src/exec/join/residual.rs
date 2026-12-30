@@ -123,11 +123,26 @@ pub(in crate::exec) enum ResidualInput<'a> {
 }
 
 impl ResidualInput<'_> {
-    fn column_type(self, name: &str) -> Option<ArrowDataType> {
-        match self {
-            Self::Frame(frame) => arrow_type_from_cudf_dtype(frame.series(name).ok()?.dtype().ok()?).ok(),
-            Self::Planned(schema) => Some(schema.field_with_name(name).ok()?.data_type().clone()),
-        }
+    /// The type of `column`, one of `inputs`. A column without one is an
+    /// `InvalidPlan` error, because the type decides how `NaN` compares.
+    fn column_type(inputs: [Self; 2], column: &ColumnRef) -> Result<ArrowDataType> {
+        let input = match column.qualifier() {
+            Some(ColumnQualifier::Input { index }) => inputs.get(*index),
+            _ => None,
+        };
+        let data_type = input.and_then(|input| match input {
+            Self::Frame(frame) => arrow_type_from_cudf_dtype(frame.series(column.name()).ok()?.dtype().ok()?).ok(),
+            Self::Planned(schema) => Some(schema.field_with_name(column.name()).ok()?.data_type().clone()),
+        });
+        data_type.ok_or_else(|| {
+            QueryError::new(
+                QueryErrorCode::InvalidPlan,
+                "query_engine.join.lower_residual",
+                "join residual column has no type in its input",
+            )
+            .with_fact("column", column.name())
+            .with_fact("qualifier", column.qualifier().map(ToString::to_string).unwrap_or_else(|| "none".to_string()))
+        })
     }
 }
 
@@ -228,8 +243,9 @@ pub(in crate::exec) fn walk_join_residual_columns(
 /// Lowers the node's residual predicate to a cuDF AST expression against `residual_columns`.
 /// `inputs` are the plan's left and right input.
 ///
-/// Fails with `InvalidPlan` when the node has no residual or a referenced column is missing from
-/// the layout (the layout came from another node), and `UnsupportedExpression` for an
+/// Fails with `InvalidPlan` when the node has no residual, a referenced column is missing from
+/// the layout (the layout came from another node) or a null-aware comparison reads a column its
+/// input does not type, and `UnsupportedExpression` for an
 /// expression with no AST form. Scalars for literals are created on `context`'s runtime.
 pub(in crate::exec) fn lower_join_residual_predicate(
     context: &ExecutionContext,
@@ -244,11 +260,7 @@ pub(in crate::exec) fn lower_join_residual_predicate(
             "join residual lowering requires a residual predicate",
         ));
     };
-    let column_type = |column: &ColumnRef| match column.qualifier() {
-        Some(ColumnQualifier::Input { index }) => inputs.get(*index)?.column_type(column.name()),
-        _ => None,
-    };
-    let (predicate, _) = join_ast_form(predicate.clone(), &column_type);
+    let (predicate, _) = join_ast_form(predicate.clone(), &|column| ResidualInput::column_type(inputs, column))?;
     lower_join_ast_expr(context, &predicate, residual_columns)
 }
 
@@ -580,6 +592,8 @@ fn lower_join_ast_literal(context: &ExecutionContext, value: &LiteralValue) -> R
 
 #[cfg(test)]
 mod tests {
+    use arrow::datatypes::Field;
+
     use super::*;
 
     #[test]
@@ -618,5 +632,21 @@ mod tests {
         assert_eq!(error.message(), "bad qualifier");
         assert_eq!(error.fact_value("column"), Some("bad_key"));
         assert_eq!(error.fact_value("qualifier"), Some("input2"));
+    }
+
+    #[test]
+    fn a_join_residual_column_missing_from_its_input_is_an_invalid_plan() {
+        let schema = Schema::new(vec![Field::new("x", ArrowDataType::Float64, true)]);
+        let inputs = [ResidualInput::Planned(&schema); 2];
+        assert_eq!(ResidualInput::column_type(inputs, &ColumnRef::input(1, "x", "x")).unwrap(), ArrowDataType::Float64);
+        for (column, qualifier) in
+            [(ColumnRef::input(1, "y", "y"), "input1"), (ColumnRef::input(2, "x", "x"), "input2")]
+        {
+            let error = ResidualInput::column_type(inputs, &column).unwrap_err();
+            assert_eq!(error.code(), QueryErrorCode::InvalidPlan);
+            assert_eq!(error.operation(), "query_engine.join.lower_residual");
+            assert_eq!(error.fact_value("column"), Some(column.name()));
+            assert_eq!(error.fact_value("qualifier"), Some(qualifier));
+        }
     }
 }

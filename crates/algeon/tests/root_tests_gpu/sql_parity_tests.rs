@@ -1033,6 +1033,10 @@ async fn null_aware_comparisons_over_nan_match_datafusion() {
         format!("{} IS DISTINCT FROM {}", real[0], real[1]),
         format!("{} IS DISTINCT FROM r.f", real[0]),
         "l.f + r.f IS DISTINCT FROM r.f".to_string(),
+        "l.f + r.f IS DISTINCT FROM CAST('NaN' AS DOUBLE)".to_string(),
+        "CAST('NaN' AS DOUBLE) IS NOT DISTINCT FROM l.f + r.f".to_string(),
+        "l.f + r.f IS DISTINCT FROM 2.5e0".to_string(),
+        "2.5e0 IS NOT DISTINCT FROM l.f + r.f".to_string(),
         "(l.f IS DISTINCT FROM r.f) = l.b".to_string(),
         "l.f IS DISTINCT FROM CASE WHEN l.k > r.k THEN r.f ELSE l.f END".to_string(),
         "r.f IS NOT DISTINCT FROM CASE WHEN l.k > r.k THEN r.f ELSE l.f END".to_string(),
@@ -1360,13 +1364,14 @@ async fn deeply_nested_join_conditions_run_or_are_rejected_at_planning() {
     };
 
     // A null-aware comparison of floating-point operands needs one more result
-    // than its operand.
-    let nested_floats = |depth: usize| {
+    // than its operand, unless it compares with a literal other than NaN.
+    let nested_floats = |depth: usize, other: &str| {
         let operand = (1..depth).fold("l.f - r.f".to_string(), |inner, _| format!("l.f + r.f - ({inner})"));
-        format!("{operand} IS DISTINCT FROM 1.0e0")
+        format!("{operand} IS DISTINCT FROM {other}")
     };
     let mut conditions = depths.map(|depth| (nested(depth), depth)).to_vec();
-    conditions.extend([keyless - 1, keyless, keyed - 1, keyed].map(|depth| (nested_floats(depth), depth + 1)));
+    conditions.extend([keyless, keyless + 1, keyed, keyed + 1].map(|depth| (nested_floats(depth, "1.0e0"), depth)));
+    conditions.extend([keyless - 1, keyless, keyed - 1, keyed].map(|depth| (nested_floats(depth, "r.f"), depth + 1)));
 
     let batch = fixture_with_floats(&[-0.0, 0.0, 2.5, -2.25, 1.0, 3.0]);
     let tables = [("t", vec![batch.clone()]), ("e", vec![batch.slice(0, 0)])];

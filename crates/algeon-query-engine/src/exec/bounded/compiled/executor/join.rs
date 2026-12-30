@@ -94,7 +94,13 @@ impl CompiledGpuTaskExecutor<'_> {
             self.select_join_build_strategy(task, node_id, node, &input_frame.frame, input_frame.device_bytes())?;
         let left_match = match task_join_plan(task, node_id)?.form() {
             JoinForm::KeyedResidual { left_match: true } | JoinForm::KeyedLeftMatch => {
-                self.plan.node(node.inputs[1]).map(|right| Arc::clone(right.output_schema()))
+                let right = node.inputs[1];
+                let input = self.plan.node(right).ok_or_else(|| {
+                    invalid("compiled join task references a missing plan node")
+                        .with_fact("compiled_task_id", task.id())
+                        .with_fact("plan_node_id", right)
+                })?;
+                Some(Arc::clone(input.output_schema()))
             },
             _ => None,
         };
