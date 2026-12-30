@@ -120,15 +120,15 @@ pub(super) const RUN_TIME_REMEDIES: [QueryGpuRemedy; 7] = [
 ///
 /// `code` is the one the engine chose from this catalog. Without it, the reason
 /// decides when one sentence is right for all its queries. The change for
-/// `distance_step_too_small` depends on the weights, so it has a code only when
-/// the engine chose one, and otherwise the message of the engine states it.
+/// `weight_sum_overflow` and `distance_step_too_small` depends on the weights,
+/// so it has a code only when the engine chose one, and otherwise the message
+/// of the engine states it.
 pub(crate) fn remedy_of_rejected_values(reason: &str, code: Option<&str>) -> Option<QueryGpuRemedy> {
     match (code, reason) {
-        (Some(code), _) => {
-            [CAST_TO_DOUBLE, SCALE_UP_VALUES, PROVIDE_POSITIVE_VALUE].into_iter().find(|remedy| remedy.code == code)
-        },
+        (Some(code), _) => [CAST_TO_DOUBLE, SCALE_DOWN_VALUES, SCALE_UP_VALUES, PROVIDE_POSITIVE_VALUE]
+            .into_iter()
+            .find(|remedy| remedy.code == code),
         (None, "weight_out_of_range") => Some(FILTER_INVALID_VALUES),
-        (None, "weight_sum_overflow") => Some(SCALE_DOWN_VALUES),
         (None, "positions_not_finite") => Some(REDUCE_LAYOUT_VALUES),
         (None, "duplicate_edges") => Some(RESOLVE_DUPLICATE_EDGES),
         (None, "initial_positions_incomplete") => Some(COMPLETE_INITIAL_POSITIONS),

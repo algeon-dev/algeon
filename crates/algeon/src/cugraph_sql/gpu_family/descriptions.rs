@@ -207,9 +207,9 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
     if algorithm == CugraphAlgorithm::Sssp {
         limitations.extend([
             "omitting edges.weight assigns unit cost 1 to every edge",
-            "a call fails when its edges.weight values are all zero, or when a FLOAT weight is above zero and below the smallest normal FLOAT",
+            "a call fails when the mean of edges.weight, or a search step, is zero or less than four times the smallest normal number of the weight type, or when a FLOAT weight is above zero and below the smallest normal FLOAT",
             "the search ends after a fixed number of steps, each 32 times the mean weight divided by the mean number of edges per vertex; a call fails when a vertex that it has to report is farther away, or may be, and the error states the largest cutoff that avoids this",
-            "a call fails when the weights of a path to a reachable vertex add up to the largest value of the weight type or more",
+            "a call fails when the distance of a reachable vertex is the largest value of the weight type or more",
             "an edge with an infinite weight counts as no edge",
         ]);
     }
@@ -227,6 +227,20 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
         GraphWeightDomain::NonNegativeFiniteSum if algorithm == CugraphAlgorithm::ForceAtlas2 => Some(
             "edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight fails the call",
         ),
+        GraphWeightDomain::NonNegativeFiniteSum
+            if matches!(algorithm, CugraphAlgorithm::PageRank | CugraphAlgorithm::PersonalizedPageRank) =>
+        {
+            Some(
+                "edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight, one between zero and the smallest normal number of its type, or a FLOAT weight above 2^64, fails the call",
+            )
+        },
+        GraphWeightDomain::NonNegativeFiniteSum
+            if matches!(algorithm, CugraphAlgorithm::Jaccard | CugraphAlgorithm::Overlap) =>
+        {
+            Some(
+                "edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight, or one above zero that is not larger than the smallest normal number of its type, fails the call",
+            )
+        },
         GraphWeightDomain::NonNegativeFiniteSum => Some(
             "edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight, or one between zero and the smallest normal number of its type, fails the call",
         ),

@@ -2673,9 +2673,15 @@ mod tests {
                 true,
                 Some("cast_to_double"),
             ),
-            (of_column(input, "weight_sum_overflow"), "weight_sum_overflow", true, Some("scale_down_values")),
+            (
+                of_column(input, "weight_sum_overflow").with_fact("remedy_code", "scale_down_values"),
+                "weight_sum_overflow",
+                true,
+                Some("scale_down_values"),
+            ),
             (of_column(input, "weight_out_of_range"), "weight_out_of_range", true, Some("filter_invalid_values")),
             // The right change depends on the weights.
+            (of_column(input, "weight_sum_overflow"), "weight_sum_overflow", true, None),
             (of_column(input, "distance_step_too_small"), "distance_step_too_small", true, None),
             (native(input, "positions_not_finite"), "positions_not_finite", false, Some("reduce_layout_values")),
             // A code that the catalog does not have.

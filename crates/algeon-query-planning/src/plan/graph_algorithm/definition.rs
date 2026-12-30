@@ -483,7 +483,9 @@ impl GraphOperationDefinition {
     ///   every vertex, so it also excludes some weights with correct scores.
     ///   The executor also rejects a weight above zero that is not a normal
     ///   number of its type, and for cosine one whose square is not. Their sums
-    ///   lose digits or become zero, which gives wrong scores.
+    ///   lose digits or become zero, which gives wrong scores. Jaccard and
+    ///   overlap also reject the smallest normal number, and PageRank rejects a
+    ///   `FLOAT` weight above 2^64.
     /// - ForceAtlas2 multiplies an attraction by the weight raised to
     ///   `edge_weight_influence`. A negative weight turns the attraction into a
     ///   repulsion that grows without bound, and an infinite one gives NaN
@@ -496,8 +498,7 @@ impl GraphOperationDefinition {
     ///   advance, bounds the number of steps, and rejects a call for a vertex
     ///   that may be farther away than the last step.
     /// - A minimum spanning tree only compares and adds weights. The executor
-    ///   rejects duplicate edges whose weights have no sum, such as infinity
-    ///   and negative infinity.
+    ///   rejects duplicate edges with both infinities, which have no sum.
     pub fn weight_domain(&self, params: &GraphAlgorithmParams) -> GraphWeightDomain {
         match (self.algorithm, params) {
             (GraphAlgorithm::ForceAtlas2, GraphAlgorithmParams::ForceAtlas2(params))
