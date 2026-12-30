@@ -246,6 +246,61 @@ a snapshot reads as empty. Time travel and metadata tables are unsupported.
   For `GetTables` in an embedded server, pass `IcebergTableListRefresher` to
   `FlightSqlServerBuilder::table_list_refresher`.
 
+### Local metadata mirror
+
+A catalog entry with a [`local_metadata`](../reference/server-configuration.mdx#iceberg-catalogs)
+table reads Iceberg metadata files from a local directory. An external tool
+copies the files there. Algeon never creates, changes or deletes files in it.
+
+| What is read | Source |
+| --- | --- |
+| Current snapshot and schema | REST or Glue catalog, on every table lookup |
+| Table metadata | REST: the catalog response. Glue: the metadata JSON file, through the mirror |
+| Manifest lists and manifests | Mirror |
+| Parquet footers and data, position and equality deletes, deletion vectors | `[s3]` |
+
+`on_miss` applies only to files read through the mirror.
+
+| File in the mirror | `on_miss = "remote"` | `on_miss = "error"` |
+| --- | --- | --- |
+| Readable | Read locally, without an S3 request | Same |
+| Absent | Read from `[s3]` and not saved in the mirror | The query fails, without an S3 request for the file |
+| Unreadable, empty, not a regular file, reached through a symbolic link or not parseable | The query fails, without trying S3 | Same |
+
+If the mirror lacks files of a new commit, the next query reads the new
+snapshot with `remote`, or fails with `error` when it needs one of them. A
+failed catalog request also fails the query. Neither case falls back to the
+previous snapshot. See [Local Iceberg metadata errors](./handling-errors.mdx#local-iceberg-metadata)
+for the codes.
+
+**Layout.** The object `s3://<bucket>/<key>` is the file
+`<directory>/<bucket>/<key>`. With `directory = "/mnt/nvme/iceberg"`,
+`s3://warehouse/sales/orders/metadata/snap-42.avro` is
+`/mnt/nvme/iceberg/warehouse/sales/orders/metadata/snap-42.avro`.
+
+- `s3a://` and `s3n://` URIs name the same file as `s3://`.
+- The key is used as written, percent-encoding included. `a%3Db` and `a=b`
+  are different files.
+- A key with an empty or `.` segment counts as absent. A key with a `..`
+  segment fails the query.
+- Symbolic links below `directory` are not followed, even when the target is
+  also below it.
+
+**Synchronization.** Algeon does not compare mirror files with S3. An Avro
+file truncated at a block boundary can still parse, so the copying tool must
+ensure that each file is complete:
+
+1. Copy the JSON and Avro bytes unchanged to a temporary file on the same file
+   system.
+2. Check the length or checksum against the source, then rename the file
+   atomically to its mirror path.
+3. Never change a file after the rename. Use another directory when the S3
+   endpoint changes or object names are reused.
+
+The mirror requires Linux 5.6 or later for `openat2`. The directory is opened
+once, when the catalog connects. Restart the server after replacing or renaming
+it.
+
 ### How schema changes affect old files
 
 | Change | What old rows return |

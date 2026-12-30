@@ -7,6 +7,12 @@
 //! data files are read with the session's `[s3]` storage, never with
 //! credentials a catalog returns.
 //!
+//! A catalog entry with a `local_metadata` table reads Iceberg metadata files
+//! (table metadata JSON, manifest lists and manifests) from a read-only local
+//! directory when it holds them. The catalog still decides the current
+//! snapshot on every table lookup, and data and delete files still come from
+//! `[s3]`.
+//!
 //! Scans apply Parquet position deletes, V3 Puffin deletion vectors and
 //! equality deletes on top-level `boolean`, `int`, `long`, `date` and
 //! `string` keys, widen compatible numeric columns, and supply missing

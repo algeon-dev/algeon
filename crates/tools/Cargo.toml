@@ -71,6 +71,8 @@ s3-parquet-e2e = ["dep:cudf-sys", "dep:cuvs-sys", "dep:datafusion", "dep:algeon"
 iceberg-local-e2e = [
   "dep:cudf-sys", "dep:cuvs-sys", "dep:datafusion", "dep:algeon", "algeon/server", "algeon/cuvs",
   "dep:algeon-iceberg", "dep:iceberg", "dep:tokio-util",
+  # The proxies that record the S3 and catalog requests of a mirrored server.
+  "dep:axum", "dep:reqwest",
 ]
 embedded-backend-fixture = [
   "dep:algeon", "algeon/server", "algeon/cugraph",

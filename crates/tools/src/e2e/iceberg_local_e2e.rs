@@ -10,18 +10,28 @@
 //! behind the running server, a native aggregate over a
 //! REST table and a Glue table, metadata-only schema changes, the visible
 //! rows of a snapshot with a position-delete file and vector index reuse
-//! across snapshots. The runner removes every namespace, table and object it
-//! wrote.
+//! across snapshots.
+//!
+//! It then serves both catalogs with a `local_metadata` mirror, once per
+//! `on_miss` value, behind proxies that record every request the server sends
+//! to RustFS and to the catalogs. With a complete mirror the first query
+//! sends no S3 request for an Iceberg metadata file and still reads Parquet
+//! from RustFS. After a commit whose new manifest the mirror lacks, the next
+//! query reads the new snapshot (`remote`) or fails with
+//! `source_object_not_found` (`error`).
+//!
+//! The runner removes every namespace, table and object it wrote.
 
 use std::{
     collections::{BTreeMap, HashMap},
     env,
     error::Error,
-    fs,
+    fs, mem,
     net::{SocketAddr, TcpListener},
-    path::Path,
+    ops::Range,
+    path::{Path, PathBuf},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -29,8 +39,8 @@ use algeon::{
     backend::GpuMemoryOwnership,
     planner::GpuExecutionMode,
     server::{
-        ALGEON_SERVER_CONFIG_FILE_ENV, FlightSqlServer, ServerConfig, ServerShutdown, backend_from_server_config,
-        build_session_context_with_backend,
+        ALGEON_SERVER_CONFIG_FILE_ENV, ERROR_CODE_METADATA_KEY, FlightSqlServer, ServerConfig, ServerShutdown,
+        backend_from_server_config, build_session_context_with_backend,
     },
 };
 use algeon_iceberg::{IcebergTableListRefresher, connect_catalog, register_iceberg_catalogs};
@@ -43,6 +53,16 @@ use arrow_flight::{
     Action, FlightInfo,
     error::FlightError,
     sql::{CommandGetDbSchemas, CommandGetTables, client::FlightSqlServiceClient},
+};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::{Request, State},
+    http::{
+        StatusCode,
+        header::{CONNECTION, TRANSFER_ENCODING},
+    },
+    response::Response,
 };
 use futures::TryStreamExt;
 use iceberg::{
@@ -66,7 +86,8 @@ use iceberg::{
     },
 };
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
-use tokio::time::sleep;
+use reqwest::Client;
+use tokio::{net::TcpListener as TokioTcpListener, task::JoinHandle, time::sleep};
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Channel;
 
@@ -89,13 +110,20 @@ const DELETES_TABLE: &str = "events_with_deletes";
 const CREATED_TABLE: &str = "created_later";
 const VECTORS_TABLE: &str = "vectors";
 const VECTORS_DELETES_TABLE: &str = "vectors_with_deletes";
+/// Created in both catalogs by the local metadata check, after the listing
+/// checks.
+const MIRRORED_TABLE: &str = "mirrored";
+/// Ids of the two data files each mirrored table starts with.
+const MIRRORED_FILES: [Range<i64>; 2] = [0..400, 400..900];
+/// `x-algeon-error-code` of a read whose file the mirror lacks.
+const MISSING_SOURCE_CODE: &str = "source_object_not_found";
 /// One process installs device memory options once, so every server of the run
 /// has the cache share that index reuse needs.
 const CACHE_SHARE_BYTES: u64 = 512 * 1024 * 1024;
 const GROUPS: i64 = 7;
 /// Ids of the two data files of the REST table.
-const REST_FILES: [std::ops::Range<i64>; 2] = [0..1_000, 1_000..2_500];
-const GLUE_IDS: std::ops::Range<i64> = 0..700;
+const REST_FILES: [Range<i64>; 2] = [0..1_000, 1_000..2_500];
+const GLUE_IDS: Range<i64> = 0..700;
 /// Iceberg's reserved field ids of the position-delete file columns.
 const DELETE_FILE_PATH_FIELD_ID: i32 = 2_147_483_546;
 const DELETE_POS_FIELD_ID: i32 = 2_147_483_545;
@@ -123,7 +151,7 @@ pub async fn run(args: Vec<String>) -> E2eResult<()> {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let namespace = format!("e2e_{}_{secs}", std::process::id());
     let config_dir = env::temp_dir().join(format!("algeon-iceberg-local-e2e-{namespace}"));
-    let config = server_config(&config_dir)?;
+    let config = server_config(&config_dir, &Endpoints::local()?, None)?;
     let rest = connect_catalog(&config.iceberg_catalogs[0], config.s3_storage()).await?;
     let glue = connect_catalog(&config.iceberg_catalogs[1], config.s3_storage()).await?;
 
@@ -135,8 +163,10 @@ pub async fn run(args: Vec<String>) -> E2eResult<()> {
         {
             let mut config = config.clone();
             config.native_optimizer_config = config.native_optimizer_config.with_execution_mode(mode);
-            serve_and_check(config, &namespace, rest.as_ref(), glue.as_ref()).await?;
+            serve(config, async |addr| check_server(addr, &namespace, rest.as_ref(), glue.as_ref(), mode).await)
+                .await?;
         }
+        check_local_metadata(&config_dir, &namespace, &rest, &glue, &mut written).await?;
         E2eResult::Ok(())
     }
     .await;
@@ -156,7 +186,9 @@ fn print_usage() {
          Writes Iceberg tables through a REST catalog and a Glue catalog, serves both from an in-process\n\
          Flight SQL server, and removes what it wrote. It checks listings, aggregates and metadata-only\n\
          schema changes and vector index reuse in native_required mode and checks visible rows after a\n\
-         position delete in all three modes. It needs the services of\n\
+         position delete in all three modes. It then serves both catalogs with a local_metadata mirror\n\
+         and counts the S3 and catalog requests of queries over a complete mirror and over a commit\n\
+         the mirror has not received, for each on_miss value. It needs the services of\n\
          crates/tools/fixtures/iceberg-local/compose.yaml on 127.0.0.1: RustFS on port {s3_port} ({s3}),\n\
          the REST catalog on {rest_port} ({rest}) and moto as Glue on {glue_port} ({glue}).\n\
          S3 and Glue credentials come from the default AWS chain.\n\n\
@@ -167,18 +199,41 @@ fn print_usage() {
     );
 }
 
+/// Addresses of the S3 service and the two catalogs a server configuration
+/// names: the local services, or proxies in front of them.
+struct Endpoints {
+    s3: String,
+    rest: String,
+    glue: String,
+}
+
+impl Endpoints {
+    fn local() -> E2eResult<Self> {
+        Ok(Self { s3: local_endpoint(S3_PORT)?, rest: local_endpoint(REST_PORT)?, glue: local_endpoint(GLUE_PORT)? })
+    }
+}
+
 /// The server configuration, loaded from a TOML file like the launcher's.
-/// The REST entry comes first and the Glue entry second.
-fn server_config(dir: &Path) -> E2eResult<ServerConfig> {
+/// The REST entry comes first and the Glue entry second. `local_metadata`
+/// gives both the same mirror directory and `on_miss` value.
+fn server_config(dir: &Path, endpoints: &Endpoints, local_metadata: Option<(&Path, &str)>) -> E2eResult<ServerConfig> {
     fs::create_dir_all(dir)?;
     let path = dir.join("server.toml");
-    let (s3, rest, glue) = (local_endpoint(S3_PORT)?, local_endpoint(REST_PORT)?, local_endpoint(GLUE_PORT)?);
+    let Endpoints { s3, rest, glue } = endpoints;
+    let local_metadata = local_metadata.map_or_else(String::new, |(directory, on_miss)| {
+        format!(
+            "\n[iceberg.catalogs.local_metadata]\ndirectory = \"{}\"\non_miss = \"{on_miss}\"\n",
+            directory.display()
+        )
+    });
     let toml = format!(
         "[native]\nexecution_mode = \"native_required\"\n\n\
          [s3]\nendpoint = \"{s3}\"\nregion = \"{REGION}\"\npath_style = true\n\n\
-         [[iceberg.catalogs]]\nname = \"{REST_CATALOG}\"\nkind = \"rest\"\nuri = \"{rest}\"\nwarehouse = \"{REST_WAREHOUSE}\"\n\n\
+         [[iceberg.catalogs]]\nname = \"{REST_CATALOG}\"\nkind = \"rest\"\nuri = \"{rest}\"\nwarehouse = \"{REST_WAREHOUSE}\"\n\
+         {local_metadata}\n\
          [[iceberg.catalogs]]\nname = \"{GLUE_CATALOG}\"\nkind = \"glue\"\nwarehouse = \"{GLUE_WAREHOUSE}\"\n\
-         region = \"{REGION}\"\nendpoint = \"{glue}\"\n\n\
+         region = \"{REGION}\"\nendpoint = \"{glue}\"\n\
+         {local_metadata}\n\
          [[admission.device_profiles]]\ndevice_ordinal = 0\ncache_cap_bytes = {CACHE_SHARE_BYTES}\n"
     );
     fs::write(&path, toml)?;
@@ -214,7 +269,7 @@ async fn write_tables(
     namespace: &str,
     written: &mut Written,
 ) -> E2eResult<()> {
-    let rest_events = create_table(rest, namespace, written).await?;
+    let rest_events = create_table(rest, namespace, TABLE, written).await?;
     let mut files = Vec::new();
     for (index, ids) in REST_FILES.iter().enumerate() {
         files.extend(write_events(&rest_events, &format!("part-{index}"), ids.clone()).await?);
@@ -229,25 +284,34 @@ async fn write_tables(
     written.tables.push((Arc::clone(rest), deletes_ident));
     println!("rest tables written: {TABLE} ({} data files), {DELETES_TABLE} (1 position delete)", REST_FILES.len());
 
-    let glue_events = create_table(glue, namespace, written).await?;
+    let glue_events = create_table(glue, namespace, TABLE, written).await?;
     let files = write_events(&glue_events, "part-0", GLUE_IDS).await?;
     append(glue.as_ref(), &glue_events, files).await?;
     println!("glue table written: {TABLE} (1 data file)");
     Ok(())
 }
 
-async fn create_table(catalog: &Arc<dyn Catalog>, namespace: &str, written: &mut Written) -> E2eResult<Table> {
+/// Creates the events table `name`, and its namespace when this run has not
+/// created it in `catalog` yet.
+async fn create_table(
+    catalog: &Arc<dyn Catalog>,
+    namespace: &str,
+    name: &str,
+    written: &mut Written,
+) -> E2eResult<Table> {
     let namespace = NamespaceIdent::new(namespace.to_string());
-    catalog.create_namespace(&namespace, HashMap::new()).await?;
-    written.namespaces.push((Arc::clone(catalog), namespace.clone()));
-    let creation = TableCreation::builder().name(TABLE.to_string()).schema(events_schema()?).build();
+    if !written.namespaces.iter().any(|(owner, created)| Arc::ptr_eq(owner, catalog) && *created == namespace) {
+        catalog.create_namespace(&namespace, HashMap::new()).await?;
+        written.namespaces.push((Arc::clone(catalog), namespace.clone()));
+    }
+    let creation = TableCreation::builder().name(name.to_string()).schema(events_schema()?).build();
     let table = catalog.create_table(&namespace, creation).await?;
     written.tables.push((Arc::clone(catalog), table.identifier().clone()));
     written.locations.push((table.file_io().clone(), table.metadata().location().to_string()));
     Ok(table)
 }
 
-fn events_batch(schema: &ArrowSchemaRef, ids: std::ops::Range<i64>) -> E2eResult<RecordBatch> {
+fn events_batch(schema: &ArrowSchemaRef, ids: Range<i64>) -> E2eResult<RecordBatch> {
     let ids = ids.collect::<Vec<_>>();
     Ok(RecordBatch::try_new(
         Arc::clone(schema),
@@ -261,7 +325,7 @@ fn events_batch(schema: &ArrowSchemaRef, ids: std::ops::Range<i64>) -> E2eResult
 
 /// Writes `ids` with Iceberg's Parquet writer, which records field ids and
 /// column bounds, under the table's data directory.
-async fn write_events(table: &Table, prefix: &str, ids: std::ops::Range<i64>) -> E2eResult<Vec<DataFile>> {
+async fn write_events(table: &Table, prefix: &str, ids: Range<i64>) -> E2eResult<Vec<DataFile>> {
     let arrow_schema: ArrowSchemaRef = Arc::new(table.metadata().current_schema().as_ref().try_into()?);
     write_batch(table, prefix, events_batch(&arrow_schema, ids)?).await
 }
@@ -406,14 +470,9 @@ async fn remove(written: Written) -> E2eResult<()> {
 
 /// Builds the server as the launcher does: the backend and shared session
 /// from `config`, the Iceberg catalogs registered on that session, then the
-/// Flight SQL server around both.
-async fn serve_and_check(
-    config: ServerConfig,
-    namespace: &str,
-    rest: &dyn Catalog,
-    glue: &dyn Catalog,
-) -> E2eResult<()> {
-    let mode = config.native_optimizer_config.execution_mode();
+/// Flight SQL server around both. Runs `check` against its address and stops
+/// the server.
+async fn serve(config: ServerConfig, check: impl AsyncFnOnce(SocketAddr) -> E2eResult<()>) -> E2eResult<()> {
     let backend = backend_from_server_config(&config)?;
     let ctx = build_session_context_with_backend(&config, &backend).await?;
     register_iceberg_catalogs(&ctx, &config).await?;
@@ -430,12 +489,23 @@ async fn serve_and_check(
         .build()
         .await?;
     let serving = tokio::spawn(server.serve());
-    let checks = check_server(addr, namespace, rest, glue, mode).await;
+    let checks = check(addr).await;
     shutdown.cancel();
     let served = serving.await?;
     checks?;
     served?;
     Ok(())
+}
+
+async fn connect(addr: SocketAddr) -> E2eResult<FlightSqlServiceClient<Channel>> {
+    let url = format!("http://{addr}");
+    connect_with_retry(
+        &url,
+        ConnectionRetryConfig::time_budget(CONNECT_BUDGET, CONNECT_BACKOFF),
+        FlightSqlServiceClient::new,
+        |error| format!("no Flight SQL server accepted connections at {url}: {error}"),
+    )
+    .await
 }
 
 async fn check_server(
@@ -445,14 +515,7 @@ async fn check_server(
     glue: &dyn Catalog,
     mode: GpuExecutionMode,
 ) -> E2eResult<()> {
-    let url = format!("http://{addr}");
-    let mut client = connect_with_retry(
-        &url,
-        ConnectionRetryConfig::time_budget(CONNECT_BUDGET, CONNECT_BACKOFF),
-        FlightSqlServiceClient::new,
-        |error| format!("no Flight SQL server accepted connections at {url}: {error}"),
-    )
-    .await?;
+    let mut client = connect(addr).await?;
 
     check_position_delete(&mut client, namespace, mode).await?;
     if mode != GpuExecutionMode::NativeRequired {
@@ -650,6 +713,388 @@ fn index_cache_outcome(stats: &str) -> E2eResult<String> {
         .ok_or("the execution report has no vector_index_cache_rows column")?;
     let cell = lines.next().and_then(|row| row.split('\t').nth(column));
     Ok(cell.ok_or("the execution report has no row")?.to_string())
+}
+
+/// One request a [`RecordingProxy`] forwarded.
+struct ProxiedRequest {
+    method: String,
+    path: String,
+    /// `x-amz-target`, the operation of an AWS JSON request such as Glue's.
+    target: Option<String>,
+}
+
+struct ProxyState {
+    upstream: String,
+    client: Client,
+    requests: Mutex<Vec<ProxiedRequest>>,
+}
+
+/// An HTTP proxy in front of one local service that records every request.
+/// A server whose configuration names the proxy sends its requests for that
+/// service through it, so the record is exactly what the server asked for.
+/// Requests are forwarded with their headers, so their signatures stay valid.
+struct RecordingProxy {
+    endpoint: String,
+    state: Arc<ProxyState>,
+    serving: JoinHandle<()>,
+}
+
+impl RecordingProxy {
+    async fn start(upstream: String) -> E2eResult<Self> {
+        let state = Arc::new(ProxyState { upstream, client: Client::new(), requests: Mutex::default() });
+        let listener = TokioTcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let app = Router::new().fallback(forward).with_state(Arc::clone(&state));
+        let serving = tokio::spawn(async move {
+            if let Err(error) = axum::serve(listener, app).await {
+                eprintln!("recording proxy stopped: {error}");
+            }
+        });
+        Ok(Self { endpoint, state, serving })
+    }
+
+    /// The requests recorded since the last call.
+    fn take(&self) -> Vec<ProxiedRequest> {
+        mem::take(&mut *self.state.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+}
+
+impl Drop for RecordingProxy {
+    fn drop(&mut self) {
+        self.serving.abort();
+    }
+}
+
+async fn forward(State(state): State<Arc<ProxyState>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let target = parts.headers.get("x-amz-target").and_then(|target| target.to_str().ok()).map(str::to_string);
+    state.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(ProxiedRequest {
+        method: parts.method.to_string(),
+        path: parts.uri.path().to_string(),
+        target,
+    });
+    let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
+    let forwarded = async {
+        let body = to_bytes(body, usize::MAX).await.map_err(|error| error.to_string())?;
+        let response = state
+            .client
+            .request(parts.method, format!("{}{path}", state.upstream))
+            .headers(parts.headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| error.to_string())?;
+        let (status, mut headers) = (response.status(), response.headers().clone());
+        let body = response.bytes().await.map_err(|error| error.to_string())?;
+        // The body is forwarded whole, so the upstream framing does not apply.
+        headers.remove(TRANSFER_ENCODING);
+        headers.remove(CONNECTION);
+        let mut proxied = Response::new(Body::from(body));
+        *proxied.status_mut() = status;
+        *proxied.headers_mut() = headers;
+        Ok::<_, String>(proxied)
+    };
+    forwarded.await.unwrap_or_else(|error| {
+        let mut failed = Response::new(Body::from(error));
+        *failed.status_mut() = StatusCode::BAD_GATEWAY;
+        failed
+    })
+}
+
+/// The proxies a mirrored server reaches its S3 service and catalogs through.
+struct MirrorProxies {
+    s3: RecordingProxy,
+    rest: RecordingProxy,
+    glue: RecordingProxy,
+}
+
+/// What a mirrored server requested for one statement over `MIRRORED_TABLE`.
+struct MirrorRequests {
+    /// Table loads the catalog answered.
+    catalog_loads: usize,
+    /// Request paths of S3 requests for Iceberg metadata files.
+    metadata: Vec<String>,
+    /// S3 requests for Parquet files.
+    parquet: usize,
+}
+
+impl MirrorProxies {
+    async fn start(local: Endpoints) -> E2eResult<Self> {
+        Ok(Self {
+            s3: RecordingProxy::start(local.s3).await?,
+            rest: RecordingProxy::start(local.rest).await?,
+            glue: RecordingProxy::start(local.glue).await?,
+        })
+    }
+
+    fn endpoints(&self) -> Endpoints {
+        Endpoints { s3: self.s3.endpoint.clone(), rest: self.rest.endpoint.clone(), glue: self.glue.endpoint.clone() }
+    }
+
+    /// The requests since the last call, with the table loads of `catalog`.
+    fn take(&self, catalog: &str) -> MirrorRequests {
+        let (rest, glue) = (self.rest.take(), self.glue.take());
+        let catalog_loads = if catalog == REST_CATALOG {
+            let table = format!("/tables/{MIRRORED_TABLE}");
+            rest.iter().filter(|request| request.method == "GET" && request.path.ends_with(&table)).count()
+        } else {
+            glue.iter().filter(|request| request.target.as_deref() == Some("AWSGlue.GetTable")).count()
+        };
+        let s3 = self.s3.take();
+        MirrorRequests {
+            catalog_loads,
+            metadata: s3
+                .iter()
+                .filter(|request| request.path.contains("/metadata/"))
+                .map(|request| format!("{} {}", request.method, request.path))
+                .collect(),
+            parquet: s3.iter().filter(|request| request.path.ends_with(".parquet")).count(),
+        }
+    }
+}
+
+/// The metadata files a reader of a table's current snapshot opens.
+struct MetadataFiles {
+    json: String,
+    manifest_list: String,
+    manifests: Vec<String>,
+}
+
+async fn metadata_files(table: &Table) -> E2eResult<MetadataFiles> {
+    let json = table.metadata_location().ok_or("the table has no metadata location")?.to_string();
+    let snapshot = table.metadata().current_snapshot().ok_or("the table has no snapshot")?;
+    let manifest_list = table.manifest_list_reader(snapshot).load().await?;
+    Ok(MetadataFiles {
+        json,
+        manifest_list: snapshot.manifest_list().to_string(),
+        manifests: manifest_list.entries().iter().map(|manifest| manifest.manifest_path.clone()).collect(),
+    })
+}
+
+/// Where the mirror at `mirror` keeps the object at `location`.
+fn mirror_file(mirror: &Path, location: &str) -> E2eResult<PathBuf> {
+    let relative = location.strip_prefix("s3://").ok_or_else(|| format!("{location} is not an s3:// location"))?;
+    Ok(mirror.join(relative))
+}
+
+/// Copies the objects at `locations` into the mirror the way a synchronizer
+/// must: to a temporary file beside the target, then renamed into place.
+async fn publish(file_io: &FileIO, mirror: &Path, locations: &[&str]) -> E2eResult<()> {
+    for location in locations {
+        let bytes = file_io.new_input(location)?.read().await?;
+        let path = mirror_file(mirror, location)?;
+        fs::create_dir_all(path.parent().ok_or("a mirror file has a parent directory")?)?;
+        let temporary = path.with_extension("publishing");
+        fs::write(&temporary, &bytes)?;
+        fs::rename(&temporary, &path)?;
+    }
+    Ok(())
+}
+
+/// Serves both catalogs with a `local_metadata` mirror behind recording
+/// proxies, once per `on_miss` value, and checks each catalog's
+/// `MIRRORED_TABLE`. `rest` and `glue` write to the services directly, the
+/// way an engine other than the server commits.
+async fn check_local_metadata(
+    config_dir: &Path,
+    namespace: &str,
+    rest: &Arc<dyn Catalog>,
+    glue: &Arc<dyn Catalog>,
+    written: &mut Written,
+) -> E2eResult<()> {
+    let catalogs = [(REST_CATALOG, rest), (GLUE_CATALOG, glue)];
+    let ident = TableIdent::new(NamespaceIdent::new(namespace.to_string()), MIRRORED_TABLE.to_string());
+    for (_, catalog) in catalogs {
+        let table = create_table(catalog, namespace, MIRRORED_TABLE, written).await?;
+        let mut files = Vec::new();
+        for (index, ids) in MIRRORED_FILES.iter().enumerate() {
+            files.extend(write_events(&table, &format!("part-{index}"), ids.clone()).await?);
+        }
+        append(catalog.as_ref(), &table, files).await?;
+    }
+    let start = MIRRORED_FILES.iter().flat_map(Clone::clone).collect::<Vec<_>>();
+    let mut ids = [start.clone(), start];
+
+    let proxies = MirrorProxies::start(Endpoints::local()?).await?;
+    for (round, on_miss) in ["remote", "error"].into_iter().enumerate() {
+        let mirror = config_dir.join(format!("mirror-{on_miss}"));
+        for (_, catalog) in catalogs {
+            let table = catalog.load_table(&ident).await?;
+            let files = metadata_files(&table).await?;
+            let mut locations = vec![files.json.as_str(), files.manifest_list.as_str()];
+            locations.extend(files.manifests.iter().map(String::as_str));
+            publish(table.file_io(), &mirror, &locations).await?;
+        }
+        let config = server_config(&config_dir.join(on_miss), &proxies.endpoints(), Some((&mirror, on_miss)))?;
+        let appended = i64::try_from(round)? * 1_000 + 10_000;
+        serve(config, async |addr| {
+            let mut client = connect(addr).await?;
+            for ((name, catalog), ids) in catalogs.into_iter().zip(&mut ids) {
+                let mirrored = MirroredCatalog { name, catalog: catalog.as_ref(), ident: &ident, mirror: &mirror };
+                mirrored.check(&mut client, &proxies, on_miss, ids, appended..appended + 100).await?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// One catalog of a mirrored server and the mirror directory it reads.
+struct MirroredCatalog<'a> {
+    name: &'a str,
+    /// Writes to the catalog and its storage directly, not through the mirror.
+    catalog: &'a dyn Catalog,
+    ident: &'a TableIdent,
+    mirror: &'a Path,
+}
+
+impl MirroredCatalog<'_> {
+    /// Queries the table over a complete mirror, appends `appended` and
+    /// queries again while the mirror lacks the commit's new manifest.
+    /// `ids` are the table's rows before and, on return, after the append.
+    async fn check(
+        &self,
+        client: &mut FlightSqlServiceClient<Channel>,
+        proxies: &MirrorProxies,
+        on_miss: &str,
+        ids: &mut Vec<i64>,
+        appended: Range<i64>,
+    ) -> E2eResult<()> {
+        let name = self.name;
+        let query = format!(
+            "SELECT grp, COUNT(*) AS n, SUM(val) AS total FROM {name}.{}.{MIRRORED_TABLE} GROUP BY grp ORDER BY grp",
+            self.ident.namespace().join(".")
+        );
+
+        // The first statement this server runs over the table.
+        let requests = self.query(client, proxies, &query, ids).await?;
+        if !requests.metadata.is_empty() || requests.parquet == 0 || requests.catalog_loads == 0 {
+            return Err(format!(
+                "{name} over a complete mirror sent {} catalog loads, metadata requests {:?} and {} Parquet requests",
+                requests.catalog_loads, requests.metadata, requests.parquet
+            )
+            .into());
+        }
+        println!(
+            "{name} complete mirror ok (on_miss = {on_miss}): {} catalog loads, 0 metadata S3 requests, {} Parquet S3 requests",
+            requests.catalog_loads, requests.parquet
+        );
+
+        let table = self.catalog.load_table(self.ident).await?;
+        let before = metadata_files(&table).await?;
+        let files = write_events(&table, &format!("append-{on_miss}"), appended.clone()).await?;
+        let table = append(self.catalog, &table, files).await?;
+        let after = metadata_files(&table).await?;
+        ids.extend(appended);
+        let [manifest] = after
+            .manifests
+            .iter()
+            .filter(|manifest| !before.manifests.contains(manifest))
+            .map(String::as_str)
+            .collect::<Vec<_>>()[..]
+        else {
+            return Err(format!("expected the append to {name} to add one manifest: {:?}", after.manifests).into());
+        };
+        let file_io = table.file_io();
+
+        if on_miss == "remote" {
+            publish(file_io, self.mirror, &[&after.json, &after.manifest_list]).await?;
+            let requests = self.query(client, proxies, &query, ids).await?;
+            let object = format!("/{}", manifest.strip_prefix("s3://").ok_or("the manifest is not in S3")?);
+            let only_the_manifest =
+                requests.metadata.iter().all(|request| request.split(' ').next_back() == Some(object.as_str()));
+            if requests.metadata.is_empty() || !only_the_manifest {
+                return Err(format!(
+                    "{name} must read only {object} from S3 after the commit, sent {:?}",
+                    requests.metadata
+                )
+                .into());
+            }
+            if mirror_file(self.mirror, manifest)?.exists() {
+                return Err(format!("{name} wrote {manifest} into the mirror").into());
+            }
+            println!(
+                "{name} unsynchronized manifest ok (on_miss = remote): new rows, metadata S3 requests {:?}, mirror unchanged",
+                requests.metadata
+            );
+            return Ok(());
+        }
+
+        // Glue reads the metadata JSON through the mirror; REST returns it.
+        if name == GLUE_CATALOG {
+            self.expect_missing_source(client, proxies, &query).await?;
+            check_tables(client, name, &self.ident.namespace().join("."), Some("mirrored%"), &[MIRRORED_TABLE]).await?;
+            println!("{name} missing metadata JSON ok (on_miss = error): {MISSING_SOURCE_CODE}, table still listed");
+        }
+        publish(file_io, self.mirror, &[&after.json, &after.manifest_list]).await?;
+        self.expect_missing_source(client, proxies, &query).await?;
+        publish(file_io, self.mirror, &[manifest]).await?;
+        let requests = self.query(client, proxies, &query, ids).await?;
+        if !requests.metadata.is_empty() {
+            return Err(format!("{name} sent metadata requests {:?} over a complete mirror", requests.metadata).into());
+        }
+        println!(
+            "{name} unsynchronized manifest ok (on_miss = error): {MISSING_SOURCE_CODE} with 0 metadata S3 requests, new rows once synchronized"
+        );
+        Ok(())
+    }
+
+    /// Runs `query`, which must return the aggregate of `ids`, and returns
+    /// the requests it caused.
+    async fn query(
+        &self,
+        client: &mut FlightSqlServiceClient<Channel>,
+        proxies: &MirrorProxies,
+        query: &str,
+        ids: &[i64],
+    ) -> E2eResult<MirrorRequests> {
+        proxies.take(self.name);
+        let rows = aggregate_rows(&execute(client, query).await?)?;
+        let requests = proxies.take(self.name);
+        let expected = expected_rows(ids);
+        if rows != expected {
+            return Err(format!("{query} returned {rows:?}, expected {expected:?}").into());
+        }
+        Ok(requests)
+    }
+
+    /// Runs `query`, which must fail because the mirror lacks a metadata
+    /// file, without an S3 request for one.
+    async fn expect_missing_source(
+        &self,
+        client: &mut FlightSqlServiceClient<Channel>,
+        proxies: &MirrorProxies,
+        query: &str,
+    ) -> E2eResult<()> {
+        proxies.take(self.name);
+        let outcome = execute(client, query).await;
+        let requests = proxies.take(self.name);
+        match outcome {
+            Ok(batches) => {
+                return Err(format!(
+                    "{query} returned {:?} although the mirror lacks a metadata file",
+                    aggregate_rows(&batches)?
+                )
+                .into());
+            },
+            Err(error) => {
+                let code = match &error {
+                    FlightError::Tonic(status) => {
+                        status.metadata().get(ERROR_CODE_METADATA_KEY).and_then(|code| code.to_str().ok())
+                    },
+                    _ => None,
+                };
+                if code != Some(MISSING_SOURCE_CODE) {
+                    return Err(format!("{query} must fail with {MISSING_SOURCE_CODE}, got {code:?}: {error}").into());
+                }
+            },
+        }
+        if !requests.metadata.is_empty() {
+            return Err(format!("{query} failed but sent metadata requests {:?}", requests.metadata).into());
+        }
+        Ok(())
+    }
 }
 
 /// `GetTables` for `catalog.namespace` returns exactly `expected`.

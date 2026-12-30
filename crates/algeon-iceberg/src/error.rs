@@ -3,11 +3,16 @@
 //! A snapshot the scan cannot read correctly fails with
 //! [`ErrorCode::UnsupportedTableFeature`] and a log-safe `reason` fact.
 //! Catalog and metadata-storage failures map onto the adapter's source codes.
+//! A failed read of a catalog's local metadata mirror maps by its typed
+//! cause, so a file the mirror lacks is `source_object_not_found` and never
+//! the `object_not_found` of a table the catalog does not have.
 
 use std::error::Error as StdError;
 
 use algeon::error::{Error, ErrorCode};
 use iceberg::{Error as IcebergError, ErrorKind as IcebergErrorKind, TableIdent};
+
+use crate::storage::LocalMetadataError;
 
 pub(crate) const SCAN_OPERATION: &str = "algeon_iceberg.scan";
 
@@ -72,6 +77,14 @@ pub(crate) fn iceberg_error(operation: &'static str, message: impl Into<String>,
     let mut error = Error::new(code, operation, message)
         .with_fact("iceberg_error_kind", source.kind().into_static())
         .with_fact("iceberg_retryable", source.retryable());
+    if let Some(local) = find_source::<LocalMetadataError>(&source) {
+        // The failure kind is a bounded classification. The location names
+        // caller data and stays a raw fact.
+        error = error
+            .with_log_safe_fact("local_metadata_failure", local.failure().as_str())
+            .with_fact("metadata_location", local.location());
+        return error.with_source(source);
+    }
     if let Some(marker) = aws_marker(&chain_text(&source)) {
         error = error.with_fact("aws_error_detail", marker.detail);
     }
@@ -81,12 +94,16 @@ pub(crate) fn iceberg_error(operation: &'static str, message: impl Into<String>,
     error.with_source(source)
 }
 
-/// The adapter code of an Iceberg error. The typed kind decides first;
-/// credential and access markers in the rendered chain decide next, because
-/// the Glue catalog flattens AWS SDK errors into text and the REST catalog
-/// renders the HTTP status into the error context; a typed OpenDAL cause
-/// decides last.
+/// The adapter code of an Iceberg error. A local metadata mirror cause
+/// decides first: its text holds an object URI, which must not be searched
+/// for markers. The typed kind decides next; then credential and access
+/// markers in the rendered chain, because the Glue catalog flattens AWS SDK
+/// errors into text and the REST catalog renders the HTTP status into the
+/// error context; a typed OpenDAL cause decides last.
 pub(crate) fn iceberg_error_code(source: &IcebergError) -> ErrorCode {
+    if let Some(local) = find_source::<LocalMetadataError>(source) {
+        return local.failure().code();
+    }
     if matches!(source.kind(), IcebergErrorKind::TableNotFound | IcebergErrorKind::NamespaceNotFound) {
         return ErrorCode::ObjectNotFound;
     }

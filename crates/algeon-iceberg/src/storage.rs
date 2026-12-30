@@ -6,6 +6,12 @@
 //! is configured from the same profile, and a loaded table whose FileIO
 //! names another endpoint, region or addressing style is rejected, so the
 //! two read paths address the same storage.
+//!
+//! A catalog with a `local_metadata` table reads its metadata files from a
+//! local directory first; see [`mirror`]. The FileIO properties and the
+//! storage check stay the same, because the mirror wraps the S3 storage.
+
+mod mirror;
 
 use std::collections::HashMap;
 
@@ -15,6 +21,8 @@ use iceberg::io::{
     S3_SECRET_ACCESS_KEY, S3_SESSION_TOKEN,
 };
 use query_runtime::runtime::S3SourceStorageCredential;
+
+pub(crate) use self::mirror::{LocalMetadataError, LocalMetadataMirrorFactory};
 
 /// FileIO properties that make Iceberg read metadata with `storage`.
 pub(crate) fn file_io_properties(storage: &S3SourceStorageProfile) -> HashMap<String, String> {

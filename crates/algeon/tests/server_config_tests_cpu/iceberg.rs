@@ -1,5 +1,8 @@
+use std::path::PathBuf;
+
 use algeon::server::{
-    ServerIcebergCatalogConfig, ServerIcebergCatalogKind, ServerIcebergGlueCatalogConfig, ServerIcebergRestAuth,
+    ServerIcebergCatalogConfig, ServerIcebergCatalogKind, ServerIcebergGlueCatalogConfig,
+    ServerIcebergLocalMetadataConfig, ServerIcebergLocalMetadataMiss, ServerIcebergRestAuth,
     ServerIcebergRestCatalogConfig, ServerIcebergSecret,
 };
 
@@ -67,6 +70,7 @@ endpoint = "http://127.0.0.1:5000"
                     },
                 )
             }),
+            local_metadata: None,
         },
         ServerIcebergCatalogConfig {
             name: "tokens".to_string(),
@@ -74,10 +78,12 @@ endpoint = "http://127.0.0.1:5000"
                 "http://127.0.0.1:8182",
                 ServerIcebergRestAuth::Token(ServerIcebergSecret::new("bearer-value")),
             )),
+            local_metadata: None,
         },
         ServerIcebergCatalogConfig {
             name: "open".to_string(),
             kind: ServerIcebergCatalogKind::Rest(rest("http://127.0.0.1:8183", ServerIcebergRestAuth::None)),
+            local_metadata: None,
         },
         ServerIcebergCatalogConfig {
             name: "glue".to_string(),
@@ -87,6 +93,7 @@ endpoint = "http://127.0.0.1:5000"
                 region: Some("eu-west-2".to_string()),
                 endpoint: Some("http://127.0.0.1:5000".to_string()),
             }),
+            local_metadata: None,
         },
     ];
     assert_eq!(config.iceberg_catalogs, expected);
@@ -139,11 +146,88 @@ fn iceberg_catalog_entries_reject_missing_and_foreign_keys() {
         ("kind = \"glue\"\nwarehouse = \"s3://b/w\"\nuri = \"http://h\"\n", "uri"),
         ("kind = \"rest\"\nuri = \"http://h\"\ncatalog_id = \"1\"\n", "catalog_id"),
         ("kind = \"rest\"\nuri = \"http://h\"\nproperties = { a = \"b\" }\n", "properties"),
+        ("kind = \"rest\"\nuri = \"http://h\"\nlocal_metadata = { on_miss = \"remote\" }\n", "directory"),
+        (
+            "kind = \"rest\"\nuri = \"http://h\"\nlocal_metadata = { directory = \"/m\", on_miss = \"cache\" }\n",
+            "cache",
+        ),
+        ("kind = \"glue\"\nwarehouse = \"s3://b/w\"\nlocal_metadata = { directory = \"/m\", ttl = 1 }\n", "ttl"),
     ] {
         let toml_body = with_s3(&format!("[[iceberg.catalogs]]\nname = \"lake\"\n{entry}"));
         let error = load_toml(&toml_body).expect_err(entry);
         assert_eq!(error.code(), ErrorCode::InvalidConfiguration, "{entry}: {error}");
         assert!(error.message().contains(&format!("`{key}`")), "{entry}: {error}");
+    }
+}
+
+/// A `local_metadata` table belongs to the entry it is written under: the
+/// other catalogs of the file keep reading metadata from `[s3]`.
+#[test]
+fn local_metadata_configures_its_own_catalog_and_defaults_to_remote() {
+    let (_dir, env) = env_with_server_toml(&with_s3(
+        r#"
+[[iceberg.catalogs]]
+name = "mirrored"
+kind = "rest"
+uri = "http://127.0.0.1:8181"
+
+[iceberg.catalogs.local_metadata]
+directory = "/mnt/nvme/iceberg"
+
+[[iceberg.catalogs]]
+name = "plain"
+kind = "rest"
+uri = "http://127.0.0.1:8182"
+
+[[iceberg.catalogs]]
+name = "strict"
+kind = "glue"
+warehouse = "s3://bucket/warehouse"
+local_metadata = { directory = "/mnt/nvme/glue", on_miss = "error" }
+"#,
+    ));
+    let loaded = LoadedServerConfig::from_vars(env).unwrap();
+    let mirrors = loaded
+        .config
+        .iceberg_catalogs
+        .iter()
+        .map(|catalog| (catalog.name.as_str(), catalog.local_metadata.clone()))
+        .collect::<Vec<_>>();
+    let mirror = |directory: &str, on_miss| {
+        Some(ServerIcebergLocalMetadataConfig { directory: PathBuf::from(directory), on_miss })
+    };
+    assert_eq!(
+        mirrors,
+        [
+            ("mirrored", mirror("/mnt/nvme/iceberg", ServerIcebergLocalMetadataMiss::Remote)),
+            ("plain", None),
+            ("strict", mirror("/mnt/nvme/glue", ServerIcebergLocalMetadataMiss::Error)),
+        ]
+    );
+
+    let rendered = loaded.effective_toml();
+    for table in [
+        "\n[iceberg.catalogs.local_metadata]\ndirectory = \"/mnt/nvme/iceberg\"  # source: file\non_miss = \"remote\"  # source: default\n",
+        "\n[iceberg.catalogs.local_metadata]\ndirectory = \"/mnt/nvme/glue\"  # source: file\non_miss = \"error\"  # source: file\n",
+    ] {
+        assert!(rendered.contains(table), "missing `{table}` in\n{rendered}");
+    }
+    let parsed = rendered.parse::<toml::Table>().expect("the rendering is valid TOML");
+    let catalogs = parsed["iceberg"]["catalogs"].as_array().expect("catalog array");
+    let rendered_mirrors = catalogs.iter().map(|catalog| catalog.get("local_metadata").is_some()).collect::<Vec<_>>();
+    assert_eq!(rendered_mirrors, [true, false, true], "{rendered}");
+}
+
+#[test]
+fn local_metadata_directory_must_be_an_absolute_path() {
+    for directory in ["", "mirror/iceberg", "./mirror"] {
+        let error = load_toml(&with_s3(&format!(
+            "[[iceberg.catalogs]]\nname = \"lake\"\nkind = \"rest\"\nuri = \"http://h\"\nlocal_metadata = {{ directory = \"{directory}\" }}\n"
+        )))
+        .expect_err(directory);
+        assert_eq!(error.code(), ErrorCode::InvalidConfiguration, "{error}");
+        assert_eq!(error.fact_value("config_field"), Some("iceberg.catalogs.local_metadata.directory"), "{error}");
+        assert_eq!(error.fact_value("reason"), Some("iceberg_local_metadata_directory_not_absolute"), "{error}");
     }
 }
 

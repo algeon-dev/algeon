@@ -7,7 +7,7 @@ use query_runtime::runtime::S3SourceStorageCredential;
 
 use super::{
     ConfigSources, ConfigValueSource, Duration, GpuDeviceProfile, ServerConfig, ServerFile, ServerIcebergCatalogConfig,
-    ServerIcebergCatalogKind, ServerIcebergRestAuth, ServerTlsFileConfig,
+    ServerIcebergCatalogKind, ServerIcebergLocalMetadataMiss, ServerIcebergRestAuth, ServerTlsFileConfig,
     env::scalar_leaves,
     file::{
         ServerAdmissionDeviceProfileFileConfig, ServerAdmissionFileConfig, ServerCopyFileConfig,
@@ -267,6 +267,16 @@ fn render_iceberg_catalogs(out: &mut String, catalogs: &[ServerIcebergCatalogCon
                 render_string(out, "region", glue.region.as_deref(), file_entry);
                 render_string(out, "endpoint", glue.endpoint.as_deref(), file_entry);
             },
+        }
+        if let Some(local_metadata) = &catalog.local_metadata {
+            let file_mirror = file_entry.and_then(|entry| entry.get("local_metadata")).and_then(toml::Value::as_table);
+            let on_miss = match local_metadata.on_miss {
+                ServerIcebergLocalMetadataMiss::Remote => "remote",
+                ServerIcebergLocalMetadataMiss::Error => "error",
+            };
+            let _ = writeln!(out, "\n[iceberg.catalogs.local_metadata]");
+            render_string(out, "directory", Some(&local_metadata.directory.to_string_lossy()), file_mirror);
+            render_string(out, "on_miss", Some(on_miss), file_mirror);
         }
     }
 }
