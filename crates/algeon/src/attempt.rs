@@ -74,7 +74,6 @@ use crate::{
     backend::GpuBackend,
     error::{DataFusionErrorExt, Error, ErrorCode, Result},
     final_plan_observation::NativePlanIndex,
-    gpu_functions::plan_sql,
     native_exec::{
         SealedAttemptMetricsTarget,
         admission::{AttemptTicketBinding, NativeAdmissionExec, task_context_with_query_admission_ticket},
@@ -83,6 +82,7 @@ use crate::{
     native_report::NativeDataFusionExecutionMetrics,
     planner::{
         FinalPlanCoverage, FinalPlanDisposition, NativePlanningDiagnostics, classify_final_plan, native::Invocation,
+        statement::plan_sql,
     },
 };
 

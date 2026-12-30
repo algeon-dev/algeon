@@ -57,10 +57,11 @@ use self::{
     },
 };
 #[cfg(feature = "server")]
-use crate::metadata_query::{metadata_session_state, runs_on_datafusion, verify_metadata_query};
+use crate::planner::metadata_query::{metadata_session_state, runs_on_datafusion, verify_metadata_query};
 use crate::{
-    error::Result, final_plan_observation::observe_final_plan, gpu_functions::plan_statement,
-    planner::native::Invocation,
+    error::Result,
+    final_plan_observation::observe_final_plan,
+    planner::{native::Invocation, statement::plan_statement},
 };
 pub use crate::{planner::FinalPlanCoverage, report::CandidateOutcomeKind};
 
