@@ -2620,12 +2620,12 @@ async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
         assert_eq!(identity_value(single_batch(&batches).column(0), 0), 5, "{sql}");
     }
 
-    // Duplicate edges are resolved before the check. A minimum spanning tree
-    // orders the weights, and an influence of zero ignores them.
-    let summed = "SELECT * FROM negative UNION ALL SELECT src, dst, CAST(3 AS DOUBLE) FROM negative";
+    // A row that the rule for duplicate edges drops is not checked. A minimum
+    // spanning tree orders the weights, and an influence of zero ignores them.
+    let replaced = "SELECT * FROM negative UNION ALL SELECT src, dst, CAST(3 AS DOUBLE) FROM negative ORDER BY weight";
     let ignores_weight = ", directed => false, edge_weight_influence => 0.0";
     for (function, edges, options) in [
-        ("sssp", summed, ", source_vertex => 0, duplicate_edges => 'sum'"),
+        ("sssp", replaced, ", source_vertex => 0, duplicate_edges => 'last'"),
         ("minimum_spanning_tree", "SELECT * FROM negative", ", directed => false"),
         ("force_atlas2", "SELECT * FROM negative", ignores_weight),
         ("force_atlas2", "SELECT * FROM nan", ignores_weight),
@@ -2730,7 +2730,7 @@ async fn cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input(
         let outcome = run(function, &values(weights), options).await;
         assert_values_rejected(outcome, function, field, "weight_sum_overflow", &rule("FLOAT"), TO_DOUBLE);
     }
-    // The finite weights of one pair overflow in some orders of the rows only.
+    // The finite weights of one pair can overflow in some orders of the rows only.
     // SQL does not fix the order, so the call fails in every order, and the
     // remedy gives a sum in every order.
     for (data_type, large) in [("FLOAT", "3e38"), ("DOUBLE", "1.7e308")] {
@@ -2740,6 +2740,9 @@ async fn cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input(
             [large, large, "-LARGE"],
             [large, "-LARGE", large],
             ["-LARGE", large, large],
+            ["-LARGE", "-LARGE", large],
+            ["-LARGE", large, "-LARGE"],
+            [large, "-LARGE", "-LARGE"],
         ] {
             let edges = format!("(0, 1, '{first}'), (1, 0, '{second}'), (0, 1, '{third}')");
             let edges = values(&edges.replace("LARGE", large)).replace("AS FLOAT", &format!("AS {data_type}"));
@@ -2761,13 +2764,26 @@ async fn cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input(
         "duplicate edges with the weights Infinity and -Infinity, which have no sum",
         "filter out or transform the edges whose weight is infinite",
     );
-    // Negative weights are the reason also if their sum overflows.
-    for (data_type, large) in [("FLOAT", "-3e38"), ("DOUBLE", "-1.7e308")] {
-        let edges = format!("(0, 1, 'inf'), (1, 2, '{large}'), (1, 2, '{large}')");
-        let edges = values(&edges).replace("AS FLOAT", &format!("AS {data_type}"));
-        let remedy = "filter out or transform the edges whose weight is negative or NaN";
-        let outcome = run("sssp", &edges, source).await;
-        assert_values_rejected(outcome, "sssp", field, "weight_out_of_range", "a negative or NaN weight", remedy);
+    // A function that accepts no negative weight rejects one in every order of
+    // the rows, also if the sum is infinite, is finite, or overflows.
+    let negative = "filter out or transform the edges whose weight is negative or NaN";
+    for (data_type, large) in [("FLOAT", "3e38"), ("DOUBLE", "1.7e308")] {
+        for (function, options, [first, second, third]) in [
+            ("sssp", source, ["inf", "-LARGE", "-LARGE"]),
+            ("sssp", source, ["-LARGE", "inf", "-LARGE"]),
+            ("sssp", source, ["-LARGE", "-LARGE", "inf"]),
+            ("sssp", source, ["-LARGE", "-LARGE", "1"]),
+            ("sssp", source, ["LARGE", "LARGE", "-LARGE"]),
+            ("sssp", source, ["3", "-1", "1"]),
+            ("pagerank", "", ["3", "-1", "1"]),
+            ("cosine", pairs, ["1", "3", "-1"]),
+        ] {
+            let edges = format!("(0, 1, '{first}'), (0, 1, '{second}'), (0, 1, '{third}'), (1, 2, '1')");
+            let edges = values(&edges.replace("LARGE", large)).replace("AS FLOAT", &format!("AS {data_type}"));
+            let outcome = run(function, &edges, options).await;
+            let rule = "a negative or NaN weight";
+            assert_values_rejected(outcome, function, field, "weight_out_of_range", rule, negative);
+        }
     }
     for (function, options, weights, rows) in [
         ("sssp", source, "(0, 1, 'inf'), (0, 1, '1'), (0, 2, '1e38'), (1, 2, '1')", 3),
@@ -2776,7 +2792,11 @@ async fn cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input(
         // The finite weights of each pair fit the type.
         ("minimum_spanning_tree", directed, "(0, 1, '3e38'), (1, 0, '1e37'), (0, 1, '-inf')", 2),
         ("minimum_spanning_tree", directed, "(0, 1, '2e38'), (1, 0, '-1e38'), (1, 2, '3e38'), (2, 1, '1')", 4),
-        ("sssp", source, "(0, 1, '3e38'), (0, 1, '-1e38'), (0, 2, '3e38')", 3),
+        // No order goes beyond the sum of either sign.
+        ("minimum_spanning_tree", directed, "(0, 1, '2e38'), (1, 0, '-2e38'), (1, 2, '1')", 4),
+        ("minimum_spanning_tree", directed, "(0, 1, '-2e38'), (1, 0, '2e38'), (1, 2, '1')", 4),
+        ("minimum_spanning_tree", directed, "(0, 1, '3e38'), (1, 0, '-3e38'), (0, 1, '-3e37')", 2),
+        ("sssp", source, "(0, 1, '2e38'), (0, 1, '1e38'), (0, 2, '3e38')", 3),
     ] {
         assert_eq!(run(function, &values(weights), options).await.expect(weights), rows, "{function} on {weights}");
     }
@@ -2868,10 +2888,10 @@ async fn cugraph_sql_gpu_sssp_ends_and_misses_no_reachable_vertex() {
     let path = "(0, 1000, '0.75'), (1000, 1001, '0.75')";
     for data_type in ["FLOAT", "DOUBLE"] {
         for (edges, options, found) in [
-            (path, "", ["1.26080", "a reachable vertex is at that distance or more"]),
+            (path, "", ["2.44", "a reachable vertex is at that distance or more"]),
             // Vertex 1000 is nearer than the cutoff, and the search cannot
             // tell whether vertex 1001 is.
-            (path, ", cutoff => 1.0", ["1.26080", "a reachable vertex may be at that distance or more"]),
+            (path, ", cutoff => 1.0", ["2.44", "a reachable vertex may be at that distance or more"]),
             (
                 "(0, 1000, '1.05'), (0, 1001, '1.01')",
                 ", cutoff => 1.02",
@@ -2887,11 +2907,11 @@ async fn cugraph_sql_gpu_sssp_ends_and_misses_no_reachable_vertex() {
             assert_values_rejected(Err(failure), "sssp", ("edges", "weight"), reason, steps, &remedy);
         }
         for (edges, source, options, at_zero, others) in [
-            (path, 0, ", cutoff => 0.0126", 1000, vec![(1000, None), (1001, None)]),
+            (path, 0, ", cutoff => 0.0244", 1000, vec![(1000, None), (1001, None)]),
             (
                 "(0, 1000, '0.75'), (1000, 1001, '0.75'), (0, 1002, '0.0001')",
                 0,
-                ", cutoff => 0.0126",
+                ", cutoff => 0.0244",
                 1000,
                 vec![(1000, None), (1001, None), (1002, Some(0.0001))],
             ),
@@ -2933,7 +2953,7 @@ async fn cugraph_sql_gpu_sssp_ends_and_misses_no_reachable_vertex() {
     for (data_type, edges, reason, change, factor, reached) in [
         ("FLOAT", "(0, 1000, '3e38'), (1000, 1001, '3e38')", small_step, too_far, "", 1000),
         ("DOUBLE", "(0, 1000, '1.5e308'), (1000, 1001, '1.5e308')", small_step, too_far, "", 1000),
-        ("FLOAT", three, sum_overflow, "set a cutoff of at most 3.4028235e38", "", 1001),
+        ("FLOAT", three, sum_overflow, "set a cutoff of at most 3.40282346e38", "", 1001),
         ("FLOAT", &short_paths, small_step, "cast the weight column to DOUBLE, and set a cutoff of at most ", "", 1001),
         (
             "DOUBLE",
@@ -2993,6 +3013,17 @@ async fn cugraph_sql_gpu_sssp_ends_and_misses_no_reachable_vertex() {
             values("FLOAT", "(0, 1, '3e38'), (1, 2, '3e38')"),
             ", cutoff => 3.2e38",
             (1, vec![(1, float(3e38)), (2, None)]),
+        ),
+        // A cutoff between two FLOAT numbers does not drop the lower one.
+        (
+            values("FLOAT", "(0, 1, '16777184'), (0, 2, '0.1')"),
+            ", cutoff => 16777184.4",
+            (1, vec![(1, Some(16_777_184.0)), (2, float(0.1))]),
+        ),
+        (
+            values("FLOAT", "(0, 1, '16777184'), (0, 2, '0.1')"),
+            ", cutoff => 16777184",
+            (1, vec![(1, None), (2, float(0.1))]),
         ),
         // The heaviest edge could take a path past the largest FLOAT, but every
         // vertex that has a path has a distance.
@@ -5280,7 +5311,7 @@ mod gpu_exclusive {
             assert_eq!(typed.fact_value(key), value, "{key}: {typed:?}");
         }
         let client = failure.client_message();
-        for part in ["certain to find only distances below 2.842", "is at that distance or more", "use cugraph_bfs"] {
+        for part in ["certain to find only distances below 5.421", "is at that distance or more", "use cugraph_bfs"] {
             assert!(client.contains(part), "{client}");
         }
     }
@@ -5322,7 +5353,7 @@ mod gpu_exclusive {
         assert_eq!((reached, farthest), (17_219_585, 1.0));
     }
 
-    /// A vertex at 99% of the reach gets its distance after about 2^18 steps.
+    /// A vertex at 99% of the reach gets its distance after almost 2^19 steps.
     #[tokio::test]
     async fn cugraph_sql_gpu_sssp_finds_a_vertex_near_its_last_step() {
         let (_backend, ctx) = default_backend_cugraph_sql_context();
@@ -5330,13 +5361,13 @@ mod gpu_exclusive {
                    FROM cugraph_sssp(edges => (\
                         SELECT CAST(a.value AS INT) AS src, CAST(b.value AS INT) AS dst, CAST(0 AS FLOAT) AS weight \
                         FROM generate_series(0, 999) AS a (value) CROSS JOIN generate_series(0, 999) AS b (value) \
-                        UNION ALL SELECT 0, 1000, CAST('0.0063' AS FLOAT) \
+                        UNION ALL SELECT 0, 1000, CAST('0.0123' AS FLOAT) \
                         UNION ALL SELECT 1001, 1002, CAST('0.75' AS FLOAT)), source_vertex => 0) \
                    WHERE distance < 1e30";
         let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
         let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
         let reached = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
         let farthest = batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap().value(0);
-        assert_eq!((reached, farthest), (1_001, f64::from(0.0063_f32)));
+        assert_eq!((reached, farthest), (1_001, f64::from(0.0123_f32)));
     }
 }

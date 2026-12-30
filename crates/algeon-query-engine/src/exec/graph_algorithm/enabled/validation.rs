@@ -136,6 +136,25 @@ impl WeightType {
         let nearest = self.round(value);
         if nearest > value { f64::from((nearest as f32).next_down()) } else { nearest }
     }
+
+    /// The smallest value of this type that is not below `value`.
+    fn round_up(self, value: f64) -> f64 {
+        let nearest = self.round(value);
+        if nearest < value { f64::from((nearest as f32).next_up()) } else { nearest }
+    }
+
+    /// A text for the cutoff `value`, a value of this type, that
+    /// [`Self::round_up`] reads back as `value`. The shortest text can read as a
+    /// number above it, and then the first nine digits do not.
+    fn cutoff_text(self, value: f64) -> String {
+        let shortest = self.shortest(value);
+        if shortest.parse::<f64>().is_ok_and(|read| read <= value) {
+            return shortest;
+        }
+        let exact = format!("{value:.30e}");
+        let (digits, exponent) = exact.split_once('e').unwrap_or((&exact, "0"));
+        format!("{}e{exponent}", &digits[..10])
+    }
 }
 
 /// The change that lets a rejected call run.
@@ -415,23 +434,24 @@ impl<'a> SummedColumn<'a> {
     const LARGEST_PAGERANK_FLOAT: f64 = 18_446_744_073_709_551_616.0;
 }
 
-/// Rejects duplicate edges whose finite weights can have an infinite sum, for
-/// the function of `spec`, which reads the weights. `summed` holds one row with
-/// the sum for each distinct `keys` value of `edges`.
+/// Rejects duplicate edges whose weights have no sum that the function of `spec`,
+/// which reads the weights, accepts. `summed` holds one row with the sum for
+/// each distinct `keys` value of `edges`.
+///
+/// SQL does not fix the order of the rows, so nothing here depends on it. Every
+/// function except the minimum spanning tree rejects a negative or NaN weight.
+/// This looks at the weights of the caller, because a sum can hide a negative
+/// weight in some orders.
 ///
 /// The check of the graph input sees only the sums, and would report an
 /// infinite weight that the caller did not supply. Two reductions pass weights
 /// that are too small to overflow. Otherwise the finite weights of each pair are
-/// added without their sign in `f64`. If that is above the largest value of the
-/// type, the sum can overflow in one order of the rows and not in another. SQL
-/// does not fix the order, so the call fails in every order.
+/// added in `f64`, those above zero and those below zero separately. Every order
+/// of additions stays between these two sums. If one of them is beyond the
+/// largest value of the type, an order can overflow, and the call fails.
 ///
-/// Every function except the minimum spanning tree rejects a negative or NaN
-/// sum in the check of the graph input. For these functions only the weights
-/// above zero count here, so that a negative weight stays the reason. If the
-/// weights above zero fit the type and the others do not, every order gives a
-/// negative sum. A minimum spanning tree accepts every weight, but not both
-/// infinities for one pair, whose sum is NaN.
+/// A minimum spanning tree accepts every weight, but not both infinities for one
+/// pair, whose sum is NaN.
 pub(in crate::exec) fn validate_summed_duplicate_weights(
     runtime: &Runtime,
     spec: &GraphAlgorithmSpec,
@@ -446,6 +466,10 @@ pub(in crate::exec) fn validate_summed_duplicate_weights(
         return Ok(());
     }
     let weights = SummedColumn::weights(runtime, spec, edges, weight)?;
+    let any_weight = spec.algorithm == GraphAlgorithm::MinimumSpanningTree;
+    if !any_weight {
+        weights.ensure_not_negative(weights.sum()?)?;
+    }
     if weights.never_overflows()? {
         return Ok(());
     }
@@ -468,7 +492,6 @@ pub(in crate::exec) fn validate_summed_duplicate_weights(
     };
     let positive = || equals(f64::INFINITY);
     let negative = || equals(f64::NEG_INFINITY);
-    let any_weight = spec.algorithm == GraphAlgorithm::MinimumSpanningTree;
     if any_weight {
         // Neither a cast nor a common factor gives such a pair a sum, so this
         // comes before an overflow.
@@ -481,25 +504,31 @@ pub(in crate::exec) fn validate_summed_duplicate_weights(
             ));
         }
     }
+    // The largest sum of the finite weights above zero, or of those below zero
+    // without their sign, that a pair has.
+    let largest_sum = |size: Expr| {
+        let counted = size.clone().gt(lit(0.0_f64)) & size.clone().lt(lit(f64::INFINITY));
+        edges
+            .on(runtime.exec())
+            .filter_expr(counted)
+            .and_then(|rows| rows.on(runtime.exec()).with_columns([size.alias(weight)]))
+            .and_then(|rows| {
+                let sum = CudfAggSpec::new(weight, GroupByAgg::Sum).with_alias(weight);
+                rows.groupby(keys).on(runtime.exec()).agg(&[sum])
+            })
+            .and_then(|sizes| sizes.series(weight)?.on(runtime.exec()).max_value::<f64>())
+            .map(|largest| largest.unwrap_or(0.0))
+            .map_err(read_error)
+    };
     let in_double = || col(weight).cast(TypeId::Float64);
-    let size = || if any_weight { in_double().abs() } else { in_double() };
-    let counted = size().gt(lit(0.0_f64)) & size().lt(lit(f64::INFINITY));
-    let sizes = edges
-        .on(runtime.exec())
-        .filter_expr(counted)
-        .and_then(|rows| rows.on(runtime.exec()).with_columns([size().alias(weight)]))
-        .and_then(|rows| {
-            let sum = CudfAggSpec::new(weight, GroupByAgg::Sum).with_alias(weight);
-            rows.groupby(keys).on(runtime.exec()).agg(&[sum])
-        })
-        .and_then(|sizes| sizes.series(weight)?.on(runtime.exec()).max_value::<f64>())
-        .map_err(read_error)?;
+    let mut largest = largest_sum(in_double())?;
+    if any_weight {
+        largest = largest.max(largest_sum(-in_double())?);
+    }
     // The additions in the type of the weights can round a sum up to infinity
     // although the sum in `f64` is just below the largest value.
     let not_finite = || if any_weight { !col(weight).abs().lt(lit(f64::INFINITY)) } else { positive() };
-    if sizes.is_none_or(|size| size <= weights.value_type.max())
-        && pairs(summed, not_finite())? <= pairs(edges, not_finite())?
-    {
+    if largest <= weights.value_type.max() && pairs(summed, not_finite())? <= pairs(edges, not_finite())? {
         return Ok(());
     }
     let problem =
@@ -648,7 +677,7 @@ fn factors_to_unit_range(max: f64) -> [f64; 2] {
 /// This is the limit of cuGraph. A `FLOAT` threshold stops changing only after
 /// 2^23 steps, so every step of this range raises it. The step of cuGraph can be
 /// shorter than the step computed here, and [`SsspWeights::max_steps`] is the
-/// number of the steps here that cuGraph covers within its limit.
+/// number of the steps here that cuGraph is certain to cover within its limit.
 const MAX_STEPS: u32 = 1 << 19;
 
 /// Weights of one SSSP call, read before graph construction takes the edges.
@@ -662,7 +691,8 @@ pub(super) struct SsspWeights {
     edges: usize,
     /// The sum of the weights, added in `f64` for either type.
     sum: f64,
-    /// The cutoff of the call in the type of the weights.
+    /// The cutoff of the call, rounded up to the type of the weights. Every
+    /// distance is on the same side of it as of the cutoff of the call.
     cutoff: Option<f64>,
     /// Largest finite weight below the cutoff. cuGraph drops every distance
     /// that is not below it, so the search never uses a heavier edge. `None`
@@ -688,7 +718,7 @@ impl SsspWeights {
         let runtime = context.runtime()?;
         let weights = SummedColumn::weights(&runtime, spec, edges, weight)?;
         let weight_type = weights.value_type;
-        let cutoff = cutoff.map(|cutoff| weight_type.round(cutoff));
+        let cutoff = cutoff.map(|cutoff| weight_type.round_up(cutoff));
         let bound = cutoff.unwrap_or(f64::INFINITY);
         let max = weights.max()?;
         let heaviest = if max.is_some_and(|max| max >= bound) { weights.max_below(bound)? } else { max };
@@ -714,12 +744,12 @@ impl SsspWeights {
     /// for such a graph.
     ///
     /// The step is 32 divided by the mean degree, so it is never zero. The
-    /// farthest vertex is nearer than the number of vertices, so only a graph
-    /// with more than 16 times [`MAX_STEPS`] edges can need more steps than
-    /// [`Self::max_steps`].
+    /// farthest vertex is nearer than the number of vertices, so a search needs
+    /// fewer steps than `edges / 32`. That can exceed [`Self::max_steps`] above
+    /// 16 million edges, or above 10 million without renumbering.
     fn unit(renumbered: bool, edges: usize, cutoff: Option<f64>) -> Self {
         let weight_type = WeightType::Float;
-        let cutoff = cutoff.map(|cutoff| weight_type.round(cutoff));
+        let cutoff = cutoff.map(|cutoff| weight_type.round_up(cutoff));
         Self {
             unit: true,
             renumbered,
@@ -762,13 +792,10 @@ impl SsspWeights {
     /// thread adds all edges of a vertex, which can be every edge.
     ///
     /// The threshold loses at most 2^-6 of its value to rounding in
-    /// [`MAX_STEPS`] additions, for which 2^-5 leaves room.
-    ///
-    /// The result is 2 unless a `FLOAT` graph without renumbering has more than
-    /// 15.7 million edges, or a renumbered one almost 2^31. A `DOUBLE` graph
-    /// needs less, but has the same limit as a `FLOAT` graph. A sum of cuGraph
-    /// that is too large ends the search sooner and does no harm.
-    fn step_error_factor(self) -> f64 {
+    /// [`MAX_STEPS`] additions. The 2^-5 leaves room for that, and for the
+    /// divisions and the few other additions. A sum of cuGraph that is too large
+    /// ends the search sooner and does no harm.
+    fn rounding_factor(self) -> f64 {
         const FLOAT_PRECISION: f64 = 16_777_216.0;
         const THREADS: f64 = 128.0;
         const THRESHOLD: f64 = 1.0 + 1.0 / 32.0;
@@ -778,13 +805,23 @@ impl SsspWeights {
             WeightType::Float if self.renumbered => edges / THREADS,
             WeightType::Float => edges,
         };
-        (THRESHOLD * (1.0 + additions / FLOAT_PRECISION)).max(2.0)
+        THRESHOLD * (1.0 + additions / FLOAT_PRECISION)
     }
 
-    /// The number of steps, as long as computed here, that cuGraph passes in
-    /// [`MAX_STEPS`] steps of its own: 2^18 for a factor of 2.
+    /// The factor by which the sum and the step of cuGraph may differ from the
+    /// ones here where a wide margin costs nothing: next to zero and next to the
+    /// largest value of the type.
+    ///
+    /// It is 2 unless a `FLOAT` graph without renumbering has more than 15.7
+    /// million edges, or a renumbered one almost 2^31.
+    fn step_error_factor(self) -> f64 {
+        self.rounding_factor().max(2.0)
+    }
+
+    /// The number of steps, as long as computed here, that cuGraph is certain to
+    /// pass in [`MAX_STEPS`] steps of its own. It is 508,400 for `DOUBLE`.
     fn max_steps(self) -> f64 {
-        (f64::from(MAX_STEPS) / self.step_error_factor()).floor()
+        (f64::from(MAX_STEPS) / self.rounding_factor()).floor()
     }
 
     /// What can keep the search from advancing, and the change that prevents it.
@@ -1012,7 +1049,7 @@ impl SsspSearch {
         let Self { weights, vertices, reach } = self;
         let SsspWeights { unit, weight_type, cutoff, has_infinite, .. } = weights;
         let is = if cutoff.is_none() && !has_infinite { "is" } else { "may be" };
-        let reach_text = weight_type.shortest(reach);
+        let reach_text = weight_type.cutoff_text(reach);
         let set_cutoff = format!("set a cutoff of at most {reach_text}");
         let sentence = |text| Remedy { code: None, text: Cow::Owned(text) };
         if reach == weight_type.max() {
@@ -1089,7 +1126,7 @@ mod tests {
                 assert!(next > threshold, "{step:e} {threshold:e}");
                 threshold = next;
             }
-            // `step_error_factor` leaves room for this loss.
+            // `rounding_factor` leaves room for this loss.
             let reach = step * MAX_STEPS as f32;
             assert!(threshold / reach > 1.0 - 1.0 / 33.0, "{step:e}: {threshold:e} {reach:e}");
         }
@@ -1098,8 +1135,8 @@ mod tests {
     #[test]
     fn sssp_rejects_weights_with_which_the_threshold_does_not_move() {
         const CAST: &str = "cast the weight column to DOUBLE";
-        const CAST_AND_CUT: &str = "cast the weight column to DOUBLE, and set a cutoff of at most 1.166e-47";
-        const MULTIPLY_AND_CUT: &str = "multiply every weight by 1e100, and set a cutoff of at most 4.111e-226";
+        const CAST_AND_CUT: &str = "cast the weight column to DOUBLE, and set a cutoff of at most 2.261e-47";
+        const MULTIPLY_AND_CUT: &str = "multiply every weight by 1e100, and set a cutoff of at most 7.973e-226";
         const BFS: &str = "use cugraph_bfs, which ignores weights, to find the reachable vertices";
         const MULTIPLY: &str = "multiply every weight by the same large number";
         const ZERO: &str = "a mean weight of zero";
@@ -1182,16 +1219,19 @@ mod tests {
         };
         assert!(accepted(18.5625) && !accepted(18.55));
 
-        // cuGraph takes at most `MAX_STEPS` steps. One thread can add all edges of
-        // a graph that is not renumbered, and equal `FLOAT` weights stop raising
-        // the sum after 2^24 of them.
+        // cuGraph takes at most `MAX_STEPS` steps, and a search may use almost all
+        // of them if few additions round. One thread can add all edges of a graph
+        // that is not renumbered, and equal `FLOAT` weights stop raising the sum
+        // after 2^24 of them.
         for (edges, renumbered, weight_type, expected) in [
-            (1_000, false, WeightType::Float, 262_144.0),
+            (1_000, false, WeightType::Float, 508_370.0),
             (1 << 24, false, WeightType::Float, 254_200.0),
             (1 << 27, false, WeightType::Float, 56_488.0),
             (i32::MAX as usize, false, WeightType::Float, 3_941.0),
-            (i32::MAX as usize, false, WeightType::Double, 262_144.0),
-            (1 << 30, true, WeightType::Float, 262_144.0),
+            (i32::MAX as usize, false, WeightType::Double, 508_400.0),
+            (1_000_000, true, WeightType::Float, 508_163.0),
+            (1 << 26, true, WeightType::Float, 492_994.0),
+            (1 << 30, true, WeightType::Float, 338_933.0),
             (i32::MAX as usize, true, WeightType::Float, 254_200.0),
         ] {
             let weights = SsspWeights { renumbered, weight_type, edges, sum: 1.0, ..DENSE };
@@ -1200,6 +1240,7 @@ mod tests {
                 let sum_error = (edges as f64 / 24.0_f64.exp2()).max(1.0);
                 assert!(weights.max_steps() * sum_error * 64.0 / 63.0 <= f64::from(MAX_STEPS), "{edges}");
             }
+            assert!(weights.max_steps() * 64.0 / 63.0 <= f64::from(MAX_STEPS), "{edges}");
         }
 
         // The sum of cuGraph can be the largest FLOAT or infinite.
@@ -1259,7 +1300,7 @@ mod tests {
                 // The printed number is a cutoff with which the call succeeds.
                 let remedy = search.shortfall().2.text;
                 let cutoff = remedy.strip_prefix("set a cutoff of at most ").unwrap().parse().unwrap();
-                let followed = SsspWeights { cutoff: Some(weight_type.round(cutoff)), ..weights };
+                let followed = SsspWeights { cutoff: Some(weight_type.round_up(cutoff)), ..weights };
                 assert!(SsspSearch { weights: followed, ..search }.drops_only_what_the_call_drops(), "{remedy}");
             }
             let weights = star(edges, weight);
@@ -1267,22 +1308,58 @@ mod tests {
         }
     }
 
+    /// Every distance is on the same side of a cutoff before and after its
+    /// conversion, and the text of a cutoff reads back as the same number.
+    #[test]
+    fn cutoffs_round_up_to_the_weight_type() {
+        let float = WeightType::Float;
+        for (cutoff, expected) in [
+            (16_777_184.0, 16_777_184.0),
+            (16_777_184.4, 16_777_185.0),
+            (16_777_184.6, 16_777_185.0),
+            (0.1, f64::from(0.1_f32)),
+            (0.2, f64::from(0.2_f32)),
+            (0.3, f64::from(0.3_f32)),
+            (0.7, f64::from(0.7_f32.next_up())),
+            (0.0, 0.0),
+            (1e-50, f64::from(f32::from_bits(1))),
+            (float.max(), float.max()),
+            (float.max().next_up(), f64::INFINITY),
+            (1e39, f64::INFINITY),
+        ] {
+            assert_eq!(float.round_up(cutoff), expected, "{cutoff:e}");
+            assert_eq!(WeightType::Double.round_up(cutoff), cutoff);
+            assert_eq!(SsspWeights::unit(true, 4, Some(cutoff)).cutoff, Some(expected));
+        }
+        let mut value = 1.1e-45_f32;
+        while value < f32::MAX / 1.7 {
+            for value in [value, value.next_up(), value.next_down(), 1.0 / value] {
+                let value = f64::from(value).min(float.max());
+                let text = float.cutoff_text(value);
+                assert_eq!(float.round_up(text.parse().unwrap()), value, "{text}");
+            }
+            value *= 1.618;
+        }
+        assert_eq!(float.cutoff_text(float.max()), "3.40282346e38");
+        assert_eq!(WeightType::Double.cutoff_text(0.1), "1e-1");
+    }
+
     /// The largest distance found, the heaviest edge and the cutoff decide
     /// whether a search that stopped at its reach needs a second one.
     #[test]
     fn sssp_finds_every_distance_when_none_was_out_of_reach() {
         let float_max = f64::from(f32::MAX);
-        // A step of 4.8e-8, and a reach of about 0.0126.
+        // A step of 4.8e-8, and a reach of about 0.0244.
         let reach = search(DENSE, DENSE_VERTICES).reach;
-        assert!((0.0126..0.0127).contains(&reach), "{reach}");
+        assert!((0.0244..0.0245).contains(&reach), "{reach}");
         let edge =
             |weight_type, weight| SsspWeights { weight_type, edges: 2, sum: weight, heaviest: Some(weight), ..DENSE };
         let dense = |cutoff, heaviest| SsspWeights { cutoff, heaviest, ..DENSE };
         for (weights, vertices, farthest, expected) in [
             (DENSE, DENSE_VERTICES, 0.0, false),
             (SsspWeights { weight_type: WeightType::Double, ..DENSE }, DENSE_VERTICES, 0.0, false),
-            (dense(None, Some(0.01)), DENSE_VERTICES, 0.0026, true),
-            (dense(None, Some(0.01)), DENSE_VERTICES, 0.0027, false),
+            (dense(None, Some(0.01)), DENSE_VERTICES, 0.0144, true),
+            (dense(None, Some(0.01)), DENSE_VERTICES, 0.0145, false),
             (dense(Some(reach), Some(0.01)), DENSE_VERTICES, 0.01, true),
             (dense(Some(1.0), Some(0.75)), DENSE_VERTICES, 0.0, false),
             (dense(Some(0.5), Some(0.0)), DENSE_VERTICES, 0.0, true),
@@ -1296,15 +1373,16 @@ mod tests {
             (SsspWeights { sum: f64::INFINITY, has_infinite: true, ..edge(WeightType::Float, 1.0) }, 3, 1.0, true),
             (SsspWeights { sum: f64::INFINITY, has_infinite: true, ..edge(WeightType::Float, 3e38) }, 3, 3e38, false),
             // A clique of 6,000 vertices and a path of 6,200 edges. Its end is
-            // at 6,201, and the reach is about 2,842.
-            (SsspWeights::unit(true, 36_006_200, None), 12_200, 2_841.0, true),
-            (SsspWeights::unit(true, 36_006_200, None), 12_200, 2_842.0, false),
-            (SsspWeights::unit(true, 36_006_200, Some(2_800.0)), 12_200, 2_799.0, true),
-            (SsspWeights::unit(true, 36_006_200, Some(6_000.0)), 12_200, 2_842.0, false),
+            // at 6,201, and the reach is about 5,421.
+            (SsspWeights::unit(true, 36_006_200, None), 12_200, 5_420.0, true),
+            (SsspWeights::unit(true, 36_006_200, None), 12_200, 5_421.0, false),
+            (SsspWeights::unit(true, 36_006_200, Some(5_400.0)), 12_200, 5_399.0, true),
+            (SsspWeights::unit(true, 36_006_200, Some(6_000.0)), 12_200, 5_421.0, false),
             // Every edge is dropped.
             (SsspWeights::unit(true, 36_006_200, Some(1.0)), 12_200, 0.0, true),
-            // The longest path of the largest graph within `max_steps`.
-            (SsspWeights::unit(true, 1 << 23, None), 5_000, 4_998.0, true),
+            // The longest path of the largest graphs within `max_steps`.
+            (SsspWeights::unit(true, 16_140_000, None), 5_000, 4_998.0, true),
+            (SsspWeights::unit(false, 10_140_000, None), 5_000, 4_998.0, true),
         ] {
             let search = search(weights, vertices);
             assert_eq!(search.finds_every_distance(farthest), expected, "{search:?} {farthest}");
@@ -1321,12 +1399,12 @@ mod tests {
             heaviest: Some(weight_type.max()),
             ..DENSE
         };
-        let too_far = "set a cutoff of at most 1.2608027e-2";
+        let too_far = "set a cutoff of at most 2.4440508e-2";
         let cast = "cast the weight column to DOUBLE";
         let divide = "divide every weight by the same number";
         let dense = |weight_type, sum| SsspWeights { weight_type, sum, heaviest: Some(3e38), ..DENSE };
         let over_path = ["over a path is too large", "FLOAT"];
-        let unit = "use cugraph_bfs, which counts the edges of the same paths, or set a cutoff of at most 2.8423164e3";
+        let unit = "use cugraph_bfs, which counts the edges of the same paths, or set a cutoff of at most 5.4214614e3";
         // The sum of the weights is within reach only with the smaller error of a
         // renumbered graph or of `DOUBLE`.
         let matching = SsspWeights { renumbered: false, edges: 16_700_000, sum: 1.0, heaviest: Some(1.0), ..DENSE };
@@ -1347,21 +1425,21 @@ mod tests {
                 DENSE_VERTICES,
                 "weight_sum_overflow",
                 over_path,
-                "set a cutoff of at most 3.4028235e38",
+                "set a cutoff of at most 3.40282346e38",
             ),
             (
                 dense(WeightType::Float, 6e38),
                 DENSE_VERTICES,
                 reason,
                 [steps, is],
-                "set a cutoff of at most 2.8601928e36",
+                "set a cutoff of at most 5.54444892e36",
             ),
             (
                 dense(WeightType::Double, f64::INFINITY),
                 DENSE_VERTICES,
                 reason,
                 [steps, is],
-                "set a cutoff of at most 1.511024285764453e306",
+                "set a cutoff of at most 2.930468547373382e306",
             ),
             (
                 matching,

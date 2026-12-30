@@ -87,7 +87,8 @@ The other numeric side-input columns, such as `mass` in
 
 Some functions reject a weight that they give no result for. The call fails with
 `graph_input_invalid`. Algeon checks the weights after it resolves duplicate
-edges.
+edges. With `duplicate_edges => 'sum'`, it also rejects a negative or NaN weight
+before it adds the weights, even if the sum is positive.
 
 | Function | Rejected weights |
 | --- | --- |
@@ -107,9 +108,10 @@ weights to `DOUBLE`, or multiply or divide every weight by the same number. The
 scores stay the same.
 
 With `duplicate_edges => 'sum'`, finite weights whose sum is too large for the
-type of the column also fail the call. For `cugraph_minimum_spanning_tree`, this
-is the sum without the signs, so that the order of the rows does not matter. The
-error names a change to make, such as a cast to `DOUBLE`.
+type of the column also fail the call. For `cugraph_minimum_spanning_tree`, the
+weights above zero and those below zero are added separately, and neither sum can
+be too large. The order of the rows then does not matter. The error names a
+change to make, such as a cast to `DOUBLE`.
 
 `cugraph_minimum_spanning_tree` accepts every weight, but with
 `duplicate_edges => 'sum'` the edges of one pair cannot have the weights
@@ -141,12 +143,16 @@ extra time for each of its edges: a search along a path of 200,000 edges took 99
 seconds.
 
 The steps can be shorter than the formula says, because cuGraph rounds when it
-adds the weights. Algeon therefore counts on half of the steps, which is 262,144.
-For `FLOAT` weights with `renumber => false` and more than 15 million edges,
-one thread can add all the weights, and the number falls as the edges increase.
-The call fails if a vertex that it has to report is farther away than that. If an edge has a very large weight such as `1e9` to mean
-"no road", leave the edge out, lower the weight, or set `cutoff`. The error
-message states the largest `cutoff` that the search can reach.
+adds the weights. Algeon therefore counts on fewer steps of the full length:
+about 508,000 for `DOUBLE` weights and for small graphs. For `FLOAT` weights, the
+number falls as the edges increase, to about 486,000 at 100 million edges. With
+`renumber => false`, one thread can add all the weights, and the number is about
+254,000 at 16.8 million edges.
+
+These steps cover a certain distance. The call fails if a vertex that it has to
+report is at that distance or farther. If an edge has a very large weight such as
+`1e9` to mean "no road", leave the edge out, lower the weight, or set `cutoff`.
+The error message states the largest `cutoff` that the search can reach.
 
 A heavy edge that the search does not need causes no error, for example an edge
 that no path from the source reaches. If a vertex that has a path from the source
@@ -154,8 +160,9 @@ got no distance, a `cutoff` beyond the last step or an infinite weight can also 
 the cause. Algeon cannot tell which, and the call fails.
 
 Without a `weight` column, every edge costs 1 and the same limit applies. It can
-only affect a graph with more than 8 million edges. Use `cugraph_bfs` for such a
-graph, which returns the same distances as integers.
+only affect a graph with more than 16 million edges, or more than 10 million with
+`renumber => false`. Use `cugraph_bfs` for such a graph, which returns the same
+distances as integers.
 
 An edge with an infinite weight counts as no edge. The call fails if the
 distance of a reachable vertex is too large for the type of the weights. The
