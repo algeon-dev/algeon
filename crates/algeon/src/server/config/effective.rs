@@ -17,7 +17,7 @@ use super::{
     },
     table_lookup,
 };
-use crate::server::backend::GpuDeviceMemoryLimit;
+use crate::backend::GpuDeviceMemoryLimit;
 
 /// `config` in the file schema. A leaf left `None` is unset and takes an
 /// automatic value. TLS paths come from `tls`, because the tonic config keeps

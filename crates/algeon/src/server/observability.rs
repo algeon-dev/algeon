@@ -14,13 +14,8 @@ use datafusion::{
 use query_runtime::observability::{AttemptDisposition, AttemptOutcome, QueryAttemptReport};
 use tonic::metadata::MetadataMap;
 
-use crate::server::{
-    adapter_error::{Error, ErrorSourceDiagnostics},
-    coordinator::{LiveQueryState, QueryTerminalOutcome},
-    error::{
-        ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY, ERROR_OPERATION_METADATA_KEY, ERROR_STATUS_METADATA_KEY,
-        status_source_diagnostics,
-    },
+use crate::{
+    error::{Error, ErrorSourceDiagnostics},
     native_exec::{contains_native_execution_wrapper, project_plan_for_display, write_operator_names},
     native_report::{
         NativeDataFusionExecutionMetrics, NativeDataFusionExecutionReport, NativeDataFusionExecutionTsvTemplate,
@@ -28,6 +23,13 @@ use crate::server::{
         NativeDataFusionRuntime, NativeDataFusionRuntimeOutcome,
     },
     planner::NativePlanningDiagnostics,
+    server::{
+        coordinator::{LiveQueryState, QueryTerminalOutcome},
+        error::{
+            ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY, ERROR_OPERATION_METADATA_KEY, ERROR_STATUS_METADATA_KEY,
+            status_source_diagnostics,
+        },
+    },
 };
 
 /// First line of every query stats payload. A retained artifact whose stats

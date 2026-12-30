@@ -9,19 +9,17 @@ use tonic::{
 };
 
 use crate::{
-    report::Blocking,
-    server::{
-        adapter_error::{
-            DataFusionErrorExt, Error, ErrorCode, ErrorKind, ErrorLogDiagnostics, ErrorSourceDiagnostics, ErrorStatus,
-            Facts, FailedStatement, breaks_line, classify,
-            client::{
-                client_actionable_kind, client_datafusion_error_message, client_message, datafusion_error_variant,
-                datafusion_failure,
-            },
-            message_can_quote_statement,
+    error::{
+        DataFusionErrorExt, Error, ErrorCode, ErrorKind, ErrorLogDiagnostics, ErrorSourceDiagnostics, ErrorStatus,
+        Facts, FailedStatement, breaks_line, classify,
+        client::{
+            client_actionable_kind, client_datafusion_error_message, client_message, datafusion_error_variant,
+            datafusion_failure,
         },
-        observability::CapturedError,
+        message_can_quote_statement,
     },
+    report::Blocking,
+    server::observability::CapturedError,
 };
 
 /// Flight SQL response metadata keys

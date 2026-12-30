@@ -46,7 +46,7 @@ pub(crate) use self::{
     },
 };
 use super::observability::CapturedQuery;
-use crate::server::planner::NativePlanningDiagnostics;
+use crate::planner::NativePlanningDiagnostics;
 
 pub(crate) struct QueryCoordinator {
     pub(crate) config: QueryCoordinatorConfig,

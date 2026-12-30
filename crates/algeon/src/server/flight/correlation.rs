@@ -87,23 +87,26 @@ mod correlation_tests {
     use tonic::metadata::MetadataMap;
 
     use super::*;
-    use crate::server::{
+    use crate::{
         attempt::AttemptOptions,
-        coordinator::{
-            CoordinatorArtifact, QueryTerminalOutcome, install_coordinator_render_probe,
-            test_support::{cpu_attempt_report, seal_attempt_observation},
-        },
-        error::{
-            ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY, ERROR_OPERATION_METADATA_KEY, ERROR_STATUS_METADATA_KEY,
-        },
-        flight::{
-            ActionCreatePreparedStatementRequest, CapturedError, Code, CommandStatementQuery,
-            CoordinatorExecutionTerminal, CoordinatorReportHandoffTerminal, DataFusionError, FlightDescriptor,
-            FlightSqlService, GET_ADMISSION_STATS_ACTION, GET_QUERY_RUNTIME_ARTIFACT_ACTION, GET_QUERY_STATS_ACTION,
-            GET_QUERY_STATS_SUMMARY_ACTION, Message, Owner, QueryAdmission, SessionContext,
-            datafusion_error_to_flight_error,
-            frame_limiter::MAX_FLIGHT_FRAME_BYTES,
-            service::{BoundedTestFlightSqlService, bounded_test_service},
+        server::{
+            coordinator::{
+                CoordinatorArtifact, QueryTerminalOutcome, install_coordinator_render_probe,
+                test_support::{cpu_attempt_report, seal_attempt_observation},
+            },
+            error::{
+                ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY, ERROR_OPERATION_METADATA_KEY,
+                ERROR_STATUS_METADATA_KEY,
+            },
+            flight::{
+                ActionCreatePreparedStatementRequest, CapturedError, Code, CommandStatementQuery,
+                CoordinatorExecutionTerminal, CoordinatorReportHandoffTerminal, DataFusionError, FlightDescriptor,
+                FlightSqlService, GET_ADMISSION_STATS_ACTION, GET_QUERY_RUNTIME_ARTIFACT_ACTION,
+                GET_QUERY_STATS_ACTION, GET_QUERY_STATS_SUMMARY_ACTION, Message, Owner, QueryAdmission, SessionContext,
+                datafusion_error_to_flight_error,
+                frame_limiter::MAX_FLIGHT_FRAME_BYTES,
+                service::{BoundedTestFlightSqlService, bounded_test_service},
+            },
         },
     };
 

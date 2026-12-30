@@ -12,13 +12,13 @@ use std::{
 use query_planning::plan::MlForestModelDigest;
 
 use super::registry::QueryRecord;
-use crate::server::{
-    adapter_error::{Error, ErrorCode},
+use crate::{
     attempt::QueryAttempt,
-    config::ServerObservabilityConfig,
-    flight::ParameterBinding,
-    observability::CapturedError,
-    shutdown_token::ShutdownCause,
+    error::{Error, ErrorCode},
+    server::{
+        config::ServerObservabilityConfig, flight::ParameterBinding, observability::CapturedError,
+        shutdown_token::ShutdownCause,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

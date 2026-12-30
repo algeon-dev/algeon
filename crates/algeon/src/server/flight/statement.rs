@@ -22,16 +22,14 @@ use super::{
     verify_flight_info_plan,
 };
 use crate::{
+    attempt::{AttemptOptions, QueryAttempt},
     error::Result as AdapterResult,
     gpu_functions::plan_statement,
     metadata_query::{
         metadata_proof_error, metadata_session_state, query_sources_are_metadata, run_metadata_on_datafusion,
         verify_metadata_query,
     },
-    server::{
-        attempt::{AttemptOptions, QueryAttempt},
-        coordinator::QueryKey,
-    },
+    server::coordinator::QueryKey,
 };
 
 pub(super) type ParsedFlightStatement = Result<DataFusionSqlStatement, DataFusionError>;

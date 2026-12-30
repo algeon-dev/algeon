@@ -16,21 +16,23 @@ use super::{
     arrow_flight_error_to_status_for_operation, attempt_refusal, datafusion_error_to_status_for_operation,
     explained_statement, table_type_to_flight_sql,
 };
-use crate::server::{
-    TableListRefresher,
-    adapter_error::Result as AdapterResult,
+use crate::{
     attempt::{AttemptOptions, QueryAttempt},
-    config::{ServerConfig, ServerObservabilityConfig},
-    copy::{CopyJob, CopyOutputs},
-    io_lifecycle::ServerIoLifecycle,
+    error::Result as AdapterResult,
+    server::{
+        TableListRefresher,
+        config::{ServerConfig, ServerObservabilityConfig},
+        copy::{CopyJob, CopyOutputs},
+        io_lifecycle::ServerIoLifecycle,
+    },
 };
 #[cfg(test)]
-use crate::server::{
-    auth::{AuthMode, TokenStore},
+use crate::{
     backend::{
         GpuBackend, GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy,
     },
     native_exec::{NativeExecutionConfig, SourceChunking},
+    server::auth::{AuthMode, TokenStore},
 };
 
 pub struct DatafusionAlgeonFlightSqlService {

@@ -14,7 +14,8 @@ use tonic_health::pb::{
     HealthCheckRequest, HealthCheckResponse, health_check_response::ServingStatus, health_server::Health,
 };
 
-use super::{backend::GpuBackend, flight::DatafusionAlgeonFlightSqlService};
+use super::flight::DatafusionAlgeonFlightSqlService;
+use crate::backend::GpuBackend;
 
 const FLIGHT_SERVICE_NAME: &str = FlightServiceServer::<DatafusionAlgeonFlightSqlService>::NAME;
 

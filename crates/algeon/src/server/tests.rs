@@ -19,13 +19,12 @@ use tracing_subscriber::fmt::{MakeWriter, Subscriber as FmtSubscriber};
 
 use super::*;
 use crate::{
+    attempt::AttemptOptions,
+    backend::{GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy},
     closing_backend::ClosingBackend,
-    server::{
-        adapter_error::ErrorCode,
-        backend::{GpuDeviceConfig, GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy},
-        native_exec::{NativeExecutionConfig, SourceChunking},
-        planner::{GpuExecutionMode, NativeOptimizerConfig},
-    },
+    error::{Error, ErrorCode},
+    native_exec::{NativeExecutionConfig, SourceChunking},
+    planner::{GpuExecutionMode, NativeOptimizerConfig},
     session::RECOMMENDED_METADATA_CACHE_LIMIT_BYTES,
 };
 
@@ -171,7 +170,7 @@ fn shutdown_closes_native_admission_before_coordinator_terminalization() {
 
     let coordinator_live = after_closing_admission(&admission, || {
         let error = backend
-            .begin_attempt(attempt::AttemptOptions::default())
+            .begin_attempt(AttemptOptions::default())
             .expect_err("native QueryService must be closed before coordinator shutdown begins");
         assert_eq!(error.code(), ErrorCode::Cancelled);
         drop(register_probe("before-shutdown").expect("coordinator remains live until admission is closed"));
@@ -221,7 +220,7 @@ async fn shutdown_supervisor_propagates_native_admission_cleanup_timeout() {
     let mut config = bounded_config(1);
     config.observability.shutdown_grace = Duration::from_millis(20);
     let backend = runtime_backend(1);
-    let _live_attempt = backend.begin_attempt(attempt::AttemptOptions::default()).unwrap();
+    let _live_attempt = backend.begin_attempt(AttemptOptions::default()).unwrap();
     let admission = Arc::new(admission::QueryAdmission::from_backend(&backend));
     let coordinator = coordinator::QueryCoordinator::new(coordinator::QueryCoordinatorConfig::from_observability(
         &config.observability,
@@ -573,7 +572,7 @@ fn startup_rejection_of_a_configuration_prints_the_setting_value_and_accepted_ra
         error.message()
     );
 
-    let other = backend_build_error(adapter_error::Error::new(ErrorCode::Internal, "algeon_datafusion.test", "boom"));
+    let other = backend_build_error(Error::new(ErrorCode::Internal, "algeon_datafusion.test", "boom"));
     assert_eq!(other.message(), "failed to initialize query service admission");
 }
 

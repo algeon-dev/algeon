@@ -25,10 +25,10 @@ use url::Url;
 
 use super::{
     Result, ServerError,
-    backend::GpuBackend,
     config::{ServerOtlpConfig, install_rustls_crypto_provider},
 };
 use crate::{
+    backend::GpuBackend,
     build_info::build_info,
     observability::{
         BackendMetricAttribute, BackendMetricAttributeValue, BackendMetricDescriptor, BackendMetricKind,

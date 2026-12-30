@@ -16,7 +16,7 @@ use super::{
         QueryPhase, QueryTerminal, RetainedUnavailableReason,
     },
 };
-use crate::server::attempt::QueryAttempt;
+use crate::attempt::QueryAttempt;
 
 impl QueryCoordinator {
     pub(crate) fn consume_ticket(

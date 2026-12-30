@@ -4,7 +4,7 @@ use super::{
     ConfigSources, NativeExecutionConfig, NativeOptimizerConfig, Result, SourceChunkPlanningMode, SourceChunking,
     SourceSchedulerPolicy, StatisticalAggregateExecutionMode, file::ServerNativeFileConfig,
 };
-use crate::server::{native_exec::S3SourceStorageProfile, planner::GpuExecutionMode};
+use crate::{native_exec::S3SourceStorageProfile, planner::GpuExecutionMode};
 
 pub(super) fn native_optimizer_config(
     file: &ServerNativeFileConfig,

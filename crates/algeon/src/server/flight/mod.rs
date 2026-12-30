@@ -38,7 +38,6 @@ use tonic::{Code, Request, Response, Status, Streaming, metadata::MetadataValue}
 use tracing::Instrument;
 
 use super::{
-    adapter_error::FailedStatement,
     admission::QueryAdmission,
     auth::{AuthInterceptor, handle_handshake},
     cancel::QueryCancellation,
@@ -52,9 +51,9 @@ use super::{
     observability::{CapturedError, QueryStatsView},
     shutdown_token::ServerShutdownToken,
 };
-use crate::server::{
-    adapter_error::{DataFusionErrorExt, Error, ErrorCode, ErrorLogDiagnostics},
+use crate::{
     cuml_sql::forest_model_digests,
+    error::{DataFusionErrorExt, Error, ErrorCode, ErrorLogDiagnostics, FailedStatement},
     gpu_coverage::{ExplainGpuOutputMode, coverage_batch, coverage_schema, parse_explain_gpu, validate_query},
     planner::native::{Invocation, InvocationExecution},
 };

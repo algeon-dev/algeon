@@ -12,9 +12,9 @@ use query_planning::error::{QueryError, QueryErrorCode};
 use query_runtime::runtime::IoLifecycle;
 use tokio::task::spawn_blocking;
 
-use crate::server::{
-    adapter_error::Error as AdapterError,
-    error::{Result, ServerError},
+use crate::{
+    error::Error as AdapterError,
+    server::error::{Result, ServerError},
 };
 
 /// Owns one server generation's native Parquet I/O gate and KvikIO drain.
