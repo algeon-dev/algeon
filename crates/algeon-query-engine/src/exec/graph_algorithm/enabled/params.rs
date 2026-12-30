@@ -21,7 +21,7 @@ use query_planning::plan::{
     GraphAlgorithmSpec, GraphBetweennessCentralityParams, GraphBfsParams, GraphEcgParams,
     GraphEdgeBetweennessCentralityParams, GraphEigenvectorCentralityParams, GraphForceAtlas2Params, GraphHitsParams,
     GraphKCoreParams, GraphKatzCentralityParams, GraphLeidenParams, GraphLouvainParams, GraphPageRankParams,
-    GraphSpectralClusteringParams, GraphSsspParams,
+    GraphSpectralClusteringParams,
 };
 
 use super::{QueryError, QueryErrorCode, Result, map_cugraph_error};
@@ -287,9 +287,8 @@ pub(super) fn force_atlas2_params(params: &GraphForceAtlas2Params) -> Result<For
     })
 }
 
-pub(super) fn sssp_params(params: &GraphSsspParams) -> Result<SsspParams> {
-    let cutoff = params
-        .cutoff
+pub(super) fn sssp_params(cutoff: Option<f64>) -> Result<SsspParams> {
+    let cutoff = cutoff
         .map(|value| {
             NonNegativeF64::new(value)
                 .map_err(map_cugraph_error("query_engine.graph_algorithm.sssp_params", "invalid cuGraph SSSP cutoff"))

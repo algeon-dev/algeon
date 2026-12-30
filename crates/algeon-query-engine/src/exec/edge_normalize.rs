@@ -469,7 +469,7 @@ fn apply_duplicate_rule(
             let summed = sum_duplicate_edges(frame, spec, keys, node_id, overrides)?;
             #[cfg(feature = "cugraph")]
             if let Some(reader) = weight_reader {
-                validate_summed_duplicate_weights(runtime, reader, frame, &summed)?;
+                validate_summed_duplicate_weights(runtime, reader, keys, frame, &summed)?;
             }
             // Without cuGraph, the graph task after this one fails.
             #[cfg(not(feature = "cugraph"))]

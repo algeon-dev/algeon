@@ -105,9 +105,9 @@ The first three reasons also have the subject, the relation and the field.
 
 | `x-algeon-reason` | Meaning | `x-algeon-remedy-code` |
 | --- | --- | --- |
-| `weight_out_of_range` | A weight or value is negative, NaN or infinite, and the function [does not accept it](../cugraph/graph-inputs.mdx#weight-range). | `filter_invalid_values` |
-| `weight_sum_overflow` | The sum of the weights or values, or of the squared weights for cosine similarity, is too large for the type in which the function adds them. | `cast_to_double` if a cast is enough, otherwise `scale_down_values` |
-| `distance_step_too_small` | An SSSP step can be [too small to change a distance](../cugraph/graph-inputs.mdx#sssp-weights). | `cast_to_double` if a cast is enough. Otherwise none, because the change depends on the weights, and the error message names it. |
+| `weight_out_of_range` | The function [does not accept a weight or value](../cugraph/graph-inputs.mdx#weight-range). It is negative, NaN, infinite or too small, or no `personalization` value is above zero. | For a weight that is too small, `cast_to_double` if a cast is enough, otherwise `scale_up_values`. `provide_positive_value` if no value is above zero. Otherwise `filter_invalid_values`. |
+| `weight_sum_overflow` | The sum of the weights, of the squared weights for cosine similarity, or of the weights of a path for SSSP is too large for the type in which the function adds them. | `cast_to_double` if a cast is enough, otherwise `scale_down_values` |
+| `distance_step_too_small` | The steps of an SSSP search are [too small to reach every vertex](../cugraph/graph-inputs.mdx#sssp-weights), or have no length. | `cast_to_double` if a cast is enough. Otherwise none, because the change depends on the weights, and the error message names it. |
 | `positions_not_finite` | ForceAtlas2 computed a position that is NaN or infinite. | `reduce_layout_values` |
 | `duplicate_edges` | Edges repeat a vertex pair, and the call has [no rule for them](../cugraph/graph-inputs.mdx#duplicate-edges). | `resolve_duplicate_edges` |
 | `initial_positions_incomplete` | The ForceAtlas2 `initial_positions` have more or fewer vertices than the graph. | `complete_initial_positions` |
@@ -119,8 +119,9 @@ The first three reasons also have the subject, the relation and the field.
 `x-algeon-remedy` has the sentence for the code.
 
 A `FLOAT` weight column for `cugraph_sssp` with values such as 1e-40 needs only the
-cast. `scale_down_values` keeps the result of a function that compares weights
-with each other. A ForceAtlas2 layout depends on their size and changes.
+cast. `scale_down_values` and `scale_up_values` keep the result of a function
+that compares weights with each other. A ForceAtlas2 layout depends on their size
+and changes.
 
 A remedy is advice for changing the query. For a query that started, follow
 the [sealed retry advice](../integration/handling-errors.mdx#retry-and-recovery-are-evidence-based).

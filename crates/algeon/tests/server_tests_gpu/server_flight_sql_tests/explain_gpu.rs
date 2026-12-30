@@ -925,6 +925,15 @@ async fn a_call_rejected_for_its_values_states_the_facts_of_a_planning_rejection
             )),
         },
         Case {
+            function: "cugraph_pagerank",
+            options: "",
+            rejected: "CAST('1e-310' AS DOUBLE) AS weight FROM pairs",
+            corrected: "CAST('1e-310' AS DOUBLE) * 1e200 AS weight FROM pairs",
+            reason: "weight_out_of_range",
+            names_the_column: true,
+            remedy: Ok(("scale_up_values", "Multiply every value in the column by the same large number.")),
+        },
+        Case {
             function: "cugraph_sssp",
             options: ", source_vertex => 1",
             rejected: "CAST(0 AS DOUBLE) AS weight FROM pairs",
@@ -1058,7 +1067,15 @@ async fn a_call_rejected_for_its_values_states_the_facts_of_a_planning_rejection
     };
     let float = "CAST(s AS FLOAT)";
     for (rejected, corrected, function, reason, relation_role, field, remedy) in [
-        (personalized("0"), personalized("1"), "cugraph_personalized_pagerank", None, None, None, None),
+        (
+            personalized("0"),
+            personalized("1"),
+            "cugraph_personalized_pagerank",
+            Some("weight_out_of_range"),
+            Some("personalization"),
+            None,
+            Some("provide_positive_value"),
+        ),
         (
             graph("cugraph_bfs(EDGES pairs), source_vertex => 99)"),
             graph("cugraph_bfs(EDGES pairs), source_vertex => 1)"),

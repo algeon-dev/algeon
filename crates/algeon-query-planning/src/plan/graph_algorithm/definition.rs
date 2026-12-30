@@ -481,16 +481,23 @@ impl GraphOperationDefinition {
     ///   squares. An infinite sum at one vertex makes scores NaN or zero. The
     ///   domain takes the sum over the whole relation, which bounds the sum of
     ///   every vertex, so it also excludes some weights with correct scores.
+    ///   The executor also rejects a weight above zero that is not a normal
+    ///   number of its type, and for cosine one whose square is not. Their sums
+    ///   lose digits or become zero, which gives wrong scores.
     /// - ForceAtlas2 multiplies an attraction by the weight raised to
     ///   `edge_weight_influence`. A negative weight turns the attraction into a
     ///   repulsion that grows without bound, and an infinite one gives NaN
     ///   coordinates. An influence of zero makes the factor 1 for every weight.
     ///   A finite sum does not guarantee finite coordinates, so the executor
     ///   also checks the result.
-    /// - An infinite weight leaves an SSSP distance infinite, which SSSP
-    ///   reports as unreachable. The executor also rejects weights with which
-    ///   the search may not end, which depends on the size of the graph.
-    /// - A minimum spanning tree only compares and adds weights.
+    /// - SSSP drops an edge with an infinite weight, so it reports a vertex
+    ///   behind it as unreachable. The search advances by a multiple of the
+    ///   mean weight. The executor rejects weights with which it could not
+    ///   advance, bounds the number of steps, and rejects a call for a vertex
+    ///   that may be farther away than the last step.
+    /// - A minimum spanning tree only compares and adds weights. The executor
+    ///   rejects duplicate edges whose weights have no sum, such as infinity
+    ///   and negative infinity.
     pub fn weight_domain(&self, params: &GraphAlgorithmParams) -> GraphWeightDomain {
         match (self.algorithm, params) {
             (GraphAlgorithm::ForceAtlas2, GraphAlgorithmParams::ForceAtlas2(params))

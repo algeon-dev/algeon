@@ -15,7 +15,7 @@ use super::{
     edge_betweenness_centrality_params, eigenvector_centrality_params, hits_params, katz_centrality_params,
     map_cugraph_error, normalize_graph_result_schema, pagerank_params, personalized_pagerank_params, project_edge_list,
     rename_result_columns, run_with_accounted_resident_cugraph_graph, run_with_cugraph_graph, table_graph_options,
-    validation::validate_personalization_values,
+    validation::scaled_personalization_values,
 };
 
 pub(super) fn execute_pagerank(
@@ -612,11 +612,8 @@ where
     W: CudfType + CugraphElement,
 {
     let vertices = personalization_series(personalization_frame, &personalization.vertex, "personalization_vertex")?;
-    let values = personalization_values_series::<W>(personalization_frame, &personalization.value, runtime)?;
     validate_personalization_series(&vertices, "personalization_vertex")?;
-    validate_personalization_series(&values, "personalization_value")?;
-    let supplied = personalization_series(personalization_frame, &personalization.value, "personalization_value")?;
-    validate_personalization_values(runtime, spec, &personalization.value, supplied, &values)?;
+    let values = personalization_values_series::<W>(personalization_frame, &personalization.value, runtime, spec)?;
     let vertex_slice = personalization_device_slice::<V>(&vertices, "personalization_vertex")?;
     let value_slice = personalization_device_slice::<W>(&values, "personalization_value")?;
     let vertex_view = personalization_device_view::<V>(&vertex_slice, "personalization_vertex")?;
@@ -640,9 +637,19 @@ where
     })
 }
 
-fn personalization_values_series<W>(frame: &DataFrame, column: &str, runtime: &cudf::Runtime) -> Result<cudf::Series>
-where W: CudfType + CugraphElement {
+/// The checked and scaled personalization values in the type of the graph
+/// weights.
+fn personalization_values_series<W>(
+    frame: &DataFrame,
+    column: &str,
+    runtime: &cudf::Runtime,
+    spec: &GraphAlgorithmSpec,
+) -> Result<cudf::Series>
+where
+    W: CudfType + CugraphElement,
+{
     let values = personalization_series(frame, column, "personalization_value")?;
+    validate_personalization_series(&values, "personalization_value")?;
     let target = match W::data_type() {
         CugraphDataType::Float32 => cudf::TypeId::Float32,
         CugraphDataType::Float64 => cudf::TypeId::Float64,
@@ -656,9 +663,6 @@ where W: CudfType + CugraphElement {
         )
         .with_fact("column", column)
     })?;
-    if dtype.id() == target {
-        return Ok(values);
-    }
     if !matches!(dtype.id(), cudf::TypeId::Float32 | cudf::TypeId::Float64) {
         return Err(QueryError::new(
             QueryErrorCode::UnsupportedType,
@@ -667,6 +671,12 @@ where W: CudfType + CugraphElement {
         )
         .with_fact("column", column)
         .with_fact("dtype", format!("{dtype:?}")));
+    }
+    // Narrowing comes after the check and the scaling, because it can turn a
+    // value into zero or infinity.
+    let values = scaled_personalization_values(runtime, spec, column, values)?;
+    if dtype.id() == target {
+        return Ok(values);
     }
     let overrides = runtime.exec();
     values.on(overrides).astype(CudfDataType::new(target)).map_err(|error| {

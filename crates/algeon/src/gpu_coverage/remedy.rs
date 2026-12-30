@@ -69,6 +69,20 @@ const SCALE_DOWN_VALUES: QueryGpuRemedy = QueryGpuRemedy::new(
     "Divide every value in the column by the same large number. A ForceAtlas2 layout changes with the size of its weights.",
 );
 
+/// Values of a relation column that are too small for their type.
+const SCALE_UP_VALUES: QueryGpuRemedy = QueryGpuRemedy::new(
+    "scale_up_values",
+    QueryGpuRemedyKind::UserAction,
+    "Multiply every value in the column by the same large number.",
+);
+
+/// A relation column without a value above zero.
+const PROVIDE_POSITIVE_VALUE: QueryGpuRemedy = QueryGpuRemedy::new(
+    "provide_positive_value",
+    QueryGpuRemedyKind::UserAction,
+    "Give at least one row a value above zero.",
+);
+
 /// A ForceAtlas2 layout whose forces are too large for `FLOAT`.
 const REDUCE_LAYOUT_VALUES: QueryGpuRemedy = QueryGpuRemedy::new(
     "reduce_layout_values",
@@ -92,9 +106,11 @@ const COMPLETE_INITIAL_POSITIONS: QueryGpuRemedy = QueryGpuRemedy::new(
 
 /// The remedies of [`remedy_of_rejected_values`] that no other rejection has.
 #[cfg(test)]
-pub(super) const RUN_TIME_REMEDIES: [QueryGpuRemedy; 5] = [
+pub(super) const RUN_TIME_REMEDIES: [QueryGpuRemedy; 7] = [
     FILTER_INVALID_VALUES,
     SCALE_DOWN_VALUES,
+    SCALE_UP_VALUES,
+    PROVIDE_POSITIVE_VALUE,
     REDUCE_LAYOUT_VALUES,
     RESOLVE_DUPLICATE_EDGES,
     COMPLETE_INITIAL_POSITIONS,
@@ -108,7 +124,9 @@ pub(super) const RUN_TIME_REMEDIES: [QueryGpuRemedy; 5] = [
 /// the engine chose one, and otherwise the message of the engine states it.
 pub(crate) fn remedy_of_rejected_values(reason: &str, code: Option<&str>) -> Option<QueryGpuRemedy> {
     match (code, reason) {
-        (Some(code), _) => (code == CAST_TO_DOUBLE.code).then_some(CAST_TO_DOUBLE),
+        (Some(code), _) => {
+            [CAST_TO_DOUBLE, SCALE_UP_VALUES, PROVIDE_POSITIVE_VALUE].into_iter().find(|remedy| remedy.code == code)
+        },
         (None, "weight_out_of_range") => Some(FILTER_INVALID_VALUES),
         (None, "weight_sum_overflow") => Some(SCALE_DOWN_VALUES),
         (None, "positions_not_finite") => Some(REDUCE_LAYOUT_VALUES),
