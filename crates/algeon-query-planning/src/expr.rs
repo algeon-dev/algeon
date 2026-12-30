@@ -326,7 +326,9 @@ pub enum Expr {
     /// SQL `IS DISTINCT FROM` null-aware comparison.
     ///
     /// Unlike ordinary inequality this always produces a non-null boolean:
-    /// two nulls are not distinct, and exactly one null is distinct.
+    /// two nulls are not distinct, and exactly one null is distinct. Every
+    /// `NaN` is one value, not distinct from another `NaN` whatever its bits,
+    /// and `-0.0` is not distinct from `0.0`.
     IsDistinctFrom {
         /// Left comparison operand.
         left: Box<Expr>,
@@ -335,8 +337,9 @@ pub enum Expr {
     },
     /// SQL `IS NOT DISTINCT FROM` null-aware comparison.
     ///
-    /// Unlike ordinary equality this always produces a non-null boolean:
-    /// two nulls are not distinct and therefore compare true.
+    /// The negation of [`Self::IsDistinctFrom`]. Unlike ordinary equality this
+    /// always produces a non-null boolean: two nulls are not distinct and
+    /// therefore compare true, and so do two `NaN`.
     IsNotDistinctFrom {
         /// Left comparison operand.
         left: Box<Expr>,

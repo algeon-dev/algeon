@@ -95,12 +95,8 @@ pub(crate) fn lower_expr(expr: &Expr) -> Result<CudfExpr> {
         Expr::UnaryMath { op, expr, output_type } => lower_unary_math(*op, expr, output_type),
         Expr::Round { expr, decimal_places, output_type } => lower_round(expr, *decimal_places, output_type),
         Expr::InList { expr, list, negated } => lower_in_list(expr, list, *negated),
-        Expr::IsDistinctFrom { left, right } => {
-            Ok(cudf_binary_expr(lower_expr(left)?, BinaryOperator::NullNotEquals, lower_expr(right)?))
-        },
-        Expr::IsNotDistinctFrom { left, right } => {
-            Ok(cudf_binary_expr(lower_expr(left)?, BinaryOperator::NullEquals, lower_expr(right)?))
-        },
+        Expr::IsDistinctFrom { left, right } => Ok(lower_expr(left)?.is_distinct_from(lower_expr(right)?)),
+        Expr::IsNotDistinctFrom { left, right } => Ok(lower_expr(left)?.is_not_distinct_from(lower_expr(right)?)),
         Expr::Case { branches, else_expr } => lower_case(branches, else_expr),
         Expr::Extract { field, expr } => lower_extract(*field, expr),
         Expr::DateTrunc { field, expr, output_type } => lower_date_trunc(*field, expr, output_type),

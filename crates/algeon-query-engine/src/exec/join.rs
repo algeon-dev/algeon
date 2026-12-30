@@ -11,7 +11,7 @@ use query_planning::plan::{JoinNullEquality, JoinSide, JoinType};
 
 use super::{
     ArrowDataType, BinaryOp, Exec, ExecutionContext, Expr, JoinNode, LiteralValue, QueryError, QueryErrorCode, Result,
-    col, cudf_query_error,
+    Schema, col, cudf_query_error,
 };
 
 mod output;
@@ -23,7 +23,7 @@ pub(super) use output::{
     reorder_projected_cross_join_output, select_join_input, select_join_key_columns,
 };
 pub(super) use residual::{
-    JoinResidualColumns, lower_join_residual_predicate, residual_input_columns, right_divisor_columns,
+    JoinResidualColumns, ResidualInput, lower_join_residual_predicate, residual_input_columns, right_divisor_columns,
 };
 
 /// Rejects join specs no native executor can run.

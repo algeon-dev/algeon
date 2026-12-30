@@ -13,15 +13,15 @@ use arrow::datatypes::{DataType, Schema};
 use super::expr::{expr_family, expr_is_interval_arithmetic};
 use crate::{
     datatypes::{is_ast_arithmetic_type, is_ast_cast},
-    expr::{BinaryOp, ColumnQualifier, Expr, LiteralValue, fixed_day_date_offset, input_column_type},
+    expr::{BinaryOp, ColumnQualifier, ColumnRef, Expr, LiteralValue, fixed_day_date_offset, input_column_type},
     plan::{JoinNode, JoinType},
     validation::{is_integral_type, is_string_type},
 };
 
-/// Most intermediate results a residual may hold at once
-/// ([`order_join_ast_operands`]) in a keyed join. cuDF keeps them in the shared
-/// memory of a GPU block, 48 KiB, which its 128 threads divide. A result takes
-/// 16 bytes where a column can be NULL.
+/// Most intermediate results a residual may hold at once ([`join_ast_form`]) in
+/// a keyed join. cuDF keeps them in the shared memory of a GPU block, 48 KiB,
+/// which its 128 threads divide. A result takes 16 bytes where a column can be
+/// NULL.
 const MAX_KEYED_INTERMEDIATES: usize = 48 * 1024 / (128 * 16);
 
 /// [`MAX_KEYED_INTERMEDIATES`] for a join without a key, whose kernel also
@@ -63,19 +63,55 @@ pub(crate) fn join_residual_refusal<'j>(join: &'j JoinNode, inputs: &[&Schema]) 
         JoinType::Full => return None,
         _ => MAX_KEYED_INTERMEDIATES,
     };
-    (order_join_ast_operands(residual.clone()).1 > limit)
+    (join_ast_form(residual.clone(), &|column| input_column_type(inputs, column)).1 > limit)
         .then_some(AstResidualRefusal { rule: "join_residual_nesting_exceeds_kernel_memory", expression: residual })
 }
 
-/// `expr` with the operands of each commutative operator ordered so that the
-/// one that needs more intermediates comes first, and the number `expr` needs.
+/// The residual `expr` as the join AST evaluates it, and the number of
+/// intermediates it needs. `column_type` types the columns of both inputs.
 ///
-/// cuDF evaluates operands left to right and holds the result of every
-/// operator that waits for its other operand. `a OR (b AND (c OR ...))` needs
-/// one more per level as written and at most two in this order. The engine
-/// lowers residuals in this order, so `join_residual_refusal` counts what
-/// the kernel allocates.
-pub fn order_join_ast_operands(expr: Expr) -> (Expr, usize) {
+/// In the returned expression a null-aware comparison is one libcudf
+/// `NULL_EQUAL` or its negation. libcudf takes two `NaN` as unequal there, so a
+/// comparison of floating-point operands is expanded into operators that give
+/// the result of [`Expr::IsNotDistinctFrom`].
+///
+/// The operands of each commutative operator are ordered so that the one that
+/// needs more intermediates comes first. cuDF evaluates operands left to right
+/// and holds the result of every operator that waits for its other operand.
+/// `a OR (b AND (c OR ...))` needs one more per level as written, and in this
+/// order one more than its operand that needs the most.
+///
+/// The engine lowers this form, so `join_residual_refusal` counts what the
+/// kernel allocates.
+pub fn join_ast_form(mut expr: Expr, column_type: &dyn Fn(&ColumnRef) -> Option<DataType>) -> (Expr, usize) {
+    expand_float_null_aware_comparisons(&mut expr, column_type);
+    order_join_ast_operands(expr)
+}
+
+/// Replaces `a IS NOT DISTINCT FROM b` over floating-point operands by
+/// `a IS NOT DISTINCT FROM b OR (isnan(a) AND isnan(b))`, and
+/// `a IS DISTINCT FROM b` by its negation.
+///
+/// The AST has no `NaN` test, but only a `NaN` is unequal to itself under
+/// `NULL_EQUAL`, whose result is never NULL. No operand the AST accepts can
+/// fail or change between two reads ([`ast_residual_type`]), so each is read
+/// three times.
+fn expand_float_null_aware_comparisons(expr: &mut Expr, column_type: &dyn Fn(&ColumnRef) -> Option<DataType>) {
+    for child in expr.children_mut() {
+        expand_float_null_aware_comparisons(child, column_type);
+    }
+    let (Expr::IsDistinctFrom { left, right } | Expr::IsNotDistinctFrom { left, right }) = &*expr else { return };
+    if !left.data_type(column_type).is_some_and(|data_type| data_type.is_floating()) {
+        return;
+    }
+    let is_nan = |operand: &Expr| Expr::is_distinct_from(operand.clone(), operand.clone());
+    let both_nan = Expr::binary(is_nan(left), BinaryOp::And, is_nan(right));
+    let equal = Expr::is_not_distinct_from(left.as_ref().clone(), right.as_ref().clone());
+    let not_distinct = Expr::binary(both_nan, BinaryOp::Or, equal);
+    *expr = if matches!(expr, Expr::IsDistinctFrom { .. }) { Expr::Not(Box::new(not_distinct)) } else { not_distinct };
+}
+
+fn order_join_ast_operands(expr: Expr) -> (Expr, usize) {
     let unary = |inner: Box<Expr>| {
         let (inner, intermediates) = order_join_ast_operands(*inner);
         (Box::new(inner), intermediates.max(1))
@@ -352,9 +388,42 @@ mod tests {
                 }
             })
         };
-        let (ordered, intermediates) = order_join_ast_operands(nest(false));
+        let integers = |_: &ColumnRef| Some(DataType::Int64);
+        let (ordered, intermediates) = join_ast_form(nest(false), &integers);
         assert_eq!(intermediates, 2);
         assert_eq!(ordered.columns().last().unwrap().name(), "a");
-        assert_eq!(order_join_ast_operands(nest(true)).0, nest(true));
+        assert_eq!(join_ast_form(nest(true), &integers).0, nest(true));
+    }
+
+    /// A floating-point comparison needs one intermediate more than the single
+    /// null-aware comparison that every other type keeps.
+    #[test]
+    fn null_aware_comparisons_test_for_nan_only_on_floating_point_operands() {
+        let column = |input| Expr::input_column(input, "x", "x");
+        // Holds the sum of each level while the level below runs.
+        let nested = |depth: usize| {
+            let sum = Expr::binary(column(0), BinaryOp::Add, column(1));
+            (0..depth).fold(column(0), |inner, _| Expr::binary(sum.clone(), BinaryOp::Subtract, inner))
+        };
+        for (value_type, extra) in [
+            (DataType::Float32, 1),
+            (DataType::Float64, 1),
+            (DataType::Int64, 0),
+            (DataType::Decimal128(12, 2), 0),
+            (DataType::Utf8, 0),
+        ] {
+            let types = |_: &ColumnRef| Some(value_type.clone());
+            for (depth, one_comparison) in [(0, 1), (1, 1), (3, 3)] {
+                let distinct = Expr::is_distinct_from(nested(depth), column(1));
+                let equal = Expr::is_not_distinct_from(nested(depth), column(1));
+                for comparison in [distinct, equal] {
+                    let (form, intermediates) = join_ast_form(comparison.clone(), &types);
+                    assert_eq!(intermediates, one_comparison + extra, "{comparison} over {value_type}");
+                    if extra == 0 {
+                        assert_eq!(form, comparison, "{value_type}");
+                    }
+                }
+            }
+        }
     }
 }

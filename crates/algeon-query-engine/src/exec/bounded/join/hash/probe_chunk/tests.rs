@@ -14,7 +14,7 @@ use arrow::{
 };
 use cudf::testing::run_named_cases;
 use query_planning::{
-    capability::{JoinForm, JoinStrategy},
+    capability::JoinStrategy,
     error::{QueryError, QueryErrorCode},
     expr::ColumnRef,
     plan::{JoinKey, JoinOutputColumn, JoinSpec, JoinType},
@@ -81,7 +81,7 @@ fn pulled_join(
         execution,
         node_id,
         node,
-        JoinForm::KeyedEqui,
+        None,
         JoinStrategy::ReusableHashEqui,
         PlanningPolicy::default().keyed_hash_join,
         build_input,

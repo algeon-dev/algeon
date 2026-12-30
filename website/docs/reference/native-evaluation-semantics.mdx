@@ -61,10 +61,10 @@ query only on the GPU.
 
 ## Null-aware comparisons
 
-`a IS NOT DISTINCT FROM b` is true when both operands are `NULL` or both hold
-equal values. `a IS DISTINCT FROM b` is its negation. Neither returns `NULL`.
-In a join condition both run while the join matches rows, so outer and anti
-joins keep the rows they leave unmatched.
+`a IS NOT DISTINCT FROM b` is true when both operands are `NULL`, both are
+`NaN` or both hold equal values. `a IS DISTINCT FROM b` is its negation. Neither
+returns `NULL`. In a join condition both run while the join matches rows, so
+outer and anti joins keep the rows they leave unmatched.
 
 ## Floating-point comparisons
 
@@ -76,17 +76,13 @@ fails on DataFusion.
 
 `NaN` does not compare as it does on DataFusion.
 
-| Evaluated in | `NaN` on the GPU | `NaN` on DataFusion |
+| Comparison | `NaN` on the GPU | `NaN` on DataFusion |
 | --- | --- | --- |
-| Projections, filters and join conditions | Equal to no value, itself included, and neither less nor greater than any value. `NaN IS DISTINCT FROM NaN` is true. | Equal to a `NaN` with the same bits. A `NaN` sorts above every number, or below every number if its sign bit is set. |
-| Equality keys of a join, `GROUP BY` keys, `INTERSECT` and `EXCEPT` | Equal to every `NaN`. | Equal to a `NaN` with the same bits. |
+| `=`, `<>`, `<` and the like in projections, filters and join conditions | Equal to no value, itself included, and neither less nor greater than any value. | Equal to a `NaN` with the same bits. A `NaN` sorts above every number, or below every number if its sign bit is set. |
+| `IS [NOT] DISTINCT FROM`, equality keys of a join, `GROUP BY` keys, `INTERSECT` and `EXCEPT` | Equal to every `NaN`. | Equal to a `NaN` with the same bits. |
 
-DataFusion makes a top-level `IS NOT DISTINCT FROM` an equality key when the
-join has no `=` between its two inputs. The comparison then follows the second
-row, as `=` does. Elsewhere in a join, `IS [NOT] DISTINCT FROM` is a condition
-and follows the first row. With
-`a LEFT JOIN b ON a.k = b.k AND a.x IS DISTINCT FROM b.x`, a `NaN` in `a.x`
-matches a `NaN` in `b.x`. On DataFusion it does not if both have the same bits.
+A top-level `=` between the two inputs of a join is an equality key, so
+`a JOIN b ON a.x = b.x` matches a `NaN` to a `NaN`.
 
 ## Percentiles, collected and selected values {/* #percentiles-and-collected-values */}
 
@@ -167,8 +163,8 @@ branches. The join stays on DataFusion above that limit, and the
 The evaluator that runs while matching keeps each result that waits for another
 operand in a small memory area of the GPU. A condition can need 24 such results
 in a join with equality keys and 21 in a join without. `FULL` joins with
-equality keys have no such limit. A chain of `AND` or `OR` needs two, whatever
-its length. Only deep nesting such as `a * b - (c * d - (e * f - ...))` reaches
+equality keys have no such limit. A chain of `AND` or `OR` over simple
+comparisons needs two or three, whatever its length. Only deep nesting such as `a * b - (c * d - (e * f - ...))` reaches
 the limit. Above it, an inner or semi join that can check pairs after matching
 does so, and any other join stays on DataFusion.
 

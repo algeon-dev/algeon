@@ -12,7 +12,7 @@ use super::{
     Field, FilterNode, GpuDataFrame, GpuFilteredJoinBuildHandle, GpuHashJoinBuildHandle, GpuResidentInputMap,
     GpuResidentSource, JoinNode, JoinOutputColumn, JoinSide, JoinType, LimitNode, LimitSpec, LocalParquetSource,
     MemoryControlPolicy, NodeId, NullAwareAntiProbe, ProjectionNode, QueryError, QueryErrorCode, QueryOutput,
-    QueryPlan, Result, RetryFacts, SortNode, SourceChunk, SourceChunkBatch, SourceChunkPlanningPolicy,
+    QueryPlan, ResidualInput, Result, RetryFacts, SortNode, SourceChunk, SourceChunkBatch, SourceChunkPlanningPolicy,
     SourceTaskMemoryModel, VectorSearchInputs, aggregate_spec_has_avg, aggregate_spec_requires_whole_input,
     annotate_source_chunk_batching_reasons, attach_budget_token_failure_facts, bounded_invariant_violation,
     budgeted_value, cast_count_output_columns_with_budget, cudf_query_error, dataframe_cross_join_options,

@@ -11,24 +11,27 @@
 //!
 //! Planning gives a join this form only when the AST evaluates its whole residual with
 //! DataFusion's result (`ast_residual_type` in `algeon-query-planning`), so the refusals here
-//! mark a plan that skipped it. AND and OR use cuDF's null-aware logical operators. IS NOT
-//! DISTINCT FROM is `NULL_EQUAL` and IS DISTINCT FROM is its negation. A comparison with a date
-//! offset by whole days compares the difference of both dates.
+//! mark a plan that skipped it. Lowering starts from the form planning counted intermediates
+//! for (`join_ast_form`), where IS NOT DISTINCT FROM is `NULL_EQUAL` and IS DISTINCT FROM is its
+//! negation, and a comparison of floating-point operands also tests for NaN. AND and OR use
+//! cuDF's null-aware logical operators. A comparison with a date offset by whole days compares
+//! the difference of both dates.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use cudf::{
-    ScalarValue, TimestampResolution,
+    DataFrame, ScalarValue, TimestampResolution,
+    interop::arrow_host::arrow_type_from_cudf_dtype,
     ops::ast::{AstExpression, AstOperator},
 };
 use query_planning::{
-    capability::order_join_ast_operands,
-    expr::{ColumnQualifier, fixed_day_date_offset},
+    capability::join_ast_form,
+    expr::{ColumnQualifier, ColumnRef, fixed_day_date_offset},
 };
 
 use super::{
     ArrowDataType, BinaryOp, ExecutionContext, Expr, JoinNode, JoinSide, LiteralValue, QueryError, QueryErrorCode,
-    Result, cudf_query_error,
+    Result, Schema, cudf_query_error,
 };
 use crate::datatypes::{UnrepresentableLiteral, cudf_scalar_value};
 
@@ -107,6 +110,23 @@ impl JoinResidualColumns {
         match side {
             JoinSide::Left => self.left.index_of(name),
             JoinSide::Right => self.right.index_of(name),
+        }
+    }
+}
+
+/// One input of a join, as the source of its column types.
+#[derive(Clone, Copy)]
+pub(in crate::exec) enum ResidualInput<'a> {
+    Frame(&'a DataFrame),
+    /// The planned schema of an input that has not arrived yet.
+    Planned(&'a Schema),
+}
+
+impl ResidualInput<'_> {
+    fn column_type(self, name: &str) -> Option<ArrowDataType> {
+        match self {
+            Self::Frame(frame) => arrow_type_from_cudf_dtype(frame.series(name).ok()?.dtype().ok()?).ok(),
+            Self::Planned(schema) => Some(schema.field_with_name(name).ok()?.data_type().clone()),
         }
     }
 }
@@ -206,6 +226,7 @@ pub(in crate::exec) fn walk_join_residual_columns(
 }
 
 /// Lowers the node's residual predicate to a cuDF AST expression against `residual_columns`.
+/// `inputs` are the plan's left and right input.
 ///
 /// Fails with `InvalidPlan` when the node has no residual or a referenced column is missing from
 /// the layout (the layout came from another node), and `UnsupportedExpression` for an
@@ -214,6 +235,7 @@ pub(in crate::exec) fn lower_join_residual_predicate(
     context: &ExecutionContext,
     node: &JoinNode,
     residual_columns: &JoinResidualColumns,
+    inputs: [ResidualInput<'_>; 2],
 ) -> Result<AstExpression> {
     let Some(predicate) = &node.spec.residual_predicate else {
         return Err(QueryError::new(
@@ -222,7 +244,11 @@ pub(in crate::exec) fn lower_join_residual_predicate(
             "join residual lowering requires a residual predicate",
         ));
     };
-    let (predicate, _) = order_join_ast_operands(predicate.clone());
+    let column_type = |column: &ColumnRef| match column.qualifier() {
+        Some(ColumnQualifier::Input { index }) => inputs.get(*index)?.column_type(column.name()),
+        _ => None,
+    };
+    let (predicate, _) = join_ast_form(predicate.clone(), &column_type);
     lower_join_ast_expr(context, &predicate, residual_columns)
 }
 
@@ -422,7 +448,8 @@ fn lower_join_ast_expr(
     }
 }
 
-/// Lowers `left IS NOT DISTINCT FROM right`: true for two NULLs, false for one.
+/// Lowers one `NULL_EQUAL`: true for two NULLs, false for one, and false for two NaN, which
+/// `join_ast_form` handles.
 fn lower_join_ast_null_equal(
     context: &ExecutionContext,
     left: &Expr,

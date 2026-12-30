@@ -44,9 +44,9 @@ pub use aggregate::{
     AggregateExecutionStage, AggregateExecutionStrategy, AggregateStateContract, AggregateStrategyCandidateRejection,
     AggregateStrategyCapabilityDecision, aggregate_strategy_capability_decision,
 };
-pub(crate) use ast_residual::join_residual_refusal;
 #[doc(hidden)]
-pub use ast_residual::order_join_ast_operands;
+pub use ast_residual::join_ast_form;
+pub(crate) use ast_residual::join_residual_refusal;
 pub(crate) use edge::input_role;
 pub(crate) use expr::{
     expr_family, require_expression_capability, validate_aggregate_expr_capability, validate_column_expr_capability,

@@ -468,7 +468,7 @@ mod tests {
         record_batch::RecordBatch,
     };
     use query_planning::{
-        capability::{JoinForm, JoinStrategy},
+        capability::JoinStrategy,
         expr::ColumnRef,
         plan::{JoinKey, JoinNode, JoinSpec, JoinType},
         policy::PlanningPolicy,
@@ -610,12 +610,12 @@ mod tests {
             join_output_upper_bound_bytes(ROWS as u64, &[column]).unwrap().unwrap()
         };
         let strategies = [
-            (JoinType::Inner, JoinSide::Right, JoinForm::KeyedEqui, JoinStrategy::OneShotEqui),
-            (JoinType::Inner, JoinSide::Right, JoinForm::KeyedEqui, JoinStrategy::PartitionedHashEqui),
-            (JoinType::LeftSemi, JoinSide::Right, JoinForm::KeyedFilteredSemiAnti, JoinStrategy::FilteredSemiAnti),
-            (JoinType::LeftSemi, JoinSide::Left, JoinForm::KeyedLeftMatch, JoinStrategy::HashLeftMatch),
+            (JoinType::Inner, JoinSide::Right, JoinStrategy::OneShotEqui),
+            (JoinType::Inner, JoinSide::Right, JoinStrategy::PartitionedHashEqui),
+            (JoinType::LeftSemi, JoinSide::Right, JoinStrategy::FilteredSemiAnti),
+            (JoinType::LeftSemi, JoinSide::Left, JoinStrategy::HashLeftMatch),
         ];
-        for (join_type, build_side, form, strategy) in strategies {
+        for (join_type, build_side, strategy) in strategies {
             for (columns, expected) in [
                 (vec!["id"], Some(bound_of(ArrowDataType::Int64, None))),
                 (vec!["name"], Some(bound_of(ArrowDataType::Utf8, Some("name-999".len() as u64)))),
@@ -641,7 +641,7 @@ mod tests {
                     &mut execution,
                     node_id,
                     &node,
-                    form,
+                    (strategy == JoinStrategy::HashLeftMatch).then(|| batch.schema()),
                     strategy,
                     PlanningPolicy::default().keyed_hash_join,
                     build,

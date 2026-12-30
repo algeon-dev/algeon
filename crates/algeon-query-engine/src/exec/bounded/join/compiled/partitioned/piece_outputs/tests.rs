@@ -11,7 +11,7 @@ use arrow::{
 };
 use cudf::testing::run_named_cases;
 use query_planning::{
-    capability::{JoinForm, JoinStrategy},
+    capability::JoinStrategy,
     expr::ColumnRef,
     plan::{JoinKey, JoinNode, JoinOutputColumn, JoinSide, JoinSpec, JoinType},
     policy::PlanningPolicy,
@@ -139,7 +139,7 @@ fn text_join_outputs(fixture: &CapFixture, execution: &mut BoundedExecutionAttem
         execution,
         node_id,
         &node,
-        JoinForm::KeyedEqui,
+        None,
         JoinStrategy::PartitionedHashEqui,
         PlanningPolicy::default().keyed_hash_join,
         build_input,

@@ -163,7 +163,7 @@ fn materialize_partitioned_mixed_keyed_residual_join_partition(
 ) -> Result<PartitionedJoinPartitionOutput> {
     let exec_runtime = execution.context().runtime()?;
     let overrides = exec_runtime.exec();
-    let call = CompiledMixedJoinCall::lower(execution.context(), node)?;
+    let call = CompiledMixedJoinCall::lower(execution.context(), node, &left.frame, &right.frame)?;
     let timer = Instant::now();
     let mut txn = JoinMaterializationTxn::with_sides(left, right);
     let (left, right) = txn.sides();

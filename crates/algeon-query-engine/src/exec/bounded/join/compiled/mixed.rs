@@ -41,7 +41,7 @@ pub(super) fn execute_compiled_mixed_join_materialize(
 ) -> Result<ResidentGpuFrame> {
     let exec_runtime = execution.context().runtime()?;
     let overrides = exec_runtime.exec();
-    let call = CompiledMixedJoinCall::lower(execution.context(), node)?;
+    let call = CompiledMixedJoinCall::lower(execution.context(), node, &left.frame, &right.frame)?;
     let timer = Instant::now();
     let size_data = call.size_data(node, &left.frame, &right.frame, overrides)?;
     let expected_output_rows = size_data.output_size() as u64;

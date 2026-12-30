@@ -12,12 +12,13 @@
 
 use std::time::Instant;
 
+use arrow::datatypes::Schema;
 use query_runtime::metrics::{JoinOperatorMetrics, OperatorMetrics};
 
 use super::{
     BoundedCompiledJoinProbeState, BoundedCompiledLeftMatchJoinProbeState, BoundedCompiledPreparedJoinBuildState,
     BoundedExecutionAttempt, DataFrame, Exec, ExecutionContext, GpuDataFrame, JoinNode, JoinSide, JoinStrategy,
-    JoinType, NodeId, ResidentFrameStreamPayload, ResidentGpuFrame, Result, compiled_join_input_columns,
+    JoinType, NodeId, ResidentFrameStreamPayload, ResidentGpuFrame, ResidualInput, Result, compiled_join_input_columns,
     dataframe_mixed_join_options, join_index_error, lower_join_residual_predicate, lower_null_equality,
     materialize_left_only_join_output_projection, observe_device_memory_bytes,
     prepare_bounded_join_side_input_from_resident_frame, reported_join_output_upper_bound_bytes,
@@ -41,6 +42,7 @@ impl LeftMatchState {
         node: &JoinNode,
         strategy: JoinStrategy,
         left: &DataFrame,
+        right: &Schema,
         exec: Exec<'_>,
     ) -> Result<Self> {
         let left_keys = node.spec.keys.iter().map(|key| key.left.name().to_string()).collect::<Vec<_>>();
@@ -55,7 +57,8 @@ impl LeftMatchState {
                 .map_err(|error| join_index_error(error, node));
         }
         let residual_columns = residual_input_columns(node)?;
-        let predicate = lower_join_residual_predicate(context, node, &residual_columns)?;
+        let inputs = [ResidualInput::Frame(left), ResidualInput::Planned(right)];
+        let predicate = lower_join_residual_predicate(context, node, &residual_columns, inputs)?;
         let options = dataframe_mixed_join_options(&left_keys, &right_keys, &residual_columns, node.spec.null_equality);
         cudf::DataFrameMixedLeftJoinState::new(left, predicate, options, exec)
             .map(Self::Mixed)
@@ -108,6 +111,7 @@ impl LeftMatchFinalized {
 }
 
 /// Builds the match state over the left input and folds every right chunk into it.
+/// `right` is the planned schema of the chunks.
 ///
 /// This is the whole probe stage of the form: the returned `LeftMatched` state holds the left frame
 /// and the sealed match state, and only the final gather remains. Cancellation is checked before the
@@ -118,6 +122,7 @@ pub(super) fn execute_compiled_left_match_join_probe_from_frame_stream(
     execution: &mut BoundedExecutionAttempt<'_>,
     node: &JoinNode,
     build: BoundedCompiledPreparedJoinBuildState,
+    right: &Schema,
     mut inputs: ResidentFrameStreamPayload,
 ) -> Result<BoundedCompiledJoinProbeState> {
     let result: Result<_> = (|| {
@@ -126,7 +131,8 @@ pub(super) fn execute_compiled_left_match_join_probe_from_frame_stream(
         let exec_runtime = execution.context().runtime()?;
         let overrides = exec_runtime.exec();
         let timer = Instant::now();
-        let mut state = LeftMatchState::new(execution.context(), node, build.strategy, &build.input.frame, overrides)?;
+        let mut state =
+            LeftMatchState::new(execution.context(), node, build.strategy, &build.input.frame, right, overrides)?;
         let mut operator_time = timer.elapsed();
         let mut state_bytes =
             state.device_allocated_size_bytes().map_err(|error| join_index_error(error, node))? as u64;

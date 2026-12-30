@@ -19,8 +19,8 @@ use cudf::ops::ast::AstExpression;
 use super::{
     BoundedExecutionAttempt, BoundedJoinSideFrame, CompiledJoinIndices, CompiledJoinMaterializationRequest,
     CompiledKeylessWork, DataFrame, Exec, JoinNode, JoinSide, KeylessConditionalJoinKind, NodeId, ResidentGpuFrame,
-    Result, cudf_query_error, dataframe_predicate_join_options, join_index_error, lower_join_residual_predicate,
-    materialize_compiled_indices_output, residual_input_columns,
+    ResidualInput, Result, cudf_query_error, dataframe_predicate_join_options, join_index_error,
+    lower_join_residual_predicate, materialize_compiled_indices_output, residual_input_columns,
 };
 
 /// Joins two resident sides under the lowered residual and gathers the output through the shared
@@ -36,7 +36,8 @@ pub(super) fn execute_compiled_keyless_join_materialize(
     let residual_columns = residual_input_columns(node)?;
     let exec_runtime = execution.context().runtime()?;
     let overrides = exec_runtime.exec();
-    let predicate = lower_join_residual_predicate(execution.context(), node, &residual_columns)?;
+    let inputs = [&left.frame, &right.frame].map(ResidualInput::Frame);
+    let predicate = lower_join_residual_predicate(execution.context(), node, &residual_columns, inputs)?;
     let options = dataframe_predicate_join_options(&residual_columns);
     let timer = Instant::now();
     let (size_data_bytes, expected_output_rows, work) = if join_type == KeylessConditionalJoinKind::Full {
