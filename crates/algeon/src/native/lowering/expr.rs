@@ -836,11 +836,14 @@ fn lower_nullif_function(
     let output_type = validated_scalar_output_type(function, validated);
     let left = lower_validated_child_expr(left, validated, scope)?;
     let right = lower_validated_child_expr(right, validated, scope)?;
+    // `NULLIF` is defined by `=`, under which a `NaN` equals nothing.
+    let equal = if output_type.is_floating() {
+        NativeExpr::binary(left.clone(), NativeBinaryOp::Eq, right)
+    } else {
+        NativeExpr::is_not_distinct_from(left.clone(), right)
+    };
     Ok(NativeExpr::case(
-        vec![NativeCaseWhen::new(
-            NativeExpr::is_not_distinct_from(left.clone(), right),
-            NativeExpr::literal(NativeLiteralValue::Null(output_type)),
-        )],
+        vec![NativeCaseWhen::new(equal, NativeExpr::literal(NativeLiteralValue::Null(output_type)))],
         left,
     ))
 }
