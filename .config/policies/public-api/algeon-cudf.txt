@@ -2970,6 +2970,10 @@ pub cudf::ops::expr::Expr::InList
 pub cudf::ops::expr::Expr::InList::input: alloc::boxed::Box<cudf::Expr>
 pub cudf::ops::expr::Expr::InList::negated: bool
 pub cudf::ops::expr::Expr::InList::values: alloc::vec::Vec<cudf::Expr>
+pub cudf::ops::expr::Expr::IsDistinctFrom
+pub cudf::ops::expr::Expr::IsDistinctFrom::lhs: alloc::boxed::Box<cudf::Expr>
+pub cudf::ops::expr::Expr::IsDistinctFrom::negated: bool
+pub cudf::ops::expr::Expr::IsDistinctFrom::rhs: alloc::boxed::Box<cudf::Expr>
 pub cudf::ops::expr::Expr::IsNotNull(alloc::boxed::Box<cudf::Expr>)
 pub cudf::ops::expr::Expr::IsNull(alloc::boxed::Box<cudf::Expr>)
 pub cudf::ops::expr::Expr::ListOp
@@ -3023,7 +3027,9 @@ pub fn cudf::Expr::floor(self) -> cudf::Expr
 pub fn cudf::Expr::floor_div(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::ge(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::gt(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
+pub fn cudf::Expr::is_distinct_from(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::is_in_list(self, alloc::vec::Vec<cudf::Expr>) -> cudf::Expr
+pub fn cudf::Expr::is_not_distinct_from(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::is_not_in_list(self, alloc::vec::Vec<cudf::Expr>) -> cudf::Expr
 pub fn cudf::Expr::is_not_null(self) -> cudf::Expr
 pub fn cudf::Expr::is_null(self) -> cudf::Expr
@@ -3676,6 +3682,10 @@ pub cudf::ops::Expr::InList
 pub cudf::ops::Expr::InList::input: alloc::boxed::Box<cudf::Expr>
 pub cudf::ops::Expr::InList::negated: bool
 pub cudf::ops::Expr::InList::values: alloc::vec::Vec<cudf::Expr>
+pub cudf::ops::Expr::IsDistinctFrom
+pub cudf::ops::Expr::IsDistinctFrom::lhs: alloc::boxed::Box<cudf::Expr>
+pub cudf::ops::Expr::IsDistinctFrom::negated: bool
+pub cudf::ops::Expr::IsDistinctFrom::rhs: alloc::boxed::Box<cudf::Expr>
 pub cudf::ops::Expr::IsNotNull(alloc::boxed::Box<cudf::Expr>)
 pub cudf::ops::Expr::IsNull(alloc::boxed::Box<cudf::Expr>)
 pub cudf::ops::Expr::ListOp
@@ -3729,7 +3739,9 @@ pub fn cudf::Expr::floor(self) -> cudf::Expr
 pub fn cudf::Expr::floor_div(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::ge(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::gt(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
+pub fn cudf::Expr::is_distinct_from(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::is_in_list(self, alloc::vec::Vec<cudf::Expr>) -> cudf::Expr
+pub fn cudf::Expr::is_not_distinct_from(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::is_not_in_list(self, alloc::vec::Vec<cudf::Expr>) -> cudf::Expr
 pub fn cudf::Expr::is_not_null(self) -> cudf::Expr
 pub fn cudf::Expr::is_null(self) -> cudf::Expr
@@ -4604,6 +4616,10 @@ pub cudf::Expr::InList
 pub cudf::Expr::InList::input: alloc::boxed::Box<cudf::Expr>
 pub cudf::Expr::InList::negated: bool
 pub cudf::Expr::InList::values: alloc::vec::Vec<cudf::Expr>
+pub cudf::Expr::IsDistinctFrom
+pub cudf::Expr::IsDistinctFrom::lhs: alloc::boxed::Box<cudf::Expr>
+pub cudf::Expr::IsDistinctFrom::negated: bool
+pub cudf::Expr::IsDistinctFrom::rhs: alloc::boxed::Box<cudf::Expr>
 pub cudf::Expr::IsNotNull(alloc::boxed::Box<cudf::Expr>)
 pub cudf::Expr::IsNull(alloc::boxed::Box<cudf::Expr>)
 pub cudf::Expr::ListOp
@@ -4657,7 +4673,9 @@ pub fn cudf::Expr::floor(self) -> cudf::Expr
 pub fn cudf::Expr::floor_div(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::ge(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::gt(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
+pub fn cudf::Expr::is_distinct_from(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::is_in_list(self, alloc::vec::Vec<cudf::Expr>) -> cudf::Expr
+pub fn cudf::Expr::is_not_distinct_from(self, impl cudf::ops::expr::IntoExpr) -> cudf::Expr
 pub fn cudf::Expr::is_not_in_list(self, alloc::vec::Vec<cudf::Expr>) -> cudf::Expr
 pub fn cudf::Expr::is_not_null(self) -> cudf::Expr
 pub fn cudf::Expr::is_null(self) -> cudf::Expr

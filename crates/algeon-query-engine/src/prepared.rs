@@ -918,6 +918,7 @@ mod tests {
             CudfExpr::BinaryOp { .. } => "binary_op",
             CudfExpr::BinaryOpWithType { .. } => "binary_op_with_type",
             CudfExpr::PowChecked { .. } => "pow_checked",
+            CudfExpr::IsDistinctFrom { .. } => "is_distinct_from",
             CudfExpr::UnaryOp { .. } => "unary_op",
             CudfExpr::Round { .. } => "round",
             CudfExpr::Cast { .. } => "cast",

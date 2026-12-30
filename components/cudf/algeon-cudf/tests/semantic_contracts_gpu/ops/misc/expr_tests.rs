@@ -13,7 +13,7 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use cudf::{
-    DataFrame, DataType, ErrorCode, ErrorKind, Exec, ExecutionBudgetRequest, Runtime, ScalarValue, Series,
+    CudfType, DataFrame, DataType, ErrorCode, ErrorKind, Exec, ExecutionBudgetRequest, Runtime, ScalarValue, Series,
     StringSliceOptions, TimestampResolution, TypeId,
     core::error::{FactKeyName, FactValue},
     ops::{
@@ -756,6 +756,41 @@ fn pow_checked_fails_only_for_a_valid_zero_base_with_a_negative_exponent() {
 
     let error = col("x").pow_checked(lit(2.0f64)).eval(&i32_df("x", &[2])).unwrap_err();
     assert_eq!(error.code(), ErrorCode::TypeMismatch);
+}
+
+fn is_distinct_from_takes_every_nan_as_one_value() {
+    fn check<T>(name: &str, [zero, negative_zero, one, nan, other_nan]: [T; 5])
+    where T: CudfType + Into<ScalarValue> {
+        // Two nulls over different values, one null, equal values, both zeros, unequal
+        // values, two NaN of one and of two bit patterns, and a NaN beside a value and a null.
+        let left = [one, one, one, zero, one, nan, nan, nan, nan];
+        let right = [nan, one, one, negative_zero, zero, nan, other_nan, one, one];
+        let left_valid = [false, false, true, true, true, true, true, true, true];
+        let right_valid = [false, true, true, true, true, true, true, true, false];
+        let df = DataFrame::from_series([
+            ("l", nullable_series::<T>("l", &left, &left_valid).unwrap()),
+            ("r", nullable_series::<T>("r", &right, &right_valid).unwrap()),
+        ])
+        .unwrap();
+        let not_distinct = [true, false, true, true, false, true, true, false, false];
+        let is_nan = [false, false, false, false, false, true, true, true, true];
+        let is_one = [false, false, true, false, true, false, false, false, false];
+        for (rhs, same) in [(col("r"), not_distinct), (lit(other_nan), is_nan), (lit(one), is_one)] {
+            assert_eq!(eval_bool(col("l").is_not_distinct_from(rhs.clone()), &df), same, "{name}");
+            assert_eq!(eval_bool(col("l").is_distinct_from(rhs), &df), same.map(|same| !same), "{name}");
+        }
+        assert_eq!(
+            eval_bool(lit(nan).is_not_distinct_from(col("r")), &df),
+            [false, false, false, false, false, true, true, false, false],
+            "{name}"
+        );
+    }
+    check("f32", [0.0f32, -0.0, 1.0, f32::NAN, f32::from_bits(0xffc0_0001)]);
+    check("f64", [0.0f64, -0.0, 1.0, f64::NAN, f64::from_bits(0xfff8_0000_0000_0001)]);
+
+    let df = nullable_i32_df("x", &[1, 2, 3], &[true, true, false]);
+    assert_eq!(eval_bool(col("x").is_distinct_from(lit(2i32)), &df), [true, false, true]);
+    assert_eq!(eval_bool(col("x").is_not_distinct_from(col("x")), &df), [true, true, true]);
 }
 
 /// The device `pow` returns a neighbour of several of these results, such as
@@ -1875,6 +1910,7 @@ pub(super) const CASES: &[(&str, fn())] = &[
         "expr_tests::pow_checked_rounds_one_operation_and_is_pow_otherwise",
         pow_checked_rounds_one_operation_and_is_pow_otherwise,
     ),
+    ("expr_tests::is_distinct_from_takes_every_nan_as_one_value", is_distinct_from_takes_every_nan_as_one_value),
     ("expr_tests::floor_div_builder", floor_div_builder),
     ("expr_tests::abs_builder", abs_builder),
     ("expr_tests::sqrt_builder", sqrt_builder),
