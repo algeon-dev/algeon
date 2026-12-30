@@ -317,7 +317,7 @@ ALGEON_S3_PARQUET_E2E_BUCKET='<bucket>' flock /tmp/cudf-gpu.lock cargo run -p to
 
 Start `crates/tools/fixtures/iceberg-local/compose.yaml` first. It shares port 9000 with the standalone RustFS fixture below. `ALGEON_S3_LOCAL_PORT`, `ALGEON_ICEBERG_LOCAL_REST_PORT` and `ALGEON_ICEBERG_LOCAL_GLUE_PORT` move its ports for both compose and the test.
 
-The test covers catalog listings, aggregates, schema changes, position deletes and vector index reuse across snapshots.
+The test covers catalog listings, aggregates, schema changes, position deletes and vector index reuse across snapshots. It also serves both catalogs with a [local metadata mirror](../integration/data-sources.mdx#local-metadata-mirror) and counts the S3 and catalog requests of each query, for both `on_miss` values.
 
 ```bash
 AWS_ACCESS_KEY_ID=algeon-e2e AWS_SECRET_ACCESS_KEY=algeon-e2e-secret flock /tmp/cudf-gpu.lock cargo run -p tools --features iceberg-local-e2e -- iceberg-local-e2e

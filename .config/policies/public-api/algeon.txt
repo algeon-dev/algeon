@@ -2106,6 +2106,9 @@ pub fn algeon::server::PasswordHashError::fmt(&self, &mut core::fmt::Formatter<'
 pub enum algeon::server::ServerIcebergCatalogKind
 pub algeon::server::ServerIcebergCatalogKind::Glue(algeon::server::ServerIcebergGlueCatalogConfig)
 pub algeon::server::ServerIcebergCatalogKind::Rest(algeon::server::ServerIcebergRestCatalogConfig)
+pub enum algeon::server::ServerIcebergLocalMetadataMiss
+pub algeon::server::ServerIcebergLocalMetadataMiss::Error
+pub algeon::server::ServerIcebergLocalMetadataMiss::Remote
 pub enum algeon::server::ServerIcebergRestAuth
 pub algeon::server::ServerIcebergRestAuth::None
 pub algeon::server::ServerIcebergRestAuth::OAuth2
@@ -2215,12 +2218,16 @@ impl core::fmt::Display for algeon::server::ServerError
 pub fn algeon::server::ServerError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct algeon::server::ServerIcebergCatalogConfig
 pub algeon::server::ServerIcebergCatalogConfig::kind: algeon::server::ServerIcebergCatalogKind
+pub algeon::server::ServerIcebergCatalogConfig::local_metadata: core::option::Option<algeon::server::ServerIcebergLocalMetadataConfig>
 pub algeon::server::ServerIcebergCatalogConfig::name: alloc::string::String
 pub struct algeon::server::ServerIcebergGlueCatalogConfig
 pub algeon::server::ServerIcebergGlueCatalogConfig::catalog_id: core::option::Option<alloc::string::String>
 pub algeon::server::ServerIcebergGlueCatalogConfig::endpoint: core::option::Option<alloc::string::String>
 pub algeon::server::ServerIcebergGlueCatalogConfig::region: core::option::Option<alloc::string::String>
 pub algeon::server::ServerIcebergGlueCatalogConfig::warehouse: alloc::string::String
+pub struct algeon::server::ServerIcebergLocalMetadataConfig
+pub algeon::server::ServerIcebergLocalMetadataConfig::directory: std::path::PathBuf
+pub algeon::server::ServerIcebergLocalMetadataConfig::on_miss: algeon::server::ServerIcebergLocalMetadataMiss
 pub struct algeon::server::ServerIcebergRestCatalogConfig
 pub algeon::server::ServerIcebergRestCatalogConfig::auth: algeon::server::ServerIcebergRestAuth
 pub algeon::server::ServerIcebergRestCatalogConfig::prefix: core::option::Option<alloc::string::String>

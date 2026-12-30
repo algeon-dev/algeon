@@ -23,7 +23,7 @@ use datafusion::{
     common::{DataFusionError, Result as DataFusionResult},
     datasource::TableType,
 };
-use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
+use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent, io::StorageFactory};
 use iceberg_catalog_glue::{
     GLUE_CATALOG_PROP_CATALOG_ID, GLUE_CATALOG_PROP_URI, GLUE_CATALOG_PROP_WAREHOUSE, GlueCatalogBuilder,
 };
@@ -32,7 +32,11 @@ use iceberg_catalog_rest::{
 };
 use iceberg_storage_opendal::OpenDalStorageFactory;
 
-use crate::{error::iceberg_error, storage::file_io_properties, table::IcebergTableProvider};
+use crate::{
+    error::iceberg_error,
+    storage::{LocalMetadataMirrorFactory, file_io_properties},
+    table::IcebergTableProvider,
+};
 
 const CONNECT_OPERATION: &str = "algeon_iceberg.catalog.connect";
 const LIST_OPERATION: &str = "algeon_iceberg.catalog.list";
@@ -41,14 +45,37 @@ const LIST_OPERATION: &str = "algeon_iceberg.catalog.list";
 /// `[[iceberg.catalogs]]` entry of the server configuration.
 ///
 /// Metadata files are read with FileIO properties derived from `storage`.
-/// The Glue client is built on the caller's Tokio runtime, which must be
-/// current.
+/// When `options` has a `local_metadata` table, a metadata file is read from
+/// that directory when it holds one, and otherwise as its `on_miss` says;
+/// the directory must open for reading, or the call fails with
+/// `invalid_configuration`. The Glue client is built on the caller's Tokio
+/// runtime, which must be current.
 pub async fn connect_catalog(
     options: &ServerIcebergCatalogConfig,
     storage: Option<&S3SourceStorageProfile>,
 ) -> Result<Arc<dyn Catalog>> {
     let mut properties = storage.map(file_io_properties).unwrap_or_default();
-    let factory = Arc::new(OpenDalStorageFactory::S3 { customized_credential_load: None });
+    let remote: Arc<dyn StorageFactory> = Arc::new(OpenDalStorageFactory::S3 { customized_credential_load: None });
+    let factory = match &options.local_metadata {
+        None => remote,
+        Some(local_metadata) => {
+            let mirror = LocalMetadataMirrorFactory::open(local_metadata, remote).map_err(|source| {
+                Error::new(
+                    ErrorCode::InvalidConfiguration,
+                    CONNECT_OPERATION,
+                    format!(
+                        "iceberg.catalogs.local_metadata.directory `{}` of catalog `{}` cannot be opened as a directory",
+                        local_metadata.directory.display(),
+                        options.name
+                    ),
+                )
+                .with_fact("config_field", "iceberg.catalogs.local_metadata.directory")
+                .with_fact("catalog", &options.name)
+                .with_source(source)
+            })?;
+            Arc::new(mirror)
+        },
+    };
     let connect_error = |source| {
         iceberg_error(CONNECT_OPERATION, "failed to connect the Iceberg catalog", source)
             .with_fact("catalog", &options.name)

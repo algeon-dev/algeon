@@ -121,6 +121,7 @@ pub(super) enum ServerIcebergCatalogFileConfig {
         prefix: Option<String>,
         #[serde(default)]
         auth: ServerIcebergRestAuthFileConfig,
+        local_metadata: Option<ServerIcebergLocalMetadataFileConfig>,
     },
     Glue {
         name: String,
@@ -128,7 +129,27 @@ pub(super) enum ServerIcebergCatalogFileConfig {
         catalog_id: Option<String>,
         region: Option<String>,
         endpoint: Option<String>,
+        local_metadata: Option<ServerIcebergLocalMetadataFileConfig>,
     },
+}
+
+/// `[iceberg.catalogs.local_metadata]`: the read-only local mirror of one
+/// catalog's Iceberg metadata files.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ServerIcebergLocalMetadataFileConfig {
+    pub(super) directory: PathBuf,
+    #[serde(default)]
+    pub(super) on_miss: ServerIcebergLocalMetadataMissFileConfig,
+}
+
+/// `on_miss` of a `local_metadata` table.
+#[derive(Debug, Default, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ServerIcebergLocalMetadataMissFileConfig {
+    #[default]
+    Remote,
+    Error,
 }
 
 /// `auth` of a REST catalog entry, tagged by `kind`. `None` is an empty

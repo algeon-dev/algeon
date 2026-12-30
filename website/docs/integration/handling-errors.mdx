@@ -615,6 +615,29 @@ The table, snapshot ID, data file path and column are raw facts and stay out of
 metadata and logs. A retry fails the same way until the table or the `[s3]`
 settings change.
 
+### Local Iceberg metadata errors {/* #local-iceberg-metadata */}
+
+The fact `local_metadata_failure` classifies a failed read from a
+[local metadata mirror](./data-sources.mdx#local-metadata-mirror). It appears in
+the server log's `error_facts` and in `GetQueryStats` as
+`fact.local_metadata_failure`, never in Flight metadata.
+
+| Code | `local_metadata_failure` | Cause |
+| --- | --- | --- |
+| `source_object_not_found` | `missing` | The mirror lacks the file and `on_miss` is `"error"`. |
+| `source_access_denied` | `permission_denied` | The server has no permission to read the file. |
+| `source_dependency_failure` | `unsafe_path` | The path crosses a symbolic link, leaves the directory or has a `..` segment. |
+| `source_dependency_failure` | `not_regular_file` | The path is a directory or special file. |
+| `source_dependency_failure` | `empty_file` | The file is empty. |
+| `source_dependency_failure` | `io` | Opening or reading the file failed for another reason. |
+| `source_dependency_failure` | `openat2_unavailable` | The kernel is older than Linux 5.6, or a seccomp filter blocks `openat2`. |
+| `source_dependency_failure` | No fact | The file does not parse. |
+
+`missing` differs from `object_not_found`, which means that the catalog has no
+such table. The table stays listed, and a query succeeds once the file is in
+the mirror. The raw fact `metadata_location` has the object URI and stays out
+of metadata and logs.
+
 ### Rejections in EXPLAIN GPU {/* #rejections-in-explain-gpu */}
 
 [`EXPLAIN GPU`](./gpu-coverage-validation.mdx#rejected-statements) returns a

@@ -35,6 +35,25 @@ async fn a_catalog_name_the_session_already_holds_is_refused() {
     assert_eq!(error.fact_value("config_field"), Some("iceberg.catalogs.name"));
 }
 
+/// The catalog address refuses connections, so the directory is checked
+/// before any catalog request.
+#[tokio::test]
+async fn a_local_metadata_directory_that_does_not_exist_fails_registration_before_the_catalog_is_contacted() {
+    let mirrors = tempfile::tempdir().unwrap();
+    let (_dir, config) = server_config(&format!(
+        "[[iceberg.catalogs]]\nname = \"lake\"\nkind = \"rest\"\nuri = \"http://127.0.0.1:9\"\n\n\
+         [iceberg.catalogs.local_metadata]\ndirectory = \"{}\"\n",
+        mirrors.path().join("absent").display()
+    ));
+    let ctx = SessionContext::new();
+
+    let error = register_iceberg_catalogs(&ctx, &config).await.unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidConfiguration);
+    assert_eq!(error.fact_value("config_field"), Some("iceberg.catalogs.local_metadata.directory"));
+    assert_eq!(error.fact_value("catalog"), Some("lake"));
+    assert!(ctx.catalog("lake").is_none());
+}
+
 #[tokio::test]
 async fn an_unreachable_rest_catalog_fails_registration_with_a_source_error() {
     // A bound and closed port refuses the connection.

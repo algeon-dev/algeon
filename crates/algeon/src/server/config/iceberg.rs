@@ -1,8 +1,11 @@
 use std::{collections::BTreeSet, fmt};
 
 use super::{
-    ConfigSources, Result, S3SourceStorageProfile,
-    file::{FileSecret, ServerIcebergCatalogFileConfig, ServerIcebergFileConfig, ServerIcebergRestAuthFileConfig},
+    ConfigSources, PathBuf, Result, S3SourceStorageProfile,
+    file::{
+        FileSecret, ServerIcebergCatalogFileConfig, ServerIcebergFileConfig, ServerIcebergLocalMetadataFileConfig,
+        ServerIcebergLocalMetadataMissFileConfig, ServerIcebergRestAuthFileConfig,
+    },
 };
 
 /// DataFusion's default catalog name, which a server session always holds.
@@ -17,6 +20,38 @@ pub struct ServerIcebergCatalogConfig {
     pub name: String,
     /// Catalog service and its connection settings.
     pub kind: ServerIcebergCatalogKind,
+    /// The catalog's `local_metadata` table: a read-only local mirror its
+    /// Iceberg metadata files are read from. `None` reads them from `[s3]`.
+    pub local_metadata: Option<ServerIcebergLocalMetadataConfig>,
+}
+
+/// The `[iceberg.catalogs.local_metadata]` table of one catalog entry: a
+/// local directory that holds copies of the catalog's Iceberg metadata files
+/// (table metadata JSON, manifest lists and manifests).
+///
+/// The catalog still decides the current snapshot of every table, and data
+/// and delete files are still read from `[s3]`. An external tool fills the
+/// directory; the server only reads it. The object `s3://<bucket>/<key>` is
+/// the file `<directory>/<bucket>/<key>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerIcebergLocalMetadataConfig {
+    /// Root of the mirror. Loading rejects an empty or relative path;
+    /// connecting the catalog fails when the directory cannot be opened.
+    pub directory: PathBuf,
+    /// What reading a metadata file does when the mirror lacks it.
+    pub on_miss: ServerIcebergLocalMetadataMiss,
+}
+
+/// `on_miss` of a [`ServerIcebergLocalMetadataConfig`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ServerIcebergLocalMetadataMiss {
+    /// `on_miss = "remote"`, the default: the file is read from `[s3]` and
+    /// is not written to the mirror.
+    #[default]
+    Remote,
+    /// `on_miss = "error"`: the read fails with `source_object_not_found`
+    /// and sends no request for the file.
+    Error,
 }
 
 /// The catalog service of a [`ServerIcebergCatalogConfig`], from its `kind` key.
@@ -127,6 +162,20 @@ pub(super) fn iceberg_catalogs(
         if catalog.name.is_empty() {
             return Err(sources.invalid("iceberg.catalogs.name", "must not be empty"));
         }
+        if let Some(local_metadata) = &catalog.local_metadata
+            && !local_metadata.directory.is_absolute()
+        {
+            return Err(sources
+                .invalid(
+                    "iceberg.catalogs.local_metadata.directory",
+                    format!(
+                        "of catalog `{}` must be an absolute path, got `{}`",
+                        catalog.name,
+                        local_metadata.directory.display()
+                    ),
+                )
+                .with_fact("reason", "iceberg_local_metadata_directory_not_absolute"));
+        }
         if catalog.name == DEFAULT_DATAFUSION_CATALOG {
             return Err(sources
                 .invalid(
@@ -167,7 +216,7 @@ pub(super) fn iceberg_catalogs(
 
 fn catalog_config(entry: ServerIcebergCatalogFileConfig) -> ServerIcebergCatalogConfig {
     match entry {
-        ServerIcebergCatalogFileConfig::Rest { name, uri, warehouse, prefix, auth } => {
+        ServerIcebergCatalogFileConfig::Rest { name, uri, warehouse, prefix, auth, local_metadata } => {
             let auth = match auth {
                 ServerIcebergRestAuthFileConfig::None {} => ServerIcebergRestAuth::None,
                 ServerIcebergRestAuthFileConfig::OAuth2 { credential, server_uri, scope } => {
@@ -178,9 +227,10 @@ fn catalog_config(entry: ServerIcebergCatalogFileConfig) -> ServerIcebergCatalog
             ServerIcebergCatalogConfig {
                 name,
                 kind: ServerIcebergCatalogKind::Rest(ServerIcebergRestCatalogConfig { uri, warehouse, prefix, auth }),
+                local_metadata: local_metadata.map(local_metadata_config),
             }
         },
-        ServerIcebergCatalogFileConfig::Glue { name, warehouse, catalog_id, region, endpoint } => {
+        ServerIcebergCatalogFileConfig::Glue { name, warehouse, catalog_id, region, endpoint, local_metadata } => {
             ServerIcebergCatalogConfig {
                 name,
                 kind: ServerIcebergCatalogKind::Glue(ServerIcebergGlueCatalogConfig {
@@ -189,7 +239,18 @@ fn catalog_config(entry: ServerIcebergCatalogFileConfig) -> ServerIcebergCatalog
                     region,
                     endpoint,
                 }),
+                local_metadata: local_metadata.map(local_metadata_config),
             }
+        },
+    }
+}
+
+fn local_metadata_config(file: ServerIcebergLocalMetadataFileConfig) -> ServerIcebergLocalMetadataConfig {
+    ServerIcebergLocalMetadataConfig {
+        directory: file.directory,
+        on_miss: match file.on_miss {
+            ServerIcebergLocalMetadataMissFileConfig::Remote => ServerIcebergLocalMetadataMiss::Remote,
+            ServerIcebergLocalMetadataMissFileConfig::Error => ServerIcebergLocalMetadataMiss::Error,
         },
     }
 }

@@ -17,6 +17,7 @@ workspace = true
 algeon = { workspace = true, default-features = false, features = ["iceberg", "server"] }
 arrow = { workspace = true }
 async-trait = { workspace = true }
+bytes = { workspace = true }
 # Direct sys edge so build.rs bakes the native runtime path into test binaries.
 cudf-sys = { workspace = true }
 datafusion = { workspace = true }
@@ -33,10 +34,17 @@ parquet = { workspace = true, features = ["arrow"] }
 roaring = { workspace = true }
 # iceberg-rust builds reqwest without TLS; REST catalogs behind HTTPS need it.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# Opens local metadata mirror files beneath the mirror root with `openat2`.
+rustix = { workspace = true }
+# iceberg-rust serializes a FileIO's storage through typetag, which the
+# local metadata mirror storage implements; `rc` covers its shared parts.
+serde = { workspace = true, features = ["rc"] }
+typetag = "0.2"
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 
 [dev-dependencies]
 algeon = { workspace = true, features = ["cuvs"] }
+axum = { workspace = true }
 query-engine = { workspace = true, features = ["test-hooks"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

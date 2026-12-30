@@ -723,6 +723,7 @@ for queries and limitations.
 | `catalog_id` | `glue` | Unset: the caller's AWS account | Glue catalog account ID |
 | `region` | `glue` | Unset: the AWS environment | Glue service region |
 | `endpoint` | `glue` | Unset: the AWS Glue endpoint | Glue service endpoint override |
+| `local_metadata` | Both | Unset: metadata files are read from `[s3]` | Local mirror of the catalog's metadata files, below |
 
 | `auth.kind` | Keys |
 |---|---|
@@ -733,6 +734,29 @@ for queries and limitations.
 A Glue catalog uses the default AWS credential chain described under
 [S3 storage](#s3-storage).
 
+`local_metadata` applies to one catalog entry and has the same keys for `rest`
+and `glue`:
+
+```toml
+[[iceberg.catalogs]]
+name = "lake"
+kind = "rest"
+uri = "http://127.0.0.1:8181"
+warehouse = "s3://warehouse/"
+
+[iceberg.catalogs.local_metadata]
+directory = "/mnt/nvme/iceberg"
+on_miss = "remote"
+```
+
+| `local_metadata` key | Default | Meaning |
+|---|---|---|
+| `directory` | Required | Absolute path of the mirror. The server must be able to open it at startup |
+| `on_miss` | `"remote"` | For a file the mirror lacks, `"remote"` reads it from `[s3]` and `"error"` fails the read |
+
+See [Local metadata mirror](../integration/data-sources.mdx#local-metadata-mirror)
+for the directory layout and which reads use it.
+
 Catalogs and their secrets are file-only. `--check-config` and
 `ServerConfig` debug output mask credentials and tokens.
 
@@ -742,9 +766,12 @@ Catalogs and their secrets are file-only. `--check-config` and
 | `duplicate_iceberg_catalog` | Use a unique name for each catalog. |
 | `iceberg_catalog_name_reserved` | Avoid empty names and `datafusion`. |
 | `iceberg_glue_endpoint_requires_s3_endpoint` | Set `s3.endpoint` when overriding the Glue endpoint. |
+| `iceberg_local_metadata_directory_not_absolute` | Set `local_metadata.directory` to an absolute path. |
 
-Missing required keys and keys for the wrong catalog or authentication
-type also fail with `invalid_configuration`.
+Missing required keys, keys for the wrong catalog or authentication type and
+other `on_miss` values also fail with `invalid_configuration`. Startup fails
+with the same code on `iceberg.catalogs.local_metadata.directory` when the
+directory cannot be opened. `--check-config` does not open it.
 
 Embedded Rust reads the validated entries from `ServerConfig::iceberg_catalogs`.
 

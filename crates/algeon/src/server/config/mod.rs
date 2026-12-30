@@ -50,7 +50,8 @@ use env::{EnvOverride, ServerEnvironment};
 use file::{ServerFile, ServerTlsFileConfig, load_file};
 use iceberg::iceberg_catalogs;
 pub use iceberg::{
-    ServerIcebergCatalogConfig, ServerIcebergCatalogKind, ServerIcebergGlueCatalogConfig, ServerIcebergRestAuth,
+    ServerIcebergCatalogConfig, ServerIcebergCatalogKind, ServerIcebergGlueCatalogConfig,
+    ServerIcebergLocalMetadataConfig, ServerIcebergLocalMetadataMiss, ServerIcebergRestAuth,
     ServerIcebergRestCatalogConfig, ServerIcebergSecret,
 };
 use models::models_config;

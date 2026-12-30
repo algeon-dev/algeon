@@ -67,8 +67,9 @@ pub use auth::{AuthConfig, AuthMode, PasswordHashError, StaticUserConfig, hash_p
 pub use config::{
     ALGEON_SERVER_CONFIG_FILE_ENV, ALGEON_SERVER_LOG_ENV, ALGEON_SERVER_LOG_FORMAT_ENV, ConfigValueSource,
     CugraphServerConfig, Http2Keepalive, LoadedServerConfig, ServerConfig, ServerIcebergCatalogConfig,
-    ServerIcebergCatalogKind, ServerIcebergGlueCatalogConfig, ServerIcebergRestAuth, ServerIcebergRestCatalogConfig,
-    ServerIcebergSecret, ServerObservabilityConfig, ServerOtlpConfig,
+    ServerIcebergCatalogKind, ServerIcebergGlueCatalogConfig, ServerIcebergLocalMetadataConfig,
+    ServerIcebergLocalMetadataMiss, ServerIcebergRestAuth, ServerIcebergRestCatalogConfig, ServerIcebergSecret,
+    ServerObservabilityConfig, ServerOtlpConfig,
 };
 pub use copy::CopyTarget;
 pub use error::{

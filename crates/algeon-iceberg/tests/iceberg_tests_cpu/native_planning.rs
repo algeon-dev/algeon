@@ -2,6 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use algeon::{
     planner::{GpuExecutionMode, NativeOptimizerConfig, plan_with_native_diagnostics},
+    server::ServerIcebergLocalMetadataMiss,
     session::AlgeonSessionStateBuilderExt,
 };
 use datafusion::{
@@ -11,7 +12,10 @@ use datafusion::{
     prelude::{SessionConfig, SessionContext},
 };
 
-use crate::support::{Warehouse, data_file, people_arrow_schema, people_batch, people_schema, write_parquet_bytes};
+use crate::{
+    remote::RemoteLake,
+    support::{Warehouse, data_file, people_arrow_schema, people_batch, people_schema, write_parquet_bytes},
+};
 
 fn native_required_session() -> SessionContext {
     let config = SessionConfig::new().with_target_partitions(4).with_repartition_file_min_size(1);
@@ -61,4 +65,18 @@ async fn a_multi_file_s3_table_plans_as_one_native_exec_under_native_required() 
     store.put(&ObjectPath::from(key), PutPayload::from(bytes)).await.unwrap();
     warehouse.append(&table, vec![data_file(&format!("s3://bucket/{key}"), size, 2).build().unwrap()]).await;
     assert_native_scan(&ctx, "SELECT SUM(year) FROM iceberg.ns.remote").await;
+}
+
+#[tokio::test]
+async fn a_rest_table_with_a_complete_mirror_plans_as_one_native_exec_without_a_metadata_request() {
+    let lake = RemoteLake::start().await;
+    lake.people().await;
+    lake.synchronize(&[]);
+    let ctx = native_required_session();
+    lake.register(&ctx, Some(ServerIcebergLocalMetadataMiss::Remote)).await;
+
+    assert_native_scan(&ctx, "SELECT name, count(*) FROM iceberg.ns.people WHERE id > 1 GROUP BY name").await;
+    let requests = lake.take_requests();
+    assert!(requests.metadata.is_empty(), "{requests:?}");
+    assert!(requests.parquet_gets() > 0, "planning reads the remote footers: {requests:?}");
 }
