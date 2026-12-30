@@ -24,10 +24,12 @@ use super::{
 use crate::{
     attempt::{AttemptOptions, QueryAttempt},
     error::Result as AdapterResult,
-    gpu_functions::plan_statement,
-    metadata_query::{
-        metadata_proof_error, metadata_session_state, query_sources_are_metadata, run_metadata_on_datafusion,
-        verify_metadata_query,
+    planner::{
+        metadata_query::{
+            metadata_proof_error, metadata_session_state, query_sources_are_metadata, run_metadata_on_datafusion,
+            verify_metadata_query,
+        },
+        statement::plan_statement,
     },
     server::coordinator::QueryKey,
 };

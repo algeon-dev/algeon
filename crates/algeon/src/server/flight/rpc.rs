@@ -29,7 +29,7 @@ use super::{
     placeholders_not_accepted, read_parameter_rows, reject_ddl_placeholders, request_correlation_id,
     schema_to_ipc_bytes, sql_info_data, status_with_query_id_and_correlation_id, tracing_correlation_id,
 };
-use crate::{attempt::AttemptOptions, gpu_functions::plan_statement, server::error::adapter_error_to_status};
+use crate::{attempt::AttemptOptions, planner::statement::plan_statement, server::error::adapter_error_to_status};
 
 #[tonic::async_trait]
 impl FlightSqlService for DatafusionAlgeonFlightSqlService {

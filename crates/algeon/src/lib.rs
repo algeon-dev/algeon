@@ -65,8 +65,6 @@ pub mod gpu_functions;
 mod gpu_query_planner;
 #[cfg(feature = "cuvs")]
 mod loaded_library;
-#[cfg(feature = "server")]
-mod metadata_query;
 mod name_suggestion;
 mod native;
 pub mod native_exec;
@@ -75,7 +73,6 @@ pub mod observability;
 mod physical_plan;
 pub mod planner;
 pub mod query;
-mod query_order;
 pub mod report;
 mod s3_storage;
 #[cfg(feature = "server")]

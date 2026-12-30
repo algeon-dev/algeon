@@ -33,7 +33,7 @@ pub(crate) use named_args::{
     NamedArgumentDefinition, NamedArgumentKind, RELATION_ARGUMENT, bind_named_arguments, unknown_name_message,
 };
 pub(crate) use registration::install_gpu_function_family;
-pub(crate) use repeated_call::{plan_sql, plan_statement};
+pub(crate) use repeated_call::repeated_gpu_function;
 pub(crate) use table_functions::gpu_metadata_table_functions;
 #[cfg(feature = "server")]
 pub(crate) use table_functions::is_builtin_gpu_metadata_table_source;

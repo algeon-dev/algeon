@@ -26,7 +26,11 @@ pub use query_planning::{
 
 use crate::{final_plan_observation::observe_final_plan, native_exec::NativeExecutionConfig};
 
+#[cfg(feature = "server")]
+pub(crate) mod metadata_query;
 pub(crate) mod native;
+mod query_order;
+pub(crate) mod statement;
 
 pub use native::{
     AlgeonNativePhysicalOptimizerRule, NativeCapabilityAcceptedCandidateDiagnostics,

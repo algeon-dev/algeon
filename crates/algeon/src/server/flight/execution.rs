@@ -35,7 +35,7 @@ use super::{
     query_timeout_error, referenced_table_names, status_with_query_id_and_correlation_id, tracing_correlation_id,
     validate_query, verify_ddl_targets, verify_forest_model_identity,
 };
-use crate::{attempt::QueryAttempt, gpu_functions::plan_statement};
+use crate::{attempt::QueryAttempt, planner::statement::plan_statement};
 
 /// Keeps a Flight-owned cancellation path ahead of the attempt stream's drop
 /// implementation. A client disconnect may discard this wrapper at any poll
