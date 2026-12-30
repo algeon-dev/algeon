@@ -264,7 +264,7 @@ async fn direct_friendly_sql_is_null_prunes_native_row_groups_from_metadata() {
         &path,
         direct_friendly_sql_session_config(),
         "
-        SELECT COUNT(*) AS row_count
+        SELECT SUM(m00) AS sum_m00
         FROM bench
         WHERE orderkey IS NULL
         ",

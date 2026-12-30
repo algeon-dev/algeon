@@ -540,6 +540,10 @@ fn t_window_admission_cases() {
             capability_admission_admits_window_over_renamed_partition_key,
         ),
         (
+            "capability_first_pipeline_admission::capability_admission_keeps_the_leading_keys_of_a_projected_order",
+            capability_admission_keeps_the_leading_keys_of_a_projected_order,
+        ),
+        (
             "capability_first_pipeline_admission::capability_admission_rejects_partitioned_row_number_without_order_over_unordered_input",
             capability_admission_rejects_partitioned_row_number_without_order_over_unordered_input,
         ),
@@ -643,6 +647,32 @@ fn capability_admission_ignores_window_order_keys_that_repeat_a_partition_key() 
     let decision = admit_default(&plan).expect("window admission should not error");
     let projection = decision.rejection().expect("`o` is not carried by input sorted by `p` alone");
     assert_eq!(projection.reason, Reason::WindowInputOrderingNotEstablished);
+}
+
+fn capability_admission_keeps_the_leading_keys_of_a_projected_order() {
+    // Rows sorted by `p, o` are sorted by `p`, but not by `o`.
+    for (kept, admitted) in [("p", true), ("o", false)] {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("p", DataType::Int32, false),
+            Field::new("o", DataType::Int32, false),
+        ]));
+        let column = Arc::new(Int32Array::from(vec![2, 1, 2])) as ArrayRef;
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::clone(&column), column]).expect("literal batch");
+        let mut builder = QueryPlanBuilder::new();
+        let source = builder.add_source(SourceNode::LiteralBatch(LiteralBatchSource::new(schema, vec![batch])));
+        let by = |column: &str| SortExpr::new(Expr::column(column), false, false);
+        let sorted = builder.add_sort(source, SortSpec::new(vec![by("p"), by("o")])).unwrap();
+        let output = ProjectionOutput::new(Expr::column(kept), Field::new(kept, DataType::Int32, false));
+        let projected = builder.add_projection(sorted, vec![output]).unwrap();
+        let functions = vec![WindowFunction::row_number("row_number")];
+        let window =
+            builder.add_window(projected, WindowSpec::new(vec![Expr::column(kept)], Vec::new(), functions)).unwrap();
+        let plan = builder.finish_with_host_sink(window).unwrap();
+
+        let decision = admit_default(&plan).expect("window admission should not error");
+        assert_eq!(decision.admission().is_some(), admitted, "{kept}");
+    }
 }
 
 fn capability_admission_admits_window_over_renamed_partition_key() {
@@ -788,8 +818,8 @@ fn capability_admission_accepts_regexp_replace_with_an_empty_replacement() {
 
 #[test]
 fn capability_admission_rejects_an_unsupported_regexp_replace_in_a_post_join_residual() {
-    // `IS DISTINCT FROM` has no mixed-join AST form, so the residual runs as a
-    // filter over the matched pairs, which admits REGEXP_REPLACE.
+    // The join AST evaluates `IS DISTINCT FROM` but not REGEXP_REPLACE, so the
+    // residual runs as a filter over the matched pairs, which admits both.
     let left_schema =
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false), Field::new("s", DataType::Utf8, true)]));
     let right_schema =

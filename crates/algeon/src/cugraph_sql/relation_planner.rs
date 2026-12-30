@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use arrow::datatypes::DataType;
 use datafusion::{
-    common::{DFSchema, DFSchemaRef, Result as DataFusionResult},
+    common::{DFSchema, DFSchemaRef, Result as DataFusionResult, TableReference},
     logical_expr::{
-        Extension, LogicalPlan, UserDefinedLogicalNode,
-        planner::{PlannedRelation, RelationPlanner, RelationPlannerContext, RelationPlanning},
+        LogicalPlan, UserDefinedLogicalNode,
+        planner::{RelationPlanner, RelationPlannerContext, RelationPlanning},
     },
     sql::sqlparser::ast::{Query as SqlQuery, TableFactor},
 };
@@ -15,6 +15,7 @@ use super::{
     CugraphAlgorithm, CugraphDuplicateEdges, CugraphLogicalNode, CugraphRelationRole, CugraphSqlConfig,
     definitions::{CugraphArgumentKind, CugraphArgumentType, arguments_for_algorithm},
     error::invalid_argument,
+    input_types::convert_inputs,
     logical::unbound_call_schema,
     options::{SOURCE_OPTIONS, declared_value_definition, exactly_one_source},
     plan,
@@ -23,7 +24,7 @@ use crate::{
     error::{ClientDetail, Error, Result},
     gpu_functions::{
         CallOption, CallRelations, GpuFunctionCallSite, GpuFunctionInvocation, NamedArgumentDefinition,
-        NamedArgumentKind, RELATION_ARGUMENT, bind_named_arguments, plan_gpu_function_call, resolve_input_ordering,
+        NamedArgumentKind, RELATION_ARGUMENT, bind_named_arguments, plan_gpu_function_relation, resolve_input_ordering,
         scalar_arguments::literal_json,
     },
 };
@@ -121,6 +122,15 @@ impl RelationPlanner for CugraphRelationPlanner {
         }
         let mut input_orderings = vec![Vec::new(); inputs.len()];
         input_orderings[0] = edge_ordering;
+        // DataFusion plans a view reference as the view's own plan under an
+        // alias of the view name.
+        let is_view = |name: &TableReference, input: &LogicalPlan| {
+            context
+                .context_provider()
+                .get_table_source(name.clone())
+                .is_ok_and(|source| source.get_logical_plan().is_some_and(|definition| definition.as_ref() == input))
+        };
+        let inputs = convert_inputs(algorithm, inputs, &roles, &is_view)?;
         let site = Arc::new(CugraphCallSite {
             algorithm,
             roles,
@@ -128,9 +138,7 @@ impl RelationPlanner for CugraphRelationPlanner {
             invocation: GpuFunctionInvocation::mint("cugraph"),
             unsupported_edge_ordering,
         });
-        let node = plan_gpu_function_call(site, CallRelations { inputs, input_orderings }, options)?;
-        let plan = LogicalPlan::Extension(Extension { node });
-        Ok(RelationPlanning::Planned(Box::new(PlannedRelation::new(plan, alias))))
+        plan_gpu_function_relation(site, CallRelations { inputs, input_orderings }, options, alias)
     }
 }
 
@@ -230,6 +238,10 @@ impl GpuFunctionCallSite for CugraphCallSite {
 
     fn invalid_option(&self, option: &'static str, reason: &'static str, message: String) -> Error {
         invalid_argument(self.algorithm, option, reason, message)
+    }
+
+    fn relation_role(&self, input: usize) -> Option<&'static str> {
+        self.roles.get(input).map(|role| role.as_str())
     }
 
     fn shapes_result(&self, option: &str) -> bool {

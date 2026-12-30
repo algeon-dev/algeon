@@ -562,6 +562,7 @@ fn eval_binary<'a>(
         BinaryOp::Multiply => eval_wrapping_integer_binary(left, right, output_type, i128::wrapping_mul),
         BinaryOp::Divide
         | BinaryOp::Modulo
+        | BinaryOp::Power
         | BinaryOp::BitwiseAnd
         | BinaryOp::BitwiseOr
         | BinaryOp::BitwiseXor

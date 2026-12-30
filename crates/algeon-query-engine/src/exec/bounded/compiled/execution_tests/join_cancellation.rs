@@ -154,7 +154,7 @@ fn assert_partitioned_probe_stops(operation: &'static str, keeps_tables: bool) {
             execution,
             node_id,
             &node,
-            JoinForm::KeyedEqui,
+            None,
             JoinStrategy::PartitionedHashEqui,
             PlanningPolicy::default().keyed_hash_join,
             build_input,
@@ -197,17 +197,13 @@ fn assert_probe_stops(
 ) {
     let node = join_node(join_type);
     let node_id = NodeId::from_index_for_test(2);
-    let form = match strategy {
-        JoinStrategy::FilteredSemiAnti => JoinForm::KeyedFilteredSemiAnti,
-        _ => JoinForm::KeyedEqui,
-    };
     assert_join_stops(operation, |execution| {
         let build_input = upload(execution, &key_value_batch())?;
         let build = execute_bounded_compiled_join_build_from_resident_frame(
             execution,
             node_id,
             &node,
-            form,
+            None,
             strategy,
             PlanningPolicy::default().keyed_hash_join,
             build_input,

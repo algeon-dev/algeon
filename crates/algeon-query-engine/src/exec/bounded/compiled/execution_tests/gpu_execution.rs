@@ -1,7 +1,7 @@
 use arrow::array::Float64Array;
 #[cfg(feature = "cugraph")]
 use cudf::testing::device_copy::device_to_device_copy_count_for_test;
-use cudf::{DataFrame as CudfDataFrame, testing::run_named_cases};
+use cudf::{DataFrame as CudfDataFrame, runtime::CudaStream, testing::run_named_cases};
 #[cfg(feature = "cugraph")]
 use query_planning::plan::{
     GraphAlgorithm, GraphAlgorithmParams, GraphAlgorithmSpec, GraphBetweennessCentralityParams, GraphBetweennessSeeds,
@@ -31,6 +31,7 @@ use crate::{
         ExecutionMetrics, QueryExecutionRequest, admit_query_plan,
         bounded::compiled::{CompiledGpuResource, scheduler::CompiledTaskExecutor, state::CompiledPipelineState},
         execute_query_plan as engine_execute_query_plan,
+        operators::execute_global_whole_group_aggregates,
     },
     rapids_backend::rapids_analysis_context,
 };
@@ -1285,6 +1286,41 @@ fn graph_vertex_id_narrowing_releases_each_int64_column_after_its_int32_copy() {
         assert_eq!(column(name).dtype().unwrap().id(), cudf::TypeId::Int32, "{name}");
         assert!(column(name).to_vec_strict::<i32>().unwrap().into_iter().map(i64::from).eq(expected), "{name}");
     }
+}
+
+/// A join or a union can leave its output on another stream than the attempt's. The columns that a
+/// first value adds to such a frame go to that stream, so the columns beside them are not copied.
+#[test]
+fn first_value_does_not_copy_an_input_of_another_stream() {
+    const ROWS: usize = 1 << 20;
+    const COLUMNS: usize = 16;
+    let schema = Arc::new(Schema::new(
+        (0..COLUMNS).map(|column| Field::new(format!("c{column}"), DataType::Int64, false)).collect::<Vec<_>>(),
+    ));
+    let mut builder = QueryPlanBuilder::new();
+    let source = builder.add_source(SourceNode::GpuResident(GpuResidentSource::new("input", Arc::clone(&schema))));
+    let plan = builder.finish_with_host_sink(source).unwrap();
+    let context = bounded_context(shared_runtime(suite_backend::Runtime::new().expect("requires CUDA")), &plan);
+    let attempt_runtime = context.runtime().unwrap();
+    let stream = CudaStream::new().unwrap();
+    let other_runtime = attempt_runtime.on(attempt_runtime.exec().with_stream(&stream)).unwrap();
+    let values = Arc::new(Int64Array::from_iter_values(0..ROWS as i64)) as ArrayRef;
+    let batch = RecordBatch::try_new(schema, vec![values; COLUMNS]).unwrap();
+    let frame = CudfDataFrame::from_record_batch(&other_runtime, &batch).unwrap();
+    // Memory is charged by stream, and this one is not of the attempt.
+    let input_bytes = (ROWS * COLUMNS * size_of::<i64>()) as u64;
+    let before = context.attempt_allocation_domain_usage().unwrap().unwrap();
+    assert_eq!(before.peak_bytes, 0, "{before:?}");
+
+    let retained = Expr::binary(Expr::column("c1"), BinaryOp::GtEq, Expr::literal(LiteralValue::Int64(5)));
+    let first = AggregateExpr::new(AggregateFunction::FirstValue, Expr::column("c0"), "first");
+    let spec = AggregateSpec::new(Vec::new(), vec![first.with_filter(Some(retained))]);
+    let output_schema = Arc::new(Schema::new(vec![Field::new("first", DataType::Int64, true)]));
+    let output = execute_global_whole_group_aggregates(&context, &frame, &spec, &output_schema, None).unwrap();
+
+    assert_eq!(output.series("first").unwrap().to_vec_strict::<i64>().unwrap(), vec![5]);
+    let after = context.attempt_allocation_domain_usage().unwrap().unwrap();
+    assert!((1..input_bytes / 2).contains(&after.peak_bytes), "a copy of the input is charged: {after:?}");
 }
 
 #[test]

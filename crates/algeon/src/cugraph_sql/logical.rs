@@ -12,12 +12,14 @@ use super::{
     CugraphBfsSourceVertex, CugraphForceAtlas2InitialPositionsTable, CugraphForceAtlas2VertexAttributesTable,
     CugraphGraphEdgePredicateTable, CugraphGraphPredicateTable, CugraphSqlConfig,
     definitions::{CugraphArgumentKind, CugraphRelationColumnDefinition, arguments_for_algorithm},
+    error::{PLAN_OPERATION, missing_column, relation_column, relation_conflict},
     options, plan,
     planning::{validate_edge_source_schema, validate_predicate_source_schema},
     result_schema_for_params, result_schema_for_vertex_domain,
 };
 use crate::{
-    error::{ClientDetail, Error, ErrorCode, Result},
+    error::{AMBIGUOUS_COLUMN, Error, ErrorCode, Result},
+    gpu_coverage::RENAME_OR_REMOVE_COLUMN,
     gpu_functions::{GpuFunctionInvocation, fmt_input_orderings},
 };
 
@@ -174,19 +176,22 @@ fn call_spec(
     if unbound.is_empty() {
         options::validate_option_combinations(algorithm, &params)?;
     }
-    apply_relation_roles(roles, inputs, &mut params, has_edge_id)?;
+    apply_relation_roles(algorithm, roles, inputs, &mut params, has_edge_id)?;
     options::validate_graph_directedness(algorithm, &graph_options)
-        .map_err(|error| error.with_fact("argument", "directed"))?;
+        .map_err(|error| options::annotate_option_error(error, algorithm, "directed"))?;
     if weight_policy.requires_weight() && !has_weight {
-        return Err(plan(format!(
-            "{} requires the edges relation to contain a weight field",
-            algorithm.function_name()
-        ))
-        .with_fact("relation_role", CugraphRelationRole::Edges.as_str()));
+        return Err(missing_column(
+            ErrorCode::InvalidExecutionPlan,
+            PLAN_OPERATION,
+            algorithm,
+            CugraphRelationRole::Edges.as_str(),
+            "weight",
+            format!("{} requires the edges relation to contain a weight field", algorithm.function_name()),
+        ));
     }
     if unbound.is_empty() {
         options::validate_duplicate_edges(algorithm, &graph_options, has_weight, has_edge_id)
-            .map_err(|error| error.with_fact("argument", "duplicate_edges"))?;
+            .map_err(|error| options::annotate_option_error(error, algorithm, "duplicate_edges"))?;
     }
     let mut spec = CugraphAlgorithmSpec {
         algorithm,
@@ -208,8 +213,7 @@ fn validate_inputs(
 ) -> Result<super::CugraphVertexIdDomain> {
     validate_contract_column_uniqueness(spec.algorithm, inputs, roles)?;
     let edge_schema = Arc::new(inputs[0].schema().as_arrow().clone());
-    let vertex_domain = validate_edge_source_schema(spec, &edge_schema)
-        .map_err(|error| error.with_fact("relation_role", CugraphRelationRole::Edges.as_str()))?;
+    let vertex_domain = validate_edge_source_schema(spec, &edge_schema)?;
     let source_specs = spec.predicate_source_specs();
     if source_specs.len() != inputs.len() - 1 {
         return Err(plan(format!(
@@ -221,14 +225,13 @@ fn validate_inputs(
     }
     for ((source, input), role) in source_specs.iter().zip(&inputs[1..]).zip(&roles[1..]) {
         let schema = Arc::new(input.schema().as_arrow().clone());
-        validate_predicate_source_schema(spec, source, &schema, &vertex_domain)
-            .map_err(|error| error.with_fact("relation_role", role.as_str()))?;
+        validate_predicate_source_schema(spec, role.as_str(), source, &schema, &vertex_domain)?;
     }
     reject_unrecognized_columns(spec.algorithm, inputs, roles)?;
     Ok(vertex_domain)
 }
 
-fn relation_columns(
+pub(super) fn relation_columns(
     algorithm: CugraphAlgorithm,
     role: CugraphRelationRole,
 ) -> Option<&'static [CugraphRelationColumnDefinition]> {
@@ -257,12 +260,12 @@ fn validate_contract_column_uniqueness(
                     .map(|(qualifier, _)| qualifier.map_or_else(|| "<unqualified>".to_string(), ToString::to_string))
                     .collect::<Vec<_>>()
                     .join(", ");
-                return Err(plan(format!(
+                let error = plan(format!(
                     "cuGraph {} relation column '{}' is ambiguous across qualifiers [{qualifiers}]; project one column",
                     role.as_str(),
                     column.name
-                ))
-                .with_fact("relation_role", role.as_str()));
+                ));
+                return Err(relation_column(error, algorithm, role.as_str(), column.name, AMBIGUOUS_COLUMN));
             }
         }
     }
@@ -301,7 +304,7 @@ fn unrecognized_column(
         .map(|column| if column.required { column.name.to_string() } else { format!("{} (optional)", column.name) })
         .collect::<Vec<_>>()
         .join(", ");
-    Error::new(
+    let error = Error::new(
         ErrorCode::InvalidRequest,
         "algeon_datafusion.cugraph_sql.relation",
         format!(
@@ -310,26 +313,32 @@ fn unrecognized_column(
             algorithm.function_name(),
             role.as_str(),
         ),
-    )
-    .with_log_safe_fact("reason", "unrecognized_relation_column")
-    .with_fact("relation_role", role.as_str())
-    .with_client_detail(ClientDetail::Column { name: name.to_string() })
+    );
+    relation_column(error, algorithm, role.as_str(), name, "unrecognized_relation_column")
+        .with_remedy(RENAME_OR_REMOVE_COLUMN)
 }
 
 fn apply_relation_roles(
+    algorithm: CugraphAlgorithm,
     roles: &[CugraphRelationRole],
     inputs: &[LogicalPlan],
     params: &mut CugraphAlgorithmParams,
     has_edge_id: bool,
 ) -> Result<()> {
     for (role, input) in roles.iter().copied().zip(inputs).skip(1) {
-        apply_relation_role(role, input, params, has_edge_id)
-            .map_err(|error| error.with_fact("relation_role", role.as_str()))?;
+        apply_relation_role(algorithm, role, input, params, has_edge_id)?;
     }
-    validate_relation_combinations(params)
+    validate_relation_combinations(algorithm, params)
+}
+
+/// Rejection of a relation of edge ids for edges that have none.
+fn missing_edge_id(algorithm: CugraphAlgorithm, message: &'static str) -> Error {
+    let edges = CugraphRelationRole::Edges.as_str();
+    missing_column(ErrorCode::InvalidExecutionPlan, PLAN_OPERATION, algorithm, edges, "edge_id", message)
 }
 
 fn apply_relation_role(
+    algorithm: CugraphAlgorithm,
     role: CugraphRelationRole,
     input: &LogicalPlan,
     params: &mut CugraphAlgorithmParams,
@@ -366,7 +375,7 @@ fn apply_relation_role(
                 return Err(plan("include_edge_ids relation is only valid for cugraph_bfs"));
             };
             if !has_edge_id {
-                return Err(plan("cugraph_bfs include_edge_ids requires edges.edge_id"));
+                return Err(missing_edge_id(algorithm, "cugraph_bfs include_edge_ids requires edges.edge_id"));
             }
             bfs.predicates.include_edge_ids = Some(CugraphGraphPredicateTable::new());
         },
@@ -376,7 +385,7 @@ fn apply_relation_role(
             };
             let predicate_has_edge_id = input.schema().field_with_unqualified_name("edge_id").is_ok();
             if predicate_has_edge_id && !has_edge_id {
-                return Err(plan("cugraph_bfs include_edges.edge_id requires edges.edge_id"));
+                return Err(missing_edge_id(algorithm, "cugraph_bfs include_edges.edge_id requires edges.edge_id"));
             }
             bfs.predicates.include_edges = Some(CugraphGraphEdgePredicateTable::new(predicate_has_edge_id));
         },
@@ -390,7 +399,12 @@ fn apply_relation_role(
                 has_mass: input.schema().field_with_unqualified_name("mass").is_ok(),
             };
             if !attributes.has_radius && !attributes.has_mobility && !attributes.has_mass {
-                return Err(plan("cugraph_force_atlas2 vertex_attributes requires radius, mobility, or mass"));
+                return Err(relation_conflict(
+                    algorithm,
+                    role,
+                    "missing_vertex_attribute",
+                    "cugraph_force_atlas2 vertex_attributes requires radius, mobility, or mass",
+                ));
             }
             force.vertex_attributes = Some(attributes);
         },
@@ -406,30 +420,55 @@ fn apply_relation_role(
     Ok(())
 }
 
-fn validate_relation_combinations(params: &CugraphAlgorithmParams) -> Result<()> {
+fn validate_relation_combinations(algorithm: CugraphAlgorithm, params: &CugraphAlgorithmParams) -> Result<()> {
     match params {
         CugraphAlgorithmParams::Bfs(bfs) => {
             if bfs.predicates.include_vertices.is_some() && bfs.predicates.exclude_vertices.is_some() {
-                return Err(plan("BFS include_vertices and exclude_vertices are mutually exclusive"));
+                return Err(relation_conflict(
+                    algorithm,
+                    CugraphRelationRole::ExcludeVertices,
+                    "conflicting_relations",
+                    "BFS include_vertices and exclude_vertices are mutually exclusive",
+                ));
             }
             match (bfs.output.mode, bfs.predicates.target_vertices.is_some()) {
                 (CugraphBfsOutputMode::Vertices, true) => {
-                    return Err(plan(
+                    return Err(relation_conflict(
+                        algorithm,
+                        CugraphRelationRole::TargetVertices,
+                        "missing_or_invalid_option",
                         "BFS target_vertices requires output_mode='path'; join targets to vertices output for distances",
                     )
-                    .with_fact("relation_role", CugraphRelationRole::TargetVertices.as_str()));
+                    .with_log_safe_fact("argument", "output_mode"));
                 },
                 (CugraphBfsOutputMode::Path, false) => {
-                    return Err(plan("BFS path output requires target_vertices")
-                        .with_fact("relation_role", CugraphRelationRole::TargetVertices.as_str()));
+                    return Err(relation_conflict(
+                        algorithm,
+                        CugraphRelationRole::TargetVertices,
+                        "missing_relation",
+                        "BFS path output requires target_vertices",
+                    ));
                 },
                 _ => {},
             }
         },
-        CugraphAlgorithmParams::ForceAtlas2(force)
-            if force.prevent_overlapping && force.vertex_attributes.as_ref().is_none_or(|input| !input.has_radius) =>
-        {
-            return Err(plan("ForceAtlas2 prevent_overlapping=true requires vertex_attributes.radius"));
+        CugraphAlgorithmParams::ForceAtlas2(force) if force.prevent_overlapping => {
+            const MESSAGE: &str = "ForceAtlas2 prevent_overlapping=true requires vertex_attributes.radius";
+            let role = CugraphRelationRole::VertexAttributes;
+            match &force.vertex_attributes {
+                Some(attributes) if attributes.has_radius => {},
+                Some(_) => {
+                    return Err(missing_column(
+                        ErrorCode::InvalidExecutionPlan,
+                        PLAN_OPERATION,
+                        algorithm,
+                        role.as_str(),
+                        "radius",
+                        MESSAGE,
+                    ));
+                },
+                None => return Err(relation_conflict(algorithm, role, "missing_relation", MESSAGE)),
+            }
         },
         _ => {},
     }

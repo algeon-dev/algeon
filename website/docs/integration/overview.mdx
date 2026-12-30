@@ -26,7 +26,7 @@ To share one with other users, see [Server Deployment](./server-deployment.mdx).
 | --- | --- |
 | Can I call this GPU function? | Check `available` and `unavailable_reason` in [`gpu_list_functions()`](../guides/gpu-udtf-discovery.mdx). |
 | Will any operators run on the CPU? | Inspect the [plan](./gpu-coverage-validation.mdx) with Rust's `validate_query` or Flight SQL's `EXPLAIN GPU`. The default [execution mode](./execution-modes.mdx) rejects DataFusion CPU operators. |
-| What actually ran? | Read the results to the end, then check the execution path and outcome in the [Rust report or Flight SQL statistics](./observability.mdx). |
+| What actually ran? | Read the results to the end, then check the execution path and outcome in the [embedded report or Flight SQL statistics](./observability.mdx). |
 
 ## Use your own data and settings {/* #next-steps */}
 

@@ -3,7 +3,11 @@ use std::sync::Arc;
 use arrow::datatypes::{Decimal32Type, Decimal64Type, UnionFields, UnionMode, validate_decimal_precision_and_scale};
 use cudf::testing::run_named_cases;
 use query_engine::{exec::preflight_query_plan, rapids_backend::rapids_backend};
-use query_planning::{backend::BackendCapabilities, datatypes::is_narrow_decimal_carry_type, expr::DatePart};
+use query_planning::{
+    backend::BackendCapabilities,
+    datatypes::is_narrow_decimal_carry_type,
+    expr::{CaseWhen, DatePart},
+};
 
 use super::*;
 
@@ -567,14 +571,18 @@ fn list_string_null_predicates_are_rejected_in_native_join_residuals() {
         Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, false), Field::new("tags", list_type, true)]));
     let output_schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, false)]));
     let left_tags_null = || Expr::is_null(Expr::input_column(0, "tags", "tags"));
+    let same_key = Expr::binary(Expr::input_column(0, "key", "key"), BinaryOp::Eq, Expr::input_column(1, "key", "key"));
 
-    // The mixed join evaluates null checks while matching; IS DISTINCT FROM
-    // moves the whole residual to a filter after the equi-join.
+    // The mixed join evaluates null checks while matching; CASE moves the
+    // whole residual to a filter after the equi-join.
     for (other_disjunct, context) in [
         (Expr::is_not_null(Expr::input_column(1, "tags", "tags")), "join residual IS NULL input"),
         (
-            Expr::is_distinct_from(Expr::input_column(0, "key", "key"), Expr::input_column(1, "key", "key")),
-            "post-join residual IS NULL input",
+            Expr::case(
+                vec![CaseWhen::new(same_key, Expr::literal(LiteralValue::Boolean(true)))],
+                Expr::literal(LiteralValue::Boolean(false)),
+            ),
+            "join residual IS NULL input",
         ),
     ] {
         let error = native_validation_error_for_plan(|builder| {

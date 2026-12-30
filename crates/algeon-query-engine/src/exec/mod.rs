@@ -139,12 +139,12 @@ use self::vector_algorithm::{execute_vector_algorithm, validate_vector_algorithm
 use self::{
     bounded::{BoundedExecutionAttempt, RuntimeResourceFacts, execute_bounded_query_plan},
     join::{
-        NullAwareAntiProbe, dataframe_cross_join_options, dataframe_mixed_join_options,
+        NullAwareAntiProbe, ResidualInput, dataframe_cross_join_options, dataframe_mixed_join_options,
         dataframe_predicate_join_options, join_index_error, lower_join_residual_predicate, lower_null_equality,
         materialize_join_output_projection, materialize_left_only_join_output_projection,
         materialize_mark_join_output_projection, null_aware_anti_probe, null_aware_anti_probe_input, probe_side,
         projected_input_columns, projected_output_columns, reorder_projected_cross_join_output, residual_input_columns,
-        select_join_input, side_metric, validate_executable_join_subset,
+        right_divisor_columns, select_join_input, side_metric, validate_executable_join_subset,
     },
     materialize::materialize_bounded_frame_to_host,
     operators::{

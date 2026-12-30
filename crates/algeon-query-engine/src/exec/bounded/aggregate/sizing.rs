@@ -154,7 +154,9 @@ fn global_partial_aggregate_upper_bound_columns(
             AggregateFunction::Median
             | AggregateFunction::Percentile
             | AggregateFunction::ArrayAgg
-            | AggregateFunction::StringAgg => return Ok(None),
+            | AggregateFunction::StringAgg
+            | AggregateFunction::FirstValue
+            | AggregateFunction::LastValue => return Ok(None),
             AggregateFunction::Count | AggregateFunction::NUnique => {
                 columns.push(partial_column_for_field_and_optional_input(
                     execution,
@@ -280,7 +282,9 @@ fn grouped_partial_aggregate_upper_bound_columns(
             AggregateFunction::Median
             | AggregateFunction::Percentile
             | AggregateFunction::ArrayAgg
-            | AggregateFunction::StringAgg => return Ok(None),
+            | AggregateFunction::StringAgg
+            | AggregateFunction::FirstValue
+            | AggregateFunction::LastValue => return Ok(None),
             AggregateFunction::StddevSamp
             | AggregateFunction::StddevPop
             | AggregateFunction::VarSamp

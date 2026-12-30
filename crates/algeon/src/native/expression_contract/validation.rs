@@ -16,7 +16,7 @@ use datafusion::{
 };
 use query_planning::{
     datatypes::{cast_can_fail_at_runtime, is_timestamp_with_timezone, temporal_arithmetic_can_fail_at_runtime},
-    expr::{BinaryOp as NativeBinaryOp, DatePart as NativeDatePart, UnaryMathOp},
+    expr::{BinaryOp as NativeBinaryOp, DatePart as NativeDatePart, UnaryMathOp, power_can_fail},
     regex_pattern::libcudf_regex_pattern,
     validation::{is_integral_type, is_string_type, substring_stop_position},
 };
@@ -28,7 +28,8 @@ use super::{
     is_supported_try_cast_pair,
 };
 use crate::native::literal::{
-    NativeLiteralContext, is_interval_literal_expr, literal_i32, literal_string, validate_native_literal,
+    NativeLiteralContext, is_interval_literal_expr, literal_i32, literal_string, native_literal_value,
+    validate_native_literal,
 };
 
 const fn unsupported_expression() -> ExpressionRejection {
@@ -119,7 +120,8 @@ pub(in crate::native) fn validate_physical_expr_contract(
 }
 
 fn validate_physical_expr(expr: &Arc<dyn PhysicalExpr>, input_schema: &SchemaRef) -> Result<(), ExpressionRejection> {
-    validate_physical_expr_shape(expr, input_schema).map_err(|rejection| rejection.at_expression(expr))
+    validate_physical_expr_shape(expr, input_schema)
+        .map_err(|rejection| rejection.at_expression_over(expr, input_schema))
 }
 
 fn validate_physical_expr_shape(
@@ -145,6 +147,9 @@ fn validate_physical_expr_shape(
         return validate_null_predicate_arg(is_not_null.arg(), input_schema, "IS NOT NULL");
     }
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
+        if let Some(null) = cast_of_untyped_null(cast) {
+            return validate_literal(&null);
+        }
         let source_type = physical_expr_data_type(cast.expr(), input_schema)?;
         cast_capability(cast.expr(), &source_type, cast.cast_type())?;
         return validate_physical_expr(cast.expr(), input_schema);
@@ -297,6 +302,21 @@ fn validate_regex_pattern(pattern: &str) -> Result<(), ExpressionRejection> {
         .map_err(|_| ExpressionRejection::unsupported_expression(ExpressionCapability::RegexPattern))
 }
 
+/// The typed NULL that `cast` gives for an untyped one. DataFusion leaves such
+/// a cast for a column of a join input it removed.
+pub(in crate::native) fn cast_of_untyped_null(cast: &CastExpr) -> Option<ScalarValue> {
+    let literal = cast.expr().downcast_ref::<Literal>()?;
+    if *literal.value() != ScalarValue::Null {
+        return None;
+    }
+    ScalarValue::try_from(cast.cast_type()).ok()
+}
+
+/// Whether `expr` is a literal NULL.
+pub(in crate::native) fn is_null_literal(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<Literal>().is_some_and(|literal| literal.value().is_null())
+}
+
 fn validate_in_list_expr(in_list: &InListExpr, input_schema: &SchemaRef) -> Result<(), ExpressionRejection> {
     let unsupported_list = || ExpressionRejection::unsupported_expression(ExpressionCapability::InList);
     if in_list.is_empty() {
@@ -304,12 +324,16 @@ fn validate_in_list_expr(in_list: &InListExpr, input_schema: &SchemaRef) -> Resu
     }
     validate_physical_expr(in_list.expr(), input_schema)?;
     let expr_type = physical_expr_data_type(in_list.expr(), input_schema)?;
+    // Lowering turns a NULL entry into an `OR` or `AND` with the test of the others.
+    if in_list.list().iter().all(is_null_literal) {
+        return Err(unsupported_list());
+    }
     for expr in in_list.list() {
-        let Some(literal) = expr.downcast_ref::<Literal>() else {
+        if expr.downcast_ref::<Literal>().is_none() {
             return Err(unsupported_list());
-        };
-        if literal.value().is_null() {
-            return Err(unsupported_list());
+        }
+        if is_null_literal(expr) {
+            continue;
         }
         validate_physical_expr(expr, input_schema)?;
         let literal_type = physical_expr_data_type(expr, input_schema)?;
@@ -358,8 +382,9 @@ fn validate_case_expr(case: &CaseExpr, input_schema: &SchemaRef) -> Result<(), E
 ///
 /// That is the divisor of an integer `/` or `%` whose divisor is not a literal
 /// other than 0 and -1, the divisor of a decimal `/`, the right operand of a
-/// timestamp `+` or `-`, the text `to_date` or `to_timestamp` reads, and the
-/// input of a cast for which `cast_can_fail_at_runtime` holds. A decimal `/` can fail on any
+/// timestamp `+` or `-`, the text `to_date` or `to_timestamp` reads, the base
+/// of a `power` for which [`power_can_fail`] holds, and the input of a cast for
+/// which `cast_can_fail_at_runtime` holds. A decimal `/` can fail on any
 /// divisor, because the quotient at the result scale can overflow. The
 /// checks skip rows where the operand is NULL, so a lowering that must keep a
 /// row from failing nulls the operand on that row.
@@ -377,7 +402,7 @@ pub(in crate::native) fn fallible_operand<'a>(
         .then(|| binary.right());
     }
     if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>() {
-        return string_to_temporal_input(function, input_schema);
+        return string_to_temporal_input(function, input_schema).or_else(|| checked_power_base(function));
     }
     let cast = expr.downcast_ref::<CastExpr>()?;
     physical_expr_data_type(cast.expr(), input_schema)
@@ -400,9 +425,52 @@ pub(in crate::native) fn string_to_temporal_input<'a>(
     .then_some(input)
 }
 
+/// The base and exponent of a call of `power` or `pow`.
+pub(in crate::native) fn power_operands(function: &ScalarFunctionExpr) -> Option<[&Arc<dyn PhysicalExpr>; 2]> {
+    match (ScalarFunctionKind::from_scalar_function(function).ok()?, function.args()) {
+        (ScalarFunctionKind::Power, [base, exponent]) => Some([base, exponent]),
+        _ => None,
+    }
+}
+
+/// The largest literal exponent of a `power` that a join residual evaluates as a
+/// product of its base. Up to it, the product is within 2 units in the last
+/// place, the documented error of the CUDA `pow`, and exact where `Float64`
+/// represents the result.
+const MAX_PRODUCT_EXPONENT: u8 = 4;
+
+/// The exponent of a `power` that a join residual evaluates as a product of its
+/// base, which the cuDF join AST can compute and its `pow` can not exactly.
+///
+/// The product repeats the base, so a base that holds another `power` has none:
+/// nested products would grow with each level.
+pub(in crate::native) fn product_power_exponent(function: &ScalarFunctionExpr) -> Option<u8> {
+    let [base, exponent] = power_operands(function)?;
+    let ScalarValue::Float64(Some(value)) = exponent.downcast_ref::<Literal>()?.value() else {
+        return None;
+    };
+    (1..=MAX_PRODUCT_EXPONENT).find(|exponent| f64::from(*exponent) == *value).filter(|_| !contains_power(base))
+}
+
+fn contains_power(expr: &Arc<dyn PhysicalExpr>) -> bool {
+    expr.downcast_ref::<ScalarFunctionExpr>().is_some_and(|function| power_operands(function).is_some())
+        || expr.children().into_iter().any(contains_power)
+}
+
+/// The base of a `power` whose operands do not rule out zero raised to a
+/// negative exponent.
+fn checked_power_base(function: &ScalarFunctionExpr) -> Option<&Arc<dyn PhysicalExpr>> {
+    let [base, exponent] = power_operands(function)?;
+    let literal = |operand: &Arc<dyn PhysicalExpr>| match operand.downcast_ref::<Literal>()?.value() {
+        ScalarValue::Float64(value) => *value,
+        _ => None,
+    };
+    power_can_fail(literal(base), literal(exponent)).then_some(base)
+}
+
 /// Whether `binary` is a timestamp `+` or `-` whose result native evaluation
 /// checks for `Int64` overflow, as Arrow does.
-pub(in crate::native) fn is_checked_temporal_arithmetic(binary: &BinaryExpr, input_schema: &SchemaRef) -> bool {
+fn is_checked_temporal_arithmetic(binary: &BinaryExpr, input_schema: &SchemaRef) -> bool {
     let op = match binary.op() {
         Operator::Plus => NativeBinaryOp::Add,
         Operator::Minus => NativeBinaryOp::Subtract,
@@ -455,6 +523,8 @@ pub(in crate::native) fn oversized_activation_rejection(
         physical_expr_data_type(cast.expr(), input_schema).map_or(rejection.clone(), |source| {
             rejection.with_subject(ExpressionRejectionSubject::Cast { source, target: cast.cast_type().clone() })
         })
+    } else if let Some(function) = expr.downcast_ref::<ScalarFunctionExpr>() {
+        rejection.with_subject(ExpressionRejectionSubject::ScalarFunction(function.name().to_string()))
     } else {
         rejection
     };
@@ -538,6 +608,7 @@ fn validate_scalar_function_kind(
             validate_floor_ceil_function(function, input_schema)
         },
         ScalarFunctionKind::UnaryMath(_) => validate_unary_math_function(function, input_schema),
+        ScalarFunctionKind::Power => validate_power_function(function, input_schema),
         ScalarFunctionKind::Round => validate_round_function(function, input_schema),
         ScalarFunctionKind::NullIf => validate_nullif_function(function, input_schema),
     }
@@ -834,6 +905,17 @@ fn validate_floor_ceil_function(
     }
 }
 
+/// DataFusion casts both arguments of `power` to `Float64`.
+fn validate_power_function(function: &ScalarFunctionExpr, input_schema: &SchemaRef) -> Result<(), ExpressionRejection> {
+    for operand in power_operands(function).ok_or_else(scalar_function_arguments)? {
+        validate_physical_expr(operand, input_schema)?;
+        if physical_expr_data_type(operand, input_schema)? != DataType::Float64 {
+            return Err(unsupported_type());
+        }
+    }
+    Ok(())
+}
+
 fn validate_round_function(function: &ScalarFunctionExpr, input_schema: &SchemaRef) -> Result<(), ExpressionRejection> {
     let args = function.args();
     if !(1..=2).contains(&args.len()) {
@@ -938,6 +1020,9 @@ fn validate_binary_operator_contract(binary: &BinaryExpr, input_schema: &SchemaR
     {
         return Err(unsupported_type());
     }
+    if matches!((binary.op(), &left_type, &right_type), (Operator::Minus, DataType::Date32, DataType::Date32)) {
+        return Err(unsupported_type());
+    }
     if let SupportedBinaryOperator::RegexMatch(regex) = operator {
         validate_string_expr(binary.left(), input_schema)?;
         validate_regex_pattern(&regex_match_pattern(regex, binary.right())?)?;
@@ -978,9 +1063,11 @@ fn validate_interval_binary_expr(
         return Err(unsupported_interval());
     }
     match (binary.op(), left_interval, right_interval) {
-        (Operator::Plus, true, false) => validate_datetime_interval_operand(binary.right(), input_schema),
+        (Operator::Plus, true, false) => {
+            validate_datetime_interval_operand(binary.right(), binary.left(), input_schema)
+        },
         (Operator::Plus | Operator::Minus, false, true) => {
-            validate_datetime_interval_operand(binary.left(), input_schema)
+            validate_datetime_interval_operand(binary.left(), binary.right(), input_schema)
         },
         _ => Err(unsupported_interval()),
     }
@@ -988,11 +1075,16 @@ fn validate_interval_binary_expr(
 
 fn validate_datetime_interval_operand(
     expr: &Arc<dyn PhysicalExpr>,
+    interval: &Arc<dyn PhysicalExpr>,
     input_schema: &SchemaRef,
 ) -> Result<(), ExpressionRejection> {
     validate_physical_expr(expr, input_schema)?;
     let data_type = physical_expr_data_type(expr, input_schema)?;
-    if matches!(data_type, DataType::Date32 | DataType::Timestamp(_, None)) {
+    let fits_resolution = interval
+        .downcast_ref::<Literal>()
+        .and_then(|literal| native_literal_value(literal.value(), NativeLiteralContext::Expression).ok())
+        .is_some_and(|interval| interval.interval_fits_datetime_resolution(&data_type));
+    if matches!(data_type, DataType::Date32 | DataType::Timestamp(_, None)) && fits_resolution {
         Ok(())
     } else {
         Err(ExpressionRejection::unsupported_expression(ExpressionCapability::IntervalArithmetic))

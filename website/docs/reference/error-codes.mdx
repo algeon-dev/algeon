@@ -42,6 +42,147 @@ Do not parse `Display` or `Debug` output, since adapter `Error::Display` emits
 only the human message and native `QueryError` formatting can contain raw facts
 and source text for trusted in-process use.
 
+## Subject and remedy of a rejected query {/* #subject-and-remedy */}
+
+A query rejected during planning states in metadata what the rejected
+[`EXPLAIN GPU` summary](./gpu-coverage-report.mdx#rejected-summary-row) states in
+its columns. The keys are the same whether `GetFlightInfo` or `DoGet` returned
+the status. A key without a value is absent. `x-algeon-omitted-facts` lists the
+facts whose value is absent because it is not ASCII or has a control character,
+or cut because it is longer than 256 bytes. A remedy sentence always fits.
+
+The message and the metadata of one status stay below 7 KB together, because a
+gRPC client drops a status with more than 8 KB by default. gRPC percent-encodes
+the message. One that would need more than 4,096 bytes loses its middle to
+`...`, and `x-algeon-omitted-facts` lists `message`.
+
+| Metadata key | Example value |
+| --- | --- |
+| `x-algeon-reason` | `unsupported_weight_dtype` |
+| `x-algeon-blocking-kind` | `relation_field` |
+| `x-algeon-blocking-subject` | ``field `edges.weight` of cugraph_personalized_pagerank with Arrow type `Int64` `` |
+| `x-algeon-function-name` | `cugraph_personalized_pagerank` |
+| `x-algeon-relation-role` | `edges` |
+| `x-algeon-argument` | `max_iterations` (a rejected option or argument) |
+| `x-algeon-field` | `weight` |
+| `x-algeon-actual-type` | `Int64` |
+| `x-algeon-expected-types` | `["Float32","Float64"]` |
+| `x-algeon-expected-type` | `Float32` (cuVS and cuML, in place of the list) |
+| `x-algeon-precision-loss-possible` | `true` |
+| `x-algeon-column` | `edges."Src"` (a column name that does not resolve) |
+| `x-algeon-remedy-code` | `cast_to_double` |
+| `x-algeon-remedy-kind` | `user_action` |
+| `x-algeon-remedy` | `Cast the input column to DOUBLE if precision loss is acceptable.` |
+
+`GetQueryStats` has the same values as `fact.field`, `fact.remedy_code` and so
+on. A statistics value can have non-ASCII text. One with a control character,
+such as a line break in a quoted name, is absent. `fact.omitted_facts` lists the
+absent and the cut values, and `fact.error_facts_truncated=true` marks them. No
+other value differs from the metadata.
+
+The status also has these keys when they apply.
+
+| Metadata key | Meaning |
+| --- | --- |
+| `x-algeon-required-option` | The option that the call needs for its inputs. |
+| `x-algeon-predicate-role` | The vertex or edge relation of `cugraph_bfs` that is rejected, such as `target_vertices`. |
+| `x-algeon-algorithm` | The native name of the algorithm, such as `bfs`. `x-algeon-function-name` has the SQL name. |
+| `x-algeon-iterations`, `x-algeon-max-iterations`, `x-algeon-tolerance` | The solver values of `algorithm_did_not_converge`. |
+| `x-algeon-native-operation` | For the kind `resource_exhausted`, the engine operation that failed. |
+| `x-algeon-budget-operation` | For the same kind, the operation whose memory limit was reached. |
+| `x-algeon-requested-allocation-bytes` | The size of the allocation that failed. |
+| `x-algeon-budget-bytes`, `x-algeon-budget-current-bytes`, `x-algeon-budget-peak-bytes` | The memory limit, and the current and highest use. |
+
+The columns `blocking.column`, `data_type` and `role` of a `column_type` subject
+have the keys `x-algeon-unsupported-column`, `x-algeon-unsupported-column-type`
+and `x-algeon-unsupported-column-role`.
+
+cuGraph checks the `weight` column of `edges`, the `value` column of
+`personalization` and the ForceAtlas2 positions while the call runs, so
+`EXPLAIN GPU` does not report these rejections. They have the code
+`graph_input_invalid`, `x-algeon-function-name` and one of the reasons below.
+The first three reasons also have the subject, the relation and the field, except
+for `cugraph_sssp` without a `weight` column, which has only the relation.
+
+| `x-algeon-reason` | Meaning | `x-algeon-remedy-code` |
+| --- | --- | --- |
+| `weight_out_of_range` | The function [does not accept a weight or value](../cugraph/graph-inputs.mdx#weight-range). It is negative, NaN, infinite, too small or too large, or no `personalization` value is above zero. | For a weight that is too small or too large, `cast_to_double` if the column is `FLOAT`, otherwise `scale_up_values`. `provide_positive_value` if no value is above zero. Otherwise `filter_invalid_values`. |
+| `weight_sum_overflow` | The sum of the weights, of the squared weights for cosine similarity, or of the weights of a path for SSSP is too large for the type in which the function adds them. | `cast_to_double` or `scale_down_values` if that change is enough. Otherwise none, and the error message names a `cutoff` for SSSP. |
+| `distance_step_too_small` | The steps of an SSSP search are [too small to reach every vertex](../cugraph/graph-inputs.mdx#sssp-weights), or so close to zero that the search may not end. | `cast_to_double` or `scale_up_values` if that change is enough. Otherwise none, because the change depends on the weights, and the error message names it. |
+| `positions_not_finite` | ForceAtlas2 computed a position that is NaN or infinite. | `reduce_layout_values` |
+| `duplicate_edges` | Edges repeat a vertex pair, and the call has [no rule for them](../cugraph/graph-inputs.mdx#duplicate-edges). | `resolve_duplicate_edges` |
+| `initial_positions_incomplete` | The ForceAtlas2 `initial_positions` have more or fewer vertices than the graph. | `complete_initial_positions` |
+| `duplicate_vertex` | A ForceAtlas2 vertex relation has a vertex twice. | None. |
+| `null_value` | A vertex or value column of another relation than `edges` has a NULL. | None. |
+| `required_side_input_empty`, `operation_requires_nonempty_graph`, `nonempty_vertex_pairs_require_graph`, `explicit_seed_vertices_require_graph_vertices`, `requested_seed_count_requires_graph_vertices`, `bfs_source_requires_nonempty_graph` | A relation that the function needs has no rows, or `edges` has none after rows with a NULL are dropped. | None. |
+| `predicate_vertices_absent`, `predicate_edges_absent` | A `cugraph_bfs` relation has a vertex or an edge that the graph does not have. `x-algeon-predicate-role` names the relation. | None. |
+
+`x-algeon-remedy` has the sentence for the code.
+
+A `FLOAT` weight column for `cugraph_sssp` with values such as 1e-40 needs only the
+cast. `scale_down_values` and `scale_up_values` keep the result of a function
+that compares weights with each other. A ForceAtlas2 layout depends on their size
+and changes.
+
+A remedy is advice for changing the query. For a query that started, follow
+the [sealed retry advice](../integration/handling-errors.mdx#retry-and-recovery-are-evidence-based).
+
+### Reasons of a rejected function call {/* #call-reasons */}
+
+`x-algeon-reason` and the `error_code` of
+[`gpu_validate_call`](./gpu-udtf-catalog.mdx) have the same reason for the same
+problem of a cuGraph, cuVS or cuML call. Reasons about a column type or name are in the
+[coverage report](./gpu-coverage-report.mdx#remedies-for-rejected-calls).
+
+Arguments:
+
+| Reason | Meaning |
+| --- | --- |
+| `unknown_gpu_function` | The name has the prefix of a GPU function, and no installed function has it. |
+| `unknown_option`, `unknown_relation_role` | The function has no argument with this name. The first is for a value and the second for a subquery. |
+| `missing_argument`, `missing_relation` | A required option or relation is absent. |
+| `duplicate_argument` | An argument is there twice. |
+| `positional_argument_not_supported`, `invalid_named_argument_operator`, `invalid_argument_shape` | An argument is not `name => value`. |
+| `relation_argument_not_subquery` | A relation argument is not a subquery in parentheses. |
+| `unsupported_table_function_modifier` | The call has a clause such as `WITH ORDINALITY` or `TABLESAMPLE`. |
+| `value_argument_not_literal` | An option is neither a literal nor a parameter. |
+| `option_requires_literal` | An option that decides the result columns is a parameter. |
+| `parameter_not_bound` | A parameter has no value. |
+| `missing_or_invalid_option` | The value of an option is not accepted. |
+| `unsupported_option` | The function does not implement this value, such as `directed => true` for `cugraph_weakly_connected_components`. |
+| `conflicting_relations` | Two arguments of the call exclude each other. |
+| `unsupported_vector_element_metric` | The metric does not accept the element type of the vectors. |
+
+Relations:
+
+| Reason | Meaning |
+| --- | --- |
+| `input_ordering_key_not_projected` | The `ORDER BY` of a relation uses a column that the relation does not return. |
+| `missing_vertex_attribute` | `vertex_attributes` has none of its value columns. |
+| `missing_vector_features` | A relation has no feature column beside `id`. |
+| `list_vector_with_additional_features` | A list column has other features beside it. |
+| `invalid_vector_binding`, `duplicate_vector_column` | The feature columns are not one list column or distinct numeric columns. |
+| `vector_element_type_mismatch` | Feature columns, or two relations, have different element types. |
+| `vector_dimension_mismatch`, `feature_dimension_mismatch` | Two relations have a different number of features. |
+| `insufficient_feature_dimension`, `insufficient_input_rows`, `insufficient_training_rows`, `empty_input` | The relation has too few features or rows for the function. |
+| `predict_relation_has_label` | The `predict` relation has a `label` column that does not pass through. |
+| `passthrough_column_is_id`, `passthrough_column_name_collision` | An option such as `input_columns` names `id`, or a name that the result has already. |
+| `forest_feature_count_mismatch`, `forest_feature_names_mismatch` | The relation does not have the features of the forest model. |
+| `null_id_value`, `null_feature_value`, `null_vector_value`, `null_label_value` | A column has a NULL. |
+| `non_finite_feature_value`, `non_finite_vector_value`, `non_finite_label_value`, `infinite_feature_value`, `infinite_vector_value` | A column has a NaN or an infinite value. |
+
+Options that do not fit the relation:
+
+| Reason | Meaning |
+| --- | --- |
+| `k_exceeds_dimension` | `k` of `cuvs_top_k` is above the number of features. |
+| `cluster_count_exceeds_input_rows` | `n_clusters` is above the number of rows. |
+| `component_count_exceeds_dimension`, `component_count_exceeds_feature_dimension` | `n_components` is above the number of features. |
+| `n_lists_exceeds_dataset_rows`, `n_neighbors_exceeds_input_rows` | The option is above the number of rows. |
+
+A reason that no table lists identifies a limit of the engine. Its message
+names the limit.
+
 ## Flight SQL status and metadata reference {/* #flight-sql-reference */}
 
 Every status returned by the built-in Flight SQL server for an adapter error or
@@ -63,6 +204,12 @@ apply.
   (the `x-algeon-native-message` value) follow the error message, as in
   `native cuGraph SQL GPU-resident query execution failed: exact betweenness requires explicit seeds or k above the configured vertex threshold`.
   An error message that already quotes the native message is not extended.
+- A division by zero names its cause in place of the native message.
+  On the GPU the code is `rapids_invalid_input`, and the sentence also covers
+  `POWER` of zero with a negative exponent, which cuDF reports the same way. In
+  a DataFusion operator the code is `invalid_request`, because no RAPIDS library
+  took part. DataFusion has no typed error for the `POWER` case, so there it is
+  `internal` with the static text.
 - `invalid_configuration` has kind `invalid_input`. `algorithm_did_not_converge`
   returns `FAILED_PRECONDITION`.
 - `query_timeout` has kind `cancelled` and returns `DEADLINE_EXCEEDED`. The

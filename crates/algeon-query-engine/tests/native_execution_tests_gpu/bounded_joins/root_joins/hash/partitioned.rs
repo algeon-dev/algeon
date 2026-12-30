@@ -84,6 +84,10 @@ fn partitioned_counted_large_build_cases() {
             bounded_native_query_routes_large_keyed_inner_residual_build_to_partitioned_mixed_join,
         ),
         (
+            "bounded_joins::root_joins::hash::partitioned::partitioned_mixed_semi_and_anti_joins_tell_signed_zeros_apart",
+            partitioned_mixed_semi_and_anti_joins_tell_signed_zeros_apart,
+        ),
+        (
             "bounded_joins::root_joins::hash::partitioned::bounded_native_query_reads_filtered_partitioned_mixed_probe_ahead",
             bounded_native_query_reads_filtered_partitioned_mixed_probe_ahead,
         ),
@@ -481,6 +485,66 @@ fn bounded_native_query_routes_large_keyed_inner_residual_build_to_partitioned_m
     assert_eq!(int32_array(batch, 0).values().as_ref(), &[2]);
     assert_eq!(int32_array(batch, 1).values().as_ref(), &[25]);
     assert_eq!(string_array(batch, 2).iter().collect::<Vec<_>>(), vec![Some("two")]);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Each key has a `-0.0` and a `0.0` on the right side, in either order. cuDF compares them as equal,
+/// and only the positive one satisfies the residual, which divides by it.
+fn partitioned_mixed_semi_and_anti_joins_tell_signed_zeros_apart() {
+    let context = backend_context_with_grant_and_planning_policy(1024 * 1024, planning_policy_with_large_build_rows(3));
+    let dir = unique_temp_dir("query-engine-bounded-partitioned-mixed-signed-zeros");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("order_id", DataType::Int32, false),
+        Field::new("value", DataType::Float64, false),
+    ]));
+    let write = |name: &str, keys: Vec<i32>, values: Vec<f64>| {
+        let path = dir.join(name);
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(keys)), Arc::new(Float64Array::from(values))],
+        )
+        .unwrap();
+        // The dictionary of a file cuDF writes keeps one of the two zeros.
+        write_record_batch_with_row_group_rows(&path, Arc::clone(&schema), batch, 8);
+        path
+    };
+    let left_path = write("left.parquet", vec![1, 2, 3, 4, 5], vec![1.0; 5]);
+    let right_path = write("right.parquet", vec![1, 1, 2, 2, 3, 3, 4, 4], [-0.0, 0.0, 0.0, -0.0].repeat(2));
+    let quotient = Expr::binary(
+        Expr::input_column(0, "value", "left_value"),
+        BinaryOp::Divide,
+        Expr::input_column(1, "value", "right_value"),
+    );
+    let residual = Expr::binary(quotient, BinaryOp::Gt, Expr::literal(LiteralValue::Float64(0.5)));
+
+    for (join_type, expected) in
+        [(JoinType::LeftSemi, vec![1, 2, 3, 4]), (JoinType::LeftAnti { null_aware: false }, vec![5])]
+    {
+        let mut builder = QueryPlanBuilder::new();
+        let [left, right] = [&left_path, &right_path].map(|path| {
+            builder.add_source(SourceNode::LocalParquet(join_right_source(path, &schema, &["order_id", "value"])))
+        });
+        let spec = JoinSpec::new(join_type.clone(), vec![join_order_id_key()])
+            .with_residual_predicate(residual.clone())
+            .with_output_projection(vec![JoinOutputColumn::left(
+                ColumnRef::input(0, "order_id", "order_id"),
+                "order_id",
+            )])
+            .with_build_side(JoinSide::Right);
+        let output = Arc::new(Schema::new(vec![Field::new("order_id", DataType::Int32, false)]));
+        let join = builder.add_join(left, right, spec, output).unwrap();
+        let result = execute_query_plan(&context, &builder.finish_with_host_sink(join).unwrap()).unwrap();
+        let joins = result.metrics().operators.iter().filter_map(|operator| operator.join.as_ref());
+        let strategies = joins.map(|join| join.execution_strategy.to_string()).collect::<Vec<_>>();
+        assert_eq!(strategies, ["bounded_partitioned_mixed_keyed_residual_join"], "{join_type:?}");
+        let QueryOutput::HostArrow(batch) = result.output() else {
+            panic!("host sink should materialize one RecordBatch");
+        };
+        let mut keys = int32_array(batch, 0).values().to_vec();
+        keys.sort_unstable();
+        assert_eq!(keys, expected, "{join_type:?}");
+    }
 
     fs::remove_dir_all(dir).unwrap();
 }

@@ -8,9 +8,9 @@ import styles from '@site/src/components/design/styles.module.css';
 
 # Design
 
-DataFusion turns SQL into a physical plan. Algeon translates supported parts
-of that plan into GPU work and returns the results as Arrow batches. We call
-the GPU path **native execution**.
+DataFusion turns SQL into a physical plan. Algeon translates that plan
+into GPU work and returns the results as Arrow batches. We call the GPU path
+**native execution**.
 
 <nav className={styles.guideLinks} aria-label="Design guides">
 
@@ -26,15 +26,15 @@ the GPU path **native execution**.
 ## How a query runs {/* #how-a-query-runs */}
 
 The CPU plans the query, reads metadata and submits work. One GPU runs the
-native parts of a query. Embedded applications and the Flight SQL server
-use the same path.
+native query. Embedded applications and the Flight SQL server use the same
+path.
 
 <QueryArchitecture />
 
 ### Design priorities {/* #priorities */}
 
-- **Preserve SQL results.** Each GPU replacement must satisfy the parent
-  operator's requirements for columns, ordering and partitioning.
+- **Preserve SQL results.** The GPU plan must preserve the columns, ordering
+  and schema DataFusion planned.
 - **Bound memory use.** Each native query gets a [fixed grant](./memory-and-query-lifetime.mdx#device-profiles-and-grants)
   shared by all its native operators.
 - **Report failures.** Once GPU execution starts, a failure ends the attempt.
@@ -66,7 +66,8 @@ covers the adapter and the types it exposes.
 ## Where work runs {/* #runtimes-and-threads */}
 
 - **Application runtime.** The host supplies Tokio with its time driver
-  enabled. It handles planning, admission waits and result streams.
+  enabled. It handles planning, admission waits and result streams. The Flight
+  SQL server runs metadata statements on its blocking threads.
 - **One pool per GPU.** Workers submit synchronous GPU calls. One worker
   stays available for setup and cleanup. Chunk jobs and source reads use the
   pool's blocking threads.

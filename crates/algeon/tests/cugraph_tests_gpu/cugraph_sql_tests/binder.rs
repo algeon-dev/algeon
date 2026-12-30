@@ -88,7 +88,7 @@ async fn cugraph_named_binder_rejects_unknown_duplicate_missing_null_and_range_a
         .sql("SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst FROM edges), unsupported => 1)")
         .await
         .unwrap_err();
-    assert_eq!(typed_algeon_error(&unknown).fact_value("reason"), Some("unknown_argument"));
+    assert_eq!(typed_algeon_error(&unknown).fact_value("reason"), Some("unknown_option"));
 
     let duplicate = ctx
         .sql(

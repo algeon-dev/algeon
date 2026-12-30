@@ -8,7 +8,7 @@ mod result_schemas;
 
 use std::any::Any;
 
-use arrow::datatypes::Schema;
+use arrow::datatypes::{DataType, Schema};
 use datafusion::{
     catalog::Session,
     common::{DataFusionError, TableReference},
@@ -23,20 +23,27 @@ use super::{
     CugraphSqlConfig, CugraphVertexIdDomain,
     definitions::{
         CugraphAllowedValue, CugraphArgumentDefinition, CugraphArgumentKind, CugraphArgumentType,
-        CugraphRelationColumnType, CugraphValueDefinition, CugraphValueRange, arguments_for_algorithm,
+        CugraphRelationColumnDefinition, CugraphRelationColumnType, CugraphValueDefinition, CugraphValueRange,
+        arguments_for_algorithm,
     },
+    input_types::{accepted_edge_id_dtypes, accepted_value_dtypes, convert_inputs},
     options,
     relation_planner::relation_role,
+    types::{NUMERIC_VERTEX_DTYPES, STRING_VERTEX_DTYPES, supported_vertex_dtypes},
 };
 use crate::{
-    error::{DataFusionErrorExt, Error, datafusion_error_human_message},
+    error::Error,
     gpu_functions::{
         GpuCallProblem, GpuCallProblems, GpuCallRequest, GpuCallValidation, GpuFunctionAvailability,
-        GpuFunctionDescriptor, GpuFunctionFamily, GpuFunctionInvocation, REQUIRED_FEATURE_DISABLED, argument_of,
+        GpuFunctionDescriptor, GpuFunctionFamily, GpuFunctionInvocation, REQUIRED_FEATURE_DISABLED,
+        UNKNOWN_GPU_FUNCTION,
     },
 };
 
 const IGNORED_EDGE_WEIGHT_DESCRIPTION: &str = "edge weight, accepted and ignored by this algorithm";
+
+/// The one column a call accepts by its values. `data_types` cannot list it.
+const EXACT_LITERAL_DESCRIPTION: &str = "an Int64 or UInt64 column is accepted only when every value is an integer literal that Float64 represents exactly, written in a select list, in VALUES or in each branch of a UNION; the literals may pass through a subquery, a CTE, WHERE, DISTINCT, ORDER BY or LIMIT, but not through a view, a join, UNNEST or GROUP BY";
 
 /// cuGraph's family adapter for the common GPU metadata catalog.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,7 +85,7 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
     ) -> GpuCallValidation {
         let Some(algorithm) = algorithm_for_canonical_name(function_name) else {
             return GpuCallValidation::invalid(
-                "unknown_function",
+                UNKNOWN_GPU_FUNCTION,
                 format!("unknown cuGraph algorithm function '{function_name}'"),
                 function_name,
                 request.normalized_json(),
@@ -103,14 +110,8 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
             };
             let Some(reference) = request.relations.get(argument.name) else {
                 if argument.required {
-                    problems.push(GpuCallProblem {
-                        code: "missing_relation".to_string(),
-                        message: format!("missing required relation role '{}'", argument.name),
-                        details: json!({
-                            "path": format!("relations.{}", argument.name),
-                            "relation_role": argument.name,
-                        }),
-                    });
+                    let message = format!("missing required relation role '{}'", argument.name);
+                    problems.push(GpuCallProblem::of_relation("missing_relation", message, argument.name));
                 }
                 continue;
             };
@@ -144,27 +145,18 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
                             roles.push(role);
                             inputs.push(input);
                         },
-                        Err(error) => problems.push(graph_problem(&error.into(), &relation_details)),
+                        Err(error) => problems.push(graph_problem(&error.into())),
                     }
                 },
                 Err(message) => {
                     relation_details
                         .insert(argument.name.to_string(), json!({"table": reference.table, "resolved": false}));
-                    let mut details = relation_details.clone();
-                    details.insert("path".to_string(), Value::String(format!("relations.{}", argument.name)));
-                    details.insert("relation_role".to_string(), Value::String(argument.name.to_string()));
-                    problems.push(GpuCallProblem {
-                        code: "table_not_found".to_string(),
-                        message,
-                        details: Value::Object(details),
-                    });
+                    problems.push(GpuCallProblem::of_relation("table_not_found", message, argument.name));
                 },
             }
         }
         let relations_resolved = problems.is_empty();
         let mut values = request.options.as_object().cloned().unwrap_or_default();
-        let failing_option = |error: &DataFusionError, _: &serde_json::Map<String, Value>| argument_of(error);
-        let project = |error: &DataFusionError| graph_problem(error, &relation_details);
         let node = if relations_resolved {
             problems.check_options(
                 &mut values,
@@ -172,15 +164,16 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
                     options::require_declared_options(algorithm, values)?;
                     CugraphLogicalNode::try_new(
                         algorithm,
-                        inputs.clone(),
+                        // A request names registered relations, so an alias in
+                        // an input is always a view.
+                        convert_inputs(algorithm, inputs.clone(), &roles, &|_, _| true)?,
                         roles.clone(),
                         values.clone(),
                         &self.config,
                         GpuFunctionInvocation::mint("cugraph"),
                     )
                 },
-                failing_option,
-                project,
+                graph_problem,
             )
         } else {
             // Without every relation, the value options are still checked on
@@ -188,12 +181,14 @@ impl GpuFunctionFamily for CugraphGpuFunctionFamily {
             problems.check_options(
                 &mut values,
                 |values| Ok(check_value_options(algorithm, &self.config, values)?),
-                failing_option,
-                project,
+                graph_problem,
             );
             None
         };
-        if let Some(invalid) = problems.into_invalid(function_name, relations_resolved, request.normalized_json()) {
+        let normalized = request.normalized_json();
+        if let Some(invalid) =
+            problems.into_invalid(relation_details.clone(), function_name, relations_resolved, normalized)
+        {
             return invalid;
         }
         let node = node.expect("a call without problems has a validated node");
@@ -271,12 +266,8 @@ fn descriptor(
                     "name": column.name,
                     "required": column.required,
                     "type": relation_column_type(column.column_type),
-                    "data_types": relation_column_data_types(column.column_type),
-                    "description": if edges && ignores_weight && column.name == CUGRAPH_EDGE_WEIGHT_COLUMN {
-                        IGNORED_EDGE_WEIGHT_DESCRIPTION
-                    } else {
-                        column.description
-                    },
+                    "data_types": relation_column_data_types(algorithm, column.column_type),
+                    "description": relation_column_description(column, edges && ignores_weight),
                 })).collect::<Vec<_>>(),
             });
             if edges {
@@ -347,21 +338,8 @@ fn normalized_value_options(
     )
 }
 
-fn graph_problem(error: &DataFusionError, relations: &serde_json::Map<String, Value>) -> GpuCallProblem {
-    let mut details = relations.clone();
-    let typed = error.find_algeon_error();
-    let code = typed.and_then(|error| error.fact_value("reason")).unwrap_or("invalid_argument").to_string();
-    if let Some(argument) = typed.and_then(|error| error.fact_value("argument")) {
-        details.insert("path".to_string(), Value::String(format!("options.{argument}")));
-        details.insert("argument".to_string(), Value::String(argument.to_string()));
-    } else if let Some(role) = typed.and_then(|error| error.fact_value("relation_role")) {
-        details.insert("path".to_string(), Value::String(format!("relations.{role}")));
-        details.insert("relation_role".to_string(), Value::String(role.to_string()));
-    } else {
-        details.insert("path".to_string(), Value::String("options".to_string()));
-    }
-    let message = typed.map_or_else(|| datafusion_error_human_message(error), |error| error.message().to_string());
-    GpuCallProblem { code, message, details: Value::Object(details) }
+fn graph_problem(error: &DataFusionError) -> GpuCallProblem {
+    GpuCallProblem::from_error(error, "invalid_argument")
 }
 
 fn schema_json(schema: &Schema) -> Value {
@@ -636,38 +614,50 @@ fn relation_column_type(column_type: CugraphRelationColumnType) -> &'static str 
     }
 }
 
-const NUMERIC_ENDPOINT_TYPES: [&str; 2] = ["Int32", "Int64"];
-const LOGICAL_STRING_ENDPOINT_TYPES: [&str; 3] = ["Utf8", "LargeUtf8", "Utf8View"];
+fn type_names(types: &[DataType]) -> Vec<String> {
+    types.iter().map(ToString::to_string).collect()
+}
 
 /// Numeric endpoint types the per-call codebook maps because the algorithm's
 /// native graph type cannot index them.
-fn mapped_numeric_endpoint_types(algorithm: CugraphAlgorithm) -> Vec<&'static str> {
-    [(CugraphVertexIdDomain::Int32, "Int32"), (CugraphVertexIdDomain::Int64, "Int64")]
+fn mapped_numeric_endpoint_types(algorithm: CugraphAlgorithm) -> Vec<String> {
+    [CugraphVertexIdDomain::Int32, CugraphVertexIdDomain::Int64]
         .into_iter()
-        .filter(|(domain, _)| domain.requires_mapping(algorithm))
-        .map(|(_, label)| label)
+        .filter(|domain| domain.requires_mapping(algorithm))
+        .map(|domain| domain.output_data_type().to_string())
         .collect()
 }
 
-/// Arrow dtypes a relation column may carry. Vertex columns of side inputs must
-/// additionally share the edge endpoints' vertex domain, and edge IDs exist only
-/// in integer vertex domains; `gpu_validate_call` enforces both per call.
-fn relation_column_data_types(column_type: CugraphRelationColumnType) -> Vec<&'static str> {
-    match column_type {
-        CugraphRelationColumnType::VertexId => {
-            [NUMERIC_ENDPOINT_TYPES.as_slice(), &LOGICAL_STRING_ENDPOINT_TYPES].concat()
-        },
-        CugraphRelationColumnType::EdgeId => NUMERIC_ENDPOINT_TYPES.to_vec(),
-        CugraphRelationColumnType::Numeric => vec!["Float32", "Float64"],
-        CugraphRelationColumnType::Float32 => vec!["Float32"],
+/// Arrow dtypes a relation column is accepted by, whatever its values. The
+/// vertex columns of one call are all integers or all strings, and edge IDs
+/// exist only beside integer vertices; `gpu_validate_call` enforces both per
+/// call.
+fn relation_column_data_types(algorithm: CugraphAlgorithm, column_type: CugraphRelationColumnType) -> Vec<String> {
+    type_names(&match column_type {
+        CugraphRelationColumnType::VertexId => supported_vertex_dtypes(),
+        CugraphRelationColumnType::EdgeId => accepted_edge_id_dtypes(algorithm).to_vec(),
+        CugraphRelationColumnType::Numeric => accepted_value_dtypes(),
+        CugraphRelationColumnType::Float32 => vec![DataType::Float32],
+    })
+}
+
+fn relation_column_description(column: &CugraphRelationColumnDefinition, ignores_weight: bool) -> String {
+    let description = if ignores_weight && column.name == CUGRAPH_EDGE_WEIGHT_COLUMN {
+        IGNORED_EDGE_WEIGHT_DESCRIPTION
+    } else {
+        column.description
+    };
+    match column.column_type {
+        CugraphRelationColumnType::Numeric => format!("{description}; {EXACT_LITERAL_DESCRIPTION}"),
+        _ => description.to_string(),
     }
 }
 
 fn vertex_id_contract(algorithm: CugraphAlgorithm) -> Value {
     json!({
-        "numeric_endpoint_types": NUMERIC_ENDPOINT_TYPES,
+        "numeric_endpoint_types": type_names(&NUMERIC_VERTEX_DTYPES),
         "mapped_numeric_endpoint_types": mapped_numeric_endpoint_types(algorithm),
-        "logical_string_endpoint_types": LOGICAL_STRING_ENDPOINT_TYPES,
+        "logical_string_endpoint_types": type_names(&STRING_VERTEX_DTYPES),
         "logical_string_output_type": "Utf8",
         "native_logical_mapping_type": format!("{:?}", algorithm.native_vertex_id_type()),
         "edge_id_supported_for_logical_string": false,

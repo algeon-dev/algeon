@@ -9,7 +9,7 @@ use query_planning::{
 
 use super::{CompiledGpuResource, CompiledGpuTaskExecutor, CompiledPipelineState};
 #[cfg(feature = "cuvs")]
-use crate::exec::bounded::compiled::helpers::attach_task_facts;
+use crate::exec::bounded::compiled::helpers::{attach_function_name, attach_task_facts};
 use crate::exec::bounded::compiled::helpers::{invalid, plan_node, single_output_resource};
 #[cfg(not(feature = "cuvs"))]
 use crate::exec::vector_algorithm_execution_unavailable;
@@ -57,7 +57,10 @@ impl CompiledGpuTaskExecutor<'_> {
                 take(&mut self.vector_search),
                 self.execution.metrics(),
             )
-            .map_err(|error| attach_task_facts(error, task, node_id))?;
+            .map_err(|error| {
+                let error = attach_function_name(error, "cuvs", vector.spec.algorithm.as_str());
+                attach_task_facts(error, task, node_id)
+            })?;
             let device_bytes = observe_device_memory_bytes(&frame, self.execution.metrics())
                 .map_err(|error| attach_task_facts(error, task, node_id))?;
             Ok(vec![(output, CompiledGpuResource::new(ResidentGpuFrame { frame, device_bytes }))])

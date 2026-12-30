@@ -78,7 +78,9 @@ tables or views resolve, and each one must already expose the role's canonical
 columns (`src`/`dst` for cuGraph edges, `id` plus feature columns for cuVS
 relations). A call whose relation aliases, filters, joins, or reads a CTE is
 not represented by this envelope. Run `EXPLAIN GPU` on the final SQL instead,
-or register that derived relation as a view and validate the view.
+or register that derived relation as a view and validate the view. A view is
+checked by its schema, so `1 AS weight` in its definition counts as `BIGINT` and
+fails for cuGraph, although the same literal in the final SQL is accepted.
 
 A rejected call also returns one row:
 
@@ -89,7 +91,8 @@ A rejected call also returns one row:
 </Details>
 
 `message` lists every problem found in one pass. `error_code` and
-`details_json` locate the first.
+`details_json` locate the first, and `details_json.other_problems` locates the
+rest. A problem with a fixed remedy has `remedy_code` and `remedy`.
 
 ## 4. Execute with the provider's relation syntax
 

@@ -1,5 +1,5 @@
-//! Aggregates whose value comes from all values of a group: percentiles, `array_agg` and
-//! `string_agg`.
+//! Aggregates whose value comes from all rows of a group: percentiles, `array_agg`, `string_agg`,
+//! and `first_value` and `last_value` (`row_selection.rs`).
 //!
 //! One groupby computes the states of `WholeGroupStateAliases`, and this module turns them into
 //! the output columns. A global aggregate runs the same groupby over one constant key, so both
@@ -14,21 +14,28 @@ use super::{
     AggregateExpr, AggregateFunction, AggregateSpec, BudgetedOutput, DataFrame, Exec, ExecutionBudgetToken,
     ExecutionContext, ExecutionMetrics, Expr, LiteralValue, QueryError, QueryErrorCode, Result, budgeted_value,
     cudf_query_error, execute_groupby_aggregate, execute_groupby_aggregate_with_budget, lit, lower_column_expr,
-    lower_expr, lower_single_stage_grouped_aggregate_spec, unique_temp_column_name,
+    lower_expr, lower_single_stage_grouped_aggregate_spec,
+    row_selection::{SelectableRows, number_selectable_rows},
+    unique_temp_column_name,
 };
 
 /// The budget token of a bounded operator and the metrics its reports go to.
-type Budget<'a> = Option<(&'a ExecutionBudgetToken, &'a ExecutionMetrics)>;
+pub(super) type Budget<'a> = Option<(&'a ExecutionBudgetToken, &'a ExecutionMetrics)>;
 
 /// Adds the output column of each whole-group aggregate of `spec` to a groupby output that holds
-/// their states. The state columns stay in the frame.
+/// their states. The state columns stay in the frame. `rows` are the ones a first or last value
+/// selects from.
 pub(in crate::exec) fn finalize_whole_group_output_columns(
     context: &ExecutionContext,
     mut frame: DataFrame,
     spec: &AggregateSpec,
+    rows: Option<SelectableRows>,
     output_schema: &ArrowSchemaRef,
     budget: Budget<'_>,
 ) -> Result<DataFrame> {
+    if let Some(rows) = rows {
+        frame = rows.add_selected_values(context, frame, spec, budget)?;
+    }
     let mut percentiles = Vec::new();
     for (index, expr) in spec.aggr_exprs.iter().enumerate() {
         let state = WholeGroupStateAliases::for_aggregate_index(index);
@@ -94,13 +101,15 @@ pub(in crate::exec) fn execute_global_whole_group_aggregates(
     output_schema: &ArrowSchemaRef,
     budget: Budget<'_>,
 ) -> Result<DataFrame> {
-    let mut exprs =
-        spec.aggr_exprs.iter().filter(|expr| expr.function.reads_whole_group()).cloned().collect::<Vec<_>>();
+    let exprs = spec.aggr_exprs.iter().filter(|expr| expr.function.reads_whole_group()).cloned().collect::<Vec<_>>();
+    let (frame, AggregateSpec { aggr_exprs: mut exprs, .. }, rows) =
+        number_selectable_rows(context, frame.clone(), AggregateSpec::new(Vec::new(), exprs), budget)?;
     // A groupby over no rows has no group, while a global aggregate has one output row.
-    let input = if frame.num_rows() == 0 { null_input_row(context, frame, &mut exprs, budget)? } else { frame.clone() };
+    let input = if frame.num_rows() == 0 { null_input_row(context, &frame, &mut exprs, budget)? } else { frame };
     let key = unique_temp_column_name(&input, "__algeon_native_global_group");
-    let input = run(context, budget, "dataframe::with_columns", |exec| {
-        input.on(exec).with_columns([(key.as_str(), lit(0_i8))])
+    // In the domain of the frame, see `row_selection.rs`.
+    let input = run(context, budget, "dataframe::with_columns", |_| {
+        input.on(Exec::RETAINED).with_columns([(key.as_str(), lit(0_i8))])
     })?;
     let grouped = AggregateSpec::new(vec![Expr::column(key)], exprs);
     let aggregate = lower_single_stage_grouped_aggregate_spec(&grouped)?;
@@ -116,7 +125,7 @@ pub(in crate::exec) fn execute_global_whole_group_aggregates(
         )?,
         None => execute_groupby_aggregate(context.runtime()?.exec(), input, &aggregate, GLOBAL)?,
     };
-    finalize_whole_group_output_columns(context, states, &grouped, output_schema, budget)
+    finalize_whole_group_output_columns(context, states, &grouped, rows, output_schema, budget)
 }
 
 const GLOBAL: &str = "query_engine.global_aggregate.whole_group";
@@ -154,7 +163,7 @@ fn null_input_row(
 }
 
 /// Runs one cuDF call under the budget token, or on the context's runtime without one.
-fn run<T: BudgetedOutput>(
+pub(super) fn run<T: BudgetedOutput>(
     context: &ExecutionContext,
     budget: Budget<'_>,
     kernel: &'static str,

@@ -5,7 +5,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(super) use algeon::cugraph_sql::bench_support::{pagerank_rows, write_tiny_directed_edges};
+pub(super) use algeon::cugraph_sql::bench_support::{PageRankRow, pagerank_rows, write_tiny_directed_edges};
 use algeon::{cugraph_sql::bench_support, planner::GpuExecutionMode};
 use datafusion::physical_plan::metrics::MetricsSet;
 use tokio::task::spawn_blocking;
@@ -191,6 +191,13 @@ pub(super) fn write_tiny_communities(path: &Path) {
     let mut writer = ArrowWriter::try_new(file, schema, Some(props)).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
+}
+
+/// The plan line of the cuGraph node. The native nodes above and below it print
+/// the same field names for their own plans.
+pub(super) fn cugraph_node_display(plan: &dyn ExecutionPlan) -> String {
+    let node = find_cugraph_algo_exec(plan).expect("the plan has a cuGraph node");
+    displayable(node).one_line().to_string()
 }
 
 pub(super) fn register_edge_memtable(
@@ -776,6 +783,46 @@ pub(super) fn single_batch(batches: &[RecordBatch]) -> &RecordBatch {
 
 pub(super) fn schema_field_names(schema: &Schema) -> Vec<&str> {
     schema.fields().iter().map(|field| field.name().as_str()).collect()
+}
+
+pub(super) fn gpu_call(edges: &str, options: serde_json::Value) -> String {
+    gpu_call_with_relations(edges, serde_json::json!({}), options)
+}
+
+pub(super) fn gpu_call_with_relations(
+    edges: &str,
+    side_relations: serde_json::Value,
+    options: serde_json::Value,
+) -> String {
+    let mut relations = serde_json::Map::new();
+    relations.insert("edges".to_string(), serde_json::json!({ "table": edges }));
+    if let Some(side_relations) = side_relations.as_object() {
+        relations.extend(side_relations.clone());
+    }
+    serde_json::json!({
+        "relations": relations,
+        "options": options,
+    })
+    .to_string()
+}
+
+pub(super) async fn validate(
+    ctx: &SessionContext,
+    function: &str,
+    edges: &str,
+    options: serde_json::Value,
+) -> RecordBatch {
+    let call = gpu_call(edges, options).replace('\'', "''");
+    validate_call(ctx, function, call).await
+}
+
+pub(super) async fn validate_call(ctx: &SessionContext, function: &str, call: String) -> RecordBatch {
+    let sql = format!(
+        "SELECT valid, error_code, message, function_name, relations_resolved, normalized_call_json, \
+         output_schema_json, would_execute_gpu, details_json \
+         FROM gpu_validate_call('{function}', '{call}')"
+    );
+    single_batch(&ctx.sql(&sql).await.unwrap().collect().await.unwrap()).clone()
 }
 
 pub(super) fn json_value(value: &str) -> serde_json::Value {

@@ -632,6 +632,31 @@ fn dimension_pruning_does_not_seed_unsupported_reader_predicate() {
     fs::remove_dir_all(dir).expect("temporary dimension pruning fixture should be removable");
 }
 
+/// A group-key filter above a limited scan rejects groups of the rows that the
+/// limit kept. In the reader it would make the limit keep other rows.
+#[test]
+fn dimension_pruning_does_not_seed_a_source_with_a_scan_limit() {
+    for (scan_limit, seeds) in [(None, true), (Some(1), false)] {
+        let schema = Arc::new(Schema::new(vec![Field::new("key", DataType::Int32, false)]));
+        let source =
+            LocalParquetSource::new("/tmp/limited-dimension.parquet", Arc::clone(&schema), vec!["key".to_string()])
+                .with_scan_limit(scan_limit);
+        let mut builder = QueryPlanBuilder::new();
+        let source = builder.add_source(SourceNode::LocalParquet(source));
+        let groups =
+            builder.add_aggregate(source, AggregateSpec::new(vec![Expr::column("key")], Vec::new()), schema).unwrap();
+        let predicate = Expr::binary(Expr::column("key"), BinaryOp::Eq, Expr::literal(LiteralValue::Int32(9)));
+        let filter = builder.add_filter(groups, predicate).unwrap();
+        let plan = builder.finish_with_host_sink(filter).unwrap();
+
+        let seeded =
+            seed_dimension_derived_reader_predicates(plan.clone(), rapids_analysis_context(PlanningPolicy::default()))
+                .unwrap();
+
+        assert_eq!(seeded != plan, seeds, "scan limit {scan_limit:?}");
+    }
+}
+
 #[test]
 fn dimension_pruning_external_stats_narrow_existing_row_group_selection() {
     let mut builder = QueryPlanBuilder::new();

@@ -210,8 +210,8 @@ fn expression_validation_tc_exprrej_cases_1() {
                 .block_on(sql_column_pattern_and_word_boundary_remain_rejected())
         }),
         (
-            "in_list_with_null_literal_is_rejected_during_native_planning",
-            in_list_with_null_literal_is_rejected_during_native_planning,
+            "in_list_with_a_column_entry_is_rejected_during_native_planning",
+            in_list_with_a_column_entry_is_rejected_during_native_planning,
         ),
         (
             "substring_unsupported_arity_is_rejected_during_native_planning",
@@ -575,15 +575,15 @@ fn try_cast_from_non_string_source_is_rejected_during_native_planning() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn in_list_with_null_literal_is_rejected_during_native_planning() {
-    let dir = unique_temp_dir("algeon-datafusion-native-lowering-in-list-null");
+fn in_list_with_a_column_entry_is_rejected_during_native_planning() {
+    let dir = unique_temp_dir("algeon-datafusion-native-lowering-in-list-column");
     let path = dir.join("input.parquet");
     write_numeric_parquet_file(&path);
     let scan = parquet_scan(&path);
     let scan_schema = scan.schema();
     let predicate = in_list(
         col("payload", &scan_schema).unwrap(),
-        vec![lit(ScalarValue::Int32(Some(10))), lit(ScalarValue::Int32(None))],
+        vec![lit(ScalarValue::Int32(Some(10))), col("payload", &scan_schema).unwrap()],
         &false,
         scan_schema.as_ref(),
     )

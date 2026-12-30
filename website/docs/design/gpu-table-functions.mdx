@@ -44,9 +44,19 @@ can influence other papers' scores.
 
 <GpuUdtfFlow />
 
-In [`functions_only` mode](../integration/execution-modes.mdx#functions-only),
-DataFusion runs the surrounding SQL on the CPU. The edge columns travel to
-the GPU and the scores come back as Arrow batches.
+### How are result columns qualified? {/* #result-qualifier */}
+
+Without an alias, the function name qualifies the columns:
+
+```sql
+SELECT p.title, cugraph_pagerank.value
+FROM cugraph_pagerank(edges => (SELECT src, dst FROM citations))
+JOIN papers p ON p.paper_id = cugraph_pagerank.vertex;
+```
+
+An alias replaces the function name. In a join, qualify a column that both sides
+have, or join on it with `USING`. If a statement calls the same function twice,
+give each call its own alias.
 
 ## Which data gets copied? {/* #from-cudf-columns-to-a-cugraph-result */}
 
@@ -195,7 +205,7 @@ in the [cache](../reference/server-configuration.mdx#cache-eviction) together.
 
 | Bypass reason | Cause |
 | --- | --- |
-| `host_staged_input` | DataFusion reads or computes the dataset, as in `functions_only` mode. |
+| `host_staged_input` | DataFusion reads or computes the dataset on the host before staging it to the GPU. |
 | `non_parquet_source` | The dataset isn't read directly from Parquet. Tables in memory and results of other GPU functions are examples. |
 | `filtered_input` | A `WHERE` selects part of the dataset and can't be evaluated on its own on the GPU. |
 | `transformed_input` | A join, aggregate, sort or limit changes the dataset rows. Iceberg equality deletes are applied with a join. |

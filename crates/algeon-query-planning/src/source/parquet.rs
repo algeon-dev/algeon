@@ -452,7 +452,7 @@ impl LocalParquetSource {
         self
     }
 
-    /// Sets an order-insensitive source-level scan limit.
+    /// Sets a source-level scan limit, which keeps the first rows in file order.
     pub fn with_scan_limit(mut self, scan_limit: Option<usize>) -> Self {
         self.scan_limit = scan_limit;
         self.refresh_diagnostics();
@@ -472,6 +472,13 @@ impl LocalParquetSource {
     /// probe emits row-count weights in place of rows.
     pub(crate) fn selection_can_widen(&self) -> bool {
         self.scan_limit.is_none() && !self.count_star_probe
+    }
+
+    /// Whether a predicate evaluated above this source may also skip rows or
+    /// row groups in it. A scan limit keeps the first rows the source reads, so
+    /// skipping some lets it keep rows that the predicate should never see.
+    pub(crate) fn selection_can_narrow(&self) -> bool {
+        self.scan_limit.is_none()
     }
 
     /// Replaces the reader predicate. `max_rows` is a bound proven from the

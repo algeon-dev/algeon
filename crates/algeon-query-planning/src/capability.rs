@@ -27,6 +27,7 @@ use crate::{
 };
 
 mod aggregate;
+mod ast_residual;
 mod edge;
 mod entry;
 mod expr;
@@ -43,9 +44,12 @@ pub use aggregate::{
     AggregateExecutionStage, AggregateExecutionStrategy, AggregateStateContract, AggregateStrategyCandidateRejection,
     AggregateStrategyCapabilityDecision, aggregate_strategy_capability_decision,
 };
+#[doc(hidden)]
+pub use ast_residual::join_ast_form;
+pub(crate) use ast_residual::join_residual_refusal;
 pub(crate) use edge::input_role;
 pub(crate) use expr::{
-    require_expression_capability, validate_aggregate_expr_capability, validate_column_expr_capability,
+    expr_family, require_expression_capability, validate_aggregate_expr_capability, validate_column_expr_capability,
     validate_projection_output_expr_capability,
 };
 pub use join::KeyedHashJoinStrategyOptions;

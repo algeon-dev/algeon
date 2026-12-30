@@ -1,10 +1,13 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 use arrow::datatypes::SchemaRef;
 use datafusion::{
     datasource::source::DataSourceExec,
     physical_expr::window::WindowExpr,
-    physical_plan::{empty::EmptyExec, placeholder_row::PlaceholderRowExec, union::InterleaveExec, unnest::UnnestExec},
+    physical_plan::{
+        InputOrderMode, empty::EmptyExec, placeholder_row::PlaceholderRowExec, union::InterleaveExec,
+        unnest::UnnestExec,
+    },
 };
 use query_planning::expr::LimitSpec;
 
@@ -12,10 +15,7 @@ use super::{
     AggregateExec, BoundedWindowAggExec, CapabilityReason, CrossJoinExec, ExecutionPlan, FilterExec, GpuCandidate,
     HashJoinExec, LexOrdering, NestedLoopJoinExec, ProjectionExec, SortExec, UnionExec, WindowAggExec,
 };
-use crate::{
-    native::DECLARED_OUTPUT_ORDERING_SORT_OPERATOR,
-    report::{CandidateShape, PlanBlocker, SinglePartitionOutcome},
-};
+use crate::report::{CandidateShape, PlanBlocker, SinglePartitionOutcome};
 
 /// Borrowed, normalized representation of a DataFusion physical subtree that
 /// the native path can lower. It is one recursive input tree whose root is the
@@ -75,6 +75,28 @@ impl NormalizedNativeInput<'_> {
             Self::Unnest(unnest) => unary_shape("UnnestExec", unnest.input.shape()),
         }
     }
+
+    /// Whether the native plan lowered from this input returns the rows in the
+    /// order DataFusion reports for it. A sort, or a source read in its declared
+    /// order, establishes the order; filters, projections, unnests, windows and
+    /// limits keep it; joins, aggregates, unions and GPU-resident inputs do not.
+    /// `native_row_order` applies the same rule to the lowered native plan.
+    pub(in crate::native) fn keeps_row_order(&self) -> bool {
+        match self {
+            Self::Source(_) | Self::LiteralSource(_) | Self::Sort(_) => true,
+            Self::Filter(filter) => filter.input.keeps_row_order(),
+            Self::Projection(projection) => projection.input.keeps_row_order(),
+            Self::Unnest(unnest) => unnest.input.keeps_row_order(),
+            Self::Window(window) => window.input.keeps_row_order(),
+            Self::Limit(limit) => limit.input.keeps_row_order(),
+            Self::GpuResidentSource(_)
+            | Self::Aggregate(_)
+            | Self::HashJoin(_)
+            | Self::CrossJoin(_)
+            | Self::NestedLoopJoin(_)
+            | Self::Union(_) => false,
+        }
+    }
 }
 
 /// In-memory literal source recognized by native normalization.
@@ -121,7 +143,9 @@ impl NormalizedNativeGpuResidentSource<'_> {
 
 /// Local Parquet source recognized by the native path. A directly attached
 /// `FilterExec` is stored here so Parquet pruning and projection analyze scan,
-/// filter, and output columns together.
+/// filter, and output columns together. That filter alone selects the rows. A
+/// scan that has to evaluate its own predicate below the filter is stored
+/// without it, see `scan_applies_its_own_predicate`.
 #[derive(Debug, Clone)]
 pub(in crate::native) struct NormalizedNativeSource<'a> {
     pub(in crate::native) scan: &'a DataSourceExec,
@@ -242,14 +266,16 @@ pub(in crate::native) enum NormalizedNativeSortOrigin {
     SortPreservingMergeOverSort {
         sort_fetch: bool,
     },
-    /// The plan's declared output ordering, made explicit above a fetch.
-    DeclaredOutputOrdering,
+    /// An order DataFusion planned without a sort, over a native operator that
+    /// does not keep it.
+    PlannedRowOrder,
 }
 
 impl NormalizedNativeSort<'_> {
     fn shape(&self) -> CandidateShape {
         let name = match (self.origin, self.fetch.is_some()) {
-            (NormalizedNativeSortOrigin::Sort, false) => "SortExec",
+            // A planned row order appears as the sort that DataFusion omitted.
+            (NormalizedNativeSortOrigin::Sort, false) | (NormalizedNativeSortOrigin::PlannedRowOrder, _) => "SortExec",
             (NormalizedNativeSortOrigin::Sort, true) => "SortExec(fetch)",
             (NormalizedNativeSortOrigin::SortPreservingMerge, false) => "SortPreservingMergeExec",
             (NormalizedNativeSortOrigin::SortPreservingMerge, true) => "SortPreservingMergeExec(fetch)",
@@ -258,7 +284,6 @@ impl NormalizedNativeSort<'_> {
                 let sort = if sort_fetch { "SortExec(fetch)" } else { "SortExec" };
                 return unary_shape(merge, unary_shape(sort, self.input.shape()));
             },
-            (NormalizedNativeSortOrigin::DeclaredOutputOrdering, _) => DECLARED_OUTPUT_ORDERING_SORT_OPERATOR,
         };
         unary_shape(name, self.input.shape())
     }
@@ -271,18 +296,18 @@ impl NormalizedNativeSort<'_> {
 /// stores it with the schemas it resolves against.
 #[derive(Debug, Clone)]
 pub(in crate::native) struct NormalizedNativeSortExprs<'a> {
-    ordering: &'a LexOrdering,
+    ordering: Cow<'a, LexOrdering>,
     input_schema: SchemaRef,
     output_schema: SchemaRef,
 }
 
 impl<'a> NormalizedNativeSortExprs<'a> {
     pub(in crate::native) fn from_sort_exec(sort: &'a SortExec) -> Self {
-        Self { ordering: sort.expr(), input_schema: sort.input().schema(), output_schema: sort.schema() }
+        Self { ordering: Cow::Borrowed(sort.expr()), input_schema: sort.input().schema(), output_schema: sort.schema() }
     }
 
     pub(in crate::native) fn from_ordering(
-        ordering: &'a LexOrdering,
+        ordering: Cow<'a, LexOrdering>,
         input_schema: SchemaRef,
         output_schema: SchemaRef,
     ) -> Self {
@@ -290,7 +315,7 @@ impl<'a> NormalizedNativeSortExprs<'a> {
     }
 
     pub(in crate::native) fn ordering(&self) -> &LexOrdering {
-        self.ordering
+        &self.ordering
     }
 
     pub(in crate::native) fn input_schema(&self) -> &SchemaRef {
@@ -315,7 +340,24 @@ pub(in crate::native) enum NormalizedNativeWindowExec<'a> {
     Bounded(&'a BoundedWindowAggExec),
 }
 
-impl NormalizedNativeWindowExec<'_> {
+impl<'a> NormalizedNativeWindowExec<'a> {
+    pub(in crate::native) fn input(&self) -> &'a dyn ExecutionPlan {
+        match self {
+            Self::Unbounded(window) => window.input().as_ref(),
+            Self::Bounded(window) => window.input().as_ref(),
+        }
+    }
+
+    /// Whether the planned input order groups the partitions and orders their
+    /// rows by the window's keys. An unbounded window requires such an input;
+    /// a bounded one can also run over partitions that it finds interleaved.
+    pub(in crate::native) fn reads_sorted_input(&self) -> bool {
+        match self {
+            Self::Unbounded(_) => true,
+            Self::Bounded(window) => window.input_order_mode == InputOrderMode::Sorted,
+        }
+    }
+
     pub(in crate::native) fn window_expr(&self) -> &[Arc<dyn WindowExpr>] {
         match self {
             Self::Unbounded(window) => window.window_expr(),
@@ -324,10 +366,7 @@ impl NormalizedNativeWindowExec<'_> {
     }
 
     pub(in crate::native) fn input_schema(&self) -> SchemaRef {
-        match self {
-            Self::Unbounded(window) => window.input().schema(),
-            Self::Bounded(window) => window.input().schema(),
-        }
+        self.input().schema()
     }
 
     pub(in crate::native) fn schema(&self) -> SchemaRef {

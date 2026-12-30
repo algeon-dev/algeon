@@ -5,7 +5,7 @@
 //! forms should be rejected during capability analysis or validation before
 //! reaching cudf execution.
 
-use std::{fmt, ops::Not};
+use std::{fmt, iter, ops::Not};
 
 use arrow::datatypes::DataType;
 
@@ -16,6 +16,7 @@ mod literal;
 pub(crate) use self::evaluation::input_column_type;
 pub use self::{
     column::{ColumnQualifier, ColumnRef},
+    evaluation::power_can_fail,
     literal::LiteralValue,
 };
 
@@ -65,6 +66,29 @@ pub fn interval_month_day_nano(expr: &Expr) -> Option<(i32, i32, i64)> {
         return None;
     };
     Some((*months, *days, *nanoseconds))
+}
+
+/// Splits `date + interval`, `interval + date` or `date - interval` into the
+/// date operand and a signed day count, when the interval has one
+/// ([`LiteralValue::fixed_interval_days`]).
+///
+/// The join AST compares `a` with `b + days` by comparing `a - b` with `days`.
+#[doc(hidden)]
+pub fn fixed_day_date_offset(expr: &Expr) -> Option<(&Expr, i32)> {
+    let fixed_days = |expr: &Expr| match expr {
+        Expr::Literal(value) => value.fixed_interval_days(),
+        _ => None,
+    };
+    match expr {
+        Expr::Alias { expr, .. } => fixed_day_date_offset(expr),
+        Expr::Binary { left, op: BinaryOp::Add, right, .. } => match (fixed_days(left), fixed_days(right)) {
+            (Some(days), None) => Some((right, days)),
+            (None, Some(days)) => Some((left, days)),
+            _ => None,
+        },
+        Expr::Binary { left, op: BinaryOp::Subtract, right, .. } => Some((left, -fixed_days(right)?)),
+        _ => None,
+    }
 }
 
 /// Scalar expression IR used by native query-plan nodes.
@@ -302,7 +326,9 @@ pub enum Expr {
     /// SQL `IS DISTINCT FROM` null-aware comparison.
     ///
     /// Unlike ordinary inequality this always produces a non-null boolean:
-    /// two nulls are not distinct, and exactly one null is distinct.
+    /// two nulls are not distinct, and exactly one null is distinct. Every
+    /// `NaN` is one value, not distinct from another `NaN` whatever its bits,
+    /// and `-0.0` is not distinct from `0.0`.
     IsDistinctFrom {
         /// Left comparison operand.
         left: Box<Expr>,
@@ -311,8 +337,9 @@ pub enum Expr {
     },
     /// SQL `IS NOT DISTINCT FROM` null-aware comparison.
     ///
-    /// Unlike ordinary equality this always produces a non-null boolean:
-    /// two nulls are not distinct and therefore compare true.
+    /// The negation of [`Self::IsDistinctFrom`]. Unlike ordinary equality this
+    /// always produces a non-null boolean: two nulls are not distinct and
+    /// therefore compare true, and so do two `NaN`.
     IsNotDistinctFrom {
         /// Left comparison operand.
         left: Box<Expr>,
@@ -385,18 +412,18 @@ impl Expr {
             | Self::IsDistinctFrom { left, right }
             | Self::IsNotDistinctFrom { left, right } => vec![left.as_ref(), right.as_ref()],
             Self::Concat(exprs) | Self::Extremum { exprs, .. } => exprs.iter().collect(),
-            Self::InList { expr, list, .. } => std::iter::once(expr.as_ref()).chain(list).collect(),
+            Self::InList { expr, list, .. } => iter::once(expr.as_ref()).chain(list).collect(),
             Self::Case { branches, else_expr } => branches
                 .iter()
                 .flat_map(|branch| [&branch.when, &branch.then])
-                .chain(std::iter::once(else_expr.as_ref()))
+                .chain(iter::once(else_expr.as_ref()))
                 .collect(),
         };
         children.into_iter()
     }
 
     /// Mutable direct child expressions, in [`Self::children`] order.
-    pub(crate) fn children_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
+    pub fn children_mut(&mut self) -> impl Iterator<Item = &mut Expr> {
         let children: Vec<&mut Expr> = match self {
             Self::Column(_) | Self::Literal(_) => Vec::new(),
             Self::Not(expr)
@@ -428,11 +455,11 @@ impl Expr {
             | Self::IsDistinctFrom { left, right }
             | Self::IsNotDistinctFrom { left, right } => vec![left.as_mut(), right.as_mut()],
             Self::Concat(exprs) | Self::Extremum { exprs, .. } => exprs.iter_mut().collect(),
-            Self::InList { expr, list, .. } => std::iter::once(expr.as_mut()).chain(list).collect(),
+            Self::InList { expr, list, .. } => iter::once(expr.as_mut()).chain(list).collect(),
             Self::Case { branches, else_expr } => branches
                 .iter_mut()
                 .flat_map(|branch| [&mut branch.when, &mut branch.then])
-                .chain(std::iter::once(else_expr.as_mut()))
+                .chain(iter::once(else_expr.as_mut()))
                 .collect(),
         };
         children.into_iter()
@@ -471,7 +498,7 @@ impl Expr {
     /// Every column this expression references, in depth-first order.
     pub fn columns(&self) -> impl Iterator<Item = &ColumnRef> {
         let mut pending = vec![self];
-        std::iter::from_fn(move || {
+        iter::from_fn(move || {
             while let Some(expr) = pending.pop() {
                 if let Self::Column(column) = expr {
                     return Some(column);
@@ -788,6 +815,9 @@ impl fmt::Display for Expr {
             Self::IsNotNull(expr) => write!(f, "{expr} IS NOT NULL"),
             Self::Cast { expr, target_type } => write!(f, "CAST({expr} AS {target_type})"),
             Self::TryCast { expr, target_type } => write!(f, "TRY_CAST({expr} AS {target_type})"),
+            Self::Binary { left, op: BinaryOp::Power, right, output_type: None } => {
+                write!(f, "POWER({left}, {right})")
+            },
             Self::Binary { left, op, right, output_type } => {
                 write!(f, "({left} {op} {right})")?;
                 if let Some(output_type) = output_type {
@@ -1034,8 +1064,6 @@ impl DatePart {
         Self::Millisecond,
         Self::Microsecond,
     ];
-    /// Fields `EXTRACT` returns inside a post-join residual filter.
-    pub(crate) const POST_JOIN_EXTRACT_FIELDS: [Self; 3] = [Self::Year, Self::Month, Self::Day];
     /// Fields native `DATE_TRUNC` floors a timestamp to.
     pub const DATE_TRUNC_FIELDS: [Self; 11] = [
         Self::Year,
@@ -1136,6 +1164,11 @@ pub enum BinaryOp {
     Divide,
     /// Arithmetic remainder.
     Modulo,
+    /// SQL `POWER` of a `Float64` base and a `Float64` exponent, producing
+    /// `Float64`. A result that `Float64` represents is exact. Fails where both
+    /// operands are valid, the base is zero of either sign and the exponent is
+    /// negative ([`power_can_fail`]). The cuDF join AST does not evaluate it.
+    Power,
     /// Integer bitwise AND.
     BitwiseAnd,
     /// Integer bitwise OR.
@@ -1172,6 +1205,7 @@ impl fmt::Display for BinaryOp {
             Self::Multiply => "*",
             Self::Divide => "/",
             Self::Modulo => "%",
+            Self::Power => "POWER",
             Self::BitwiseAnd => "&",
             Self::BitwiseOr => "|",
             Self::BitwiseXor => "^",
@@ -1272,6 +1306,18 @@ pub struct AggregateExpr {
     pub distinct: bool,
     /// Optional per-aggregate SQL `FILTER (WHERE ...)` predicate.
     pub filter: Option<Expr>,
+    /// Whether [`AggregateFunction::FirstValue`] or
+    /// [`AggregateFunction::LastValue`] passes over null inputs. No other
+    /// function sets it.
+    pub ignore_nulls: bool,
+    /// Int32 column that numbers the input rows for
+    /// [`AggregateFunction::FirstValue`] or [`AggregateFunction::LastValue`].
+    ///
+    /// The first row of a group is then the one with the smallest number, and
+    /// the last row the one with the largest, whatever order the rows arrive
+    /// in. The numbers are not null, not negative and unique within a group.
+    /// `None` reads the input row order. No other function sets it.
+    pub row_position: Option<Expr>,
     /// Constant second argument of the function; see
     /// [`AggregateFunction::Percentile`] and [`AggregateFunction::StringAgg`].
     /// Every other function has none.
@@ -1281,7 +1327,16 @@ pub struct AggregateExpr {
 impl AggregateExpr {
     /// Creates a non-DISTINCT aggregate expression.
     pub fn new(function: AggregateFunction, expr: Expr, alias: impl Into<String>) -> Self {
-        Self { function, expr, alias: alias.into(), distinct: false, filter: None, parameter: None }
+        Self {
+            function,
+            expr,
+            alias: alias.into(),
+            distinct: false,
+            filter: None,
+            ignore_nulls: false,
+            row_position: None,
+            parameter: None,
+        }
     }
 
     /// Sets the SQL DISTINCT flag.
@@ -1296,10 +1351,27 @@ impl AggregateExpr {
         self
     }
 
+    /// Sets whether a first or last value passes over null inputs.
+    pub fn with_ignore_nulls(mut self, ignore_nulls: bool) -> Self {
+        self.ignore_nulls = ignore_nulls;
+        self
+    }
+
+    /// Sets the column that numbers the rows for a first or last value.
+    pub fn with_row_position(mut self, row_position: Option<Expr>) -> Self {
+        self.row_position = row_position;
+        self
+    }
+
     /// Sets the constant second argument of the function.
     pub fn with_parameter(mut self, parameter: Option<LiteralValue>) -> Self {
         self.parameter = parameter;
         self
+    }
+
+    /// The expressions the aggregate evaluates over its input.
+    pub(crate) fn input_exprs(&self) -> impl Iterator<Item = &Expr> {
+        iter::once(&self.expr).chain(&self.filter).chain(&self.row_position)
     }
 }
 
@@ -1351,6 +1423,14 @@ pub enum AggregateFunction {
     /// The parameter is the delimiter as a `Utf8` literal. A group without a
     /// non-null input produces null.
     StringAgg,
+    /// The input of the first row of a group in input row order, null included.
+    ///
+    /// Calls with the same filter read the same row, unless one of them has
+    /// [`AggregateExpr::ignore_nulls`]. A group without a retained row
+    /// produces null.
+    FirstValue,
+    /// The input of the last row of a group, with the rules of `FirstValue`.
+    LastValue,
     /// SQL sample standard deviation.
     StddevSamp,
     /// SQL population standard deviation.
@@ -1375,12 +1455,17 @@ impl AggregateFunction {
     /// [`AggregateExpr::distinct`] and [`Self::NUnique`], because it runs in
     /// grouping sets and beside other functions these cannot join.
     pub const fn reads_whole_group(self) -> bool {
-        matches!(self, Self::Median | Self::Percentile | Self::ArrayAgg | Self::StringAgg)
+        matches!(self, Self::Median | Self::Percentile | Self::ArrayAgg | Self::StringAgg) || self.selects_row()
+    }
+
+    /// Returns true when the result is the input of one row of the group.
+    pub const fn selects_row(self) -> bool {
+        matches!(self, Self::FirstValue | Self::LastValue)
     }
 
     /// Returns true when the result depends on the order of the input rows.
     pub const fn is_order_sensitive(self) -> bool {
-        matches!(self, Self::ArrayAgg | Self::StringAgg)
+        matches!(self, Self::ArrayAgg | Self::StringAgg) || self.selects_row()
     }
 
     /// Degrees-of-freedom correction for floating statistical aggregates.
@@ -1405,6 +1490,8 @@ impl AggregateFunction {
             Self::Percentile => "percentile",
             Self::ArrayAgg => "array_agg",
             Self::StringAgg => "string_agg",
+            Self::FirstValue => "first_value",
+            Self::LastValue => "last_value",
             Self::StddevSamp => "stddev_samp",
             Self::StddevPop => "stddev_pop",
             Self::VarSamp => "var_samp",

@@ -245,6 +245,76 @@ async fn cugraph_dsl_nullable_parquet_edge_schema_validates_over_flight_sql() {
     assert!(bool_value(batch, 4, 0));
 }
 
+/// A view over a graph call without an alias keeps the column names, types and
+/// rows of the call. The server's catalog holds only what this test creates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn view_over_a_cugraph_call_without_an_alias_returns_the_call_over_flight_sql() {
+    let _guard = lock_async().await;
+    let (listener, addr) = free_local_addr();
+    let env = BTreeMap::from([
+        ("ALGEON_SERVER_CUGRAPH_ENABLED", "true".to_string()),
+        ("ALGEON_SERVER_NATIVE_EXECUTION_MODE", "native_required".to_string()),
+    ]);
+    let mut config = test_server_config(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+
+    let _server = ScopedServer::spawn(config, listener);
+    let mut client = connect_with_retry(addr).await;
+    let dir = ScopedTempDir::new("algeon-server-cugraph-view");
+    let parquet_path = dir.path().join("edges.parquet");
+    write_edge_parquet(&parquet_path);
+    execute_batches(
+        &mut client,
+        &format!("CREATE EXTERNAL TABLE raw_edges STORED AS PARQUET LOCATION '{}'", parquet_path.to_string_lossy()),
+    )
+    .await;
+
+    let call = "SELECT * FROM cugraph_personalized_pagerank(
+                    edges => (SELECT src, dst, CAST(weight AS INT) AS weight FROM raw_edges),
+                    personalization => (SELECT CAST(0 AS INT) AS vertex, 1 AS value))";
+    execute_batches(&mut client, &format!("CREATE VIEW ranked AS {call}")).await;
+    let direct = execute_batches(&mut client, &format!("{call} ORDER BY vertex")).await;
+    let viewed = execute_batches(&mut client, "SELECT * FROM ranked ORDER BY vertex").await;
+    let (direct, viewed) = (single_batch(&direct), single_batch(&viewed));
+    let names = |batch: &RecordBatch| {
+        batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|field| (field.name().clone(), field.data_type().clone()))
+            .collect::<Vec<_>>()
+    };
+    let expected = [("vertex".to_string(), DataType::Int64), ("value".to_string(), DataType::Float64)];
+    assert_eq!(names(direct), expected);
+    assert_eq!(names(viewed), expected);
+    assert!(direct.num_rows() > 0);
+    assert_eq!(int64_column(viewed, 0), int64_column(direct, 0));
+    let scores = |batch: &RecordBatch| {
+        batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap().values().iter().copied().collect::<Vec<_>>()
+    };
+    for (viewed, direct) in scores(viewed).into_iter().zip(scores(direct)) {
+        assert!((viewed - direct).abs() < 1e-9, "{viewed} != {direct}");
+    }
+    let qualified = execute_batches(&mut client, "SELECT ranked.vertex FROM ranked ORDER BY ranked.vertex").await;
+    assert_eq!(int64_column(single_batch(&qualified), 0), int64_column(direct, 0));
+
+    // A type error arrives with the flight info, and the rejection of a plan
+    // that needs the CPU with the ticket.
+    let type_error = client
+        .execute(call.replace("CAST(0 AS INT)", "'a'"), None)
+        .await
+        .expect_err("a string seed on an integer graph")
+        .to_string();
+    for named in ["personalization column 'vertex'", "field 'vertex' has Arrow type `Utf8`"] {
+        assert!(type_error.contains(named), "{type_error}");
+    }
+    let flight_info = client.execute("SELECT * FROM generate_series(1, 3)".to_string(), None).await.unwrap();
+    let ticket = flight_info.endpoint.first().and_then(|endpoint| endpoint.ticket.clone()).unwrap();
+    let blocked = client.do_get(ticket).await.expect_err("generate_series runs on the CPU").to_string();
+    assert!(blocked.contains("native_required mode rejected a plan"), "{blocked}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cugraph_bfs_path_uses_gpu_resident_join_side_inputs_over_flight_sql() {
     let _guard = lock_async().await;

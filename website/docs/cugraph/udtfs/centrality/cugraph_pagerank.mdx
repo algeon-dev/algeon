@@ -34,7 +34,7 @@ Select these columns in `edges`. See [vertex ID limits](../../graph-inputs.mdx#v
 | --- | --- | --- | --- |
 | `src` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | source vertex identifier |
 | `dst` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | destination vertex identifier |
-| `weight` | no | `Float32`, `Float64` | optional edge weight |
+| `weight` | no | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `Float32`, `Float64` | optional edge weight; an Int64 or UInt64 column is accepted only when every value is an integer literal that Float64 represents exactly, written in a select list, in VALUES or in each branch of a UNION; the literals may pass through a subquery, a CTE, WHERE, DISTINCT, ORDER BY or LIMIT, but not through a view, a join, UNNEST or GROUP BY |
 | `edge_id` | no | `Int32`, `Int64` | optional edge identifier |
 
 Use one integer type for all vertex and edge IDs. For string vertices, mix the listed string types as needed and omit edge IDs.
@@ -59,7 +59,7 @@ Defaults to `directed=true`. [Graph Inputs](../../graph-inputs.mdx)
 
 | Column | Type | Nullable | Description |
 | --- | --- | --- | --- |
-| `vertex` | `Int64\|Utf8` | no | Vertex receiving the PageRank score. |
+| `vertex` | `Int32\|Int64\|Utf8` | no | Vertex receiving the PageRank score. |
 | `value` | `Float64` | no | PageRank score for the vertex. |
 
 ## Examples
@@ -70,4 +70,5 @@ import Examples from '../../_examples/cugraph_pagerank.mdx';
 
 ## Limits
 
+- edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight, one between zero and the smallest normal number of its type, or a FLOAT weight above 2^64, fails the call
 - calls without an edge weight column repeat between runs; with one, scores can differ in the last digits because out-weight sums accumulate with floating-point atomics

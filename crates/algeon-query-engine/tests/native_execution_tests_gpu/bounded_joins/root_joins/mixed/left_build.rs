@@ -171,6 +171,76 @@ fn bounded_native_mixed_left_build_preserves_identity_and_finalizes_after_all_pr
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// The predicate is lowered before the first right batch arrives, so the types
+/// of a comparison that reads only the right input come from the plan.
+#[test]
+fn bounded_native_mixed_left_build_takes_every_nan_as_one_value() {
+    let dir = unique_temp_dir("query-engine-mixed-left-build-nan");
+    let (left_path, right_path) = (dir.join("left.parquet"), dir.join("right.parquet"));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("order_id", DataType::Int32, true),
+        Field::new("x", DataType::Float64, true),
+        Field::new("y", DataType::Float64, true),
+    ]));
+    let write = |path: &Path, x: [Option<f64>; 4], y: [Option<f64>; 4]| {
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+            Arc::new(Float64Array::from(x.to_vec())),
+            Arc::new(Float64Array::from(y.to_vec())),
+        ];
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+        write_record_batch_with_row_group_rows(path, Arc::clone(&schema), batch, 2);
+    };
+    let nan = Some(f64::NAN);
+    write(&left_path, [nan, nan, nan, None], [None; 4]);
+    write(&right_path, [nan, Some(1.0), Some(2.0), nan], [nan, nan, Some(2.0), None]);
+
+    let (left_x, right_x) = (Expr::input_column(0, "x", "x"), Expr::input_column(1, "x", "x"));
+    let right_y = Expr::input_column(1, "y", "y");
+    for (left, right, matched) in [(left_x, right_x.clone(), &[1][..]), (right_x, right_y, &[1, 3][..])] {
+        for (join_type, matching) in [(JoinType::LeftSemi, true), (JoinType::LEFT_ANTI, false)] {
+            for negated in [false, true] {
+                // Each left row has one right row, so the negation keeps the other rows.
+                let comparison = if negated {
+                    Expr::is_distinct_from(left.clone(), right.clone())
+                } else {
+                    Expr::is_not_distinct_from(left.clone(), right.clone())
+                };
+                // Validation asks a residual to read both inputs.
+                let left_id = Expr::is_not_null(Expr::input_column(0, "order_id", "order_id"));
+                let predicate = Expr::binary(left_id, BinaryOp::And, comparison);
+                let mut builder = QueryPlanBuilder::new();
+                let columns = ["order_id", "x", "y"];
+                let left_source = join_left_source(&left_path, &schema, &columns);
+                let left_source = builder.add_source(SourceNode::LocalParquet(left_source));
+                let right_source = join_right_source(&right_path, &schema, &columns);
+                let right_source = builder.add_source(SourceNode::LocalParquet(right_source));
+                let id = JoinOutputColumn::left(ColumnRef::input(0, "order_id", "order_id"), "order_id");
+                let spec = JoinSpec::new(join_type.clone(), vec![join_order_id_key()])
+                    .with_residual_predicate(predicate.clone())
+                    .with_build_side(JoinSide::Left)
+                    .with_output_projection(vec![id]);
+                let output = Arc::new(Schema::new(vec![Field::new("order_id", DataType::Int32, true)]));
+                let join = builder.add_join(left_source, right_source, spec, output).unwrap();
+                let plan = builder.finish_with_host_sink(join).unwrap();
+
+                let result = execute_query_plan(&backend_context(), &plan).unwrap();
+                let metrics = result.metrics();
+                let join = metrics.operators.iter().find_map(|operator| operator.join.as_ref()).unwrap();
+                assert_eq!(join.execution_strategy, "bounded_mixed_left_match_join");
+                let QueryOutput::HostArrow(batch) = result.output() else {
+                    panic!("expected host output");
+                };
+                let mut observed = int32_array(batch, 0).iter().flatten().collect::<Vec<_>>();
+                observed.sort();
+                let expected = (1..=4).filter(|id| matched.contains(id) == (matching != negated)).collect::<Vec<_>>();
+                assert_eq!(observed, expected, "{join_type:?} on {predicate}");
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn bounded_native_mixed_left_build_releases_state_after_late_probe_cap_failure() {
     let dir = unique_temp_dir("query-engine-mixed-left-build-probe-failure");

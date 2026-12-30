@@ -1,5 +1,6 @@
 use arrow::datatypes::DataType as ArrowDataType;
 use cudf::{
+    ErrorCode,
     interop::arrow_host::cudf_dtype_from_arrow_type,
     ops::materialization::{
         MaterializedColumnUpperBoundInput,
@@ -65,7 +66,7 @@ pub fn join_output_upper_bound_bytes(
     }
     let preflight = match table_upper_bound_preflight(output_rows, &inputs) {
         Ok(preflight) => preflight,
-        Err(error) if error.code() == cudf::ErrorCode::UnsupportedDtype => return Ok(None),
+        Err(error) if matches!(error.code(), ErrorCode::UnsupportedDtype | ErrorCode::SizeOverflow) => return Ok(None),
         Err(error) => return Err(materialization_preflight_error(error)),
     };
     Ok(u64::try_from(preflight.checked_peak_bytes()).ok())
@@ -284,6 +285,13 @@ mod tests {
                 None,
                 "dtype {dtype:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_count_that_overflows_has_no_bound() {
+        for column in [fixed_column(ArrowDataType::Int64), string_column(u64::MAX)] {
+            assert_eq!(join_output_upper_bound_bytes(u64::MAX / 2, &[column]).unwrap(), None);
         }
     }
 

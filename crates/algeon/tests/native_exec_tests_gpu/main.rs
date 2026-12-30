@@ -2027,19 +2027,21 @@ fn sorted_graph_contexts(prefix: &str) -> (std::path::PathBuf, SessionContext, S
 /// A source with a declared sort order makes DataFusion stream the final
 /// aggregate of a distinct `UNION` over sorted groups. It merges the sorted
 /// runs of the partial aggregate below the union with a
-/// `SortPreservingMergeExec`. The aggregate lowers natively, and the rows come
-/// back in the order DataFusion declares for them.
+/// `SortPreservingMergeExec`. The aggregate lowers natively. DataFusion plans no
+/// sort for `ORDER BY v` over it, and the rows still come back in that order.
 #[test]
 fn distinct_union_over_joins_of_sorted_sources_matches_datafusion() {
     // DataFusion runs the partitions of a union on spawned tasks.
     let runtime = Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let _runtime = runtime.enter();
     let (dir, required, cpu) = sorted_graph_contexts("algeon-datafusion-native-exec-sorted-distinct-union");
-    let union = "SELECT src AS v FROM era_edges UNION SELECT dst AS v FROM era_edges";
+    let union = "SELECT src AS v FROM era_edges UNION SELECT dst AS v FROM era_edges ORDER BY v";
     let datafusion_plan = block_on(block_on(cpu.sql(union)).unwrap().create_physical_plan()).unwrap();
     let rendered = displayable(datafusion_plan.as_ref()).indent(false).to_string();
     assert!(
-        rendered.contains("AggregateExec: mode=Final") && rendered.contains("SortPreservingMergeExec"),
+        rendered.contains("AggregateExec: mode=Final")
+            && rendered.contains("SortPreservingMergeExec")
+            && !rendered.contains("SortExec"),
         "DataFusion should merge sorted partial aggregates below the final aggregate:\n{rendered}"
     );
     for query in [

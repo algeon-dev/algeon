@@ -128,19 +128,45 @@ impl CapabilityReason {
         self.facts().code
     }
 
-    /// The remedy of a candidate rejected with this reason.
+    /// The remedy of a candidate rejected with this reason, or `None` when its
+    /// table remedy does not hold for what `detail` names.
+    ///
+    /// The conditions a join evaluates while it matches rows have none: whether
+    /// a rewrite exists depends on the join type and on the values. A plan shape
+    /// whose way around differs between queries has none either, so its reason
+    /// and its subject describe it.
+    ///
+    /// The candidate row, the rejected summary, the Flight status and the query
+    /// statistics show the same sentence, also under `native_required`. It
+    /// therefore names no column of a report, and it does not suggest that
+    /// DataFusion runs the plan. It fits the size limit of a metadata value.
     ///
     /// A reason whose table remedy is to plan for one partition keeps it only
     /// when that lowers the candidate. When the rejected shape remains at one
     /// partition, the candidate carries the engine gap of an unsupported
     /// operator instead, avoiding remedies that cannot resolve the rejection.
-    pub(crate) fn remedy(self, detail: &NotSupportedDetail) -> QueryGpuRemedy {
-        let remedy = self.facts().remedy;
-        if detail.single_partition == SinglePartitionOutcome::StillRejected && remedy == SINGLE_PARTITION_REMEDY {
+    pub(crate) fn remedy(self, detail: &NotSupportedDetail) -> Option<QueryGpuRemedy> {
+        if detail.blocks_join_condition() {
+            return None;
+        }
+        if self == Self::UnsupportedExpression && detail.blocks_ignore_nulls() {
+            return Some(FILTER_OUT_NULLS);
+        }
+        if detail.blocks_decimal_result() {
+            return Some(CAST_OR_EXCLUDE_TYPE);
+        }
+        if detail.blocks_file_format() {
+            return Some(STORE_AS_PARQUET);
+        }
+        if self == Self::UnsupportedType && !detail.a_cast_can_help() {
+            return detail.names_a_type().then_some(EXCLUDE_UNSUPPORTED_TYPE);
+        }
+        let remedy = self.facts().remedy?;
+        Some(if detail.single_partition == SinglePartitionOutcome::StillRejected && remedy == SINGLE_PARTITION_REMEDY {
             OPERATOR_GAP_REMEDY
         } else {
             remedy
-        }
+        })
     }
 
     /// Every projection of this reason.
@@ -150,7 +176,7 @@ impl CapabilityReason {
                 code: "unsupported_operator",
                 triage: TriageCode::UnsupportedOperator,
                 kind: QueryGpuCandidateReasonKind::Operator,
-                remedy: OPERATOR_GAP_REMEDY,
+                remedy: Some(OPERATOR_GAP_REMEDY),
                 tsv_category: "operator_shape",
                 layout_property: None,
                 flight_class: FlightSqlNativeNotSupportedClass::Other,
@@ -159,11 +185,11 @@ impl CapabilityReason {
                 code: "unsupported_expression",
                 triage: TriageCode::UnsupportedExpression,
                 kind: QueryGpuCandidateReasonKind::Expression,
-                remedy: QueryGpuRemedy::new(
+                remedy: Some(QueryGpuRemedy::new(
                     "rewrite_expression",
                     QueryGpuRemedyKind::UserAction,
-                    "Rewrite the expression into a supported form; use the unsupported category and candidate shape to isolate the expression family.",
-                ),
+                    "Remove the blocking expression, or replace it with expressions that native lowering supports.",
+                )),
                 tsv_category: "expression",
                 layout_property: None,
                 flight_class: FlightSqlNativeNotSupportedClass::Other,
@@ -172,63 +198,41 @@ impl CapabilityReason {
                 code: "unsupported_type",
                 triage: TriageCode::UnsupportedType,
                 kind: QueryGpuCandidateReasonKind::ArrowType,
-                remedy: QueryGpuRemedy::new(
-                    "cast_or_exclude_type",
-                    QueryGpuRemedyKind::UserAction,
-                    "Cast, exclude, or materialize unsupported column types before running the GPU query.",
-                ),
+                remedy: Some(CAST_OR_EXCLUDE_TYPE),
                 tsv_category: "type",
                 layout_property: None,
                 flight_class: FlightSqlNativeNotSupportedClass::Other,
             },
             Self::NativeSortPreservingMergeUnsupported => ReasonFacts {
                 flight_class: FlightSqlNativeNotSupportedClass::NativeSortPreservingMerge,
-                ..plan_shape("native_sort_preserving_merge_unsupported", "operator_sort", SINGLE_PARTITION_REMEDY)
+                ..plan_shape("native_sort_preserving_merge_unsupported", "operator_sort", Some(SINGLE_PARTITION_REMEDY))
             },
-            Self::NativeDistributedAggregateUnsupported => {
-                plan_shape("native_distributed_aggregate_unsupported", "aggregate_distributed", SINGLE_PARTITION_REMEDY)
-            },
-            Self::NativePartitionPreservingSortUnsupported => plan_shape(
-                "native_partition_preserving_sort_unsupported",
-                "operator_sort",
-                QueryGpuRemedy::new(
-                    "partition_sort_gap",
-                    QueryGpuRemedyKind::EngineGap,
-                    "DataFusion sorts each input partition separately (a SortExec that preserves partitioning) without a SortPreservingMergeExec above it; one native sort cannot reproduce the per-partition order.",
-                ),
+            Self::NativeDistributedAggregateUnsupported => plan_shape(
+                "native_distributed_aggregate_unsupported",
+                "aggregate_distributed",
+                Some(SINGLE_PARTITION_REMEDY),
             ),
+            Self::NativePartitionPreservingSortUnsupported => {
+                plan_shape("native_partition_preserving_sort_unsupported", "operator_sort", None)
+            },
             Self::NativeLocalLimitPartitionUnsupported => {
-                plan_shape("native_local_limit_partition_unsupported", "operator_limit", SINGLE_PARTITION_REMEDY)
+                plan_shape("native_local_limit_partition_unsupported", "operator_limit", Some(SINGLE_PARTITION_REMEDY))
             },
-            Self::NativeFragmentParentContractUnsupported => plan_shape(
-                "native_fragment_parent_contract_unsupported",
-                "operator_fragment_boundary",
-                QueryGpuRemedy::new(
-                    "fragment_parent_contract_gap",
-                    QueryGpuRemedyKind::EngineGap,
-                    "The DataFusion operator above the fragment relies on the schema, boundedness, ordering, or distribution of its input, and the native fragment would change one of them; native lowering cannot replace that input.",
-                ),
-            ),
+            Self::NativeFragmentParentContractUnsupported => {
+                plan_shape("native_fragment_parent_contract_unsupported", "operator_fragment_boundary", None)
+            },
             Self::NativeExactStatisticalInputPartitioned => plan_shape(
                 "native_exact_statistical_input_partitioned",
                 "aggregate_partitioned_input",
-                QueryGpuRemedy::new(
+                Some(QueryGpuRemedy::new(
                     "use_tolerant_statistical_mode",
                     QueryGpuRemedyKind::ConfigAction,
                     "Set `statistical_aggregate_execution_mode` to `gpu_native_tolerant`. The `datafusion_exact_host_welford` mode needs DataFusion to read the aggregate input in one partition, because merged partitions interleave rows in arrival order.",
-                ),
+                )),
             ),
             Self::NativeOrderedOutputUnsupported => ReasonFacts {
                 layout_property: Some(DECLARED_OUTPUT_ORDERING),
-                ..plan_shape(
-                    "native_ordered_output_unsupported",
-                    "operator_ordering",
-                    QueryGpuRemedy::new(
-                        "ordered_output_gap",
-                        QueryGpuRemedyKind::EngineGap,
-                        "The subtree declares an output ordering that native execution cannot restore after a limit, window, union, or graph step, or a window input ordering that an aggregate, join, or union breaks.",
-                    ),
-                )
+                ..plan_shape("native_ordered_output_unsupported", "operator_ordering", None)
             },
             // Both reasons project one admission rejection: no compiled
             // pipeline contract covers the plan. A join only changes which
@@ -240,19 +244,19 @@ impl CapabilityReason {
                 compiled_contract_gap("native_compiled_pipeline_unsupported", "compiled_pipeline_contract")
             },
             Self::NativeSourceNonLocalObjectStore => ReasonFacts {
-                remedy: QueryGpuRemedy::new(
+                remedy: Some(QueryGpuRemedy::new(
                     "stage_local_parquet",
                     QueryGpuRemedyKind::UserAction,
                     "Stage or cache the data as local Parquet until native object-store reads are supported.",
-                ),
+                )),
                 ..source_gap("native_source_non_local_object_store")
             },
             Self::NativeSourcePushedDownParquetPredicate => ReasonFacts {
-                remedy: QueryGpuRemedy::new(
+                remedy: Some(QueryGpuRemedy::new(
                     "disable_parquet_pushdown",
                     QueryGpuRemedyKind::ConfigAction,
-                    "Disable the unsupported Parquet predicate pushdown for diagnosis or rewrite the query.",
-                ),
+                    "Set `datafusion.execution.parquet.pushdown_filters` to false in an embedded session, or start the Flight SQL server with `DATAFUSION_EXECUTION_PARQUET_PUSHDOWN_FILTERS=false`.",
+                )),
                 ..source_gap("native_source_pushed_down_parquet_predicate")
             },
             Self::NativeSourcePreserveOrder => ReasonFacts {
@@ -271,19 +275,19 @@ impl CapabilityReason {
             Self::NativeSourceRowSelection => source_gap("native_source_row_selection"),
             Self::NativeSourceSchemaMapping => source_gap("native_source_schema_mapping"),
             Self::NativeSourceFileSchemaMismatch => ReasonFacts {
-                remedy: QueryGpuRemedy::new(
+                remedy: Some(QueryGpuRemedy::new(
                     "unify_file_schemas",
                     QueryGpuRemedyKind::UserAction,
                     "The scan's Parquet files differ in column names, column order, or Arrow types, or a file declares a column optional that the table declares non-null. Rewrite the files to one schema, or declare the column nullable in the table.",
-                ),
+                )),
                 ..source_gap("native_source_file_schema_mismatch")
             },
             Self::NativeSourceRemoteFooterUnavailable => ReasonFacts {
-                remedy: QueryGpuRemedy::new(
+                remedy: Some(QueryGpuRemedy::new(
                     "cache_remote_footers",
                     QueryGpuRemedyKind::ConfigAction,
-                    "Planning reads remote Parquet footers from the session's DataFusion file metadata cache, which the table scan fills while planning. Plan through a `QueryAttempt` or the Flight SQL server and keep `datafusion.execution.collect_statistics` enabled. A table whose footers exceed the cache limit (`datafusion.runtime.metadata_cache_limit`, 50 MB in DataFusion's default environment) evicts its own entries. An embedded session raises the limit with `RuntimeEnvBuilder::with_metadata_cache_limit`; the Flight SQL server sets `metadata_cache_limit_bytes`, 1 GiB by default.",
-                ),
+                    "Enable `datafusion.execution.collect_statistics` and raise the footer cache limit: `metadata_cache_limit_bytes` on the Flight SQL server, `datafusion.runtime.metadata_cache_limit` in an embedded session, which must also plan through a `QueryAttempt`.",
+                )),
                 ..source_gap("native_source_remote_footer_unavailable")
             },
         }
@@ -299,8 +303,9 @@ pub struct ReasonFacts {
     pub triage: TriageCode,
     /// Coverage reason kind.
     pub kind: QueryGpuCandidateReasonKind,
-    /// Coverage remedy.
-    pub remedy: QueryGpuRemedy,
+    /// Coverage remedy, or `None` when the reason names a limit of native
+    /// lowering that no single change to the query avoids.
+    pub remedy: Option<QueryGpuRemedy>,
     /// Planning TSV category when the plan names nothing more specific.
     pub tsv_category: &'static str,
     /// Data-layout property a table owner can change to avoid the miss.
@@ -338,23 +343,54 @@ impl FlightSqlNativeNotSupportedClass {
 
 const DECLARED_OUTPUT_ORDERING: &str = "declared_output_ordering";
 
-const OPERATOR_GAP_REMEDY: QueryGpuRemedy = QueryGpuRemedy::new(
+pub(crate) const OPERATOR_GAP_REMEDY: QueryGpuRemedy = QueryGpuRemedy::new(
     "unsupported_operator_gap",
     QueryGpuRemedyKind::EngineGap,
-    "The physical operator is not yet supported by native lowering; rewrite the query or accept the DataFusion path.",
+    "Native lowering does not support the operator, function, or clause that blocks the plan. Rewrite the query without it.",
+);
+
+/// An expression whose operands native lowering can cast to types that it
+/// supports there.
+const CAST_OR_EXCLUDE_TYPE: QueryGpuRemedy = QueryGpuRemedy::new(
+    "cast_or_exclude_type",
+    QueryGpuRemedyKind::UserAction,
+    "Cast the operands of the blocking expression to types that native lowering supports there, or leave the expression out of the query.",
+);
+
+/// A column or expression whose type has no native form and no native cast to
+/// one, or a cast between types that native lowering does not convert.
+pub(crate) const EXCLUDE_UNSUPPORTED_TYPE: QueryGpuRemedy = QueryGpuRemedy::new(
+    "exclude_unsupported_type",
+    QueryGpuRemedyKind::UserAction,
+    "Leave the column or expression that the rejection names out of the query, or store the data with a supported type. Native lowering has no cast that converts it inside the query.",
+);
+
+/// A table whose files native lowering has no reader for.
+pub(crate) const STORE_AS_PARQUET: QueryGpuRemedy = QueryGpuRemedy::new(
+    "store_as_parquet",
+    QueryGpuRemedyKind::UserAction,
+    "Store the data of the table as Parquet files. Native lowering reads files of no other format.",
+);
+
+/// `array_agg(x) IGNORE NULLS`. The filtered call returns the same lists, and
+/// NULL for a group with only null arguments, as DataFusion does.
+pub(crate) const FILTER_OUT_NULLS: QueryGpuRemedy = QueryGpuRemedy::new(
+    "filter_out_nulls",
+    QueryGpuRemedyKind::UserAction,
+    "Remove IGNORE NULLS and require that the argument IS NOT NULL in the FILTER clause of the aggregate.",
 );
 
 /// The remedy for a plan DataFusion shaped for several partitions. The
 /// blocking subject of the candidate names the operator. A candidate whose
 /// rejected shape remains at one partition carries [`OPERATOR_GAP_REMEDY`]
 /// instead.
-const SINGLE_PARTITION_REMEDY: QueryGpuRemedy = QueryGpuRemedy::new(
+pub(crate) const SINGLE_PARTITION_REMEDY: QueryGpuRemedy = QueryGpuRemedy::new(
     "set_target_partitions_one",
     QueryGpuRemedyKind::ConfigAction,
-    "DataFusion planned the query for several partitions in a shape native lowering cannot reproduce: a merge of sorted partitions, a limit that works per partition, or partial and final aggregate stages. Run the session with `SET datafusion.execution.target_partitions = 1` so DataFusion plans one partition.",
+    "DataFusion planned several partitions in a shape that native lowering cannot reproduce. Set `datafusion.execution.target_partitions` to 1 in an embedded session, or start the Flight SQL server with `DATAFUSION_EXECUTION_TARGET_PARTITIONS=1`.",
 );
 
-const fn plan_shape(code: &'static str, tsv_category: &'static str, remedy: QueryGpuRemedy) -> ReasonFacts {
+const fn plan_shape(code: &'static str, tsv_category: &'static str, remedy: Option<QueryGpuRemedy>) -> ReasonFacts {
     ReasonFacts {
         code,
         triage: TriageCode::UnsupportedPlanShape,
@@ -371,11 +407,7 @@ const fn compiled_contract_gap(code: &'static str, tsv_category: &'static str) -
         code,
         triage: TriageCode::CapabilityEnvelopeRejected,
         kind: QueryGpuCandidateReasonKind::PlanShape,
-        remedy: QueryGpuRemedy::new(
-            "compiled_contract_gap",
-            QueryGpuRemedyKind::EngineGap,
-            "No compiled pipeline contract covers this plan yet; the blocking subject and the capability decision rows name the missing contract.",
-        ),
+        remedy: None,
         tsv_category,
         layout_property: None,
         flight_class: FlightSqlNativeNotSupportedClass::Other,
@@ -387,11 +419,11 @@ const fn source_gap(code: &'static str) -> ReasonFacts {
         code,
         triage: TriageCode::UnsupportedSource,
         kind: QueryGpuCandidateReasonKind::Source,
-        remedy: QueryGpuRemedy::new(
+        remedy: Some(QueryGpuRemedy::new(
             "engine_gap",
             QueryGpuRemedyKind::EngineGap,
-            "This source feature is not yet representable by native lowering; rewrite or materialize a supported local Parquet snapshot, or accept the DataFusion path.",
-        ),
+            "Native lowering cannot represent this source feature. Rewrite the query without it, or materialize the data as a plain local Parquet table.",
+        )),
         tsv_category: "source",
         layout_property: None,
         flight_class: FlightSqlNativeNotSupportedClass::Other,

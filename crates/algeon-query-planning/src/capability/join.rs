@@ -10,13 +10,12 @@
 use arrow::datatypes::{DataType, Schema};
 
 use super::{
+    ast_residual::join_residual_refusal,
     join_strategy::{JoinStrategy, JoinStrategyChoice, JoinStrategyEvidence},
     rejection::{Reason, Rejection, RejectionOwner},
 };
 use crate::{
-    datatypes::is_ast_cast_target,
     error::{QueryError, QueryErrorCode, Result},
-    expr::{Expr, input_column_type},
     plan::{JoinNode, JoinSide, JoinType, NodeId, QueryPlan, estimated_output_bytes, estimated_output_rows},
 };
 
@@ -296,8 +295,9 @@ pub enum JoinForm {
     /// builds its right side, or a full join.
     KeyedEqui,
     /// An inner join, or a semi join that builds its right side, with equality
-    /// keys and a residual only a filter after matching can evaluate. The
-    /// semi join keeps each left row that has a pair passing the filter.
+    /// keys and a residual the mixed join's AST does not evaluate, which runs
+    /// as a filter after matching. The semi join keeps each left row that has a
+    /// pair passing the filter.
     KeyedEquiPostFilter,
     /// Equality keys without a residual: a semi, anti, or mark join that
     /// builds its right side and outputs only left columns.
@@ -361,6 +361,13 @@ impl JoinForm {
 /// Classifies a join node into the operator form that executes it, or
 /// rejects a join no native executor runs. `inputs` are the schemas of the
 /// join's inputs in order ([`join_input_schemas`]), which type the residual.
+///
+/// A residual runs while matching when the join AST evaluates all of it
+/// ([`join_residual_refusal`]). Otherwise it runs as a filter over the matched
+/// pairs. That keeps SQL semantics only for the joins
+/// [`keyed_join_filters_matched_pairs`] names, because for any other the set of
+/// unmatched rows would change. Those are rejected, and the rejection names the
+/// subexpression the AST refuses.
 pub(crate) fn classify_join(
     node_id: NodeId,
     join: &JoinNode,
@@ -387,6 +394,7 @@ pub(crate) fn classify_join(
     // Semi, anti, and mark joins output only left columns; node validation
     // rejects any other projection, so the forms below need not check it.
     let build_right = spec.build_side == JoinSide::Right;
+    let ast_refusal = join_residual_refusal(join, inputs);
     let form = match (spec.keys.is_empty(), &spec.residual_predicate) {
         (false, None) => match spec.join_type {
             JoinType::Inner | JoinType::Full => Some(JoinForm::KeyedEqui),
@@ -400,7 +408,7 @@ pub(crate) fn classify_join(
             },
             JoinType::Cross => None,
         },
-        (false, Some(residual)) => {
+        (false, Some(_)) => {
             // Null-aware anti semantics are implemented only by the filtered
             // semi/anti executor, which takes no residual.
             let left_match = matches!(spec.join_type, JoinType::LeftSemi | JoinType::LeftAnti { .. }) && !build_right;
@@ -410,14 +418,13 @@ pub(crate) fn classify_join(
                     JoinType::Left => build_right,
                     JoinType::Cross | JoinType::LeftMark { .. } => false,
                 };
-            match (mixed, expr_requires_post_join_filter(residual, inputs)) {
-                (false, _) => None,
-                (true, false) => Some(JoinForm::KeyedResidual { left_match }),
-                (true, true) if keyed_join_filters_matched_pairs(&spec.join_type, spec.build_side) => {
-                    Some(JoinForm::KeyedEquiPostFilter)
-                },
-                (true, true) => return Err(rejection(Reason::PostJoinResidualFilterRequiresOneShotEquiJoin)),
-            }
+            let post_filter =
+                ast_refusal.is_some() && keyed_join_filters_matched_pairs(&spec.join_type, spec.build_side);
+            mixed.then_some(if post_filter {
+                JoinForm::KeyedEquiPostFilter
+            } else {
+                JoinForm::KeyedResidual { left_match }
+            })
         },
         (true, Some(_)) => match spec.join_type {
             JoinType::Inner => Some(KeylessConditionalJoinKind::Inner),
@@ -435,7 +442,15 @@ pub(crate) fn classify_join(
             JoinType::Inner | JoinType::LeftSemi | JoinType::LeftAnti { .. } | JoinType::LeftMark { .. } => None,
         },
     };
-    form.ok_or_else(|| rejection(Reason::UnsupportedJoinNodeCapability))
+    let form = form.ok_or_else(|| rejection(Reason::UnsupportedJoinNodeCapability))?;
+    match ast_refusal {
+        Some(refusal) if form != JoinForm::KeyedEquiPostFilter => {
+            let mut rejection = rejection(Reason::UnsupportedJoinResidualExpressionCapability);
+            rejection.facts.extend(refusal.facts());
+            Err(rejection)
+        },
+        _ => Ok(form),
+    }
 }
 
 /// Whether a join of `join_type` with equality keys that builds `build_side`
@@ -740,23 +755,6 @@ pub(crate) fn join_probe_streams_chunks(join: &JoinNode, form: JoinForm, strateg
     }
 }
 
-/// Residuals the cuDF mixed join cannot evaluate while matching. It evaluates
-/// the residual as an AST expression, which has no CASE, no null-aware
-/// comparison and no cast to a type other than its [cast
-/// targets](is_ast_cast_target), and which checks none of the operations that
-/// can fail ([`Expr::can_fail`]). Such a residual runs as a filter over the
-/// matched rows. That keeps SQL semantics for an inner join, and for a semi
-/// join that keeps each left row with a passing pair once; for any other join
-/// type the set of unmatched rows would change.
-fn expr_requires_post_join_filter(expr: &Expr, inputs: &[&Schema]) -> bool {
-    expr.can_fail(&|column| input_column_type(inputs, column))
-        || expr.any(|expr| match expr {
-            Expr::Case { .. } | Expr::IsDistinctFrom { .. } | Expr::IsNotDistinctFrom { .. } => true,
-            Expr::Cast { target_type, .. } => !is_ast_cast_target(target_type),
-            _ => false,
-        })
-}
-
 /// The schemas of `join`'s inputs in order, or none when the plan lacks an
 /// input, which leaves every residual column untyped.
 pub(crate) fn join_input_schemas<'p>(plan: &'p QueryPlan, join: &JoinNode) -> Vec<&'p Schema> {
@@ -815,11 +813,11 @@ fn hash_join_prebuild_reservation_supported_type(data_type: &DataType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use arrow::datatypes::Field;
+    use arrow::datatypes::{Field, TimeUnit};
 
     use super::*;
     use crate::{
-        expr::{BinaryOp, ColumnRef},
+        expr::{BinaryOp, CaseWhen, ColumnRef, Expr, LiteralValue},
         plan::{JoinKey, JoinOutputColumn, JoinSpec},
     };
 
@@ -874,8 +872,24 @@ mod tests {
         }
     }
 
+    fn left_value() -> Expr {
+        Expr::input_column(0, "left_value", "left_value")
+    }
+
+    fn right_value() -> Expr {
+        Expr::input_column(1, "right_value", "right_value")
+    }
+
+    /// Classifies a join of `left_value` and `right_value`, both of
+    /// `value_type`.
+    fn classify(join: &JoinNode, value_type: DataType) -> std::result::Result<JoinForm, Rejection> {
+        let left = Schema::new(vec![Field::new("left_value", value_type.clone(), true)]);
+        let right = Schema::new(vec![Field::new("right_value", value_type, true)]);
+        classify_join(NodeId::from_index_for_test(2), join, &[&left, &right])
+    }
+
     fn form(join: &JoinNode) -> Option<JoinForm> {
-        classify_join(NodeId::from_index_for_test(2), join, &[]).ok()
+        classify(join, DataType::Int64).ok()
     }
 
     fn choice(
@@ -913,11 +927,7 @@ mod tests {
 
     #[test]
     fn supported_keyed_residual_inner_join_stays_on_mixed_strategy() {
-        let join = single_use_inner_join_with_residual(Expr::binary(
-            Expr::column("left_value"),
-            BinaryOp::Gt,
-            Expr::column("right_value"),
-        ));
+        let join = single_use_inner_join_with_residual(Expr::binary(left_value(), BinaryOp::Gt, right_value()));
 
         assert_eq!(form(&join), Some(JoinForm::KeyedResidual { left_match: false }));
     }
@@ -932,19 +942,186 @@ mod tests {
         assert_eq!(form(&join), Some(JoinForm::KeyedFilteredSemiAnti));
         assert_eq!(form(&JoinNode { spec: join.spec.clone().with_build_side(JoinSide::Left), ..join }), None);
 
-        join.spec = join.spec.with_residual_predicate(Expr::binary(
-            Expr::column("left_value"),
-            BinaryOp::Gt,
-            Expr::column("right_value"),
-        ));
+        join.spec = join.spec.with_residual_predicate(Expr::binary(left_value(), BinaryOp::Gt, right_value()));
         assert_eq!(form(&join), None);
+    }
+
+    /// Every join that evaluates its residual while matching, with the form it
+    /// gets when the AST evaluates the residual.
+    fn joins_evaluating_while_matching(residual: &Expr) -> Vec<(JoinNode, JoinForm)> {
+        let anti = JoinType::LeftAnti { null_aware: false };
+        let join = |join_type: JoinType, build_side: JoinSide, keyed: bool| {
+            let mut join = single_use_join(join_type);
+            join.spec.build_side = build_side;
+            if !keyed {
+                join.spec.keys.clear();
+            }
+            join.spec = join.spec.with_residual_predicate(residual.clone());
+            join
+        };
+        let keyed = |left_match| JoinForm::KeyedResidual { left_match };
+        let keyless = JoinForm::KeylessConditional;
+        vec![
+            (join(JoinType::Inner, JoinSide::Right, true), keyed(false)),
+            (join(JoinType::LeftSemi, JoinSide::Right, true), keyed(false)),
+            (join(JoinType::LeftSemi, JoinSide::Left, true), keyed(true)),
+            (join(anti.clone(), JoinSide::Right, true), keyed(false)),
+            (join(anti.clone(), JoinSide::Left, true), keyed(true)),
+            (join(JoinType::Left, JoinSide::Right, true), keyed(false)),
+            (join(JoinType::Full, JoinSide::Right, true), keyed(false)),
+            (join(JoinType::Inner, JoinSide::Right, false), keyless(KeylessConditionalJoinKind::Inner)),
+            (join(JoinType::Left, JoinSide::Right, false), keyless(KeylessConditionalJoinKind::Left)),
+            (join(JoinType::Full, JoinSide::Right, false), keyless(KeylessConditionalJoinKind::Full)),
+            (join(JoinType::LeftSemi, JoinSide::Left, false), keyless(KeylessConditionalJoinKind::LeftSemi)),
+            (join(anti, JoinSide::Left, false), keyless(KeylessConditionalJoinKind::LeftAnti)),
+        ]
+    }
+
+    fn interval(months: i32, days: i32, nanoseconds: i64) -> Expr {
+        Expr::literal(LiteralValue::IntervalMonthDayNano { months, days, nanoseconds })
+    }
+
+    #[test]
+    fn residual_the_ast_evaluates_runs_while_matching_in_every_join() {
+        let compare = |op| Expr::binary(left_value(), op, right_value());
+        let next_day = Expr::binary(right_value(), BinaryOp::Add, interval(0, 1, 0));
+        for (value_type, residual) in [
+            (DataType::Int8, compare(BinaryOp::Lt)),
+            (DataType::Float64, compare(BinaryOp::Lt)),
+            (DataType::Int32, Expr::is_distinct_from(left_value(), right_value())),
+            (DataType::Utf8, Expr::is_not_distinct_from(left_value(), right_value())),
+            (DataType::Boolean, Expr::is_distinct_from(left_value(), right_value())),
+            (DataType::Date32, Expr::is_not_distinct_from(left_value(), right_value())),
+            (DataType::Decimal128(12, 2), Expr::is_distinct_from(left_value(), right_value())),
+            (DataType::Float32, Expr::is_distinct_from(left_value(), right_value())),
+            (DataType::Float64, Expr::is_not_distinct_from(left_value(), right_value())),
+            (DataType::Int32, Expr::binary(compare(BinaryOp::Multiply), BinaryOp::Gt, right_value())),
+            (
+                DataType::Date32,
+                Expr::binary(
+                    Expr::is_distinct_from(left_value(), right_value()),
+                    BinaryOp::And,
+                    Expr::binary(left_value(), BinaryOp::Lt, next_day),
+                ),
+            ),
+        ] {
+            for (join, expected) in joins_evaluating_while_matching(&residual) {
+                assert_eq!(
+                    classify(&join, value_type.clone()).map_err(|rejection| rejection.facts),
+                    Ok(expected),
+                    "{residual} over {value_type}"
+                );
+            }
+        }
+    }
+
+    /// The refused part decides the form of the whole residual, whatever stands
+    /// beside it. Only an inner join and a semi join that builds its right side
+    /// can filter the matched pairs instead.
+    #[test]
+    fn residual_the_ast_refuses_filters_matched_pairs_or_rejects_the_join() {
+        let arithmetic = |op| Expr::binary(left_value(), op, right_value());
+        let offset = |interval| Expr::binary(right_value(), BinaryOp::Add, interval);
+        let decimal = DataType::Decimal128(12, 2);
+        let micros = DataType::Timestamp(TimeUnit::Microsecond, None);
+        let arithmetic_type = "join_residual_arithmetic_type_not_supported";
+        let date_comparison = "join_residual_interval_requires_a_date_comparison";
+        for (value_type, refused, comparison, rule) in [
+            (decimal, arithmetic(BinaryOp::Add), true, arithmetic_type),
+            (DataType::Int8, arithmetic(BinaryOp::Add), true, arithmetic_type),
+            (DataType::UInt16, arithmetic(BinaryOp::BitwiseAnd), true, arithmetic_type),
+            (DataType::Int64, arithmetic(BinaryOp::Divide), true, "join_residual_integer_division_not_supported"),
+            (DataType::Int64, arithmetic(BinaryOp::Modulo), true, "join_residual_operator_not_supported"),
+            (DataType::Float64, arithmetic(BinaryOp::Power), true, "join_residual_power_not_supported"),
+            (
+                DataType::Boolean,
+                Expr::literal(LiteralValue::Null(DataType::Boolean)),
+                false,
+                "join_residual_null_literal_not_supported",
+            ),
+            (DataType::Date32, offset(interval(1, 0, 0)), true, date_comparison),
+            (DataType::Date32, offset(interval(0, 0, 1)), true, date_comparison),
+            (DataType::Date32, offset(interval(0, i32::MIN, 0)), true, date_comparison),
+            (micros, offset(interval(0, 1, 0)), true, date_comparison),
+            (
+                DataType::Date32,
+                Expr::is_distinct_from(left_value(), offset(interval(0, 1, 0))),
+                false,
+                "join_residual_null_aware_comparison_takes_no_interval_arithmetic",
+            ),
+        ] {
+            let predicate =
+                if comparison { Expr::binary(left_value(), BinaryOp::Lt, refused.clone()) } else { refused.clone() };
+            let residual = Expr::binary(Expr::is_null(left_value()), BinaryOp::Or, predicate.clone());
+            for (index, (join, _)) in joins_evaluating_while_matching(&residual).into_iter().enumerate() {
+                let form = classify(&join, value_type.clone());
+                if index < 2 {
+                    assert_eq!(form.ok(), Some(JoinForm::KeyedEquiPostFilter), "{residual} over {value_type}");
+                    continue;
+                }
+                let rejection = form.expect_err("the join has no filter over matched pairs");
+                assert_eq!(rejection.reason, Reason::UnsupportedJoinResidualExpressionCapability);
+                assert_eq!(rejection.facts["rule"], rule, "{residual} over {value_type}");
+                assert!(
+                    [refused.to_string(), predicate.to_string()].contains(&rejection.facts["expression"]),
+                    "{residual}: {rejection:?}"
+                );
+            }
+        }
+    }
+
+    /// Each level of `(l + 1) - ((r + 1) - ...)` holds one more result. The
+    /// limits are those of the kernels each join launches.
+    #[test]
+    fn residual_that_needs_more_results_than_the_kernel_holds_is_refused() {
+        let nested = |intermediates: usize| {
+            let one = || Expr::literal(LiteralValue::Int64(1));
+            let difference = (1..intermediates).fold(
+                Expr::binary(left_value(), BinaryOp::Subtract, right_value()),
+                |inner, level| {
+                    let value = if level % 2 == 0 { left_value() } else { right_value() };
+                    Expr::binary(Expr::binary(value, BinaryOp::Add, one()), BinaryOp::Subtract, inner)
+                },
+            );
+            Expr::binary(difference, BinaryOp::Gt, one())
+        };
+        for (join, form) in joins_evaluating_while_matching(&nested(1)) {
+            let limit = match (&join.spec.join_type, join.spec.keys.is_empty()) {
+                (_, true) => 21,
+                (JoinType::Full, false) => usize::MAX,
+                _ => 24,
+            };
+            let holding = |intermediates| {
+                let mut join = join.clone();
+                join.spec = join.spec.with_residual_predicate(nested(intermediates));
+                classify(&join, DataType::Int64)
+            };
+            assert_eq!(holding(limit.min(100)).ok(), Some(form), "{join:?}");
+            if limit == usize::MAX {
+                continue;
+            }
+            match holding(limit + 1) {
+                Ok(form) => {
+                    assert_eq!(form, JoinForm::KeyedEquiPostFilter, "{join:?}");
+                    assert!(keyed_join_filters_matched_pairs(&join.spec.join_type, join.spec.build_side));
+                },
+                Err(rejection) => {
+                    assert!(
+                        join.spec.keys.is_empty()
+                            || !keyed_join_filters_matched_pairs(&join.spec.join_type, join.spec.build_side)
+                    );
+                    assert_eq!(rejection.reason, Reason::UnsupportedJoinResidualExpressionCapability);
+                    assert_eq!(rejection.facts["rule"], "join_residual_nesting_exceeds_kernel_memory");
+                },
+            }
+        }
     }
 
     #[test]
     fn post_filter_only_keyed_residual_inner_join_uses_one_shot_filter_path() {
-        let join = single_use_inner_join_with_residual(Expr::is_distinct_from(
-            Expr::column("left_value"),
-            Expr::column("right_value"),
+        let join = single_use_inner_join_with_residual(Expr::case(
+            vec![CaseWhen::new(Expr::is_null(left_value()), right_value())],
+            left_value(),
         ));
         let decision = keyed_hash_join_strategy_decision(
             &join,
@@ -962,11 +1139,8 @@ mod tests {
     #[test]
     fn residual_casts_the_ast_cannot_check_filter_matched_pairs_of_inner_and_right_building_semi_joins() {
         let decimal = DataType::Decimal128(30, 15);
-        let checked = Expr::binary(
-            Expr::cast(Expr::column("left_value"), decimal.clone()),
-            BinaryOp::Gt,
-            Expr::cast(Expr::column("right_value"), decimal),
-        );
+        let checked =
+            Expr::binary(Expr::cast(left_value(), decimal.clone()), BinaryOp::Gt, Expr::cast(right_value(), decimal));
         let with_residual = |join_type: JoinType, build_side: JoinSide, residual: Expr| {
             let mut join = single_use_join(join_type);
             join.spec.build_side = build_side;
@@ -990,10 +1164,10 @@ mod tests {
             with_residual(JoinType::LeftAnti { null_aware: false }, JoinSide::Right, checked.clone()),
             with_residual(JoinType::Left, JoinSide::Right, checked),
         ] {
-            let rejection = classify_join(NodeId::from_index_for_test(2), &join, &[]).unwrap_err();
+            let rejection = classify(&join, DataType::Int64).unwrap_err();
             assert_eq!(
                 rejection.reason,
-                Reason::PostJoinResidualFilterRequiresOneShotEquiJoin,
+                Reason::UnsupportedJoinResidualExpressionCapability,
                 "{} building {}",
                 join.spec.join_type,
                 join.spec.build_side

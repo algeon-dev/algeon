@@ -20,7 +20,7 @@ each boundary, Algeon keeps the cause and adds context for the next caller.
 | --- | --- |
 | Planning, runtime and execution | A shared [`QueryError`](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-planning/src/error.rs) with the native cause. |
 | DataFusion adapter | An [`Error`](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/error.rs) wrapped once in `DataFusionError::External`. |
-| Embedded Rust | A `QueryFailure` with the original DataFusion error and a report if the attempt started. |
+| Embedded | A `QueryFailure` with the original DataFusion error and a report if the attempt started. |
 | Flight SQL | A gRPC status, a caller-facing message and selected metadata. |
 
 ### Wrapping errors {/* #creating-and-wrapping-errors */}
@@ -36,9 +36,10 @@ returns `None` for these errors.
 ### What if a plan can't run on the GPU?
 
 An unsupported operator is a [planning decision](./native-lowering.mdx#selection-fallback-and-mixed-execution).
-In `native_preferred` mode the operator can stay on the CPU.
-In `native_required` mode a completed plan that still needs CPU operators
-fails. Once GPU execution starts, Algeon never replays the query on the CPU.
+Under the default `native_required` mode, a completed plan that still needs
+CPU operators fails planning with `final_plan_requirement_unsatisfied` (see
+[execution modes](../integration/execution-modes.mdx) for other modes).
+Once GPU execution starts, Algeon never replays the query on the CPU.
 
 ## Is it safe to retry? {/* #retry-evidence */}
 
@@ -75,14 +76,15 @@ diagnostics intended for each audience.
 | Audience | What they can see |
 | --- | --- |
 | Submitting caller | A client message that may name columns or quote SQL, plus the caller's query statistics. |
-| Operators | Sanitized classifications and explicitly log-safe facts. Logs omit statement text and caller column names. |
+| Operators | Sanitized classifications and explicitly log-safe facts. Logs omit statement text and the names in it, so a message that can quote the statement is not logged. |
 | Retry logic | A limited set of facts in the sealed report. |
 | Trusted local tools | Raw facts and the original error chain. Keep these out of logs and client responses. |
 
 A bound parameter value becomes a literal of the plan. For a query with
 [bound parameters](../integration/flight-sql-server.mdx#query-parameters), the
 server masks the literals of a blocking expression, removes the solver options
-from a non-convergence error, and keeps only source messages from Algeon,
+from a non-convergence error, omits the subject of an unresolved column name,
+which can be an expression, and keeps only source messages from Algeon,
 RAPIDS and object storage. Those messages name an option and its accepted
 values, never the value a call supplied.
 
@@ -94,10 +96,31 @@ blocking column, a planner rule or algorithm parameters. The [error kind](../ref
 determines whether `native_message` is visible. Resource errors can include
 the operation and allocation sizes.
 
+A rejection carries its subject and its remedy as typed values. The rejected
+`EXPLAIN GPU` summary, `gpu_validate_call`, the metadata and the query
+statistics read them from the error. The subject can name the caller's columns,
+so it stays out of logs. The remedy is one of a fixed set of sentences, and its
+code can be logged. An error of the kind `execution`, `dependency_failure`,
+`invariant_violation`, `internal` or `resource_exhausted` discloses neither. The
+accessors of the error return nothing for these kinds, so a new surface cannot
+skip the rule.
+
 Each fact uses an `x-algeon-` key with hyphens in place of underscores.
-Values must be ASCII and are capped at 256 bytes. For example, a non-ASCII
-column name can appear in the status message while its key appears in
-`x-algeon-omitted-facts`. Check `GetQueryStats` for the full detail.
+Values must be ASCII and are capped at 256 bytes. The status message is capped
+at 4,096 encoded bytes, and the message and all keys at 7 KB, so that a default
+gRPC client receives them. `x-algeon-omitted-facts` lists each fact that is
+missing or cut for these reasons. For example, a non-ASCII
+column name can appear in the status message while its key appears there. The
+query statistics cap values too, and have one line for a value. They leave out a
+value with a control character, because a replacement would name another column.
+They do not redact the caller's values, because only the caller reads them and
+they have the statement too. Logs redact URIs and credentials.
+`omitted_facts` lists what is missing or cut there, and `error_facts_truncated`
+marks it.
+
+`Error::rejection_fact` gives the reason, the function, the relation and the
+argument of a rejection to the summary, the metadata and the statistics. The
+reason of a refused plan is the `reason_code` of the candidate it names.
 
 ### Which memory number matters? {/* #memory-failure-facts */}
 
@@ -112,5 +135,15 @@ distinguishes the query cap from physical GPU exhaustion.
    from the code. Use typed component errors instead of parsing messages.
 2. Update the [adapter mappings](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/error/code.rs)
    and preserve the original classification and cause.
-3. Choose which facts each audience can see. Test the mapping and the
+   An engine error about the values of a relation column sets the facts
+   `function_name`, `relation_role`, `field`, `reason` and, when it chooses the
+   change itself, `remedy_code`. The adapter adds the kind and the sentence from
+   its remedy catalog. The `remedy` fact of the engine is a part of the message.
+3. Attach a remedy only if its sentence is right for every query that reaches
+   the error, on every surface that shows it and in every execution mode. The
+   candidate row, the rejected summary, the status and the statistics share one
+   sentence. It cannot suggest that DataFusion runs the plan, which
+   `native_required` forbids, or refer to a column that only one surface has, and
+   it fits in 256 bytes. Put what differs between those queries into the subject.
+4. Choose which facts each audience can see. Test the mapping and the
    disclosure rules at each affected boundary.

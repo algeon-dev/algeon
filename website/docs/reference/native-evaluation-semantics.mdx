@@ -1,6 +1,6 @@
 ---
 sidebar_position: 3
-description: Which native expressions can fail a query, on which rows, and how CASE, AND and OR limit that evaluation.
+description: Which native expressions can fail a query, on which rows, how CASE, AND and OR limit that evaluation, and how NULL and NaN compare.
 ---
 
 # Native Evaluation Semantics
@@ -18,6 +18,7 @@ for GPU availability.
 | Integer `/`, `%` | The divisor is zero, or the dividend is the minimum signed value and the divisor is `-1` for `/`. | `x % -1` is `0`. |
 | Floating-point `%` | Never. | IEEE `fmod`: the sign of the dividend, and `NaN` for a zero divisor or an infinite dividend. |
 | Decimal `/` | The divisor is zero, or the quotient leaves the `i128` range. | DataFusion computes `dividend * 10^k / divisor`, truncated toward zero, where the result scale is the dividend scale plus 4, capped at 38, and the result precision is the digit count of `dividend * 10^k`, capped at 38. A scaled dividend beyond `i128` is not an error while the quotient fits, and neither is a quotient with more digits than the result precision. Decimal `%` is not native. |
+| `power`, `pow` | The base is zero, `-0.0` included, and the exponent is negative. | A result that `Float64` can represent is exact: `power(2, 11)` is 2048 and `power(81, 0.25)` is 3. A result that one multiplication or division gives from exact powers of the base is correctly rounded, and so is the square root of a power that is itself a `Float64`: `power(x, 2)` equals `x * x`, `power(x, 0.5)` equals `sqrt(x)` for `x > 0`, and `power(10, -2)` equals `0.01`. Any other result comes from the CUDA `pow`, for which NVIDIA documents a maximum error of 2 units in the last place, and its last digit can differ from DataFusion's. A correctly rounded result can differ there too, because DataFusion's `pow` is not always correctly rounded. A negative base with a fractional exponent gives `NaN`, and `power(x, 0)` and `power(1, y)` give 1 even for `NaN`. |
 | `CAST` to an integer type | A valid value is outside the target range, or a float is `NaN` or infinite. | Floats and decimals truncate toward zero first. |
 | `CAST` of `Decimal128` to `Float32` or `Float64` | Never. | Rounds once to the nearest value, with ties to even, as DataFusion does. In a join condition that cuDF evaluates while matching, a `Float64` from a precision above 27 or a scale above 10 can differ in the last bit. |
 | `CAST` to `Decimal128(p, s)` | A valid value does not fit precision `p` after rescaling, or a float is `NaN` or infinite. | Rounds half away from zero where it drops digits. A float is rounded as `round(10^s * value)` in `Float64`. |
@@ -46,12 +47,51 @@ WHERE n >= 0 AND total / n > 1          -- fails on a row with n = 0, as on Data
 | `left AND right` | Check `right` when `left` is true or null. |
 | `left OR right` | Check `right` when `left` is false or null. |
 | `SUM(total / n) FILTER (WHERE n <> 0)` | Only rows where the filter is true. |
+| `first_value(x ORDER BY total / n) FILTER (WHERE n <> 0)` | Only rows where the filter is true. When several calls sort by the key, rows where the filter of any of them is true. This also applies to `last_value`, `array_agg` and `string_agg`. A call without `ORDER BY` beside an `array_agg` or `string_agg` with one reads the sorted rows, so the key is also evaluated on the rows that call keeps. |
 
 DataFusion can evaluate the right side of `AND` or `OR` on additional rows
-in some batches. That can raise an error the GPU avoids. Long chains of
-checked conditions can also keep an expression on DataFusion.
+in some batches, and the `ORDER BY` of a filtered `array_agg` or `string_agg`
+on every row. That can raise an error the GPU avoids. Long chains of checked
+conditions can also keep an expression on DataFusion.
 
-## Percentiles and collected values
+The GPU evaluates a projection on every row the plan reads. For
+`SELECT id, power(x, -1) FROM t ORDER BY id DESC LIMIT 5`, DataFusion can skip a
+file that cannot hold one of the five rows. A zero in that file then fails the
+query only on the GPU.
+
+## Null-aware comparisons
+
+`a IS NOT DISTINCT FROM b` is true when both operands are `NULL`, both are
+`NaN` or both hold equal values. `a IS DISTINCT FROM b` is its negation. Neither
+returns `NULL`. In a join condition both run while the join matches rows, so
+outer and anti joins keep the rows they leave unmatched.
+
+## Floating-point comparisons
+
+`-0.0` equals `0.0`, as on DataFusion except in two expressions. `NULLIF(x, 0)`
+and `CASE x WHEN 0 THEN ...` match `-0.0` on the GPU but not on DataFusion
+([apache/datafusion#26138](https://github.com/apache/datafusion/issues/26138)).
+For `x = -0.0`, `power(NULLIF(x, 0), -1)` is therefore `NULL` on the GPU and
+fails on DataFusion.
+
+`NaN` does not compare as it does on DataFusion.
+
+| Comparison | `NaN` on the GPU | `NaN` on DataFusion |
+| --- | --- | --- |
+| `=`, `<>`, `<` and the like in projections, filters and join conditions | Equal to no value, itself included, and neither less nor greater than any value. | Equal to a `NaN` with the same bits. A `NaN` sorts above every number, or below every number if its sign bit is set. |
+| `IS [NOT] DISTINCT FROM`, equality keys of a join, `GROUP BY` keys, `INTERSECT` and `EXCEPT` | Equal to every `NaN`. | Equal to a `NaN` with the same bits. |
+
+DataFusion also skips Parquet data by statistics that leave `NaN` out. Where a
+file holds `NaN` and ordinary numbers, `x IS NOT DISTINCT FROM CAST('NaN' AS DOUBLE)`
+as a filter returns its `NaN` rows on the GPU and no row on DataFusion.
+
+`NULLIF(x, y)` compares with `=`. For two `NaN` it returns the `NaN` on the GPU
+and, if they have the same bits, `NULL` on DataFusion.
+
+A top-level `=` between the two inputs of a join is an equality key, so
+`a JOIN b ON a.x = b.x` matches a `NaN` to a `NaN`.
+
+## Percentiles, collected and selected values {/* #percentiles-and-collected-values */}
 
 | Aggregate | Result |
 | --- | --- |
@@ -59,16 +99,31 @@ checked conditions can also keep an expression on DataFusion.
 | `approx_distinct` | The number of distinct non-null values. |
 | `array_agg` | One element per row, `NULL` elements included. |
 | `string_agg` | The non-null strings with the delimiter between them. A `NULL` delimiter is empty. |
+| `first_value`, `last_value` | The value of one row, also when it is `NULL`. `IGNORE NULLS` skips rows where the argument is `NULL`, so two columns can then come from different rows. `-0.0` and `0.0` sort as equal, so with an `ORDER BY` on a floating-point column these two and `DISTINCT ON` can select another row than DataFusion, which sorts `-0.0` first. |
 
-`array_agg` and `string_agg` follow the order of the input rows, which for a
-Parquet scan is the file and row order. All of these except `approx_distinct`
-return `NULL` for a group in which the `FILTER` keeps no row, and for empty
-input without `GROUP BY`. `approx_distinct` returns 0. DataFusion rewrites
-`percentile_cont` at 0 and 1 to `min` and `max`.
+Without an `ORDER BY` clause, `array_agg`, `string_agg`, `first_value` and
+`last_value` follow the order of the input rows, which for a Parquet scan is
+the file and row order. Above a join, `DISTINCT`, `GROUP BY` or `UNION`, SQL
+defines no order, and the GPU can deliver the rows in another order than
+DataFusion.
+
+An `ORDER BY` in a `first_value` or `last_value` does not change the order that
+other calls read. An `ORDER BY` in an `array_agg` or `string_agg` does, because
+DataFusion sorts the input for it.
+
+Calls of `first_value` with the same order and `FILTER` read the same row when
+rows tie. The same holds for `last_value`. One sort serves all the `ORDER BY`
+clauses of an aggregation, so a further key in the clause of a filtered call can
+change the order of tied rows for a call with a shorter clause.
+
+All of these except `approx_distinct` return `NULL` for a group in which the
+`FILTER` keeps no row, and for empty input without `GROUP BY`.
+`approx_distinct` returns 0. DataFusion rewrites `percentile_cont` at 0 and 1
+to `min` and `max`.
 
 ## Where checked operations are not evaluated
 
-**Parquet scans** keep integer division, any remainder and timestamp
+**Parquet scans** keep integer division, any remainder, `power` and timestamp
 addition or subtraction out of reader predicates. Filters using these
 operations run after the scan.
 
@@ -78,16 +133,69 @@ Each top-level `AND` condition sees only the pairs that passed earlier condition
 For other join shapes, check the [coverage report](./gpu-coverage-report.mdx#what-blocked-a-candidate)
 for the operation that kept the join on DataFusion.
 
+### `CASE` in join conditions
+
+An inner equi join, and a semi equi join that builds the right input, run a
+`CASE` over columns of both inputs on the pairs with matching keys. There it
+[guards](#guarded-evaluation) operations that can fail, as in a filter.
+
+Every other join evaluates its condition for each candidate pair with an
+evaluator that has no `CASE`. Planning rewrites the condition for it as `AND`,
+`OR` and tests for true, false and `NULL` over the branches:
+
+```sql
+a.v < CASE WHEN a.k > b.k THEN b.v ELSE a.w END
+-- becomes
+(a.k > b.k AND a.v < b.v)
+OR ((a.k > b.k) IS DISTINCT FROM TRUE AND a.v < a.w)
+```
+
+The rewrite keeps the first branch whose condition is true and the `NULL` of a
+missing `ELSE`. It does not keep a guard, because each pair evaluates every
+part. A branch with an operation that can fail therefore keeps such a join on
+DataFusion.
+
+An operation on the `CASE` that cannot fail moves into its branches. In
+`upper(CASE WHEN a.k > b.k THEN a.s ELSE b.s END) = 'X'`, each input computes
+its own `upper` before the join.
+
+A rewritten condition can hold about 4,000 operators, columns and constants. An
+operator over two `CASE` expressions counts each combination of their
+branches. The join stays on DataFusion above that limit, and the
+[coverage report](./gpu-coverage-report.mdx#what-blocked-a-candidate) names the
+`CASE` and the limit.
+
+### Nested join conditions
+
+The evaluator that runs while matching keeps each result that waits for another
+operand in a small memory area of the GPU. A condition can need 24 such results
+in a join with equality keys and 21 in a join without. `FULL` joins with
+equality keys have no such limit. A chain of `AND` or `OR` over simple
+comparisons needs two or three, whatever its length. Only deep nesting such as `a * b - (c * d - (e * f - ...))` reaches
+the limit. Above it, an inner or semi join that can check pairs after matching
+does so, and any other join stays on DataFusion.
+
 <details>
 <summary>Expressions that can move before a join</summary>
 
 A single-input expression can run before matching if it cannot fail.
-Examples include floating-point remainder and integer division or remainder
-by a literal other than `0` or `-1`.
+Examples include floating-point remainder, integer division or remainder
+by a literal other than `0` or `-1`, and `power` with a literal exponent
+that is not negative.
 
-When these operations or unsupported join casts read both inputs, they
-require a separate check after matching. Without a checked operation to
-trigger that step, the join stays on DataFusion.
+When they read both inputs, these operations run after matching. So does every
+other expression that a filter evaluates and the join evaluator does not, such
+as `a.s || b.s`, `greatest(a.v, b.v)`, decimal arithmetic, arithmetic on
+integers narrower than 32 bits, a `NULL` literal inside a comparison and most
+casts. One such part moves the whole condition there. Joins that cannot check
+pairs after matching stay on DataFusion.
+
+A `power` that reads both inputs is different. With a literal exponent of 1, 2,
+3 or 4, any native join evaluates it while matching, as a product. For 3 and 4,
+the last digit of a product that `Float64` cannot represent can differ from
+that of `power` in a `SELECT`. Any other `power` always runs after matching, so
+it keeps an outer, anti or keyless join on DataFusion. So does a `power` of
+another `power`.
 
 </details>
 

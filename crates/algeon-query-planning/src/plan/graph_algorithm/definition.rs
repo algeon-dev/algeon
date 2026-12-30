@@ -259,6 +259,24 @@ impl GraphWeightPolicy {
     }
 }
 
+/// Edge weights an algorithm accepts in a bound weight column.
+///
+/// The executor checks the column once before it builds the graph, because
+/// libcugraph checks it only in some calls and never rejects NaN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GraphWeightDomain {
+    /// Every value, including negative ones.
+    Any,
+    /// Zero or greater, including infinity. NaN is outside the domain.
+    NonNegative,
+    /// Zero or greater, with a sum that is finite in the type of the column.
+    /// NaN and infinity are outside the domain.
+    NonNegativeFiniteSum,
+    /// Zero or greater, with a sum of squares that is finite in the type of the
+    /// column. NaN and infinity are outside the domain.
+    NonNegativeFiniteSumOfSquares,
+}
+
 /// Native output-schema descriptor for a graph algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GraphOutputSchemaKind {
@@ -451,6 +469,55 @@ impl GraphOperationDefinition {
             | GraphAlgorithm::Overlap
             | GraphAlgorithm::Cosine => GraphWeightPolicy::Optional,
             _ => GraphWeightPolicy::Ignored,
+        }
+    }
+
+    /// Edge weights a call of this algorithm with `params` accepts.
+    ///
+    /// - libcugraph's PageRank, SSSP and similarity implementations define
+    ///   their results for non-negative weights only.
+    /// - PageRank, Jaccard, Sorensen and overlap divide by the sum of the
+    ///   weights of a vertex, and cosine by the square root of the sum of their
+    ///   squares. An infinite sum at one vertex makes scores NaN or zero. The
+    ///   domain takes the sum over the whole relation, which bounds the sum of
+    ///   every vertex, so it also excludes some weights with correct scores.
+    ///   The executor also rejects a weight above zero that is not a normal
+    ///   number of its type, and for cosine one whose square is not. Their sums
+    ///   lose digits or become zero, which gives wrong scores. Jaccard and
+    ///   overlap also reject the smallest normal number, and PageRank rejects a
+    ///   `FLOAT` weight above 2^64.
+    /// - ForceAtlas2 multiplies an attraction by the weight raised to
+    ///   `edge_weight_influence`. A negative weight turns the attraction into a
+    ///   repulsion that grows without bound, and an infinite one gives NaN
+    ///   coordinates. An influence of zero makes the factor 1 for every weight.
+    ///   A finite sum does not guarantee finite coordinates, so the executor
+    ///   also checks the result.
+    /// - SSSP drops an edge with an infinite weight, so it reports a vertex
+    ///   behind it as unreachable. The search advances by a multiple of the
+    ///   mean weight. The executor rejects weights with which it could not
+    ///   advance, bounds the number of steps, and rejects a call for a vertex
+    ///   that may be farther away than the last step.
+    /// - A minimum spanning tree only compares and adds weights. The executor
+    ///   rejects duplicate edges with both infinities, which have no sum.
+    pub fn weight_domain(&self, params: &GraphAlgorithmParams) -> GraphWeightDomain {
+        match (self.algorithm, params) {
+            (GraphAlgorithm::ForceAtlas2, GraphAlgorithmParams::ForceAtlas2(params))
+                if params.edge_weight_influence == 0.0 =>
+            {
+                GraphWeightDomain::Any
+            },
+            (GraphAlgorithm::Sssp, _) => GraphWeightDomain::NonNegative,
+            (
+                GraphAlgorithm::PageRank
+                | GraphAlgorithm::PersonalizedPageRank
+                | GraphAlgorithm::ForceAtlas2
+                | GraphAlgorithm::Jaccard
+                | GraphAlgorithm::Sorensen
+                | GraphAlgorithm::Overlap,
+                _,
+            ) => GraphWeightDomain::NonNegativeFiniteSum,
+            (GraphAlgorithm::Cosine, _) => GraphWeightDomain::NonNegativeFiniteSumOfSquares,
+            _ => GraphWeightDomain::Any,
         }
     }
 

@@ -12,10 +12,12 @@ use datafusion::{
 };
 use query_planning::expr::AggregateFunction as NativeAggregateFunction;
 
-use super::{NativePlanRejection, peel_repartition, reads_union_branches};
+use super::{NativePlanRejection, peel_repartition, reads_fixed_partitions};
 use crate::{
     capability::CapabilityReason,
-    native::{expression_contract::native_aggregate_function_kind, validate::validate_aggregate_for_native_lowering},
+    native::validate::{
+        distinct_defect, validate_aggregate_for_native_lowering, written_aggregate, written_function_name,
+    },
     report::{AggregateDefect, GpuCandidate, PlanBlocker, SinglePartitionOutcome},
 };
 
@@ -51,7 +53,7 @@ pub(super) fn peel_distributed_aggregate_pair_if_present(
         candidate,
         reason: CapabilityReason::NativeDistributedAggregateUnsupported,
         blocker: Box::new(blocker),
-        single_partition: if reads_union_branches(below_exchange) {
+        single_partition: if reads_fixed_partitions(below_exchange) {
             SinglePartitionOutcome::StillRejected
         } else {
             single_stage
@@ -114,9 +116,13 @@ fn single_stage_outcome(partial: &AggregateExec) -> SinglePartitionOutcome {
 /// lowering as one native aggregate, or `None` when the pair is safe.
 ///
 /// Safety is structural: group columns must be the partial output columns,
-/// aggregate functions, distinctness, and state fields must match, and no
-/// order-by semantics may be hidden in the pair. Per-aggregate filters are
-/// carried by the partial aggregate, where input rows are still available.
+/// aggregate functions, distinctness, and state fields must match. Per-aggregate
+/// filters are carried by the partial aggregate, where input rows are still
+/// available.
+///
+/// Only a first or last value has an `ORDER BY` clause here. Both stages then
+/// select by the same clause, so the pair returns the row that one aggregate
+/// selects among all rows of the group.
 fn distributed_aggregate_pair_defect(
     final_aggregate: &AggregateExec,
     partial_aggregate: &AggregateExec,
@@ -142,8 +148,9 @@ fn distributed_aggregate_pair_defect(
                 distributed_filters_conflict(final_filter, partial_filter).then_some(expr)
             });
         return Some(match filtered.or_else(|| final_aggregate.aggr_expr().first()) {
-            Some(expr) => {
-                PlanBlocker::Aggregate { function: expr.fun().name().to_string(), defect: AggregateDefect::Filter }
+            Some(expr) => PlanBlocker::Aggregate {
+                function: written_function_name(expr).to_string(),
+                defect: AggregateDefect::Filter,
             },
             None => PlanBlocker::DistributedAggregate("the stages differ in aggregate filters".to_string()),
         });
@@ -151,26 +158,48 @@ fn distributed_aggregate_pair_defect(
     if !distributed_group_exprs_are_native_safe(final_aggregate, partial_aggregate) {
         return stages("the stages differ in group key layout");
     }
-    for (final_expr, partial_expr) in final_aggregate.aggr_expr().iter().zip(partial_aggregate.aggr_expr()) {
-        let kind = native_aggregate_function_kind(final_expr.fun());
-        let aggregate = |defect| PlanBlocker::Aggregate { function: final_expr.fun().name().to_string(), defect };
+    let partial_calls = partial_aggregate.aggr_expr().iter().zip(partial_aggregate.filter_expr());
+    for (final_expr, (partial_expr, partial_filter)) in final_aggregate.aggr_expr().iter().zip(partial_calls) {
+        // DataFusion reverses only the partial stage to read a sorted input,
+        // so the stages are compared as the query wrote them.
+        let (kind, final_ordering) = written_aggregate(final_expr);
+        let (partial_kind, partial_ordering) = written_aggregate(partial_expr);
+        let aggregate =
+            |defect| PlanBlocker::Aggregate { function: written_function_name(final_expr).to_string(), defect };
         let kinds_match = matches!(
-            (kind, native_aggregate_function_kind(partial_expr.fun())),
+            (kind, partial_kind),
             (Some(final_kind), Some(partial_kind)) if final_kind == partial_kind
         );
-        if !kinds_match || !distributed_aggregate_function_is_native_safe(kind) {
-            return Some(aggregate(AggregateDefect::UnsupportedFunction));
-        }
-        if !distributed_final_output_is_native_safe(final_aggregate, final_expr.name(), kind) {
-            return stages("the final output type has no native form");
-        }
         if final_expr.is_distinct() != partial_expr.is_distinct()
             || (final_expr.is_distinct() && !matches!(kind, Some(NativeAggregateFunction::Count)))
         {
-            return Some(aggregate(AggregateDefect::Distinct));
+            return Some(aggregate(distinct_defect(partial_expr, partial_filter.is_some())));
         }
-        if !final_expr.order_bys().is_empty() || !partial_expr.order_bys().is_empty() {
+        if !kinds_match || !distributed_aggregate_function_is_native_safe(kind) {
+            // Without the grouping sets, the function runs in a single stage.
+            return Some(aggregate(if kind.is_some() && partial_aggregate.group_expr().has_grouping_set() {
+                AggregateDefect::GroupingSets
+            } else {
+                AggregateDefect::UnsupportedFunction
+            }));
+        }
+        if !distributed_final_output_is_native_safe(final_aggregate, final_expr.name(), kind) {
+            let schema = final_aggregate.schema();
+            return Some(match schema.field_with_name(final_expr.name()) {
+                Ok(result) => aggregate(AggregateDefect::ResultType(result.data_type().clone())),
+                Err(_) => PlanBlocker::DistributedAggregate("the final output has no such column".to_string()),
+            });
+        }
+        if final_ordering != partial_ordering {
             return Some(aggregate(AggregateDefect::OrderBy));
+        }
+        if kind.is_some_and(NativeAggregateFunction::selects_row) {
+            if final_expr.ignore_nulls() != partial_expr.ignore_nulls() {
+                return Some(aggregate(AggregateDefect::IgnoreNulls { over_group_key: false }));
+            }
+            if final_expr.expressions() != partial_expr.expressions() {
+                return stages("the stages differ in aggregate arguments");
+            }
         }
     }
     if !distributed_aggregate_state_exprs_are_native_safe(final_aggregate, partial_aggregate) {
@@ -263,6 +292,8 @@ fn distributed_aggregate_function_is_native_safe(kind: Option<NativeAggregateFun
                 | NativeAggregateFunction::Count
                 | NativeAggregateFunction::NUnique
                 | NativeAggregateFunction::Avg
+                | NativeAggregateFunction::FirstValue
+                | NativeAggregateFunction::LastValue
         )
     )
 }
@@ -285,9 +316,20 @@ fn distributed_aggregate_state_exprs_are_native_safe(
         let Ok(final_state_fields) = final_expr.state_fields() else {
             return false;
         };
-        if final_state_fields != state_fields
-            || !distributed_state_fields_match_schema(&state_fields, &partial_output_schema, state_index_base)
-            || !distributed_state_fields_match_schema(&state_fields, &final_input_schema, state_index_base)
+        // A stage that DataFusion reversed names its state after the other
+        // function, while its output keeps the names of the original call. The
+        // final stage reads the state by position.
+        let states_match = if final_expr.is_reversed() == partial_expr.is_reversed() {
+            final_state_fields == state_fields
+        } else {
+            final_state_fields
+                .iter()
+                .map(|field| field.data_type())
+                .eq(state_fields.iter().map(|field| field.data_type()))
+        };
+        if !states_match
+            || !distributed_state_fields_match_schema(&final_state_fields, &partial_output_schema, state_index_base)
+            || !distributed_state_fields_match_schema(&final_state_fields, &final_input_schema, state_index_base)
         {
             return false;
         }

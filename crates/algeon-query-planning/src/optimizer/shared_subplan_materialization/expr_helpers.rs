@@ -42,7 +42,9 @@ fn scalar_filtered_aggregate_expr_supported(expr: &AggregateExpr) -> bool {
         AggregateFunction::Median
         | AggregateFunction::Percentile
         | AggregateFunction::ArrayAgg
-        | AggregateFunction::StringAgg => false,
+        | AggregateFunction::StringAgg
+        | AggregateFunction::FirstValue
+        | AggregateFunction::LastValue => false,
         AggregateFunction::StddevSamp
         | AggregateFunction::StddevPop
         | AggregateFunction::VarSamp

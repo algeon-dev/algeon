@@ -156,7 +156,9 @@ fn lower_expr(
         },
         Expr::Literal(literal) => lower_literal(literal, output_domain, lowered, operation),
         Expr::BinaryOp { lhs, op, rhs } => lower_binary_expr(df, lhs, *op, rhs, output_domain, lowered, operation),
-        Expr::BinaryOpWithType { .. } => unsupported_predicate(operation, expr_kind(expr)),
+        Expr::BinaryOpWithType { .. } | Expr::PowChecked { .. } | Expr::IsDistinctFrom { .. } => {
+            unsupported_predicate(operation, expr_kind(expr))
+        },
         Expr::UnaryOp { op, input } => lower_unary_expr(df, *op, input, output_domain, lowered, operation),
         Expr::Round { .. } => unsupported_predicate(operation, expr_kind(expr)),
         Expr::IsNull(input) => lower_is_null_expr(df, input, output_domain, lowered, operation),
@@ -529,6 +531,8 @@ fn expr_kind(expr: &Expr) -> &'static str {
         Expr::Literal(_) => "literal",
         Expr::BinaryOp { .. } => "binary_op",
         Expr::BinaryOpWithType { .. } => "binary_op_with_type",
+        Expr::PowChecked { .. } => "pow_checked",
+        Expr::IsDistinctFrom { .. } => "is_distinct_from",
         Expr::UnaryOp { .. } => "unary_op",
         Expr::Round { .. } => "round",
         Expr::Cast { .. } => "cast",

@@ -9,7 +9,7 @@ use query_planning::{
 
 use super::{
     FieldBinding, LoweredNativeInput, RequiredFields, executable_schema_and_bindings,
-    expr::{alias_if_needed, lower_physical_expr_with_bindings},
+    expr::{alias_if_needed, lower_physical_expr_on_rows},
     naming::unique_name_with_suffix,
     project_bindings_to_schema, projection_outputs,
 };
@@ -25,13 +25,19 @@ pub(super) struct SortedNativeInput {
     pub(super) key_columns: Vec<String>,
 }
 
+/// Sorts `input` by `ordering`.
+///
+/// `key_rows[i]` is TRUE on the rows whose order by `ordering[i]` the consumer
+/// reads. An operation in that key that can fail runs only there, and the other
+/// rows take an unspecified place. A missing entry stands for every row.
 pub(super) fn lower_sort_ordering_unprojected_with_input(
     builder: &mut NativeQueryPlanBuilder,
     ordering: &LexOrdering,
     sort_input_schema: &SchemaRef,
     input: LoweredNativeInput,
+    key_rows: &[Option<NativeExpr>],
 ) -> Result<SortedNativeInput, LoweringFailure> {
-    let prepared = materialize_sort_expressions(builder, ordering, sort_input_schema, input)?;
+    let prepared = materialize_sort_expressions(builder, ordering, sort_input_schema, input, key_rows)?;
     let node = builder.add_sort(
         prepared.input.node,
         lower_sort_spec_with_prepared_input(ordering, &prepared.input, &prepared.sort_columns)?,
@@ -53,6 +59,7 @@ fn materialize_sort_expressions(
     ordering: &LexOrdering,
     sort_input_schema: &SchemaRef,
     input: LoweredNativeInput,
+    key_rows: &[Option<NativeExpr>],
 ) -> Result<PreparedSortInput, LoweringFailure> {
     let mut sort_columns = Vec::with_capacity(ordering.len());
     let mut temp_exprs = Vec::new();
@@ -65,7 +72,7 @@ fn materialize_sort_expressions(
         let name = unique_sort_key_name(index, &used_names);
         used_names.insert(name.clone());
         sort_columns.push(name.clone());
-        temp_exprs.push((name, sort_expr));
+        temp_exprs.push((name, sort_expr, key_rows.get(index).and_then(Option::as_ref)));
     }
 
     if temp_exprs.is_empty() {
@@ -81,7 +88,7 @@ fn materialize_sort_expressions(
         .iter()
         .map(|field| alias_if_needed(NativeExpr::column(field.name().as_str()), field.name().as_str()))
         .collect::<Vec<_>>();
-    for (name, sort_expr) in temp_exprs {
+    for (name, sort_expr, rows) in temp_exprs {
         let data_type = sort_expr
             .expr
             .data_type(sort_input_schema.as_ref())
@@ -92,7 +99,7 @@ fn materialize_sort_expressions(
             .map_err(|_error| CapabilityReason::UnsupportedExpression)?;
         fields.push(Field::new(name.as_str(), data_type, nullable));
         expressions.push(alias_if_needed(
-            lower_physical_expr_with_bindings(&sort_expr.expr, sort_input_schema, Some(&input.bindings))?,
+            lower_physical_expr_on_rows(&sort_expr.expr, sort_input_schema, Some(&input.bindings), rows)?,
             name.as_str(),
         ));
     }

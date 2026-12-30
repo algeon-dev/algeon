@@ -108,3 +108,45 @@ async fn every_catalog_example_validates_and_plans() {
     }
     assert_eq!(checked.keys().collect::<Vec<_>>(), ["cugraph", "cuml", "cuvs"]);
 }
+
+/// A call without an alias is qualified by its function name, as a table is by
+/// its own name. An alias replaces that qualifier.
+#[tokio::test]
+async fn function_name_qualifies_the_columns_of_a_call_without_an_alias() {
+    let models = tempfile::tempdir().unwrap();
+    let ctx = example_context("", models.path());
+    let plan = async |sql: &str| ctx.state().create_logical_plan(sql).await;
+    let pagerank = "cugraph_pagerank(edges => (SELECT src, dst FROM target_edges)";
+    for (call, key, table) in [
+        (format!("{pagerank})"), "vertex", "targets"),
+        (format!("{pagerank}, alpha => $1)"), "vertex", "targets"),
+        ("cuml_umap(input => (SELECT id, d0, d1 FROM t))".to_string(), "id", "test"),
+        (
+            "cuvs_kmeans(input => (SELECT id, d0, d1 FROM t), n_clusters => 1, metric => 'sqeuclidean')".to_string(),
+            "id",
+            "test",
+        ),
+    ] {
+        let function = call.split('(').next().unwrap();
+        let shouted = function.to_uppercase();
+        let result = plan(&format!("SELECT * FROM {call}")).await.expect(&call);
+        let columns = (0..result.schema().fields().len()).map(|index| format!("c{index}")).collect::<Vec<_>>();
+        let renamed = columns.join(", ");
+        for sql in [
+            format!("SELECT {key} AS joined, {function}.{key}, {table}.{key} FROM {call} JOIN {table} USING ({key})"),
+            format!("SELECT {key} FROM {table} JOIN {call} USING ({key})"),
+            format!("SELECT {key} FROM {call} WHERE {shouted}.{key} > 1 AND \"{function}\".{key} < 9"),
+            format!("SELECT r.{key} FROM {call} AS r JOIN {table} USING ({key})"),
+            format!("SELECT r.c0 FROM {call} AS r ({renamed})"),
+        ] {
+            plan(&sql).await.unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        for sql in [
+            format!("SELECT {function}.{key} FROM {call} AS r"),
+            format!("SELECT r.{key} FROM {call} AS r ({renamed})"),
+            format!("SELECT {key} FROM {call} JOIN {table} ON {table}.{key} = {function}.{key}"),
+        ] {
+            plan(&sql).await.expect_err(&sql);
+        }
+    }
+}

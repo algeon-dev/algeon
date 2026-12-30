@@ -6,7 +6,7 @@ use arrow::datatypes::{DataType, Schema, SchemaRef};
 use cudf::interop::arrow_host::is_supported_arrow_type;
 use datafusion::{
     catalog::Session,
-    common::{DFSchema, DataFusionError, Result as DataFusionResult, TableReference},
+    common::{DFSchema, Result as DataFusionResult, TableReference},
     datasource::provider_as_source,
     execution::SessionState,
     logical_expr::{FetchType, LogicalPlan, LogicalPlanBuilder, SkipType, planner::RelationPlannerContext},
@@ -16,13 +16,13 @@ use query_planning::plan::{DenseVectorBinding, GpuOptionDefinition, GpuOptionKin
 use serde_json::{Map, Value, json};
 
 use super::{
-    CallOption, CallRelations, GpuCallProblem, NamedArgumentDefinition, NamedArgumentKind, RELATION_ARGUMENT,
-    argument_of, bind_named_arguments,
+    CallOption, CallRelations, NamedArgumentDefinition, NamedArgumentKind, RELATION_ARGUMENT, bind_named_arguments,
     dense_relation_errors::DenseRelationErrorContext,
     resolve_input_ordering,
     scalar_arguments::{literal_json, scalar_json, scalar_literal},
+    unknown_name_message,
 };
-use crate::error::{ClientDetail, DataFusionErrorExt, Error, ErrorCode, Result, datafusion_error_human_message};
+use crate::error::{ClientDetail, Error, ErrorCode, Result};
 
 /// Descriptor value for relation fields whose Arrow nullability is not checked
 /// and whose values must be null-free: execution fails the query on a null.
@@ -397,6 +397,11 @@ impl DenseRelationFunction {
             .ok_or_else(|| self.canonical_options(values).mismatch(option))
     }
 
+    /// The name of the `input`-th relation argument.
+    pub(crate) fn role(&self, input: usize) -> Option<&'static str> {
+        self.relations.get(input).map(|relation| relation.role)
+    }
+
     /// Whether `option` names input columns that the result repeats.
     pub(crate) fn names_passthrough_columns(&self, option: &str) -> bool {
         self.option(option).is_some_and(|option| matches!(option.kind, GpuOptionKind::PassthroughColumns { .. }))
@@ -453,10 +458,8 @@ impl DenseRelationFunction {
                         format!("{} result already has the 'id' of '{}'", self.sql_function_name, part.role),
                     ));
                 }
-                let field = inputs[part.columns.input]
-                    .schema()
-                    .field_with_unqualified_name(column)
-                    .map_err(|_| self.errors.field_not_found(self.sql_function_name, part.role, column))?;
+                let schema = inputs[part.columns.input].schema();
+                let field = self.errors.relation_field(self.sql_function_name, part.role, schema, column)?;
                 if !is_supported_arrow_type(field.data_type()) {
                     return Err(self.errors.unsupported_type(
                         self.sql_function_name,
@@ -551,30 +554,23 @@ impl DenseRelationFunction {
     ) -> Result<String> {
         for relation in &self.relations {
             if values.contains_key(relation.role) {
-                return Err(self.invalid_call(
-                    "unknown_argument",
-                    format!(
-                        "{} relation role '{}' cannot appear in the value options object",
-                        self.errors.family, relation.role
-                    ),
-                ));
+                let message = format!(
+                    "{} relation role '{}' cannot appear in the value options object",
+                    self.errors.family, relation.role
+                );
+                return Err(self.invalid_option(relation.role, "unknown_option", message));
             }
+        }
+        if let Some(unknown) =
+            values.keys().find(|name| !self.options.iter().any(|option| option.name == name.as_str()))
+        {
+            let declared = self.options.iter().filter(|option| !matches!(option.kind, GpuOptionKind::RelationBinding));
+            let message =
+                unknown_name_message("option", unknown, self.sql_function_name, declared.map(|option| option.name));
+            return Err(self.invalid_call("unknown_option", message).with_fact("argument", unknown));
         }
         values.extend(bindings.iter().map(|(role, binding)| (role.clone(), binding.clone())));
         Ok(Value::Object(values).to_string())
-    }
-
-    /// The value option a validation error is about: its `argument` fact, or
-    /// for an unknown option the first key of `values` this function does not
-    /// declare, which is the key canonicalization rejects.
-    pub(crate) fn failing_option(&self, error: &DataFusionError, values: &Map<String, Value>) -> Option<String> {
-        argument_of(error).or_else(|| {
-            let reason = error.find_algeon_error().and_then(|error| error.fact_value("reason"));
-            (reason == Some("unknown_option"))
-                .then(|| values.keys().find(|key| !self.options.iter().any(|option| option.name == key.as_str())))
-                .flatten()
-                .cloned()
-        })
     }
 
     /// How a call keeps a column of `role` that is no feature.
@@ -600,29 +596,29 @@ impl DenseRelationFunction {
         let schema = input.schema();
         let role = relation.role;
         let family = self.errors.family;
-        schema
-            .field_with_unqualified_name("id")
-            .map_err(|_| self.errors.field_not_found(self.sql_function_name, role, "id"))?;
+        self.errors.relation_field(self.sql_function_name, role, schema, "id")?;
         for column in passthrough_names(passthrough, role) {
-            schema
-                .field_with_unqualified_name(column)
-                .map_err(|_| self.errors.field_not_found(self.sql_function_name, role, column))?;
+            self.errors.relation_field(self.sql_function_name, role, schema, column)?;
         }
         let passes_through = |column: &str| passthrough_names(passthrough, role).any(|name| name == column);
-        let has_label = schema.field_with_unqualified_name("label").is_ok() && !passes_through("label");
+        let has_label = schema.has_column_with_unqualified_name("label") && !passes_through("label");
         match relation.label {
             LabelColumn::Required if !has_label => {
-                return Err(
-                    self.invalid_call("missing_label", format!("{family} {role} relation requires a 'label' column"))
-                );
+                return Err(self.errors.missing_label(self.sql_function_name, role));
+            },
+            LabelColumn::Required => {
+                self.errors.relation_field(self.sql_function_name, role, schema, "label")?;
             },
             LabelColumn::Forbidden if has_label => {
-                return Err(self.invalid_call(
+                return Err(self.errors.invalid_relation(
+                    self.sql_function_name,
+                    role,
+                    Some("label"),
                     "predict_relation_has_label",
                     format!("{family} {role} relation must omit 'label'"),
                 ));
             },
-            LabelColumn::Required | LabelColumn::Forbidden | LabelColumn::Feature => {},
+            LabelColumn::Forbidden | LabelColumn::Feature => {},
         }
         let features = schema
             .fields()
@@ -633,7 +629,10 @@ impl DenseRelationFunction {
             })
             .collect::<Vec<_>>();
         if features.is_empty() {
-            return Err(self.invalid_call(
+            return Err(self.errors.invalid_relation(
+                self.sql_function_name,
+                role,
+                None,
                 "missing_vector_features",
                 format!("{family} {role} relation requires at least one feature field after 'id'"),
             ));
@@ -665,6 +664,38 @@ impl DenseRelationFunction {
             json!({"id": "id", "vector": vector})
         })
     }
+}
+
+/// The types that the feature column `columns` of a relation accepts, for a
+/// function that computes with `elements`.
+///
+/// Several columns are one scalar each. A single column can also be a list,
+/// and has to be one if the relation before it in the call, `first`, has a list
+/// or several columns.
+pub(crate) fn feature_column_types(elements: &str, columns: &[String], first: Option<&DenseVectorBinding>) -> String {
+    let list = feature_list_types(elements);
+    match (columns, first) {
+        ([_], None) => format!("{elements}; {list}"),
+        ([_], Some(DenseVectorBinding::Columns(first))) if first.len() == 1 => elements.to_string(),
+        ([_], Some(_)) => list,
+        _ => elements.to_string(),
+    }
+}
+
+/// The one column that has all features of a relation.
+pub(crate) fn single_feature(features: &DenseVectorBinding) -> Option<&str> {
+    match features {
+        DenseVectorBinding::VectorColumn(column) => Some(column),
+        DenseVectorBinding::Columns(columns) => match columns.as_slice() {
+            [column] => Some(column),
+            _ => None,
+        },
+    }
+}
+
+/// The types that one list column with all features of a relation accepts.
+pub(crate) fn feature_list_types(elements: &str) -> String {
+    format!("FixedSizeList, List, or LargeList with {elements} elements")
 }
 
 /// Types that GPU operators keep unchanged, as the data type reference lists them.
@@ -776,56 +807,6 @@ pub(crate) fn validation_request_schema<'a>(
             "options": options_schema,
         }
     })
-}
-
-/// Projects a DataFusion error into validation details; an error without an
-/// adapter cause reports `fallback_code` with the DataFusion message.
-pub(crate) fn validation_error(
-    error: &DataFusionError,
-    details: &mut Value,
-    fallback_code: &'static str,
-) -> (String, String) {
-    let Some(adapter) = error.find_algeon_error() else {
-        details["path"] = Value::String("options".to_string());
-        return (fallback_code.to_string(), datafusion_error_human_message(error));
-    };
-    adapter_validation_error(adapter, details, fallback_code)
-}
-
-pub(crate) fn validation_problem(error: &DataFusionError, base: &Value, fallback_code: &'static str) -> GpuCallProblem {
-    let mut details = base.clone();
-    let (code, message) = validation_error(error, &mut details, fallback_code);
-    GpuCallProblem { code, message, details }
-}
-
-/// Projects the typed rejection and its argument or relation locator into validation details.
-pub(crate) fn adapter_validation_error(
-    error: &Error,
-    details: &mut Value,
-    fallback_code: &'static str,
-) -> (String, String) {
-    let code = match error.code() {
-        ErrorCode::FieldNotFound => "column_not_found",
-        ErrorCode::UnsupportedType => "unsupported_type",
-        _ => error.facts().get("reason").unwrap_or(fallback_code),
-    };
-    let facts = error.facts();
-    // The validation result goes to the caller, so it carries the caller's
-    // field detail along with the facts.
-    let detail = |key| facts.get(key).or_else(|| error.client_detail().and_then(|detail| detail.value(key)));
-    let path = match (facts.get("argument"), facts.get("relation_role"), detail("field")) {
-        (Some(argument), _, _) => format!("options.{argument}"),
-        (None, Some(role), Some(field)) => format!("relations.{role}.fields.{field}"),
-        (None, Some(role), None) => format!("relations.{role}"),
-        (None, None, _) => "options".to_string(),
-    };
-    details["path"] = Value::String(path);
-    for key in ["argument", "relation_role", "field", "actual_type", "expected_type", "required_option"] {
-        if let Some(value) = detail(key) {
-            details[key] = Value::String(value.to_string());
-        }
-    }
-    (code.to_string(), error.message().to_string())
 }
 
 pub(crate) fn schema_json(schema: &SchemaRef) -> Value {

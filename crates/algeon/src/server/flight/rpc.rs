@@ -29,7 +29,10 @@ use super::{
     placeholders_not_accepted, read_parameter_rows, reject_ddl_placeholders, request_correlation_id,
     schema_to_ipc_bytes, sql_info_data, status_with_query_id_and_correlation_id, tracing_correlation_id,
 };
-use crate::server::{attempt::AttemptOptions, error::adapter_error_to_status};
+use crate::{
+    gpu_functions::plan_statement,
+    server::{attempt::AttemptOptions, error::adapter_error_to_status},
+};
 
 #[tonic::async_trait]
 impl FlightSqlService for DatafusionAlgeonFlightSqlService {
@@ -818,7 +821,7 @@ impl FlightSqlService for DatafusionAlgeonFlightSqlService {
         let (logical_plan, parameters) = tokio::select! {
             result = async {
                 let (statement, parameter_count) = parsed_statement?;
-                let plan = state.statement_to_plan(statement).await?;
+                let plan = plan_statement(&state, statement).await?;
                 reject_ddl_placeholders(&plan, PARAMETERS_OPERATION)?;
                 let parameters = StatementParameters::of_plan(&plan, parameter_count, PARAMETERS_OPERATION)?;
                 Ok::<_, DataFusionError>((plan, parameters))

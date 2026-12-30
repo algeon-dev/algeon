@@ -8,14 +8,14 @@ use std::collections::BTreeMap;
 use arrow::datatypes::{DataType as ArrowDataType, Schema as ArrowSchema};
 
 use super::{
-    AggregateFunction, AggregateSpec, Expr, GroupingSetsSpec, JoinForm, JoinNode, NodeId, PlanNode, QueryNode,
-    QueryPlan, SourceNode,
+    AggregateFunction, AggregateSpec, Expr, GroupingSetsSpec, JoinNode, NodeId, PlanNode, QueryNode, QueryPlan,
+    SourceNode,
     aggregate::aggregate_state_contract,
     classify_join,
     expr::{
         expression_rejection_decision, validate_aggregate_expr_capability, validate_column_expr_capability,
         validate_general_expr_capability, validate_join_residual_expr_capability,
-        validate_named_column_expr_capability, validate_post_join_residual_expr_capability,
+        validate_named_column_expr_capability,
     },
     join_input_schemas,
     model::{
@@ -407,36 +407,20 @@ fn sort_node_executable_decision(node_id: NodeId, sort: &SortNode) -> Capability
 /// Whether a join executor form runs the join and evaluates its residual.
 /// The IR and type rules every node meets come from [`check_node`] after it.
 fn join_node_executable_decision(node_id: NodeId, join: &JoinNode, inputs: &[&ArrowSchema]) -> CapabilityDecision {
-    // A residual that only a post-join filter evaluates rejects a non-inner
-    // join after the residual expression is checked; every other structural
-    // miss rejects first.
-    let form = match classify_join(node_id, join, inputs) {
-        Err(rejection) if rejection.reason != Reason::PostJoinResidualFilterRequiresOneShotEquiJoin => {
-            return CapabilityDecision::Rejected { reason: rejection.reason, facts: rejection.facts };
-        },
-        form => form,
-    };
-    if let Some(predicate) = &join.spec.residual_predicate {
-        let residual_capability = validate_join_residual_expr_capability(predicate).or_else(|rejection| {
-            if matches!(form, Ok(JoinForm::KeyedEquiPostFilter)) {
-                validate_post_join_residual_expr_capability(predicate)
-            } else {
-                Err(rejection)
-            }
-        });
-        if let Err(rejection) = residual_capability {
-            return expression_rejection_decision(
-                node_id,
-                Reason::UnsupportedJoinResidualExpressionCapability,
-                predicate,
-                rejection,
-            );
-        }
+    if let Err(rejection) = classify_join(node_id, join, inputs) {
+        return CapabilityDecision::Rejected { reason: rejection.reason, facts: rejection.facts };
     }
-    match form {
-        Ok(_) => CapabilityDecision::Satisfied,
-        Err(rejection) => CapabilityDecision::Rejected { reason: rejection.reason, facts: rejection.facts },
+    if let Some(predicate) = &join.spec.residual_predicate
+        && let Err(rejection) = validate_join_residual_expr_capability(predicate)
+    {
+        return expression_rejection_decision(
+            node_id,
+            Reason::UnsupportedJoinResidualExpressionCapability,
+            predicate,
+            rejection,
+        );
     }
+    CapabilityDecision::Satisfied
 }
 
 /// Checks the edge-list binding against the cuGraph instantiations the engine

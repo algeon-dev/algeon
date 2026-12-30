@@ -19,12 +19,12 @@ use super::{
     PARTITIONED_MIXED_KEYED_RESIDUAL_STRATEGY, PartitionedJoinDriverPlan, PartitionedJoinInputStats,
     PartitionedJoinOutputSummary, PartitionedJoinPartitionOutput, PartitionedJoinSide, PartitionedJoinSides,
     ResidentFrameStreamPayload, ResidentFrameStreamSource, ResidentGpuFrame, Result, VecDeque,
-    concatenate_streamed_hash_join_outputs, join_side_output_upper_bound_bytes,
-    materialize_partitioned_join_partition_with_retry, observe_device_memory_bytes, partition_join_sides,
-    partitioned_join_target_bytes_for_context, partitioned_mixed_join_partition_count,
-    projected_output_columns_for_retained_sizing, record_partitioned_join_operator_metrics,
+    concatenate_streamed_hash_join_outputs, materialize_partitioned_join_partition_with_retry,
+    observe_device_memory_bytes, partition_join_sides, partitioned_join_target_bytes_for_context,
+    partitioned_mixed_join_partition_count, record_partitioned_join_operator_metrics,
     record_partitioned_join_selection, record_partitioned_join_sides, release_partitioned_join_side,
-    run_partitioned_join_driver, sum_bounds, validate_partitioned_mixed_keyed_residual_join,
+    reported_join_output_upper_bound_bytes, run_partitioned_join_driver,
+    validate_partitioned_mixed_keyed_residual_join,
 };
 
 pub(in crate::exec::bounded::join::compiled) fn execute_compiled_partitioned_mixed_keyed_residual_join_materialize(
@@ -163,7 +163,7 @@ fn materialize_partitioned_mixed_keyed_residual_join_partition(
 ) -> Result<PartitionedJoinPartitionOutput> {
     let exec_runtime = execution.context().runtime()?;
     let overrides = exec_runtime.exec();
-    let call = CompiledMixedJoinCall::lower(execution.context(), node)?;
+    let call = CompiledMixedJoinCall::lower(execution.context(), node, &left.frame, &right.frame)?;
     let timer = Instant::now();
     let mut txn = JoinMaterializationTxn::with_sides(left, right);
     let (left, right) = txn.sides();
@@ -253,25 +253,13 @@ fn partitioned_mixed_join_output_upper_bound_bytes(
     right: &BoundedJoinSideFrame,
     expected_output_rows: u64,
 ) -> Result<Option<u64>> {
-    let left_projection = projected_output_columns_for_retained_sizing(&node.spec.output_projection, JoinSide::Left);
-    let right_projection = projected_output_columns_for_retained_sizing(&node.spec.output_projection, JoinSide::Right);
-    let left_bytes = join_side_output_upper_bound_bytes(
+    reported_join_output_upper_bound_bytes(
         execution,
         node_id,
-        &left.frame,
+        &[(&left.frame, JoinSide::Left), (&right.frame, JoinSide::Right)],
         expected_output_rows,
-        &left_projection,
-        JoinSide::Left,
-    )?;
-    let right_bytes = join_side_output_upper_bound_bytes(
-        execution,
-        node_id,
-        &right.frame,
-        expected_output_rows,
-        &right_projection,
-        JoinSide::Right,
-    )?;
-    Ok(sum_bounds(left_bytes, right_bytes))
+        &node.spec.output_projection,
+    )
 }
 
 /// Producer behind the preserving mode. Each pull joins the next partition under the driver's retry

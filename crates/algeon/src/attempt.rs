@@ -74,6 +74,7 @@ use crate::{
     backend::GpuBackend,
     error::{DataFusionErrorExt, Error, ErrorCode, Result},
     final_plan_observation::NativePlanIndex,
+    gpu_functions::plan_sql,
     native_exec::{
         SealedAttemptMetricsTarget,
         admission::{AttemptTicketBinding, NativeAdmissionExec, task_context_with_query_admission_ticket},
@@ -580,7 +581,8 @@ impl QueryAttempt {
         Box::pin(async move {
             let invocation = self.invocation_context(ctx);
             self.plan_logical("algeon_datafusion.attempt.plan_sql", async {
-                invocation.sql(sql).await?.create_physical_plan().await
+                let logical = plan_sql(&invocation.state(), sql).await?;
+                invocation.execute_logical_plan(logical).await?.create_physical_plan().await
             })
             .await
         })
@@ -608,6 +610,8 @@ impl QueryAttempt {
         logical: LogicalPlan,
     ) -> DataFusionResult<AttemptStream> {
         let operation = "algeon_datafusion.attempt.execute_dataframe";
+        // DataFusion can have removed an `ORDER BY` from this plan.
+        self.invocation.record_query_can_sort(true);
         let invocation = SessionContext::new_with_state(self.invocation_state(state));
         let plan = self
             .plan_logical(operation, async { DataFrame::new(invocation.state(), logical).create_physical_plan().await })

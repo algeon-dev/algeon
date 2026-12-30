@@ -25,6 +25,19 @@ pub enum Expr {
         rhs: Box<Expr>,
         output_type: DataType,
     },
+    /// SQL `POWER` over `Float64` operands. Construct via
+    /// [`Expr::pow_checked`].
+    PowChecked {
+        base: Box<Expr>,
+        exponent: Box<Expr>,
+    },
+    /// SQL `IS [NOT] DISTINCT FROM`. Construct via
+    /// [`Expr::is_distinct_from`] or [`Expr::is_not_distinct_from`].
+    IsDistinctFrom {
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+        negated: bool,
+    },
     /// Element-wise unary operation.
     UnaryOp {
         op: UnaryOperator,
@@ -220,6 +233,23 @@ impl Expr {
         Expr::IsNotNull(Box::new(self))
     }
 
+    /// Element-wise SQL `IS DISTINCT FROM`. Produces BOOL8 without nulls.
+    ///
+    /// Two nulls are not distinct, and a null is distinct from every value.
+    /// Every `NaN` is one value, whatever its bits: it is not distinct from
+    /// another `NaN` and distinct from every other value. `-0.0` is not
+    /// distinct from `0.0`. [`BinaryOperator::NullNotEquals`] differs for two
+    /// `NaN`, which it reports as unequal.
+    pub fn is_distinct_from(self, rhs: impl IntoExpr) -> Expr {
+        Expr::IsDistinctFrom { lhs: Box::new(self), rhs: Box::new(rhs.into_expr()), negated: false }
+    }
+
+    /// Element-wise SQL `IS NOT DISTINCT FROM`, the negation of
+    /// [`Expr::is_distinct_from`].
+    pub fn is_not_distinct_from(self, rhs: impl IntoExpr) -> Expr {
+        Expr::IsDistinctFrom { lhs: Box::new(self), rhs: Box::new(rhs.into_expr()), negated: true }
+    }
+
     /// Element-wise set membership against a literal list. Produces BOOL8.
     ///
     /// Values must be literal expressions. The list is materialized once as a
@@ -236,6 +266,30 @@ impl Expr {
     /// Exponentiation (`self ^ rhs`). Result type follows cuDF `Pow` rules.
     pub fn pow(self, rhs: impl IntoExpr) -> Expr {
         Expr::BinaryOp { lhs: Box::new(self), op: BinaryOperator::Pow, rhs: Box::new(rhs.into_expr()) }
+    }
+
+    /// Exponentiation of `Float64` operands with the row semantics of SQL
+    /// `POWER`.
+    ///
+    /// Zeros, infinities and `NaN` follow IEEE 754 like [`Expr::pow`], and a
+    /// null operand gives null. The accuracy of a finite result depends on the
+    /// operands:
+    ///
+    /// - A result that `Float64` represents is exact, such as 2048 for `2^11`
+    ///   and 3 for `81^0.25`.
+    /// - A result that one multiplication or division gives from exact powers
+    ///   of the base is correctly rounded. So is the square root of a power of
+    ///   the base that is itself a `Float64`. This holds for the exponents 2,
+    ///   0.5, 1 and -1 with any base, and `10^-2` is the `Float64` nearest to
+    ///   0.01.
+    /// - Every other result is the one of the CUDA `pow`, for which NVIDIA
+    ///   documents a maximum error of 2 units in the last place.
+    ///
+    /// A zero base, `-0.0` included, with a negative exponent fails with
+    /// [`crate::ErrorCode::DivisionByZero`] instead of giving an infinity.
+    /// Operands of any other type fail with [`crate::ErrorCode::TypeMismatch`].
+    pub fn pow_checked(self, exponent: impl IntoExpr) -> Expr {
+        Expr::PowChecked { base: Box::new(self), exponent: Box::new(exponent.into_expr()) }
     }
 
     /// Integer floor division.
@@ -380,7 +434,12 @@ impl Expr {
             | Expr::DateTimeOffset { input, .. } => input.output_name(),
             Expr::Reduce { .. } | Expr::StringConcat(_) => None,
             // Multi-input or no-source nodes.
-            Expr::BinaryOp { .. } | Expr::BinaryOpWithType { .. } | Expr::Literal(_) | Expr::IfElse { .. } => None,
+            Expr::BinaryOp { .. }
+            | Expr::BinaryOpWithType { .. }
+            | Expr::PowChecked { .. }
+            | Expr::IsDistinctFrom { .. }
+            | Expr::Literal(_)
+            | Expr::IfElse { .. } => None,
             Expr::InList { input, .. } => input.output_name(),
         }
     }
@@ -427,6 +486,10 @@ impl Expr {
             Expr::BinaryOpWithType { lhs, op, rhs, output_type } => {
                 eval_binary_op_with_context(lhs, *op, rhs, Some(output_type), ctx)
             },
+
+            Expr::PowChecked { base, exponent } => eval_pow_checked(base, exponent, ctx),
+
+            Expr::IsDistinctFrom { lhs, rhs, negated } => eval_is_distinct_from(lhs, rhs, *negated, ctx),
 
             Expr::UnaryOp { op, input } => {
                 let series = input.eval_with_context(ctx)?;
@@ -844,29 +907,49 @@ fn eval_binary_op_with_context(
 ) -> Result<Series> {
     let left = lhs.eval_with_context(ctx)?;
     if let Some(value) = binary_rhs_scalar_value(rhs) {
-        let scalar = Scalar::from_scalar_value_in_domain(value, &ctx.output_domain)?;
-        let lv = left.view()?;
-        let inferred_out_type;
-        let out_type = match explicit_output_type {
-            Some(output_type) => output_type,
-            None => {
-                inferred_out_type =
-                    binary::infer_binary_output_dtype_in(lv.data_type()?, scalar.data_type()?, op, ctx.operation)?;
-                &inferred_out_type
-            },
-        };
-        let col = binary::binary_operation_vs_impl(
-            &lv,
-            &scalar,
-            op,
-            out_type,
-            &ctx.output_domain,
-            ctx.required_exec_options(),
-            ctx.operation,
-        )?;
-        return ctx.wrap_column(col);
+        return eval_binary_op_vs(&left, op, value, explicit_output_type, ctx);
     }
     let right = rhs.eval_with_context(ctx)?;
+    eval_binary_op_vv(left, op, right, explicit_output_type, ctx)
+}
+
+fn eval_binary_op_vs(
+    left: &Series,
+    op: BinaryOperator,
+    right: &ScalarValue,
+    explicit_output_type: Option<&DataType>,
+    ctx: &ExprEvalContext<'_>,
+) -> Result<Series> {
+    let scalar = Scalar::from_scalar_value_in_domain(right, &ctx.output_domain)?;
+    let lv = left.view()?;
+    let inferred_out_type;
+    let out_type = match explicit_output_type {
+        Some(output_type) => output_type,
+        None => {
+            inferred_out_type =
+                binary::infer_binary_output_dtype_in(lv.data_type()?, scalar.data_type()?, op, ctx.operation)?;
+            &inferred_out_type
+        },
+    };
+    let col = binary::binary_operation_vs_impl(
+        &lv,
+        &scalar,
+        op,
+        out_type,
+        &ctx.output_domain,
+        ctx.required_exec_options(),
+        ctx.operation,
+    )?;
+    ctx.wrap_column(col)
+}
+
+fn eval_binary_op_vv(
+    left: Series,
+    op: BinaryOperator,
+    right: Series,
+    explicit_output_type: Option<&DataType>,
+    ctx: &ExprEvalContext<'_>,
+) -> Result<Series> {
     let (left, right) = align_decimal_binary_storage(left, right, ctx)?;
     let lv = left.view()?;
     let rv = right.view()?;
@@ -888,6 +971,56 @@ fn eval_binary_op_with_context(
         ctx.required_exec_options(),
         ctx.operation,
     )?;
+    ctx.wrap_column(col)
+}
+
+/// libcudf's null-aware comparisons treat two `NaN` as unequal, so the rows
+/// where both operands are `NaN` take the opposite of its result.
+fn eval_is_distinct_from(lhs: &Expr, rhs: &Expr, negated: bool, ctx: &ExprEvalContext<'_>) -> Result<Series> {
+    let op = if negated { BinaryOperator::NullEquals } else { BinaryOperator::NullNotEquals };
+    let is_nan = |series: &Series| {
+        ctx.wrap_column(unary::is_nan_impl(
+            &series.view()?,
+            &ctx.output_domain,
+            ctx.required_exec_options(),
+            ctx.operation,
+        )?)
+    };
+    let left = lhs.eval_with_context(ctx)?;
+    let left_is_float = left.dtype()?.id().is_float();
+    let (compared, both_nan) = if let Some(value) = binary_rhs_scalar_value(rhs) {
+        let compared = eval_binary_op_vs(&left, op, value, None, ctx)?;
+        let right_is_nan = match value {
+            ScalarValue::Float32(value) => value.is_nan(),
+            ScalarValue::Float64(value) => value.is_nan(),
+            _ => false,
+        };
+        if !(left_is_float && right_is_nan) {
+            return Ok(compared);
+        }
+        (compared, is_nan(&left)?)
+    } else {
+        let right = rhs.eval_with_context(ctx)?;
+        if !(left_is_float && right.dtype()?.id().is_float()) {
+            return eval_binary_op_vv(left, op, right, None, ctx);
+        }
+        let both_nan = eval_binary_op_vv(is_nan(&left)?, BinaryOperator::LogicalAnd, is_nan(&right)?, None, ctx)?;
+        (eval_binary_op_vv(left, op, right, None, ctx)?, both_nan)
+    };
+    eval_binary_op_vv(compared, BinaryOperator::NotEqual, both_nan, None, ctx)
+}
+
+fn eval_pow_checked(base: &Expr, exponent: &Expr, ctx: &ExprEvalContext<'_>) -> Result<Series> {
+    let base = base.eval_with_context(ctx)?;
+    let base_view = base.view()?;
+    let (domain, options) = (&ctx.output_domain, ctx.required_exec_options());
+    let col = if let Some(value) = binary_rhs_scalar_value(exponent) {
+        let exponent = Scalar::from_scalar_value_in_domain(value, domain)?;
+        power::pow_checked_vs_impl(&base_view, &exponent, domain, options, ctx.operation)?
+    } else {
+        let exponent = exponent.eval_with_context(ctx)?;
+        power::pow_checked_vv_impl(&base_view, &exponent.view()?, domain, options, ctx.operation)?
+    };
     ctx.wrap_column(col)
 }
 

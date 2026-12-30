@@ -1,4 +1,4 @@
-use cudf::{TypeId, core::DeviceSlice};
+use cudf::{Runtime, TypeId, core::DeviceSlice};
 use cugraph::{
     cudf_interop::device_array_view_from_slice,
     layout::{ForceAtlas2Params, ForceAtlas2VertexAttrs, InitialPositions, LayoutResult},
@@ -14,6 +14,7 @@ use super::{
     DataFrame, Exec, ExecutionContext, GpuDataFrame, GraphAlgorithmExecutionInputs, GraphAlgorithmExecutionResult,
     QueryError, QueryErrorCode, Result, cudf_query_error, force_atlas2_params, map_cugraph_error,
     normalize_graph_result_schema, project_edge_list, run_with_cugraph_graph, table_graph_options,
+    validation::{Remedy, rejected_call},
 };
 
 pub(super) fn execute_force_atlas2(
@@ -59,6 +60,7 @@ pub(super) fn execute_force_atlas2(
             ))?;
             let result = match graph.vertex_dtype() {
                 DataType::Int32 => force_atlas2_with_side_inputs::<i32>(
+                    spec,
                     runtime,
                     entered,
                     graph,
@@ -68,6 +70,7 @@ pub(super) fn execute_force_atlas2(
                     initial_positions.as_ref(),
                 )?,
                 DataType::Int64 => force_atlas2_with_side_inputs::<i64>(
+                    spec,
                     runtime,
                     entered,
                     graph,
@@ -90,6 +93,7 @@ pub(super) fn execute_force_atlas2(
                 "query_engine.graph_algorithm.force_atlas2_result",
                 "failed to convert cuGraph ForceAtlas2 result to cudf DataFrame",
             ))?;
+            ensure_finite_positions(runtime, spec, &frame)?;
             Ok(GraphAlgorithmExecutionResult {
                 frame: normalize_graph_result_schema(frame, &spec.output_schema)?,
                 algorithm_metadata,
@@ -98,6 +102,63 @@ pub(super) fn execute_force_atlas2(
             })
         },
     )
+}
+
+/// Rejects a layout with a position that is NaN or infinite.
+///
+/// cuGraph computes the forces in `FLOAT` for every weight type and returns
+/// the positions unchecked when a force overflows. Whether one does depends on
+/// the graph, the options and the number of iterations, so no rule on the
+/// inputs decides it. The `f64` mean of a `FLOAT` column is finite exactly when
+/// every value is.
+fn ensure_finite_positions(runtime: &Runtime, spec: &GraphAlgorithmSpec, layout: &DataFrame) -> Result<()> {
+    const OPERATION: &str = "query_engine.graph_algorithm.force_atlas2_positions";
+    for column in ["x", "y"] {
+        let mean = layout
+            .series(column)
+            .and_then(|positions| positions.on(runtime.exec()).mean_value())
+            .map_err(|error| cudf_query_error(OPERATION, "failed to check the ForceAtlas2 positions", error))?;
+        if mean.is_some_and(|mean| !mean.is_finite()) {
+            return Err(rejected_call(
+                spec,
+                OPERATION,
+                "positions_not_finite",
+                "the layout has positions that are not finite. The cause can be very large weights, \
+                 edge_weight_influence, gravity or jitter_tolerance, a negative mass, or a vertex attribute or initial \
+                 position that is very large or not finite",
+                Remedy::sentence(
+                    "divide every weight by the same number, pass finite vertex attributes and initial positions of \
+                     moderate size, or lower the option",
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects initial positions for a part of the vertices, which cuGraph does not
+/// accept. The vertices are unique, so their number decides it.
+fn ensure_complete_positions(
+    spec: &GraphAlgorithmSpec,
+    graph: &cugraph::Graph<cugraph::Forward>,
+    vertices: &cudf::Series,
+) -> Result<()> {
+    const OPERATION: &str = "query_engine.graph_algorithm.force_atlas2_positions";
+    let graph_vertices = graph
+        .vertex_count()
+        .map_err(map_cugraph_error(OPERATION, "failed to count the vertices of the ForceAtlas2 graph"))?;
+    if vertices.len() == graph_vertices {
+        return Ok(());
+    }
+    let rows = vertices.len();
+    Err(rejected_call(
+        spec,
+        OPERATION,
+        "initial_positions_incomplete",
+        format_args!("the initial_positions relation has {rows} vertices and the graph has {graph_vertices}"),
+        Remedy::sentence("pass one position for each vertex of the graph, and none for another vertex"),
+    )
+    .with_fact("relation_role", "initial_positions"))
 }
 
 struct ForceAtlas2VertexAttributeSeries {
@@ -172,6 +233,11 @@ fn force_atlas2_side_input_frame<'a>(
     })
 }
 
+/// The relation argument of `role`, which is `<relation>.<column>`.
+fn relation_of(role: &'static str) -> &'static str {
+    role.split_once('.').map_or(role, |(relation, _)| relation)
+}
+
 fn force_atlas2_side_input_column(
     frame: &DataFrame,
     column: &str,
@@ -202,6 +268,9 @@ fn force_atlas2_side_input_column(
             "query_engine.graph_algorithm.force_atlas2_side_input",
             "ForceAtlas2 side-input columns must be non-null and match their declared dtype",
         )
+        .with_fact("reason", if series.null_count() == 0 { "side_input_type_mismatch" } else { "null_value" })
+        .with_fact("relation_role", relation_of(role))
+        .with_fact("field", column)
         .with_fact("side_input_role", role)
         .with_fact("column", column)
         .with_fact("null_rows", series.null_count())
@@ -210,7 +279,12 @@ fn force_atlas2_side_input_column(
     Ok(series)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "native cuDF/cuGraph/cuVS call parameters stay explicit at the FFI boundary"
+)]
 fn force_atlas2_with_side_inputs<V>(
+    spec: &GraphAlgorithmSpec,
     runtime: &cudf::Runtime,
     entered: &cugraph::EnteredContext<'_>,
     graph: &mut cugraph::Graph<cugraph::Forward>,
@@ -231,6 +305,7 @@ where
     }
     if let Some(positions) = positions {
         validate_force_atlas2_vertex_series::<V>(&positions.vertex, "initial_positions.vertex", overrides)?;
+        ensure_complete_positions(spec, graph, &positions.vertex)?;
     }
 
     let attribute_vertex_slice = attributes
@@ -327,6 +402,8 @@ fn validate_force_atlas2_vertex_series<V: cudf::CudfType>(
             "query_engine.graph_algorithm.force_atlas2_side_input",
             "ForceAtlas2 side-input vertices must be unique and match the graph vertex dtype",
         )
+        .with_fact("reason", if dtype.id() == V::TYPE_ID { "duplicate_vertex" } else { "side_input_type_mismatch" })
+        .with_fact("relation_role", relation_of(role))
         .with_fact("side_input_role", role)
         .with_fact("rows", series.len())
         .with_fact("dtype", format!("{:?}", dtype.id())));

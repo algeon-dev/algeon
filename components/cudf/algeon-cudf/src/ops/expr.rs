@@ -71,7 +71,7 @@ use super::{
     binary::{self, BinaryOperator},
     concatenate, copying,
     datetime::{self as datetime_ops, DatetimeComponent, DatetimeRoundingFrequency},
-    lists as list_ops,
+    lists as list_ops, power,
     reduction::{self, ReduceAgg, ScanAgg, ScanType},
     replace::{self, FillPolicy},
     search,

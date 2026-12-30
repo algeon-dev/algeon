@@ -200,22 +200,108 @@ async fn residual_timestamp_difference_runs_after_matching() {
     .await;
 }
 
-/// `u_all` matches the `num` row with `n = 0`, so DataFusion divides by zero
-/// on a matched pair and the native filter over matched pairs fails too.
-async fn residual_division_fails_on_a_matched_pair_like_cpu() {
-    let sql = "SELECT t.k FROM num t JOIN u_all u ON t.k = u.k AND t.a / t.n < u.b";
+/// `n = 0` sits on the `num` row that matches no `u_big` key.
+async fn residual_power_runs_after_matching() {
+    assert_native_matches_cpu(
+        "residual-power-one-input",
+        "SELECT t.k FROM num t JOIN u_big u ON t.k = u.k AND POWER(t.n, -1) < u.b ORDER BY t.k",
+    )
+    .await;
+    assert_native_matches_cpu(
+        "residual-power-both-inputs",
+        "SELECT t.k FROM num t JOIN u_big u ON t.k = u.k AND POWER(t.n, 0 - u.b) < 1 ORDER BY t.k",
+    )
+    .await;
+}
+
+/// `u_all` matches the `num` row with `n = 0`, and the `CASE` keeps the
+/// `POWER` off that pair in an inner join and in a semi join.
+async fn residual_power_skips_a_matched_pair_its_case_does_not_select() {
+    for (name, sql) in [
+        (
+            "residual-power-guarded-inner",
+            "SELECT t.k FROM num t JOIN u_all u \
+             ON t.k = u.k AND CASE WHEN t.n <> 0 THEN POWER(t.n, -1) * u.b > 22 ELSE TRUE END ORDER BY t.k",
+        ),
+        (
+            "residual-power-guarded-semi",
+            "SELECT t.k FROM num t WHERE EXISTS (SELECT 1 FROM u_all u \
+             WHERE t.k = u.k AND CASE WHEN t.n <> 0 THEN POWER(t.n, -1) * u.b > 22 ELSE TRUE END) ORDER BY t.k",
+        ),
+    ] {
+        assert_native_matches_cpu(name, sql).await;
+    }
+}
+
+/// The cuDF AST evaluates a `POWER` across both inputs as a product when its
+/// exponent is a literal from 1 to 4. That works in every join, a `LEFT` join
+/// and a join without a key included.
+async fn residual_power_with_a_small_exponent_runs_while_matching() {
+    for (name, sql) in [
+        (
+            "residual-power-square-inner",
+            "SELECT t.k FROM num t JOIN u_all u ON t.k = u.k AND POWER(t.a - u.b, 2) > 5000 ORDER BY t.k",
+        ),
+        (
+            "residual-power-square-left",
+            "SELECT t.k, u.b FROM num t LEFT JOIN u_all u ON t.k = u.k AND POWER(t.a - u.b, 2) > 5000 ORDER BY t.k",
+        ),
+        (
+            "residual-power-square-keyless",
+            "SELECT t.k, u.k AS uk FROM num t JOIN u_all u ON POWER(t.k - u.k, 2) < 2 ORDER BY t.k, u.k",
+        ),
+        (
+            "residual-power-cube-left",
+            "SELECT t.k, u.b FROM num t LEFT JOIN u_all u ON t.k = u.k AND POWER(t.a - u.b, 3) = -343000 ORDER BY t.k",
+        ),
+        (
+            "residual-power-fourth-anti",
+            "SELECT t.k FROM num t WHERE NOT EXISTS (SELECT 1 FROM u_all u \
+             WHERE t.k = u.k AND POWER(t.a - u.b, 4) = 40960000) ORDER BY t.k",
+        ),
+    ] {
+        assert_native_matches_cpu(name, sql).await;
+    }
+}
+
+/// The AST `pow` is not exact, so any other `POWER` across both inputs that
+/// cannot fail filters the matched pairs.
+async fn residual_power_that_is_no_product_runs_after_matching() {
+    for (name, sql) in [
+        (
+            "residual-power-literal-base",
+            "SELECT t.k FROM num t JOIN u_all u ON t.k = u.k AND POWER(2, t.a - u.b + 91) = 2048 ORDER BY t.k",
+        ),
+        (
+            "residual-power-fifth-semi",
+            "SELECT t.k FROM num t WHERE EXISTS (SELECT 1 FROM u_all u \
+             WHERE t.k = u.k AND POWER(t.a - u.b, 5) < -1e9) ORDER BY t.k",
+        ),
+    ] {
+        assert_native_matches_cpu(name, sql).await;
+    }
+}
+
+/// `u_all` matches the `num` row with `n = 0`, so DataFusion divides by zero,
+/// or raises zero to a negative power, on a matched pair, and the native filter
+/// over matched pairs fails too.
+async fn residual_operations_fail_on_a_matched_pair_like_cpu() {
+    for residual in ["t.a / t.n < u.b", "POWER(t.n, -1) < u.b", "POWER(t.n, 0 - u.b) < 1"] {
+        let sql = format!("SELECT t.k FROM num t JOIN u_all u ON t.k = u.k AND {residual}");
+        assert_native_fails_like_cpu(&sql).await;
+    }
+}
+
+async fn assert_native_fails_like_cpu(sql: &str) {
     let dir = unique_temp_dir("algeon-datafusion-native-runtime-checked-rewrites-matched-zero-divisor");
     write_tables(&dir);
-    let cpu_error = collect(tables_sql_plan(&dir, sql).await, Arc::new(TaskContext::default()))
-        .await
-        .expect_err("DataFusion divides by zero on a matched pair");
+    let cpu_error = collect(tables_sql_plan(&dir, sql).await, Arc::new(TaskContext::default())).await.expect_err(sql);
     let optimization = optimize_with_pruning_template_requiring_native(tables_sql_plan(&dir, sql).await);
-    assert_algeon_native_exec(&optimization.plan, "matched zero divisor");
-    let native_error = collect(optimization.plan, Arc::new(TaskContext::default()))
-        .await
-        .expect_err("native evaluation divides by zero on a matched pair");
+    assert_algeon_native_exec(&optimization.plan, sql);
+    let native_error = collect(optimization.plan, Arc::new(TaskContext::default())).await.expect_err(sql);
     let algeon_error = native_error.find_algeon_error().expect("native failure keeps its typed Algeon error");
-    assert_eq!(algeon_error.code(), ErrorCode::RapidsInvalidInput, "native error {native_error} (cpu: {cpu_error})");
+    assert_eq!(algeon_error.code(), ErrorCode::RapidsInvalidInput, "{sql}: {native_error} (cpu: {cpu_error})");
+    assert_eq!(algeon_error.fact_value("cudf_code"), Some("DivisionByZero"), "{sql}");
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -246,8 +332,18 @@ fn checked_operation_rewrite_cases() {
         ("residual_timestamp_difference_runs_after_matching", || {
             block_on(residual_timestamp_difference_runs_after_matching())
         }),
-        ("residual_division_fails_on_a_matched_pair_like_cpu", || {
-            block_on(residual_division_fails_on_a_matched_pair_like_cpu())
+        ("residual_power_runs_after_matching", || block_on(residual_power_runs_after_matching())),
+        ("residual_power_skips_a_matched_pair_its_case_does_not_select", || {
+            block_on(residual_power_skips_a_matched_pair_its_case_does_not_select())
+        }),
+        ("residual_power_with_a_small_exponent_runs_while_matching", || {
+            block_on(residual_power_with_a_small_exponent_runs_while_matching())
+        }),
+        ("residual_power_that_is_no_product_runs_after_matching", || {
+            block_on(residual_power_that_is_no_product_runs_after_matching())
+        }),
+        ("residual_operations_fail_on_a_matched_pair_like_cpu", || {
+            block_on(residual_operations_fail_on_a_matched_pair_like_cpu())
         }),
     ]);
 }

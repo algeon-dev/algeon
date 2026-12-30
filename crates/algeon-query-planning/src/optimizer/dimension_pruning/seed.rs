@@ -94,6 +94,7 @@ fn push_filter_conjunct_to_reader_source(
             SourceNode::LocalParquet(source)
                 if crossed_aggregate
                     && !crossed_shared_path
+                    && source.selection_can_narrow()
                     && seed_predicate_is_supported(source, &predicate, ctx) =>
             {
                 let Some(source) = mutable_local_parquet_source(nodes, node_id) else {

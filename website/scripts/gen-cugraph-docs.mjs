@@ -726,7 +726,7 @@ function renderVertexIdSupport(specs) {
     '',
     '## Vertex ID support by UDTF',
     '',
-    'Use matching `Int32` or `Int64` endpoints, or mix `Utf8`, `LargeUtf8` and `Utf8View` for string vertices. String results use `Utf8`. Omit edge IDs and edge-ID filters for string graphs.',
+    'The vertex columns of a call, including those of side inputs, are all integers or all strings. A mix of `Int32` and `Int64` is [read as `Int64`](#vertex-id-width). String columns can mix `Utf8`, `LargeUtf8` and `Utf8View`, and string results use `Utf8`. Omit edge IDs and edge-ID filters for string graphs.',
     '',
     '<details>',
     '<summary>Check ID types and restrictions for each algorithm</summary>',

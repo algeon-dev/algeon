@@ -5,6 +5,8 @@
 // queue depth is a coordinated state that the test controls. The outcome does
 // not depend on how long real device work takes.
 
+use std::net::SocketAddr;
+
 use datafusion::catalog::SchemaProvider;
 
 use super::*;
@@ -45,19 +47,29 @@ async fn hold_the_only_gpu_slot(
     (attempt, stream)
 }
 
-async fn admission_test_server(
-    max_queued_attempts: usize,
-    max_queue_wait: Duration,
-    query_timeout: Option<Duration>,
-) -> (
+type AdmissionTestServer = (
     GpuBackend,
     Arc<SessionContext>,
     FlightSqlServiceClient<Channel>,
     CancellationToken,
     JoinHandle<ServerResult<()>>,
     tempfile::TempDir,
-) {
-    let (listener, addr) = free_local_addr();
+);
+
+async fn admission_test_server(
+    max_queued_attempts: usize,
+    max_queue_wait: Duration,
+    query_timeout: Option<Duration>,
+) -> AdmissionTestServer {
+    admission_test_server_at(free_local_addr(), max_queued_attempts, max_queue_wait, query_timeout).await
+}
+
+async fn admission_test_server_at(
+    (listener, addr): (TcpListener, SocketAddr),
+    max_queued_attempts: usize,
+    max_queue_wait: Duration,
+    query_timeout: Option<Duration>,
+) -> AdmissionTestServer {
     let mut config = test_server_config();
     declare_test_gpu_ownership(&mut config);
     config.bind_addr = addr;
@@ -251,6 +263,49 @@ async fn query_timeout_stops_queued_statements_with_deadline_exceeded() {
     wait_for_empty_gpu_ledger(&backend).await;
     let batches = execute_batches(&mut client, ADMISSION_SQL).await;
     assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1, "the slot serves the next query");
+    shutdown_admission_test_server(shutdown, server).await;
+}
+
+/// A metadata statement computes on the CPU and takes no admission slot. One
+/// runtime worker serves the whole server here, so a plan that runs on it
+/// keeps the timeout, the cancel and the second client waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_heavy_metadata_statement_obeys_the_timeout_and_leaves_the_server_free() {
+    const QUERY_TIMEOUT: Duration = Duration::from_secs(2);
+    const HEAVY: &str = "SELECT sum(levenshtein(a.summary, b.signature) + levenshtein(c.summary, b.summary)) \
+                         FROM gpu_list_functions() a, gpu_list_functions() b, gpu_list_functions() c";
+    let (listener, addr) = free_local_addr();
+    let (_backend, _ctx, client, shutdown, server, _dir) =
+        admission_test_server_at((listener, addr), 4, Duration::from_secs(60), Some(QUERY_TIMEOUT)).await;
+    let run = |flight_info: &FlightInfo| {
+        let ticket = flight_info.endpoint.first().and_then(|endpoint| endpoint.ticket.clone()).unwrap();
+        let mut client = client.clone();
+        async move { client.do_get(ticket).await?.try_collect::<Vec<_>>().await }
+    };
+
+    for sql in [HEAVY.to_string(), format!("{HEAVY} UNION ALL {HEAVY}")] {
+        let heavy = client.clone().execute(sql.clone(), None).await.unwrap();
+        let redeemed = Instant::now();
+        let running = tokio::spawn(run(&heavy));
+        sleep(Duration::from_millis(500)).await;
+        let mut second = connect_with_retry(addr).await;
+        let listed = execute_batches(&mut second, "SELECT count(*) FROM gpu_list_functions()").await;
+        assert_eq!(listed.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        assert!(redeemed.elapsed() < QUERY_TIMEOUT, "{sql}: served after {:?}", redeemed.elapsed());
+
+        let status = unwrap_flight_status(running.await.unwrap().expect_err("the statement outlives its timeout"));
+        assert!(redeemed.elapsed() < QUERY_TIMEOUT + Duration::from_secs(1), "{sql}: {:?}", redeemed.elapsed());
+        assert_error_metadata(&status, "query_timeout", "cancelled", "permanent");
+    }
+
+    let cancelled = client.clone().execute(HEAVY.to_string(), None).await.unwrap();
+    let redeemed = Instant::now();
+    let running = tokio::spawn(run(&cancelled));
+    sleep(Duration::from_millis(500)).await;
+    cancel_query_raw(&mut client.clone(), &cancelled).await;
+    let status = unwrap_flight_status(running.await.unwrap().expect_err("the client cancelled the statement"));
+    assert!(redeemed.elapsed() < QUERY_TIMEOUT, "{:?}", redeemed.elapsed());
+    assert_eq!(status.code(), Code::Cancelled, "{status:?}");
     shutdown_admission_test_server(shutdown, server).await;
 }
 

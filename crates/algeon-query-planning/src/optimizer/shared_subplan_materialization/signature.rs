@@ -168,10 +168,13 @@ pub(super) fn aggregate_materialization_signature(
         // factors. Over projections and sorts of one source, the canonical
         // expressions already name source columns; any other input must match
         // operator for operator.
-        let input_shape = if aggregate_alias_canonicalization_input_is_rowset_preserving(plan, input) {
+        let read = aggregate_read_columns(spec);
+        let input_shape = if matches!(read, ReadColumns::Named(_))
+            && aggregate_alias_canonicalization_input_is_rowset_preserving(plan, input)
+        {
             "source_columns".to_string()
         } else {
-            grouped_input_shape(plan, input, &aggregate_read_columns(spec))?
+            grouped_input_shape(plan, input, &read)?
         };
         let canonical_group_exprs =
             spec.group_exprs.iter().map(|expr| aggregate_input_expr_signature(plan, input, expr)).collect::<Vec<_>>();
@@ -215,13 +218,12 @@ enum ReadColumns {
 /// its functions depends on input order. Floating statistical aggregates
 /// replay DataFusion's input order to stay bit-exact.
 fn aggregate_read_columns(spec: &AggregateSpec) -> ReadColumns {
-    if spec.aggr_exprs.iter().any(|aggregate| aggregate.function.is_floating_statistical()) {
+    let reads_row_order =
+        |function: AggregateFunction| function.is_floating_statistical() || function.is_order_sensitive();
+    if spec.aggr_exprs.iter().any(|aggregate| reads_row_order(aggregate.function)) {
         return ReadColumns::All;
     }
-    let exprs = spec
-        .group_exprs
-        .iter()
-        .chain(spec.aggr_exprs.iter().flat_map(|aggregate| std::iter::once(&aggregate.expr).chain(&aggregate.filter)));
+    let exprs = spec.group_exprs.iter().chain(spec.aggr_exprs.iter().flat_map(AggregateExpr::input_exprs));
     ReadColumns::Named(exprs.flat_map(Expr::columns).map(|column| column.name().to_string()).collect())
 }
 
@@ -671,17 +673,20 @@ fn push_contract_value(output: &mut String, key: &str, value: &str) {
 /// inlined through alias-only projections, so two branches that name the same
 /// source expression under different aliases compare equal.
 pub(super) fn aggregate_expr_signature(plan: &QueryPlan, input: NodeId, expr: &AggregateExpr) -> String {
+    let optional_input = |input_expr: &Option<Expr>| {
+        input_expr.as_ref().map_or_else(|| "none".to_string(), |expr| aggregate_input_expr_signature(plan, input, expr))
+    };
     format!(
-        "fn={};distinct={};arg={};parameter={};filter={};alias={}",
+        "fn={};distinct={};ignore_nulls={};row_position={};arg={};parameter={};filter={};alias={}",
         aggregate_function_signature(expr.function),
         expr.distinct,
+        expr.ignore_nulls,
+        optional_input(&expr.row_position),
         aggregate_input_expr_signature(plan, input, &expr.expr),
         expr.parameter
             .as_ref()
             .map_or_else(|| "none".to_string(), |parameter| Expr::literal(parameter.clone()).to_string()),
-        expr.filter
-            .as_ref()
-            .map_or_else(|| "none".to_string(), |filter| aggregate_input_expr_signature(plan, input, filter)),
+        optional_input(&expr.filter),
         expr.alias
     )
 }

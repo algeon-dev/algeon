@@ -128,7 +128,7 @@ export function QueryArchitecture() {
 }
 
 export function PlanTranslation() {
-  const [selected, select] = useState<'source' | 'filter' | 'aggregate' | 'partitions' | 'result'>('aggregate');
+  const [selected, select] = useState<'source' | 'filter' | 'aggregate' | 'result'>('aggregate');
   const details = {
     source: {
       title: 'Read only the columns the query needs',
@@ -145,16 +145,11 @@ export function PlanTranslation() {
     },
     aggregate: {
       title: 'Combine the totals for each customer',
-      body: <>DataFusion splits the sum into partial and final stages. One GPU task handles
-        both stages, even when the customer has orders in several chunks.</>,
+      body: <>Under <code>native_required</code>, DataFusion plans one partition
+        (<code>target_partitions = 1</code>) and emits a single <code>AggregateExec</code>.
+        The GPU still processes the input in chunks and merges each customer's partial sums.</>,
       observe: <><code>partial_aggregate_count</code> counts partial aggregations.
         Check <code>final_merge_attempts</code> for merges.</>,
-    },
-    partitions: {
-      title: 'Group orders by customer',
-      body: <>DataFusion uses a hash of the customer ID to send matching rows to the same
-        partition. The GPU groups by ID and merges partial sums within the aggregate.</>,
-      observe: <>The final GPU result has one output partition, regardless of the input partition count.</>,
     },
     result: {
       title: 'Return customer IDs and totals',
@@ -169,9 +164,9 @@ export function PlanTranslation() {
     return <Box x={x} y={y} w={296} h={76} node={{name, note, tone}}
       selected={selected === id} onSelect={() => select(id)} />;
   }
-  return <Figure title="Grouped aggregate lowering" svgW={800} svgH={744} maxW={680} center interactive
-    ariaLabel="Interactive grouped-sum lowering example. Data flows upward from Parquet. Select a DataFusion operator or native task to inspect its mapping and related observation fields."
-    caption="Read from the bottom up. Select an operator to see how it contributes to the result."
+  return <Figure title="Grouped aggregate lowering" svgW={800} svgH={628} maxW={680} center interactive
+    ariaLabel="Interactive grouped-sum lowering example in native_required mode. Data flows upward from Parquet with target_partitions set to one. Select a DataFusion operator or native task to inspect its mapping and related observation fields."
+    caption="Read from the bottom up. Select an operator to see how it maps to a compiled GPU task."
     panel={<div className={styles.panel} aria-live="polite">
       <div className={styles.panelHead}><span className={styles.panelName}>{detail.title}</span></div>
       <div className={styles.panelBody}>
@@ -180,55 +175,53 @@ export function PlanTranslation() {
       </div>
     </div>}>
 
-    <Region x={8} y={8} w={328} h={696} label="DataFusion physical plan" tone="plan" />
-    <Region x={464} y={8} w={328} h={696} label="Native GPU schedule + result wrapper" tone="gpu" />
-    {[164, 268, 372, 476, 580].map((y) =>
+    <Region x={8} y={8} w={328} h={572} label="DataFusion physical plan" tone="plan" />
+    <Region x={464} y={8} w={328} h={572} label="Native GPU schedule + result wrapper" tone="gpu" />
+    {[268, 372, 476].map((y) =>
       <Arrow key={y} id={`translate:cpu-${y}`} points={[[172, y], [172, y - 28]]} />)}
-    {[164, 372, 476].map((y) =>
+    {[164, 268, 372, 476].map((y) =>
       <Arrow key={y} id={`translate:gpu-${y}`} points={[[628, y], [628, y - 28]]} />)}
-    <Arrow id="translate:gpu-aggregate" points={[[628, 268], [628, 240]]} />
-    <g opacity={selected === 'aggregate' ? 1 : 0.45}>
-      <Arrow id="translate:final-aggregate" points={[[320, 202], [400, 202], [400, 292], [480, 292]]} dashed />
-      <Arrow id="translate:partial-aggregate" points={[[320, 410], [400, 410], [400, 320], [480, 320]]} dashed />
-    </g>
+    {[
+      {id: 'result' as const, y: 202},
+      {id: 'aggregate' as const, y: 306},
+      {id: 'filter' as const, y: 410},
+      {id: 'source' as const, y: 514},
+    ].map(({id, y}) =>
+      <g key={id} opacity={selected === id ? 1 : 0.35}>
+        <Arrow id={`translate:map-${id}`} points={[[320, y], [480, y]]} dashed />
+      </g>)}
     <EdgeLabel x={648} y={152} text="device → host" anchor="start" />
     <EdgeLabel x={648} y={256} text="merge barrier" anchor="start" />
-    {node('result', 24, 60, 'ProjectionExec', 'customer_id, sum(...) AS total')}
-    {node('aggregate', 24, 164, 'AggregateExec', 'FinalPartitioned · customer_id')}
-    {node('partitions', 24, 268, 'RepartitionExec', 'Hash(customer_id) · P partitions')}
-    {node('aggregate', 24, 372, 'AggregateExec', 'Partial · SUM(amount)')}
-    {node('filter', 24, 476, 'FilterExec', "status = 'paid'")}
-    {node('source', 24, 580, 'DataSourceExec', 'Parquet · projected scan columns')}
+    <Label x={24} y={92}>One partition (target_partitions = 1).</Label>
+    <Label x={24} y={116}>GPU execution chunks input on its own.</Label>
+    {node('result', 24, 164, 'ProjectionExec', 'customer_id, sum(...) AS total')}
+    {node('aggregate', 24, 268, 'AggregateExec', 'Single · customer_id, SUM(amount)')}
+    {node('filter', 24, 372, 'FilterExec', "status = 'paid'")}
+    {node('source', 24, 476, 'DataSourceExec', 'Parquet · projected scan columns')}
     {node('result', 480, 60, 'Host Arrow result', 'Wrapper materialization', 'bridge')}
     {node('result', 480, 164, 'unary (projection)', 'GPU result · deferred_host_arrow')}
     {node('aggregate', 480, 268, 'aggregate', ['Grouped SUM', 'Chunk partials + merge'])}
     {node('filter', 480, 372, 'unary (filter)', "Filter(status = 'paid')")}
     {node('source', 480, 476, 'source_read', 'LocalParquetSource → GPU columns')}
-    <Label x={480} y={604}>Native grouping absorbs hash repartition.</Label>
-    <Label x={480} y={632}>One bounded output partition.</Label>
-    <Arrow id="translate:mapping-legend" points={[[24, 728], [72, 728]]} dashed />
-    <Label x={84} y={732}>Partial + final → one compiled aggregate task</Label>
+    <Arrow id="translate:mapping-legend" points={[[24, 608], [72, 608]]} dashed />
+    <Label x={84} y={612}>DataFusion operator → compiled GPU task</Label>
   </Figure>;
 }
 
 export function PlanSelection() {
-  return <GuideFigure title="Native plan selection" height={384}
-    label="Under NativePreferred, a supported whole-query candidate selected by cost becomes native. A cost-declined candidate keeps the CPU plan. If whole-query lowering is unsupported, the adapter can try supported child fragments and preserve valid parent contracts, producing a CPU or mixed plan."
-    caption="In native_preferred mode, Algeon can keep parts of a query on the CPU.">
+  return <GuideFigure title="Native plan selection" height={280}
+    label="In native_required mode, DataFusion plans the whole query with target_partitions set to one. Algeon lowers the plan to native IR, runs the native optimizer and checks GPU capability. Admitted plans become a native GPU plan with no DataFusion CPU operators. Any unsupported operator, type, expression or remaining CPU operator rejects planning."
+    caption="In native_required mode (the default), Algeon either produces a fully native GPU plan or rejects planning.">
 
-    <Arrow id="selection:selected" points={[[272, 72], [496, 72]]} />
-    <EdgeLabel x={384} y={56} text="selected" />
-    <Arrow id="selection:cost" points={[[272, 104], [384, 104], [384, 208], [496, 208]]} />
-    <EdgeLabel x={400} y={156} text="cost declined" anchor="start" />
-    <Arrow id="selection:unsupported" points={[[148, 128], [148, 288]]} />
-    <EdgeLabel x={164} y={208} text="unsupported" anchor="start" />
-    <Arrow id="selection:fragments" points={[[272, 324], [496, 324]]} />
-    <EdgeLabel x={384} y={308} text="valid parents" />
-    <Card x={24} y={48} w={248} h={80} name="Whole query" note="Attempt native lowering" tone="engine" />
-    <Card x={496} y={32} w={280} h={80} name="Native plan" note="GPU query operators" tone="gpu" />
-    <Card x={496} y={168} w={280} h={80} name="CPU plan" note="DataFusion execution" tone="plan" />
-    <Card x={24} y={288} w={248} h={72} name="Try child fragments" note="Keep valid replacements" tone="engine" />
-    <Card x={496} y={288} w={280} h={72} name="CPU or mixed plan" note="Host Arrow at CPU boundaries" tone="bridge" />
+    <Arrow id="selection:lower" points={[[216, 140], [252, 140]]} />
+    <Arrow id="selection:admitted" points={[[456, 120], [484, 120], [484, 72], [576, 72]]} />
+    <EdgeLabel x={530} y={56} text="admitted" />
+    <Arrow id="selection:rejected" points={[[456, 160], [484, 160], [484, 208], [576, 208]]} dashed />
+    <EdgeLabel x={530} y={192} text="unsupported" />
+    <Card x={16} y={100} w={200} h={80} name="DataFusion plan" note={['target_partitions = 1', 'Whole query']} tone="plan" />
+    <Card x={252} y={100} w={204} h={80} name="Lower and admit" note={['Native IR + optimizer', 'Capability check']} tone="engine" />
+    <Card x={576} y={32} w={208} h={80} name="Native plan" note={['AlgeonNativeExec', 'No CPU operators']} tone="gpu" />
+    <Card x={576} y={168} w={208} h={80} name="Plan rejected" note={['Planning error', 'Check EXPLAIN GPU']} tone="reject" />
   </GuideFigure>;
 }
 

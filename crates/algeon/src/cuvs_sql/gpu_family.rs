@@ -14,10 +14,9 @@ use super::{
 };
 use crate::gpu_functions::{
     GpuCallProblem, GpuCallProblems, GpuCallRequest, GpuCallValidation, GpuFunctionAvailability, GpuFunctionDescriptor,
-    GpuFunctionFamily, REQUIRED_FEATURE_DISABLED,
+    GpuFunctionFamily, REQUIRED_FEATURE_DISABLED, UNKNOWN_GPU_FUNCTION,
     dense_relation::{
-        NULL_VALUES_CONTRACT, passthrough_schema, resolve_schema_only_input, schema_json, validation_problem,
-        validation_request_schema,
+        NULL_VALUES_CONTRACT, passthrough_schema, resolve_schema_only_input, schema_json, validation_request_schema,
     },
 };
 
@@ -58,7 +57,7 @@ impl GpuFunctionFamily for CuvsGpuFunctionFamily {
     ) -> GpuCallValidation {
         let Some(operation) = CuvsOperation::from_sql_function_name(function_name) else {
             return GpuCallValidation::invalid(
-                "unknown_function",
+                UNKNOWN_GPU_FUNCTION,
                 format!("unknown cuVS operation function '{function_name}'"),
                 function_name,
                 request.normalized_json(),
@@ -89,10 +88,7 @@ impl GpuFunctionFamily for CuvsGpuFunctionFamily {
                 },
                 Err(message) => {
                     relation_details.insert(role_name.to_string(), json!({"table": relation.table, "resolved": false}));
-                    let mut details = base_details(operation, relation_details.clone());
-                    details["path"] = Value::String(format!("relations.{role_name}"));
-                    details["relation_role"] = Value::String(role_name.to_string());
-                    problems.push(GpuCallProblem { code: "table_not_found".to_string(), message, details });
+                    problems.push(GpuCallProblem::of_relation("table_not_found", message, role_name));
                 },
             }
         }
@@ -103,15 +99,13 @@ impl GpuFunctionFamily for CuvsGpuFunctionFamily {
             function.relation_bindings(&inputs, &values).map_err(|errors| {
                 // The check of the options below reports an invalid option.
                 for error in errors.into_iter().filter(|error| error.fact_value("argument").is_none()) {
-                    problems.push(validation_problem(&error.into(), &base, "cuvs_validation_failed"));
+                    problems.push(GpuCallProblem::from_error(&error.into(), "cuvs_validation_failed"));
                 }
             })
         } else {
             Err(())
         };
-        let failing_option =
-            |error: &DataFusionError, values: &Map<String, Value>| function.failing_option(error, values);
-        let project = |error: &DataFusionError| validation_problem(error, &base, "cuvs_validation_failed");
+        let project = |error: &DataFusionError| GpuCallProblem::from_error(error, "cuvs_validation_failed");
         let node = match &bindings {
             Ok(bindings) => problems.check_options(
                 &mut values,
@@ -119,7 +113,6 @@ impl GpuFunctionFamily for CuvsGpuFunctionFamily {
                     let options_json = function.options_json_with_bindings(bindings, values.clone())?;
                     CuvsLogicalNode::try_new(operation, inputs.clone(), &options_json)
                 },
-                failing_option,
                 project,
             ),
             // Without every relation's binding, the value options are still
@@ -132,20 +125,21 @@ impl GpuFunctionFamily for CuvsGpuFunctionFamily {
                         let options_json = function.options_json_with_bindings(&bindings, values.clone())?;
                         Ok(validate_options(operation, &options_json)?)
                     },
-                    failing_option,
                     project,
                 );
                 None
             },
         };
         let function_name = operation.descriptor().sql_function_name;
-        if let Some(invalid) = problems.into_invalid(function_name, relations_resolved, request.normalized_json()) {
+        if let Some(invalid) =
+            problems.into_invalid(base.clone(), function_name, relations_resolved, request.normalized_json())
+        {
             return invalid;
         }
         let node = node.expect("a call without problems has a validated node");
         let mut normalized = request.clone();
         normalized.options = Value::Object(node.validated_options().value_options().clone());
-        let mut details = base;
+        let mut details = Value::Object(base);
         details["output_contract"] =
             Value::String(output_contract_name(operation.descriptor().output_contract).to_string());
         details["validated_options"] = normalized.options.clone();
@@ -385,12 +379,12 @@ fn unavailable_validation(
     }
 }
 
-fn base_details(operation: CuvsOperation, relations: Map<String, Value>) -> Value {
-    json!({
-        "provider": CUVS_PROVIDER,
-        "operation": operation_name(operation),
-        "relations": relations,
-    })
+fn base_details(operation: CuvsOperation, relations: Map<String, Value>) -> Map<String, Value> {
+    Map::from_iter([
+        ("provider".to_string(), json!(CUVS_PROVIDER)),
+        ("operation".to_string(), json!(operation_name(operation))),
+        ("relations".to_string(), Value::Object(relations)),
+    ])
 }
 
 fn operation_name(operation: CuvsOperation) -> &'static str {

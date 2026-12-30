@@ -6,15 +6,19 @@ use std::{
 use arrow::datatypes::{Field, Schema, SchemaRef};
 use datafusion::{
     logical_expr::AggregateUDF,
-    physical_expr::{PhysicalExpr, expressions::Column},
+    physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, expressions::Column},
     physical_plan::{ExecutionPlan, aggregates::AggregateExec, projection::ProjectionExec},
 };
 use query_planning::{
     expr::{
         AggregateExpr as NativeAggregateExpr, AggregateFunction as NativeAggregateFunction,
-        AggregateSpec as NativeAggregateSpec, Expr as NativeExpr, GroupingSetsSpec as NativeGroupingSetsSpec,
+        AggregateSpec as NativeAggregateSpec, BinaryOp as NativeBinaryOp, Expr as NativeExpr,
+        GroupingSetsSpec as NativeGroupingSetsSpec,
     },
-    plan::{NodeId as NativeNodeId, QueryPlanBuilder as NativeQueryPlanBuilder},
+    plan::{
+        NodeId as NativeNodeId, QueryPlanBuilder as NativeQueryPlanBuilder, WindowFunction as NativeWindowFunction,
+        WindowSpec as NativeWindowSpec,
+    },
     source::ZERO_COLUMN_COUNT_COLUMN as NATIVE_ZERO_COLUMN_COUNT_COLUMN,
 };
 
@@ -35,10 +39,10 @@ use crate::{
     native::{
         LoweringFailure, ParquetReadStrategyConfig,
         expression_contract::{native_aggregate_function_kind, validate_physical_expr_contract},
-        normalize::NormalizedNativeAggregate,
+        normalize::{NormalizedNativeAggregate, NormalizedNativeInput},
         validate::{
-            aggregate_blocked, aggregate_input_ordering, aggregate_is_count_star_only, resolve_aggregate_call,
-            validate_aggregate_for_native_lowering, validate_schema,
+            AggregateInputOrdering, aggregate_blocked, aggregate_input_ordering, aggregate_is_count_star_only,
+            resolve_aggregate_call, validate_aggregate_for_native_lowering, validate_schema,
         },
     },
     report::AggregateDefect,
@@ -47,6 +51,7 @@ use crate::{
 pub(super) fn required_aggregate_input_fields(
     aggregate: &AggregateExec,
     pre_aggregate_projection: Option<&ProjectionExec>,
+    sort: Option<&LexOrdering>,
 ) -> Result<RequiredFields, LoweringFailure> {
     let mut required = BTreeSet::new();
     let mut predicate_required = BTreeSet::new();
@@ -67,8 +72,8 @@ pub(super) fn required_aggregate_input_fields(
             )?;
         }
     } else {
-        for aggregate_expr in aggregate.aggr_expr() {
-            let call = resolve_aggregate_call(aggregate_expr)?;
+        for index in 0..aggregate.aggr_expr().len() {
+            let call = resolve_aggregate_call(aggregate, index)?;
             collect_required_field_indices(&call.argument, &aggregate.input().schema(), &mut required)?;
         }
         for filter in aggregate.filter_expr().iter().flatten() {
@@ -78,31 +83,52 @@ pub(super) fn required_aggregate_input_fields(
         for (group_expr, _alias) in aggregate.group_expr().expr() {
             collect_required_field_indices(group_expr, &aggregate.input().schema(), &mut required)?;
         }
-        for sort in aggregate_input_ordering(aggregate)?.iter().flatten() {
+        for sort in sort.into_iter().flatten() {
             collect_required_field_indices(&sort.expr, &aggregate.input().schema(), &mut required)?;
         }
     }
     Ok(RequiredFields::only_with_predicates(required, predicate_required))
 }
 
+/// The orders in which the calls of `aggregate` read its native input.
+///
+/// DataFusion can report an order that the native input does not have: it plans
+/// a sort below the probe side of a join, or carries a declared order through
+/// `DISTINCT`, and the native operator emits other rows first. The aggregate
+/// sorts above such an operator.
+///
+/// It also replaces a sort directly below it, which serves its clauses. Only
+/// the aggregate knows the rows their filters drop.
+fn native_input_ordering(aggregate: &NormalizedNativeAggregate<'_>) -> Result<AggregateInputOrdering, LoweringFailure> {
+    let ordering = aggregate_input_ordering(aggregate.aggregate)?;
+    let replaces_sort = matches!(aggregate.input.as_ref(), NormalizedNativeInput::Sort(sort) if sort.fetch.is_none());
+    if ordering.relies_on_planned_order() && (replaces_sort || !aggregate.input.keeps_row_order()) {
+        return Ok(ordering.sorted());
+    }
+    Ok(ordering)
+}
+
 /// What an aggregate reads from its input: the fields its group keys,
 /// arguments and filters use, or only the row count for a `COUNT(*)` without
-/// a projection below it. The aggregate selects those fields itself. A
-/// collected list or string takes the input's order, unless the aggregate
-/// sorts the rows for an `ORDER BY` clause.
+/// a projection below it. The aggregate selects those fields itself. It reads
+/// the input's order when a collected list or string or a first or last value
+/// has no `ORDER BY` clause, unless the aggregate sorts the rows for that call
+/// too.
 pub(in crate::native) fn aggregate_input_demand(
     aggregate: &NormalizedNativeAggregate<'_>,
 ) -> Result<Demand, LoweringFailure> {
+    let ordering = native_input_ordering(aggregate)?;
     Ok(Demand {
-        fields: required_aggregate_input_fields(aggregate.aggregate, aggregate.pre_aggregate_projection)?,
+        fields: required_aggregate_input_fields(
+            aggregate.aggregate,
+            aggregate.pre_aggregate_projection,
+            ordering.sort(),
+        )?,
         row_count_only: aggregate.pre_aggregate_projection.is_none()
             && aggregate_is_count_star_only(aggregate.aggregate),
         row_limit: None,
         extra_fields_allowed: true,
-        ordered: aggregate_input_ordering(aggregate.aggregate)?.is_none()
-            && aggregate.aggregate.aggr_expr().iter().any(|expr| {
-                native_aggregate_function_kind(expr.fun()).is_some_and(NativeAggregateFunction::is_order_sensitive)
-            }),
+        ordered: ordering.reads_planned_order(),
     })
 }
 
@@ -134,14 +160,25 @@ pub(super) fn lower_aggregate_input(
     let (input_node, spec) = if zero_column_count {
         (input.node, lower_zero_column_count_aggregate_spec(aggregate.aggregate)?)
     } else {
-        let input = match aggregate_input_ordering(aggregate.aggregate)? {
+        let input_ordering = native_input_ordering(aggregate)?;
+        let (input, row_position) = if input_ordering.numbers_rows() {
+            let (input, row_position) = number_input_rows(builder, input)?;
+            (input, Some(row_position))
+        } else {
+            (input, None)
+        };
+        let input = match input_ordering.sort() {
             Some(ordering) => {
                 let schema = aggregate.aggregate.input().schema();
-                lower_sort_ordering_unprojected_with_input(builder, &ordering, &schema, input)?.input
+                let key_rows = ordering
+                    .iter()
+                    .map(|key| sort_key_rows(aggregate.aggregate, &input_ordering, key, &input))
+                    .collect::<Result<Vec<_>, _>>()?;
+                lower_sort_ordering_unprojected_with_input(builder, ordering, &schema, input, &key_rows)?.input
             },
             None => input,
         };
-        let prepared = prepare_aggregate_input(builder, input, aggregate.aggregate)?;
+        let prepared = prepare_aggregate_input(builder, input, aggregate.aggregate, row_position)?;
         let spec = lower_aggregate_spec(aggregate.aggregate, &prepared)?;
         (prepared.input.node, spec)
     };
@@ -150,9 +187,59 @@ pub(super) fn lower_aggregate_input(
     project_required_output_columns(builder, node, output_schema, output_bindings, required_output_fields)
 }
 
+/// A predicate that is TRUE on the rows whose place `key`, a key of the sort of
+/// `input_ordering`, decides for some call, or `None` when that is every row.
+///
+/// A call drops the rows where its filter is not TRUE, so their keys decide
+/// nothing, and DataFusion does not evaluate the clause of a first or last value
+/// on them. One sort serves every call, so its key is evaluated on the rows any
+/// call that names it keeps. A call without a clause that reads the sorted rows
+/// needs every key on the rows it keeps.
+fn sort_key_rows(
+    aggregate: &AggregateExec,
+    input_ordering: &AggregateInputOrdering,
+    key: &PhysicalSortExpr,
+    input: &LoweredNativeInput,
+) -> Result<Option<NativeExpr>, LoweringFailure> {
+    let mut filters = Vec::new();
+    for (expr, filter) in aggregate.aggr_expr().iter().zip(aggregate.filter_expr()) {
+        if !input_ordering.reads_sort_key(expr, key) {
+            continue;
+        }
+        let Some(filter) = filter else {
+            return Ok(None);
+        };
+        if !filters.contains(&filter) {
+            filters.push(filter);
+        }
+    }
+    let schema = aggregate.input().schema();
+    let filters = filters
+        .into_iter()
+        .map(|filter| lower_physical_expr_with_bindings(filter, &schema, Some(&input.bindings)))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(filters.into_iter().reduce(|left, right| NativeExpr::binary(left, NativeBinaryOp::Or, right)))
+}
+
+/// Adds a column that numbers the rows of `input` in their order, and returns
+/// its name.
+fn number_input_rows(
+    builder: &mut NativeQueryPlanBuilder,
+    input: LoweredNativeInput,
+) -> Result<(LoweredNativeInput, String), LoweringFailure> {
+    let name = unique_name_with_suffix("__algeon_native_aggregate_row_position", |name| {
+        input.schema.field_with_name(name).is_err()
+    });
+    let row_number = NativeWindowFunction::row_number_i32(name.as_str());
+    let mut fields = input.schema.fields().iter().map(|field| field.as_ref().clone()).collect::<Vec<_>>();
+    fields.push(row_number.output().clone());
+    let node = builder.add_window(input.node, NativeWindowSpec::new(Vec::new(), Vec::new(), vec![row_number]))?;
+    Ok((LoweredNativeInput::with_bindings(node, Arc::new(Schema::new(fields)), input.bindings), name))
+}
+
 fn validate_aggregate_scalar_expressions(aggregate: &AggregateExec) -> Result<(), LoweringFailure> {
-    for aggregate_expr in aggregate.aggr_expr() {
-        let call = resolve_aggregate_call(aggregate_expr)?;
+    for index in 0..aggregate.aggr_expr().len() {
+        let call = resolve_aggregate_call(aggregate, index)?;
         validate_physical_expr_contract(&call.argument, &aggregate.input().schema())?;
     }
     for filter in aggregate.filter_expr().iter().flatten() {
@@ -224,12 +311,13 @@ pub(super) fn lower_aggregate_spec(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    let input_ordering = aggregate_input_ordering(aggregate)?;
     let aggr_exprs = aggregate
         .aggr_expr()
         .iter()
         .enumerate()
         .map(|(index, expr)| {
-            let call = resolve_aggregate_call(expr)?;
+            let call = resolve_aggregate_call(aggregate, index)?;
             let arg = &call.argument;
             let lowered_arg = prepared.arg_aliases.get(index).and_then(Option::as_ref).map_or_else(
                 || lower_physical_expr_with_bindings(arg, &frontend_schema, Some(&prepared.input.bindings)),
@@ -253,10 +341,21 @@ pub(super) fn lower_aggregate_spec(
                         )
                         .map(Some)
                 })?;
-            let function = if expr.is_distinct() { NativeAggregateFunction::NUnique } else { call.function };
+            let function = if expr.is_distinct() {
+                NativeAggregateFunction::NUnique
+            } else {
+                input_ordering.input_function(expr, call.function)
+            };
+            let row_position = prepared
+                .row_position
+                .as_ref()
+                .filter(|_| input_ordering.selects_by_number(expr, call.function))
+                .map(|position| NativeExpr::column(position.as_str()));
             Ok::<NativeAggregateExpr, LoweringFailure>(
                 NativeAggregateExpr::new(function, lowered_arg, expr.name())
                     .with_parameter(call.parameter)
+                    .with_ignore_nulls(call.ignore_nulls)
+                    .with_row_position(row_position)
                     .with_filter(lowered_filter),
             )
         })
@@ -341,6 +440,8 @@ pub(super) struct PreparedAggregateInput {
     group_aliases: Vec<Option<String>>,
     arg_aliases: Vec<Option<String>>,
     filter_aliases: Vec<Option<String>>,
+    /// The column [`number_input_rows`] added.
+    row_position: Option<String>,
 }
 
 /// Projects the columns an aggregate reads when it must compute a group key,
@@ -353,12 +454,11 @@ pub(super) fn prepare_aggregate_input(
     builder: &mut NativeQueryPlanBuilder,
     input: LoweredNativeInput,
     aggregate: &AggregateExec,
+    row_position: Option<String>,
 ) -> Result<PreparedAggregateInput, LoweringFailure> {
     let frontend_schema = aggregate.input().schema();
-    let args = aggregate
-        .aggr_expr()
-        .iter()
-        .map(|aggregate_expr| resolve_aggregate_call(aggregate_expr).map(|call| call.argument))
+    let args = (0..aggregate.aggr_expr().len())
+        .map(|index| resolve_aggregate_call(aggregate, index).map(|call| call.argument))
         .collect::<Result<Vec<_>, _>>()?;
     let input_columns = aggregate
         .group_expr()
@@ -432,11 +532,17 @@ pub(super) fn prepare_aggregate_input(
     let input = if projection.computes_nothing() {
         input
     } else {
+        if let Some(row_position) = &row_position {
+            let field =
+                input.schema.field_with_name(row_position).map_err(|_error| CapabilityReason::UnsupportedExpression)?;
+            projection.expressions.push(NativeExpr::column(row_position.as_str()));
+            projection.fields.push(field.clone());
+        }
         let schema = Arc::new(Schema::new(projection.fields));
         let node = builder.add_projection(input.node, projection_outputs(projection.expressions, &schema)?)?;
         LoweredNativeInput::with_bindings(node, schema, projection.bindings)
     };
-    Ok(PreparedAggregateInput { input, group_aliases, arg_aliases, filter_aliases })
+    Ok(PreparedAggregateInput { input, group_aliases, arg_aliases, filter_aliases, row_position })
 }
 
 fn input_column<'i>(

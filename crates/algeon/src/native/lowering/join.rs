@@ -7,7 +7,7 @@ use datafusion::{
     physical_expr::{PhysicalExpr, expressions::Column},
     physical_plan::{
         ExecutionPlan,
-        joins::{NestedLoopJoinExec, PartitionMode},
+        joins::{NestedLoopJoinExec, PartitionMode, utils::JoinFilter},
     },
 };
 use query_planning::{
@@ -26,7 +26,7 @@ use super::{
     expr::{collect_required_field_indices, lower_physical_expr_with_bindings, physical_expr_field},
     join_output::{
         JoinOutputRequests, cross_join_output_requests, datafusion_join_output_side, hash_join_output_requests,
-        nested_loop_join_output_requests,
+        native_join_output, nested_loop_join_output_requests,
     },
     join_residual::{JoinResidualMaterialization, LoweredJoinResidual, lower_join_filter},
     lower_native_input, projection_outputs,
@@ -34,13 +34,14 @@ use super::{
 use crate::{
     capability::CapabilityReason,
     native::{
-        ExpressionRejection, LoweringFailure, ParquetReadStrategyConfig,
-        expression_contract::validate_join_residual,
+        ExpressionRejection, LoweringFailure, LoweringRejection, ParquetReadStrategyConfig,
+        expression_contract::{RenderedSql, truncate_sql, validate_join_residual},
         normalize::{
             NormalizedNativeCrossJoin, NormalizedNativeHashJoin, NormalizedNativeInput, NormalizedNativeLiteralSource,
             NormalizedNativeNestedLoopJoin,
         },
     },
+    report::{NotInDefect, PlanBlocker, SubqueryValueDefect},
 };
 
 /// Native join shape after mapping DataFusion-only join variants to the native
@@ -111,23 +112,46 @@ impl CanonicalJoin {
         self.kind
     }
 
-    /// The native join type with its type-specific state. A mark join always
-    /// names its mark column in the lowered output.
+    /// Rejects the join of a subquery that native execution does not implement.
     ///
     /// Native null-aware execution implements a scalar `NOT IN`, an anti
-    /// join over one key. DataFusion also marks mark joins null-aware, and
-    /// plans a multi-column or correlated `NOT IN` as a null-aware join whose
-    /// value and correlation keys share `on`. Those decide NULL comparisons
-    /// per row and stay on DataFusion.
-    fn native_join_type(
+    /// join over one key. DataFusion plans a multi-column or correlated
+    /// `NOT IN` as a null-aware join whose value and correlation keys share
+    /// `on`, and an `IN` whose value can be NULL as a null-aware mark join.
+    /// Those decide NULL comparisons per row and stay on DataFusion. A native
+    /// mark join matches by equality keys alone.
+    fn reject_unsupported_subquery(
         self,
         null_aware: bool,
         key_count: usize,
-        mark_column: Option<&str>,
-    ) -> Result<NativeJoinType, LoweringFailure> {
-        if null_aware && (self.kind != CanonicalJoinKind::LeftAnti || key_count != 1) {
-            return Err(CapabilityReason::UnsupportedOperator.into());
+        filter: Option<&JoinFilter>,
+    ) -> Result<(), LoweringFailure> {
+        let condition = || filter.map(|filter| RenderedSql::of(filter.expression()).map(truncate_sql));
+        let blocker = if self.kind == CanonicalJoinKind::LeftMark {
+            let defect = if null_aware {
+                Some(SubqueryValueDefect::NullableIn)
+            } else if let Some(condition) = condition() {
+                Some(SubqueryValueDefect::Condition(condition))
+            } else {
+                (key_count == 0).then_some(SubqueryValueDefect::Uncorrelated)
+            };
+            defect.map(PlanBlocker::SubqueryValue)
+        } else if null_aware && key_count != 1 {
+            Some(PlanBlocker::NotIn(NotInDefect::SeveralKeys(key_count)))
+        } else if null_aware {
+            condition().map(|condition| PlanBlocker::NotIn(NotInDefect::Condition(condition)))
+        } else {
+            None
+        };
+        match blocker {
+            Some(blocker) => Err(LoweringRejection::blocked_by(CapabilityReason::UnsupportedOperator, blocker).into()),
+            None => Ok(()),
         }
+    }
+
+    /// The native join type with its type-specific state. A mark join always
+    /// names its mark column in the lowered output.
+    fn native_join_type(self, null_aware: bool, mark_column: Option<&str>) -> Result<NativeJoinType, LoweringFailure> {
         Ok(match self.kind {
             CanonicalJoinKind::Inner => NativeJoinType::Inner,
             CanonicalJoinKind::Left => NativeJoinType::Left,
@@ -426,11 +450,8 @@ pub(super) fn lower_hash_join_input(
     // key and residual materializations, then orders the inputs for the native spec.
     let canonical = canonical_join(join.join.join_type())?;
     let output_requests = hash_join_output_requests(join, required_output_fields)?;
-    let join_type = canonical.native_join_type(
-        join.join.null_aware,
-        join.join.on().len(),
-        output_requests.mark_column_name.as_deref(),
-    )?;
+    canonical.reject_unsupported_subquery(join.join.null_aware, join.join.on().len(), join.join.filter())?;
+    let join_type = canonical.native_join_type(join.join.null_aware, output_requests.mark_column_name.as_deref())?;
     let build_side = native_join_build_side(canonical, join.join.on().len(), join.join.filter().is_some());
     let residual = join
         .join
@@ -522,8 +543,8 @@ pub(super) fn lower_hash_join_input(
     if let Some(statistics) = datafusion_join_advisory_output_statistics(join.join) {
         spec = spec.with_advisory_output_statistics(statistics);
     }
-    if let Some(residual) = residual {
-        spec = spec.with_residual_predicate(residual.predicate);
+    if let Some(predicate) = residual.and_then(|residual| residual.predicate) {
+        spec = spec.with_residual_predicate(predicate);
     }
     if matches!(canonical.kind, CanonicalJoinKind::Inner | CanonicalJoinKind::Left)
         && let Some(bounded_side) = inferred_lookup_side
@@ -531,7 +552,13 @@ pub(super) fn lower_hash_join_input(
         spec = spec.with_at_most_one_match_per_bounded_row(bounded_side);
     }
     let node = builder.add_join(native_left.node, native_right.node, spec, Arc::clone(&output_columns.schema))?;
-    let output = LoweredNativeInput::with_bindings(node, output_columns.schema, output_columns.bindings);
+    let output = native_join_output(
+        builder,
+        node,
+        output_columns.schema,
+        output_columns.bindings,
+        output_columns.mark_output_index,
+    )?;
     if let Some(fetch) = join.fetch {
         let node = builder.add_limit(output.node, fetch)?;
         Ok(LoweredNativeInput::with_bindings(node, output.schema, output.bindings))
@@ -579,6 +606,7 @@ pub(super) fn lower_nested_loop_join_input(
     // joins, but has no equality keys. Cross joins are represented as keyless
     // native joins without residual predicates.
     let canonical = nested_loop_join_canonical(join, required_output_fields)?;
+    canonical.reject_unsupported_subquery(false, 0, join.join.filter())?;
     let residual = nested_loop_join_residual(join.join, canonical)?;
     let output_requests = nested_loop_join_output_requests(join, required_output_fields)?;
     let mut left_required = BTreeSet::<usize>::new();
@@ -630,19 +658,20 @@ pub(super) fn lower_nested_loop_join_input(
         (left, right)
     };
     let (native_left, native_right) = canonical.order_inputs(left, right);
-    let build_side = native_join_build_side(canonical, 0, residual.is_some());
-    let join_type = canonical.native_join_type(false, 0, output_columns.mark_column_name.as_deref())?;
+    let has_residual = residual.as_ref().is_some_and(|residual| residual.predicate.is_some());
+    let build_side = native_join_build_side(canonical, 0, has_residual);
+    let join_type = canonical.native_join_type(false, output_columns.mark_column_name.as_deref())?;
     let mut spec = NativeJoinSpec::new(join_type, Vec::new())
         .with_output_projection(output_columns.projection)
         .with_build_side(build_side);
     if let Some(statistics) = datafusion_join_advisory_output_statistics(join.join) {
         spec = spec.with_advisory_output_statistics(statistics);
     }
-    if let Some(residual) = residual {
-        spec = spec.with_residual_predicate(residual.predicate);
+    if let Some(predicate) = residual.and_then(|residual| residual.predicate) {
+        spec = spec.with_residual_predicate(predicate);
     }
     let node = builder.add_join(native_left.node, native_right.node, spec, Arc::clone(&output_columns.schema))?;
-    Ok(LoweredNativeInput::with_bindings(node, output_columns.schema, output_columns.bindings))
+    native_join_output(builder, node, output_columns.schema, output_columns.bindings, output_columns.mark_output_index)
 }
 
 pub(super) fn lower_cross_join_input(

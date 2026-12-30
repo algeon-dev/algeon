@@ -4,28 +4,6 @@ use algeon::cugraph_sql::GpuIslandHostBoundaryConfig;
 
 use super::{support::*, *};
 
-fn gpu_call(edges: &str, options: serde_json::Value) -> String {
-    gpu_call_with_relations(edges, serde_json::json!({}), options)
-}
-
-fn gpu_call_with_relations(edges: &str, side_relations: serde_json::Value, options: serde_json::Value) -> String {
-    let mut relations = serde_json::Map::new();
-    relations.insert("edges".to_string(), serde_json::json!({ "table": edges }));
-    if let Some(side_relations) = side_relations.as_object() {
-        relations.extend(side_relations.clone());
-    }
-    serde_json::json!({
-        "relations": relations,
-        "options": options,
-    })
-    .to_string()
-}
-
-async fn validate(ctx: &SessionContext, function: &str, edges: &str, options: serde_json::Value) -> RecordBatch {
-    let call = gpu_call(edges, options).replace('\'', "''");
-    validate_call(ctx, function, call).await
-}
-
 async fn validate_with_relations(
     ctx: &SessionContext,
     function: &str,
@@ -35,15 +13,6 @@ async fn validate_with_relations(
 ) -> RecordBatch {
     let call = gpu_call_with_relations(edges, side_relations, options).replace('\'', "''");
     validate_call(ctx, function, call).await
-}
-
-async fn validate_call(ctx: &SessionContext, function: &str, call: String) -> RecordBatch {
-    let sql = format!(
-        "SELECT valid, error_code, message, function_name, relations_resolved, normalized_call_json, \
-         output_schema_json, would_execute_gpu, details_json \
-         FROM gpu_validate_call('{function}', '{call}')"
-    );
-    single_batch(&ctx.sql(&sql).await.unwrap().collect().await.unwrap()).clone()
 }
 
 fn assert_validation_schema_matches(batch: &RecordBatch, actual: &Schema) {
@@ -395,7 +364,8 @@ async fn cugraph_validation_keeps_relation_aware_errors_structured() {
     let ctx = SessionContext::new_with_state(state);
     register_edge_memtable(&ctx, "edges", DataType::Int32, DataType::Int32, DataType::Float64);
     register_vertex_pair_memtable(&ctx, "candidate_pairs", DataType::Int32, DataType::Int32, false);
-    register_vertex_pair_memtable(&ctx, "bad_pairs", DataType::Int32, DataType::Int64, false);
+    register_vertex_pair_memtable(&ctx, "wide_pairs", DataType::Int32, DataType::Int64, false);
+    register_vertex_pair_memtable(&ctx, "bad_pairs", DataType::Int32, DataType::Utf8, false);
 
     let valid = validate_with_relations(
         &ctx,
@@ -407,6 +377,18 @@ async fn cugraph_validation_keeps_relation_aware_errors_structured() {
     .await;
     assert!(bool_value(&valid, 0, 0), "{}", string_value(&valid, 2, 0));
     assert!(string_value(&valid, 6, 0).contains(r#""similarity""#));
+
+    let widened = validate_with_relations(
+        &ctx,
+        "cugraph_jaccard",
+        "edges",
+        serde_json::json!({"vertex_pairs": {"table": "wide_pairs"}}),
+        serde_json::json!({}),
+    )
+    .await;
+    assert!(bool_value(&widened, 0, 0), "{}", string_value(&widened, 2, 0));
+    let fields = json_value(string_value(&widened, 6, 0));
+    assert_eq!([&fields["fields"][0]["data_type"], &fields["fields"][1]["data_type"]], ["Int64", "Int64"]);
 
     let invalid = validate_with_relations(
         &ctx,
@@ -460,8 +442,10 @@ async fn cugraph_validation_details_name_the_offending_argument_or_relation() {
     assert!(!bool_value(&personalization, 0, 0));
     assert!(string_value(&personalization, 2, 0).contains("'value'"));
     let details = json_value(string_value(&personalization, 8, 0));
-    assert_eq!(details["path"], "relations.personalization");
+    assert_eq!(string_value(&personalization, 1, 0), "column_not_found");
+    assert_eq!(details["path"], "relations.personalization.fields.value");
     assert_eq!(details["relation_role"], "personalization");
+    assert_eq!(details["remedy_code"], "provide_relation_column");
     assert!(details["personalization"]["resolved"].as_bool().unwrap());
 }
 
@@ -506,7 +490,7 @@ async fn cugraph_force_atlas2_validation_resolves_every_optional_relation_role()
     )
     .await;
     assert!(!bool_value(&missing_x, 0, 0));
-    assert_eq!(json_value(string_value(&missing_x, 8, 0))["path"], "relations.initial_positions");
+    assert_eq!(json_value(string_value(&missing_x, 8, 0))["path"], "relations.initial_positions.fields.x");
 }
 
 #[tokio::test]
@@ -610,7 +594,7 @@ async fn cugraph_validation_rejects_invalid_common_envelopes_before_graph_parsin
         .unwrap();
     let unknown = single_batch(&unknown);
     assert!(!bool_value(unknown, 0, 0));
-    assert_eq!(string_value(unknown, 1, 0), "unknown_function");
+    assert_eq!(string_value(unknown, 1, 0), "unknown_gpu_function");
     assert_eq!(string_value(unknown, 2, 0), "bfs");
 }
 
@@ -674,11 +658,7 @@ async fn cugraph_vertex_id_descriptors_match_registry_string_contracts() {
             .unwrap()
             .values()
             .flat_map(|schema| schema["fields"].as_array().unwrap())
-            .any(|field| {
-                field["data_type"]
-                    .as_str()
-                    .is_some_and(|data_type| data_type.split('|').any(|data_type| data_type == "Utf8"))
-            });
+            .any(|field| field["data_type"] == "Int32|Int64|Utf8");
         assert!(has_logical_output, "{}", definition.sql_function_name);
     }
 }

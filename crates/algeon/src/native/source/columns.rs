@@ -9,7 +9,7 @@ use datafusion::{
     datasource::physical_plan::{FileScanConfig, FileSource, ParquetSource},
     execution::object_store::ObjectStoreUrl,
     object_store::ObjectMeta,
-    physical_expr::{PhysicalExpr, expressions::Column, projection::ProjectionExprs},
+    physical_expr::{PhysicalExpr, expressions::Column, projection::ProjectionExprs, utils::collect_columns},
     physical_plan::filter::FilterExec,
 };
 use parquet::arrow::parquet_to_arrow_schema;
@@ -24,6 +24,7 @@ use query_planning::{
 use crate::{
     capability::CapabilityReason,
     native::{
+        expression_contract::resolve_column,
         footers::{FooterUnavailable, object_parquet_footer},
         pruning::{scan_predicate_is_dynamic_filter_hint, scan_predicate_without_dynamic_filter_hints},
         validate::collect_required_columns,
@@ -78,11 +79,13 @@ pub(in crate::native) struct NativeParquetColumnRequirements {
     pub(in crate::native) partition_column_indices: Vec<usize>,
     /// Required nullable table columns missing from the physical file schema.
     pub(in crate::native) missing_columns: Vec<NativeMissingColumn>,
-    /// DataFusion scan-output column names consumed by the lowered subtree.
+    /// DataFusion scan-output column indices consumed by the lowered subtree.
+    /// Two scan outputs can have one name: an outer join whose condition is
+    /// never true becomes a projection such as `id, NULL AS id`.
     ///
     /// This preserves the adapter-side view of the scan projection so later
     /// lowering can connect DataFusion expressions to native source columns.
-    pub(in crate::native) scan_output_columns: Vec<String>,
+    pub(in crate::native) scan_output_indices: BTreeSet<usize>,
 }
 
 impl NativeParquetColumnRequirements {
@@ -115,14 +118,18 @@ pub(in crate::native) fn required_parquet_column_requirements_for_scan_columns(
     let mut filter_columns: BTreeSet<String> = BTreeSet::new();
     let mut output_columns: BTreeSet<String> = BTreeSet::new();
     let mut ordered_output_columns = Vec::new();
-    let mut scan_output_columns: BTreeSet<String> = BTreeSet::new();
+    let mut scan_output_indices = required_scan_output_indices.iter().copied().collect::<BTreeSet<_>>();
 
     if filter.is_none() {
         collect_scan_predicate_source_columns(parquet_source, scan_projection, &table_schema, &mut filter_columns)?;
     }
     if let Some(filter) = filter {
         collect_source_required_columns(filter.predicate(), scan_projection, &table_schema, &mut filter_columns)?;
-        collect_required_columns(filter.predicate(), &scan_output_schema, &mut scan_output_columns)?;
+        for column in collect_columns(filter.predicate()) {
+            let column =
+                resolve_column(&column, &scan_output_schema).map_err(|rejection| rejection.capability_reason())?;
+            scan_output_indices.insert(column.index());
+        }
     }
 
     for index in required_scan_output_indices {
@@ -135,7 +142,6 @@ pub(in crate::native) fn required_parquet_column_requirements_for_scan_columns(
                 ordered_output_columns.push(column);
             }
         }
-        scan_output_columns.insert(field.name().clone());
     }
 
     let mut read_columns: BTreeSet<String> = BTreeSet::new();
@@ -179,7 +185,7 @@ pub(in crate::native) fn required_parquet_column_requirements_for_scan_columns(
         partition_columns,
         partition_column_indices,
         missing_columns,
-        scan_output_columns: scan_output_columns.into_iter().collect(),
+        scan_output_indices,
     })
 }
 

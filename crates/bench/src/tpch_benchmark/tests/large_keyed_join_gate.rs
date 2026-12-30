@@ -204,7 +204,7 @@ fn q07_large_partitioned_join_row() -> NativeJoinStrategyMetricRow {
         reusable_hash_join_rejected_reason: Some("build_side_too_large".to_string()),
         partitioned_hash_join_count: 1,
         join_gather_map_bytes: 4_496_849_296,
-        join_output_reservation_bytes: 17_017_774_876,
+        join_output_reservation_bytes: Some(17_017_774_876),
         join_output_rows: 562_106_162,
         join_output_bytes: 17_017_774_876,
         ..Default::default()
@@ -230,7 +230,7 @@ fn q07_large_residual_one_shot_join_row() -> NativeJoinStrategyMetricRow {
         one_shot_join_materialization_bytes: 17_017_774_876,
         one_shot_join_output_bytes: 17_017_774_876,
         join_gather_map_bytes: 4_496_849_296,
-        join_output_reservation_bytes: 17_017_774_876,
+        join_output_reservation_bytes: Some(17_017_774_876),
         join_output_rows: 562_106_162,
         join_output_bytes: 17_017_774_876,
         ..Default::default()
@@ -259,7 +259,7 @@ fn q07_large_partitioned_residual_join_row() -> NativeJoinStrategyMetricRow {
         partitioned_hash_join_count: 1,
         mixed_join_size_data_bytes: 3_033_771_680,
         join_gather_map_bytes: 4_496_849_296,
-        join_output_reservation_bytes: 17_017_774_876,
+        join_output_reservation_bytes: Some(17_017_774_876),
         join_output_rows: 562_106_162,
         join_output_bytes: 17_017_774_876,
         ..Default::default()

@@ -90,6 +90,12 @@ pub(in crate::exec) fn select_join_input(
     })
 }
 
+/// The key columns of a join input, one column per key. Two keys may read one
+/// column, and a frame needs distinct names, so each is named by its position.
+pub(in crate::exec) fn select_join_key_columns(frame: &DataFrame, keys: &[String]) -> cudf::Result<DataFrame> {
+    frame.select_as(keys.iter().enumerate().map(|(position, key)| (key.as_str(), position.to_string())))
+}
+
 /// Gathers the projected columns of both sides by their join indices and returns one frame
 /// in projection order, followed by the hidden order columns.
 ///

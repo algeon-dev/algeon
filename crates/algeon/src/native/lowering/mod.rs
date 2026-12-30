@@ -15,6 +15,7 @@ mod expr;
 mod join;
 mod join_output;
 mod join_residual;
+mod join_residual_case;
 mod naming;
 mod sort;
 mod source;
@@ -26,7 +27,10 @@ mod window;
 use std::{collections::BTreeSet, sync::Arc};
 
 pub(in crate::native) use aggregate::aggregate_input_demand;
-use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
+use arrow::{
+    datatypes::SchemaRef,
+    record_batch::{RecordBatch, RecordBatchOptions},
+};
 pub(in crate::native) use bindings::Demand;
 use bindings::{FieldBinding, LoweredNativeInput, RequiredFields, executable_schema_and_bindings, rename_field};
 use datafusion::{datasource::memory::MemorySourceConfig, physical_plan::ExecutionPlan};
@@ -226,6 +230,10 @@ fn lower_literal_source_input(
     };
 
     let (native_schema, source_bindings) = executable_schema_and_bindings(&source_schema, &RequiredFields::all())?;
+    let batches = batches
+        .into_iter()
+        .map(|batch| rename_literal_batch(batch, &source_schema, &native_schema))
+        .collect::<Result<Vec<_>, _>>()?;
     let source_node = builder
         .add_source(NativeSourceNode::LiteralBatch(NativeLiteralBatchSource::new(Arc::clone(&native_schema), batches)));
     let source_node = if let Some(fetch) = fetch {
@@ -235,6 +243,22 @@ fn lower_literal_source_input(
     };
     let source_input = LoweredNativeInput::with_bindings(source_node, Arc::clone(&native_schema), source_bindings);
     project_literal_output_columns(builder, source_input, required_output_fields)
+}
+
+/// `batch` with the column names of `native_schema`, which differ from those
+/// of `source_schema` when two columns share a name. A batch that does not
+/// have `source_schema` stays as it is, for the source contract to reject.
+fn rename_literal_batch(
+    batch: RecordBatch,
+    source_schema: &SchemaRef,
+    native_schema: &SchemaRef,
+) -> Result<RecordBatch, LoweringFailure> {
+    if source_schema == native_schema || batch.schema() != *source_schema {
+        return Ok(batch);
+    }
+    let rows = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(Arc::clone(native_schema), batch.columns().to_vec(), &rows)
+        .map_err(|_error| CapabilityReason::UnsupportedType.into())
 }
 
 fn project_memory_batch(batch: &RecordBatch, projection: &Option<Vec<usize>>) -> Result<RecordBatch, LoweringFailure> {

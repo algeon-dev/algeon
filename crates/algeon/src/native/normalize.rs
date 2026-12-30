@@ -8,15 +8,16 @@
 //! one. A rejection carries the candidate shape, the blocking operator, and
 //! what one partition would change.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
-use arrow::datatypes::{DataType, SchemaRef};
+use arrow::datatypes::DataType;
 use datafusion::{
     common::{NullHandling, ScalarValue},
     datasource::{memory::MemorySourceConfig, source::DataSourceExec},
     physical_expr::{
-        LexOrdering, PhysicalExpr,
+        LexOrdering, PhysicalExpr, PhysicalSortExpr,
         expressions::{CastExpr, Literal},
+        projection::{ProjectionExpr, ProjectionExprs, update_expr},
     },
     physical_plan::{
         ExecutionPlan, ExecutionPlanProperties, Partitioning,
@@ -43,11 +44,15 @@ use query_planning::{
 
 use crate::{
     capability::CapabilityReason,
-    native::validate::validate_sort_ordering,
+    native::{
+        ResultOrder, order_keys::window_numbers_planned_rows, pruning::scan_applies_its_own_predicate,
+        validate::validate_sort_ordering,
+    },
     native_exec::{
         gpu_resident_producer_hard_output_row_upper_bound, gpu_resident_producer_input_name,
         gpu_resident_producer_unique_output_key,
     },
+    physical_plan::DataFusionCpuBoundaryExec,
     report::{GpuCandidate, PlanBlocker, SinglePartitionOutcome, UNSUPPORTED_NATIVE_PLAN_OPERATOR, UnnestDefect},
 };
 
@@ -68,13 +73,26 @@ pub(in crate::native) use types::{
 /// tree. A rejection carries the candidate shape and the operator that blocked
 /// it. When the root itself has no native counterpart, the shape is the
 /// unsupported plan shape and the blocker keeps the root operator's name.
-pub(super) fn normalize_native_plan(plan: &dyn ExecutionPlan) -> Result<NormalizedNativePlan<'_>, NativePlanRejection> {
+pub(super) fn normalize_native_plan(
+    plan: &dyn ExecutionPlan,
+    result_order: ResultOrder,
+) -> Result<NormalizedNativePlan<'_>, NativePlanRejection> {
     let output_schema_fields = plan.schema().fields().len();
     let plan = peel_repartition(plan);
     let root_shape = if root_operator_is_normalized(plan) { plan.name() } else { UNSUPPORTED_NATIVE_PLAN_OPERATOR };
     let candidate = GpuCandidate::new(root_shape, output_schema_fields);
-    let input = normalize_native_input(plan, candidate, false)?;
+    let context = NormalizationContext { candidate, limits_read_order: result_order.limits_read_order() };
+    let input = normalize_native_input(plan, context, false)?;
     Ok(NormalizedNativePlan::new(input, output_schema_fields))
+}
+
+/// What the normalization of every operator of one plan shares.
+#[derive(Clone)]
+struct NormalizationContext {
+    /// The candidate that a rejection reports.
+    candidate: GpuCandidate,
+    /// Whether a limit keeps the first rows of the order DataFusion planned.
+    limits_read_order: bool,
 }
 
 fn root_operator_is_normalized(plan: &dyn ExecutionPlan) -> bool {
@@ -100,31 +118,114 @@ fn root_operator_is_normalized(plan: &dyn ExecutionPlan) -> bool {
         || gpu_resident_producer_input_name(plan).is_some()
 }
 
-/// A hash join at the root that stops after `fetch` rows emits them in probe
-/// order, which DataFusion reports as the plan's ordering. The native join
-/// does not keep probe order, so the fetch becomes a sort by that ordering
-/// followed by the fetch.
-pub(super) fn make_declared_ordered_hash_join_fetch_explicit<'a>(
+/// `normalized` with the row order DataFusion planned for `plan`, the plan it
+/// was normalized from. The sort goes above the native operator that loses the
+/// order, where the rows still have every key, also one that the output lacks
+/// or reports as a coarser value: `SELECT date_trunc('day', ts) ... ORDER BY ts`
+/// reports an order by day only.
+pub(super) fn restore_result_order<'a>(
     normalized: NormalizedNativePlan<'a>,
-    ordering: Option<&'a LexOrdering>,
-    output_schema: SchemaRef,
+    plan: &'a dyn ExecutionPlan,
 ) -> NormalizedNativePlan<'a> {
     let output_schema_fields = normalized.candidate.output_schema_fields;
-    match (ordering, normalized.input) {
-        (Some(ordering), NormalizedNativeInput::HashJoin(mut join)) if join.fetch.is_some() => {
-            let fetch = join.fetch.take();
-            NormalizedNativePlan::new(
-                NormalizedNativeInput::Sort(NormalizedNativeSort {
-                    origin: NormalizedNativeSortOrigin::DeclaredOutputOrdering,
-                    sort: NormalizedNativeSortExprs::from_ordering(ordering, Arc::clone(&output_schema), output_schema),
-                    fetch,
-                    input: Box::new(NormalizedNativeInput::HashJoin(join)),
-                }),
-                output_schema_fields,
-            )
-        },
-        (_, input) => NormalizedNativePlan { candidate: normalized.candidate, input },
+    let mut input = normalized.input;
+    restore_row_order(&mut input, plan, None, &[]);
+    NormalizedNativePlan::new(input, output_schema_fields)
+}
+
+/// A sort that [`restore_row_order`] added.
+struct RestoredOrder {
+    /// The sort also applies the requested fetch.
+    fetched: bool,
+}
+
+/// Makes the native rows of `input` follow the order DataFusion planned for
+/// `rows`, the plan it was normalized from. Returns `None` when they already do
+/// or when DataFusion planned no order.
+///
+/// DataFusion plans no sort where a declared or established order survives, as
+/// through its `DISTINCT` or the probe side of its hash join. A native operator
+/// that does not keep the order gets that sort above it, below any projection
+/// that drops a key. With only projections in between, the sort takes `fetch`.
+///
+/// `window_keys` are the keys of the windows above, over the columns of `rows`.
+/// After a join on `d.did = q.id`, DataFusion states the order by `d.did` for a
+/// window over `q.id`. The native window needs the column it reads, so the sort
+/// names that one.
+fn restore_row_order<'a>(
+    input: &mut NormalizedNativeInput<'a>,
+    rows: &'a dyn ExecutionPlan,
+    fetch: Option<NativeLimitSpec>,
+    window_keys: &[Arc<dyn PhysicalExpr>],
+) -> Option<RestoredOrder> {
+    if input.keeps_row_order() || !plan_rows_are_ordered(rows) {
+        return None;
     }
+    let below = match input {
+        NormalizedNativeInput::Projection(node) => {
+            let keys = keys_below_projection(window_keys, node.projection.expr());
+            Some((&mut node.input, node.projection.input().as_ref(), fetch, keys))
+        },
+        NormalizedNativeInput::Filter(node) => {
+            let below = node.filter.input();
+            let keys = match node.filter.projection().as_deref() {
+                Some(outputs) => {
+                    let outputs = ProjectionExprs::from_indices(outputs, below.schema().as_ref());
+                    keys_below_projection(window_keys, outputs.as_ref())
+                },
+                None => window_keys.to_vec(),
+            };
+            Some((&mut node.input, below.as_ref(), None, keys))
+        },
+        NormalizedNativeInput::Unnest(node) => Some((&mut node.input, node.unnest.input().as_ref(), None, Vec::new())),
+        // A window that does not read its partitions in the planned order sorts
+        // its input by its own keys, so the planned order goes above it.
+        NormalizedNativeInput::Window(node) if node.window.reads_sorted_input() => {
+            // A window appends its outputs, so a key above it has the same
+            // position below. The keys above come first: a projection between
+            // two windows can drop a column that only the lower one names, and
+            // the lower one reads the sort directly.
+            let keys = node.window.window_expr().iter().flat_map(|expr| {
+                expr.partition_by().iter().chain(expr.order_by().iter().map(|key| &key.expr)).cloned()
+            });
+            let keys = window_keys.iter().cloned().chain(keys).collect();
+            Some((&mut node.input, node.window.input(), None, keys))
+        },
+        _ => None,
+    };
+    if let Some((input, rows, fetch, keys)) = below
+        && let Some(restored) = restore_row_order(input, rows, fetch, &keys)
+    {
+        return Some(restored);
+    }
+    let ordering = ordering_over_keys(rows, window_keys)?;
+    *input = NormalizedNativeInput::Sort(NormalizedNativeSort {
+        origin: NormalizedNativeSortOrigin::PlannedRowOrder,
+        sort: NormalizedNativeSortExprs::from_ordering(Cow::Owned(ordering), rows.schema(), rows.schema()),
+        fetch,
+        input: Box::new(input.clone()),
+    });
+    Some(RestoredOrder { fetched: fetch.is_some() })
+}
+
+/// `keys` over the input of a projection with the outputs `outputs`.
+fn keys_below_projection(keys: &[Arc<dyn PhysicalExpr>], outputs: &[ProjectionExpr]) -> Vec<Arc<dyn PhysicalExpr>> {
+    keys.iter().filter_map(|key| update_expr(key, outputs, true).ok().flatten()).collect()
+}
+
+/// The order of `rows`, with each key that equals one of `keys` in every row
+/// stated as that one.
+fn ordering_over_keys(rows: &dyn ExecutionPlan, keys: &[Arc<dyn PhysicalExpr>]) -> Option<LexOrdering> {
+    let ordering = rows.properties().output_ordering()?;
+    let equal = rows.properties().equivalence_properties().eq_group();
+    let normalized = keys.iter().map(|key| equal.normalize_expr(Arc::clone(key))).collect::<Vec<_>>();
+    let stated = ordering.iter().map(|planned| {
+        let canonical = equal.normalize_expr(Arc::clone(&planned.expr));
+        let position = normalized.iter().position(|key| key.eq(&canonical));
+        let expr = position.map_or(&planned.expr, |position| &keys[position]);
+        PhysicalSortExpr::new(Arc::clone(expr), planned.options)
+    });
+    LexOrdering::new(stated)
 }
 
 /// Normalizes a merge of sorted partitions. One native sort over the
@@ -134,10 +235,10 @@ pub(super) fn make_declared_ordered_hash_join_fetch_explicit<'a>(
 /// more rows than each partition kept.
 fn normalize_sort_preserving_merge<'a>(
     merge: &'a SortPreservingMergeExec,
-    candidate: GpuCandidate,
+    context: NormalizationContext,
 ) -> Result<NormalizedNativeInput<'a>, NativePlanRejection> {
     let unsupported = || NativePlanRejection {
-        candidate: candidate.clone(),
+        candidate: context.candidate.clone(),
         reason: CapabilityReason::NativeSortPreservingMergeUnsupported,
         blocker: Box::new(PlanBlocker::Operator(merge.name().to_string())),
         single_partition: merge_single_partition_outcome(merge),
@@ -154,14 +255,18 @@ fn normalize_sort_preserving_merge<'a>(
             _ => {},
         }
         if projection.is_some() || merge.expr() == sort.expr() {
-            let sorted = normalize_native_input(merge.input().as_ref(), candidate, true)?;
-            return Ok(with_merge_fetch(sorted, merge_fetch));
+            let sorted = normalize_native_input(merge.input().as_ref(), context, true)?;
+            return Ok(with_merge_fetch(sorted, merge_fetch, merge.input().as_ref()));
         }
     }
-    let input = normalize_native_input(merge.input().as_ref(), candidate, true)?;
+    let input = normalize_native_input(merge.input().as_ref(), context, true)?;
     Ok(NormalizedNativeInput::Sort(NormalizedNativeSort {
         origin: NormalizedNativeSortOrigin::SortPreservingMerge,
-        sort: NormalizedNativeSortExprs::from_ordering(merge.expr(), merge.input().schema(), merge.schema()),
+        sort: NormalizedNativeSortExprs::from_ordering(
+            Cow::Borrowed(merge.expr()),
+            merge.input().schema(),
+            merge.schema(),
+        ),
         fetch: merge_fetch,
         input: Box::new(input),
     }))
@@ -172,7 +277,7 @@ fn normalize_sort_preserving_merge<'a>(
 /// plans one sort over one partition, which lowers when native sort validation
 /// accepts the merge's keys.
 fn merge_single_partition_outcome(merge: &SortPreservingMergeExec) -> SinglePartitionOutcome {
-    if reads_union_branches(merge.input().as_ref())
+    if reads_fixed_partitions(merge.input().as_ref())
         || validate_sort_ordering(merge.expr(), &merge.input().schema()).is_err()
     {
         SinglePartitionOutcome::StillRejected
@@ -185,7 +290,11 @@ fn merge_single_partition_outcome(merge: &SortPreservingMergeExec) -> SinglePart
 /// least as many rows per partition as the merge returns, so the merge fetch
 /// replaces the sort's own. A projection between them keeps the fetch above
 /// it.
-fn with_merge_fetch(sorted: NormalizedNativeInput<'_>, fetch: Option<NativeLimitSpec>) -> NormalizedNativeInput<'_> {
+fn with_merge_fetch<'a>(
+    sorted: NormalizedNativeInput<'a>,
+    fetch: Option<NativeLimitSpec>,
+    merged: &'a dyn ExecutionPlan,
+) -> NormalizedNativeInput<'a> {
     match sorted {
         NormalizedNativeInput::Sort(mut sort) => {
             sort.origin = NormalizedNativeSortOrigin::SortPreservingMergeOverSort { sort_fetch: sort.fetch.is_some() };
@@ -199,7 +308,7 @@ fn with_merge_fetch(sorted: NormalizedNativeInput<'_>, fetch: Option<NativeLimit
                 sort.fetch = None;
             }
             match fetch {
-                Some(fetch) => with_limit("SortPreservingMergeExec(fetch)", projected, fetch, true),
+                Some(fetch) => with_limit("SortPreservingMergeExec(fetch)", projected, fetch, Some(merged)),
                 None => projected,
             }
         },
@@ -207,15 +316,19 @@ fn with_merge_fetch(sorted: NormalizedNativeInput<'_>, fetch: Option<NativeLimit
 }
 
 /// `spec` applied to `input`: folded into a sort's fetch or an inner limit,
-/// otherwise a new limit node named after `operator`. `input_ordered` says
-/// whether the limit's input rows are ordered (`plan_rows_are_ordered`), so
-/// the limit keeps the first rows in that order.
+/// otherwise a new limit node named after `operator`. `rows` is the plan whose
+/// first rows the limit keeps, or `None` when any rows satisfy it.
 fn with_limit<'a>(
     operator: &'static str,
-    input: NormalizedNativeInput<'a>,
+    mut input: NormalizedNativeInput<'a>,
     spec: NativeLimitSpec,
-    input_ordered: bool,
+    rows: Option<&'a dyn ExecutionPlan>,
 ) -> NormalizedNativeInput<'a> {
+    let restored = rows.and_then(|rows| restore_row_order(&mut input, rows, Some(spec), &[]));
+    if restored.is_some_and(|restored| restored.fetched) {
+        return input;
+    }
+    let input_ordered = rows.is_some_and(plan_rows_are_ordered);
     match input {
         NormalizedNativeInput::Sort(mut sort) => {
             sort.fetch = Some(sort.fetch.map_or(spec, |inner| compose_limits(inner, spec)));
@@ -304,39 +417,40 @@ fn partition_preserving_sort_is_supported(sort: &SortExec, allow_multi_partition
 
 fn normalize_native_input(
     plan: &dyn ExecutionPlan,
-    candidate: GpuCandidate,
+    context: NormalizationContext,
     allow_ordered_multi_partition_memory_source: bool,
 ) -> Result<NormalizedNativeInput<'_>, NativePlanRejection> {
+    let limits_read_order = context.limits_read_order;
     // A repartition above a fetch-limited coalesce redistributes the limited
     // rows without changing them, so the limit is found after peeling it.
     let plan = peel_repartition(plan);
     if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>()
         && let Some(fetch) = coalesce.fetch()
     {
-        let input = normalize_native_input(coalesce.input().as_ref(), candidate, false)?;
+        let input = normalize_native_input(coalesce.input().as_ref(), context, false)?;
         // Coalescing partitions keeps no order, so any rows satisfy the fetch.
-        return Ok(with_limit("GlobalLimitExec", input, NativeLimitSpec::fetch(fetch), false));
+        return Ok(with_limit("GlobalLimitExec", input, NativeLimitSpec::fetch(fetch), None));
     }
     if let Some(merge) = plan.downcast_ref::<SortPreservingMergeExec>() {
-        return normalize_sort_preserving_merge(merge, candidate);
+        return normalize_sort_preserving_merge(merge, context);
     }
     if let Some(limit) = plan.downcast_ref::<LocalLimitExec>() {
         // A local limit keeps `fetch` rows of every partition; over one
         // partition that is the global fetch the native plan applies.
         if limit.input().output_partitioning().partition_count() != 1 {
             return Err(NativePlanRejection {
-                candidate,
+                candidate: context.candidate,
                 reason: CapabilityReason::NativeLocalLimitPartitionUnsupported,
                 blocker: Box::new(PlanBlocker::Operator(limit.name().to_string())),
                 single_partition: SinglePartitionOutcome::Lowers,
             });
         }
-        let input = normalize_native_input(limit.input().as_ref(), candidate, false)?;
+        let input = normalize_native_input(limit.input().as_ref(), context, false)?;
         return Ok(with_limit(
             "LocalLimitExec",
             input,
             NativeLimitSpec::fetch(limit.fetch()),
-            plan_rows_are_ordered(limit.input().as_ref()),
+            limits_read_order.then(|| limit.input().as_ref()),
         ));
     }
 
@@ -346,10 +460,11 @@ fn normalize_native_input(
             filter.fetch().is_none() && allow_ordered_multi_partition_memory_source;
         let normalized = if let Some(source_exec) = input.downcast_ref::<DataSourceExec>()
             && !data_source_is_memory(source_exec)
+            && !scan_applies_its_own_predicate(source_exec, filter)
         {
             NormalizedNativeInput::Source(NormalizedNativeSource { scan: source_exec, filter: Some(filter) })
         } else {
-            let input = normalize_native_input(input, candidate, child_allows_ordered_multi_partition_memory_source)?;
+            let input = normalize_native_input(input, context, child_allows_ordered_multi_partition_memory_source)?;
             NormalizedNativeInput::Filter(NormalizedNativeFilter { filter, input: Box::new(input) })
         };
         // DataFusion's limit pushdown gives a filter with several partitions
@@ -360,7 +475,7 @@ fn normalize_native_input(
                 "GlobalLimitExec",
                 normalized,
                 NativeLimitSpec::fetch(fetch),
-                plan_rows_are_ordered(filter),
+                limits_read_order.then_some(filter),
             ));
         }
         return Ok(normalized);
@@ -371,7 +486,7 @@ fn normalize_native_input(
                 && ordered_multi_partition_memory_source_is_unsupported(source_exec)
             {
                 return Err(NativePlanRejection {
-                    candidate,
+                    candidate: context.candidate,
                     reason: CapabilityReason::NativeOrderedOutputUnsupported,
                     blocker: Box::new(PlanBlocker::Operator(source_exec.name().to_string())),
                     single_partition: SinglePartitionOutcome::Lowers,
@@ -399,11 +514,8 @@ fn normalize_native_input(
         if projection_is_list_literal_row(projection) {
             return Ok(NormalizedNativeInput::LiteralSource(NormalizedNativeLiteralSource::ListLiteralRow(projection)));
         }
-        let input = normalize_native_input(
-            projection.input().as_ref(),
-            candidate,
-            allow_ordered_multi_partition_memory_source,
-        )?;
+        let input =
+            normalize_native_input(projection.input().as_ref(), context, allow_ordered_multi_partition_memory_source)?;
         return Ok(NormalizedNativeInput::Projection(NormalizedNativeProjection {
             projection,
             input: Box::new(input),
@@ -414,19 +526,19 @@ fn normalize_native_input(
         // `input_ordered` keeps the sort an offset depends on. DataFusion
         // plans that sort even when a projection hides its keys
         // (apache/datafusion#26488).
-        let input = normalize_native_input(limit.input().as_ref(), candidate, false)?;
+        let input = normalize_native_input(limit.input().as_ref(), context, false)?;
         return Ok(with_limit(
             "GlobalLimitExec",
             input,
             NativeLimitSpec::new(limit.skip(), limit.fetch()),
-            plan_rows_are_ordered(limit.input().as_ref()),
+            limits_read_order.then(|| limit.input().as_ref()),
         ));
     }
     if let Some(aggregate) = plan.downcast_ref::<AggregateExec>() {
-        let aggregate_peel = peel_distributed_aggregate_pair_if_present(aggregate, candidate.clone())?;
+        let aggregate_peel = peel_distributed_aggregate_pair_if_present(aggregate, context.candidate.clone())?;
         let (pre_aggregate_projection, aggregate_input) =
             peel_root_projection(aggregate_peel.aggregate.input().as_ref());
-        let input = normalize_native_input(peel_repartition(aggregate_input), candidate, false)?;
+        let input = normalize_native_input(peel_repartition(aggregate_input), context, false)?;
         return Ok(NormalizedNativeInput::Aggregate(NormalizedNativeAggregate {
             aggregate: aggregate_peel.aggregate,
             pre_aggregate_projection,
@@ -440,13 +552,13 @@ fn normalize_native_input(
     if let Some(sort) = plan.downcast_ref::<SortExec>() {
         if !partition_preserving_sort_is_supported(sort, allow_ordered_multi_partition_memory_source) {
             return Err(NativePlanRejection {
-                candidate,
+                candidate: context.candidate,
                 reason: CapabilityReason::NativePartitionPreservingSortUnsupported,
                 blocker: Box::new(PlanBlocker::Operator(sort.name().to_string())),
                 single_partition: SinglePartitionOutcome::Lowers,
             });
         }
-        let input = normalize_native_input(sort.input().as_ref(), candidate, true)?;
+        let input = normalize_native_input(sort.input().as_ref(), context, true)?;
         return Ok(NormalizedNativeInput::Sort(NormalizedNativeSort {
             origin: NormalizedNativeSortOrigin::Sort,
             sort: NormalizedNativeSortExprs::from_sort_exec(sort),
@@ -455,42 +567,46 @@ fn normalize_native_input(
         }));
     }
     if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
-        let input = normalize_native_input(window.input().as_ref(), candidate, true)?;
+        let mut input = normalize_native_input(window.input().as_ref(), context, true)?;
+        if window_numbers_planned_rows(window) {
+            restore_row_order(&mut input, window.input().as_ref(), None, &[]);
+        }
         return Ok(NormalizedNativeInput::Window(NormalizedNativeWindow {
             window: NormalizedNativeWindowExec::Unbounded(window),
             input: Box::new(input),
         }));
     }
     if let Some(window) = plan.downcast_ref::<BoundedWindowAggExec>() {
-        let input = normalize_native_input(window.input().as_ref(), candidate, true)?;
+        let mut input = normalize_native_input(window.input().as_ref(), context, true)?;
+        if window_numbers_planned_rows(window) {
+            restore_row_order(&mut input, window.input().as_ref(), None, &[]);
+        }
         return Ok(NormalizedNativeInput::Window(NormalizedNativeWindow {
             window: NormalizedNativeWindowExec::Bounded(window),
             input: Box::new(input),
         }));
     }
     if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
-        let left = normalize_native_input(
-            join.left().as_ref(),
-            candidate.clone(),
-            allow_ordered_multi_partition_memory_source,
-        )?;
+        let left =
+            normalize_native_input(join.left().as_ref(), context.clone(), allow_ordered_multi_partition_memory_source)?;
         let right =
-            normalize_native_input(join.right().as_ref(), candidate, allow_ordered_multi_partition_memory_source)?;
-        return Ok(NormalizedNativeInput::HashJoin(NormalizedNativeHashJoin {
-            join,
-            fetch: join.fetch().map(NativeLimitSpec::fetch),
-            left: Box::new(left),
-            right: Box::new(right),
-        }));
+            normalize_native_input(join.right().as_ref(), context, allow_ordered_multi_partition_memory_source)?;
+        let normalized = NormalizedNativeHashJoin { join, fetch: None, left: Box::new(left), right: Box::new(right) };
+        let Some(fetch) = join.fetch().map(NativeLimitSpec::fetch) else {
+            return Ok(NormalizedNativeInput::HashJoin(normalized));
+        };
+        let mut ordered = NormalizedNativeInput::HashJoin(normalized.clone());
+        let restored = limits_read_order.then(|| restore_row_order(&mut ordered, join, Some(fetch), &[])).flatten();
+        return Ok(match restored {
+            Some(_) => ordered,
+            None => NormalizedNativeInput::HashJoin(NormalizedNativeHashJoin { fetch: Some(fetch), ..normalized }),
+        });
     }
     if let Some(join) = plan.downcast_ref::<CrossJoinExec>() {
-        let left = normalize_native_input(
-            join.left().as_ref(),
-            candidate.clone(),
-            allow_ordered_multi_partition_memory_source,
-        )?;
+        let left =
+            normalize_native_input(join.left().as_ref(), context.clone(), allow_ordered_multi_partition_memory_source)?;
         let right =
-            normalize_native_input(join.right().as_ref(), candidate, allow_ordered_multi_partition_memory_source)?;
+            normalize_native_input(join.right().as_ref(), context, allow_ordered_multi_partition_memory_source)?;
         return Ok(NormalizedNativeInput::CrossJoin(NormalizedNativeCrossJoin {
             join,
             left: Box::new(left),
@@ -498,13 +614,10 @@ fn normalize_native_input(
         }));
     }
     if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() {
-        let left = normalize_native_input(
-            join.left().as_ref(),
-            candidate.clone(),
-            allow_ordered_multi_partition_memory_source,
-        )?;
+        let left =
+            normalize_native_input(join.left().as_ref(), context.clone(), allow_ordered_multi_partition_memory_source)?;
         let right =
-            normalize_native_input(join.right().as_ref(), candidate, allow_ordered_multi_partition_memory_source)?;
+            normalize_native_input(join.right().as_ref(), context, allow_ordered_multi_partition_memory_source)?;
         return Ok(NormalizedNativeInput::NestedLoopJoin(NormalizedNativeNestedLoopJoin {
             join,
             left: Box::new(left),
@@ -516,7 +629,7 @@ fn normalize_native_input(
             Ok(native) => native,
             Err(defect) => {
                 return Err(NativePlanRejection {
-                    candidate,
+                    candidate: context.candidate,
                     reason: CapabilityReason::UnsupportedOperator,
                     blocker: Box::new(PlanBlocker::Unnest(defect)),
                     single_partition: SinglePartitionOutcome::StillRejected,
@@ -524,7 +637,7 @@ fn normalize_native_input(
             },
         };
         let input =
-            normalize_native_input(unnest.input().as_ref(), candidate, allow_ordered_multi_partition_memory_source)?;
+            normalize_native_input(unnest.input().as_ref(), context, allow_ordered_multi_partition_memory_source)?;
         return Ok(NormalizedNativeInput::Unnest(NormalizedNativeUnnest {
             unnest,
             list_index,
@@ -542,15 +655,19 @@ fn normalize_native_input(
             .inputs()
             .iter()
             .map(|input| {
-                normalize_native_input(input.as_ref(), candidate.clone(), allow_ordered_multi_partition_memory_source)
+                normalize_native_input(input.as_ref(), context.clone(), allow_ordered_multi_partition_memory_source)
             })
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(NormalizedNativeInput::Union(NormalizedNativeUnion { union, inputs }));
     }
+    let blocker = match plan.downcast_ref::<DataFusionCpuBoundaryExec>() {
+        Some(boundary) => PlanBlocker::MetadataFunction(boundary.function()),
+        None => PlanBlocker::Operator(plan.name().to_string()),
+    };
     Err(NativePlanRejection {
-        candidate,
+        candidate: context.candidate,
         reason: CapabilityReason::UnsupportedOperator,
-        blocker: Box::new(PlanBlocker::Operator(plan.name().to_string())),
+        blocker: Box::new(blocker),
         single_partition: SinglePartitionOutcome::Lowers,
     })
 }
@@ -594,27 +711,31 @@ fn peel_repartition(plan: &dyn ExecutionPlan) -> &dyn ExecutionPlan {
     }
 }
 
-/// Whether `stage` delivers the branches of a `UnionExec` as separate
-/// partitions to the operator above it. Each branch stays a partition at any
-/// `datafusion.execution.target_partitions`. An aggregate over a union keeps
-/// its partial and final stages at one partition, and a sort over a union keeps
-/// the merge of its sorted partitions.
+/// Whether `stage` delivers partitions that DataFusion keeps at any
+/// `datafusion.execution.target_partitions` to the operator above it: the
+/// branches of a `UnionExec`, or the partitions of an in-memory table. An
+/// aggregate over them keeps its partial and final stages at one partition, and
+/// a sort keeps the merge of its sorted partitions.
 ///
-/// The search follows the inputs of `stage` down to a union. A merge of
+/// The search follows the inputs of `stage` down to such a source. A merge of
 /// partitions or a hash repartition on the way ends that path: the partitions
 /// below no longer reach the operator above. DataFusion also merges the
 /// collected side of a join, so a union there ends at the merge and only a
 /// union on the probe side counts. An `InterleaveExec` is not such a union:
 /// each of its partitions combines the same hash partition of every input.
-fn reads_union_branches(stage: &dyn ExecutionPlan) -> bool {
+fn reads_fixed_partitions(stage: &dyn ExecutionPlan) -> bool {
     stage.is::<UnionExec>()
+        || stage
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|source| source.data_source().downcast_ref::<MemorySourceConfig>())
+            .is_some_and(|memory| memory.partitions().len() > 1)
         || stage.children().into_iter().any(|input| {
             let ends_partitions = input.is::<CoalescePartitionsExec>()
                 || input.is::<SortPreservingMergeExec>()
                 || input
                     .downcast_ref::<RepartitionExec>()
                     .is_some_and(|repartition| matches!(repartition.partitioning(), Partitioning::Hash(..)));
-            !ends_partitions && reads_union_branches(input.as_ref())
+            !ends_partitions && reads_fixed_partitions(input.as_ref())
         })
 }
 

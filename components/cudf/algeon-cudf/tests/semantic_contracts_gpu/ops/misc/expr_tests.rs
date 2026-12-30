@@ -13,7 +13,7 @@ use arrow::{
     record_batch::RecordBatch,
 };
 use cudf::{
-    DataFrame, DataType, ErrorCode, ErrorKind, Exec, ExecutionBudgetRequest, Runtime, ScalarValue, Series,
+    CudfType, DataFrame, DataType, ErrorCode, ErrorKind, Exec, ExecutionBudgetRequest, Runtime, ScalarValue, Series,
     StringSliceOptions, TimestampResolution, TypeId,
     core::error::{FactKeyName, FactValue},
     ops::{
@@ -721,6 +721,193 @@ fn pow_builder_scalar_without_lit() {
     assert_eq!(eval_f64(col("x").pow(2.0f64).alias("sq"), &df), vec![4.0, 9.0, 16.0]);
 }
 
+fn pow_checked_fails_only_for_a_valid_zero_base_with_a_negative_exponent() {
+    let pair = |bases: &[f64], exponents: &[f64], valid: &[bool]| {
+        DataFrame::from_series([
+            ("x", nullable_series::<f64>("x", bases, valid).unwrap()),
+            ("e", series::<f64>("e", exponents).unwrap()),
+        ])
+        .unwrap()
+    };
+    let power = || col("x").pow_checked(col("e"));
+
+    for zero in [0.0, -0.0] {
+        let df = pair(&[2.0, zero], &[-1.0, -2.0], &[true, true]);
+        // `pow` keeps the IEEE infinity that `pow_checked` rejects.
+        assert_eq!(eval_f64(col("x").pow(col("e")), &df), vec![0.5, f64::INFINITY]);
+        for expr in [power(), col("x").pow_checked(lit(-1.0f64)), lit(zero).pow_checked(col("e"))] {
+            let error = expr.eval(&df).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::DivisionByZero);
+            assert_eq!(error.detail_value("reason"), Some("zero_to_negative_power"));
+        }
+    }
+
+    // A zero base and a negative exponent on different rows, or under a null, do not fail.
+    let apart = pair(&[0.0, 2.0, 0.0, 0.0], &[3.0, -1.0, f64::NAN, -1.0], &[true, true, true, false]);
+    let values = eval(power(), &apart).to_optional_vec::<f64>().unwrap();
+    assert_eq!(values[..2], [Some(0.0), Some(0.5)]);
+    assert!(values[2].unwrap().is_nan());
+    assert_eq!(values[3], None);
+    assert_eq!(
+        eval(col("x").pow_checked(lit(2.0f64)), &apart).to_optional_vec::<f64>().unwrap(),
+        vec![Some(0.0), Some(4.0), Some(0.0), None]
+    );
+    assert_eq!(eval(col("x").pow_checked(lit(-1.0f64)), &f64_df("x", &[])).len(), 0);
+
+    let error = col("x").pow_checked(lit(2.0f64)).eval(&i32_df("x", &[2])).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::TypeMismatch);
+}
+
+fn is_distinct_from_takes_every_nan_as_one_value() {
+    fn check<T>(name: &str, [zero, negative_zero, one, nan, other_nan]: [T; 5])
+    where T: CudfType + Into<ScalarValue> {
+        // Two nulls over different values, one null, equal values, both zeros, unequal
+        // values, two NaN of one and of two bit patterns, and a NaN beside a value and a null.
+        let left = [one, one, one, zero, one, nan, nan, nan, nan];
+        let right = [nan, one, one, negative_zero, zero, nan, other_nan, one, one];
+        let left_valid = [false, false, true, true, true, true, true, true, true];
+        let right_valid = [false, true, true, true, true, true, true, true, false];
+        let df = DataFrame::from_series([
+            ("l", nullable_series::<T>("l", &left, &left_valid).unwrap()),
+            ("r", nullable_series::<T>("r", &right, &right_valid).unwrap()),
+        ])
+        .unwrap();
+        let not_distinct = [true, false, true, true, false, true, true, false, false];
+        let is_nan = [false, false, false, false, false, true, true, true, true];
+        let is_one = [false, false, true, false, true, false, false, false, false];
+        for (rhs, same) in [(col("r"), not_distinct), (lit(other_nan), is_nan), (lit(one), is_one)] {
+            assert_eq!(eval_bool(col("l").is_not_distinct_from(rhs.clone()), &df), same, "{name}");
+            assert_eq!(eval_bool(col("l").is_distinct_from(rhs), &df), same.map(|same| !same), "{name}");
+        }
+        assert_eq!(
+            eval_bool(lit(nan).is_not_distinct_from(col("r")), &df),
+            [false, false, false, false, false, true, true, false, false],
+            "{name}"
+        );
+    }
+    check("f32", [0.0f32, -0.0, 1.0, f32::NAN, f32::from_bits(0xffc0_0001)]);
+    check("f64", [0.0f64, -0.0, 1.0, f64::NAN, f64::from_bits(0xfff8_0000_0000_0001)]);
+
+    let df = nullable_i32_df("x", &[1, 2, 3], &[true, true, false]);
+    assert_eq!(eval_bool(col("x").is_distinct_from(lit(2i32)), &df), [true, false, true]);
+    assert_eq!(eval_bool(col("x").is_not_distinct_from(col("x")), &df), [true, true, true]);
+}
+
+/// The device `pow` returns a neighbour of several of these results, such as
+/// 2047.9999999999998 for `2^11`. The rows from the reciprocals on are not
+/// exact but correctly rounded, and the last ones keep the zeros, infinities
+/// and `NaN` of `pow`, which a product or a root alone does not give.
+fn pow_checked_is_exact_where_float64_represents_the_result() {
+    let smallest = f64::from_bits(1);
+    let inverse_root = f64::from_bits((1023 + 537) << 52);
+    let cases = [
+        (2.0, 11.0, 2048.0),
+        (2.0, 31.0, 2_147_483_648.0),
+        (10.0, 17.0, 1e17),
+        (10.0, 22.0, 1e22),
+        (-19.0, 3.0, -6859.0),
+        (19.0, 2.0, 361.0),
+        (3.0, 33.0, 5_559_060_566_555_523.0),
+        (9.0, 0.5, 3.0),
+        (361.0, 1.5, 6859.0),
+        (4.0, -0.5, 0.5),
+        (0.25, -1.5, 8.0),
+        (2.0, -1074.0, smallest),
+        (0.5, 1074.0, smallest),
+        (0.25, 537.0, smallest),
+        (smallest, -0.5, inverse_root),
+        (smallest, 0.5, 1.0 / inverse_root),
+        (81.0, 0.25, 3.0),
+        (130_321.0, 0.75, 6859.0),
+        (6561.0, 0.375, 27.0),
+        (1_853_020_188_851_841.0, 0.03125, 3.0),
+        (f64::from_bits(1 << 50), 1.0 / 1024.0, 0.5),
+        (f64::from_bits(1 << 50), -1.0 / 1024.0, 2.0),
+        // The odd part and the exponent of a subnormal base and result.
+        (f64::from_bits(9), 0.5, 3.0 / inverse_root),
+        (f64::from_bits(3), 1.0, f64::from_bits(3)),
+        (1.5, -1.0, 1.0 / 1.5),
+        (10.0, -2.0, 0.01),
+        (10.0, -3.0, 0.001),
+        (10.0, -22.0, 1e-22),
+        (81.0, -0.25, 1.0 / 3.0),
+        (-3.0, -3.0, -1.0 / 27.0),
+        (1.1, 2.0, 1.1 * 1.1),
+        (300_007.0, 3.0, 27_001_890_044_100_343_u64 as f64),
+        (2.0, 0.5, 2.0_f64.sqrt()),
+        (0.5, -0.5, 2.0_f64.sqrt()),
+        (2.0, 1.5, 8.0_f64.sqrt()),
+        // Subnormal results that a second rounding would change.
+        (f64::from_bits(0x1ff1_a3bf_a29a_fff2), 2.0, f64::from_bits(0x0004_dca0_c4c4_6dab)),
+        (26_388_279_066_624.0, -23.0, f64::from_bits(0x0001_75bb_89a6_7c1b)),
+        // The odd part of 6668^5 has more than 53 bits, so this is no product of two exact powers.
+        (6668.0, 10.0, 6668_u128.pow(10) as f64),
+        // Five exact square roots of 3^32, then a rounded one.
+        (1_853_020_188_851_841.0, 1.0 / 64.0, 3.0_f64.sqrt()),
+        (-1.0, 4097.0, -1.0),
+        (-0.0, 3.0, -0.0),
+        (-0.0, 0.5, 0.0),
+        (f64::NEG_INFINITY, 0.5, f64::INFINITY),
+        (f64::NEG_INFINITY, -3.0, -0.0),
+        (f64::NEG_INFINITY, -1.5, 0.0),
+        (1e200, 2.0, f64::INFINITY),
+        (-1e-200, 3.0, -0.0),
+        (-4.0, 0.5, f64::NAN),
+        (f64::NAN, 0.0, 1.0),
+    ];
+    let same =
+        |actual: f64, expected: f64| actual.to_bits() == expected.to_bits() || (actual.is_nan() && expected.is_nan());
+    let bases = cases.map(|(base, _, _)| base);
+    let exponents = cases.map(|(_, exponent, _)| exponent);
+    let df = DataFrame::from_series([
+        ("x", series::<f64>("x", &bases).unwrap()),
+        ("e", series::<f64>("e", &exponents).unwrap()),
+    ])
+    .unwrap();
+    let by_row = eval_f64(col("x").pow_checked(col("e")), &df);
+    for ((base, exponent, expected), by_row) in cases.into_iter().zip(by_row) {
+        assert!(same(by_row, expected), "{base:e}^{exponent} by row: {by_row:e}");
+        let by_literal = eval_f64(col("x").pow_checked(lit(exponent)), &f64_df("x", &[base]))[0];
+        assert!(same(by_literal, expected), "{base:e}^{exponent} by a literal exponent: {by_literal:e}");
+    }
+}
+
+/// One operation rounds correctly where `pow` can miss. A product of rounded
+/// factors is further from the result than `pow` on many of these rows, so they
+/// keep the bits of `pow`.
+fn pow_checked_rounds_one_operation_and_is_pow_otherwise() {
+    let bases = (0..20_000).map(|row| f64::from(row * 25 + 110 + row % 24) / 100.0).collect::<Vec<_>>();
+    let one_operation = |exponent: f64, base: f64| match exponent {
+        2.0 => Some(base * base),
+        0.5 => Some(base.sqrt()),
+        -1.0 => Some(1.0 / base),
+        _ => None,
+    };
+    let exponents = [2.0, 0.5, -1.0, 3.0, 4.0, 7.0, 12.5, 0.75, 0.3, -2.0, -3.0, -12.5];
+    let by_row = (0..bases.len()).map(|row| exponents[row % exponents.len()]).collect::<Vec<_>>();
+    let df = DataFrame::from_series([
+        ("x", series::<f64>("x", &bases).unwrap()),
+        ("e", series::<f64>("e", &by_row).unwrap()),
+    ])
+    .unwrap();
+    // The square of more than 36 significant bits is rounded, and none of these bases is a square.
+    let rounded = |base: f64| base.to_bits().trailing_zeros() < 17;
+    assert!(bases.iter().filter(|base| rounded(**base)).count() > 15_000);
+    let check = |exponent: Expr, exponent_of: &dyn Fn(usize) -> f64| {
+        let checked = eval_f64(col("x").pow_checked(exponent.clone()), &df);
+        let pow = eval_f64(col("x").pow(exponent), &df);
+        for (row, base) in bases.iter().copied().enumerate().filter(|(_, base)| rounded(*base)) {
+            let expected = one_operation(exponent_of(row), base).unwrap_or(pow[row]);
+            let exponent = exponent_of(row);
+            assert_eq!(checked[row].to_bits(), expected.to_bits(), "{base}^{exponent}: {:e}", checked[row]);
+        }
+    };
+    check(col("e"), &|row| by_row[row]);
+    for exponent in exponents {
+        check(lit(exponent), &|_| exponent);
+    }
+}
+
 fn floor_div_builder() {
     let df = xy_df(); // x = [10, 20, 30]
     assert_eq!(eval_i32(col("x").floor_div(lit(3i32)).alias("fd"), &df), vec![3, 6, 10]);
@@ -1159,6 +1346,39 @@ fn list_expression_reads_elements_and_lengths() {
     assert_eq!(lengths, [Some(2), Some(0), None, Some(1)]);
 }
 
+/// The first two lists of the array are cut off by the slice, so the offsets of the others do not
+/// start at zero. The null list still spans the string "dd".
+fn list_string_bytes_counts_the_strings_of_each_list() {
+    let lists = |values: StringArray, lengths: &[usize], validity: Option<Vec<bool>>| {
+        ListArray::new(
+            Arc::new(Field::new("item", ArrowDataType::Utf8, true)),
+            OffsetBuffer::from_lengths(lengths.iter().copied()),
+            Arc::new(values),
+            validity.map(NullBuffer::from),
+        )
+    };
+    let values = StringArray::from(vec![Some("cut"), Some("off"), Some("a"), None, Some("日本"), Some("dd"), Some("")]);
+    let whole = lists(values, &[1, 1, 3, 0, 1, 1], Some(vec![true, true, true, true, false, true]));
+    let runtime = Runtime::builder().build().unwrap();
+    let string_bytes = |array: ListArray| {
+        let batch = RecordBatch::try_from_iter([("v", Arc::new(array) as ArrayRef)]).unwrap();
+        let frame = DataFrame::from_record_batch(&runtime, &batch).unwrap();
+        frame.series("v").unwrap().on(runtime.exec()).list().string_bytes().unwrap()
+    };
+    let bytes = |array| string_bytes(array).to_vec_strict::<i64>().unwrap();
+    assert_eq!(bytes(whole.slice(2, 3)), [7, 0, 2]);
+    assert_eq!(bytes(whole), [3, 3, 7, 0, 2, 0]);
+    assert_eq!(bytes(lists(StringArray::from(Vec::<&str>::new()), &[0, 0], None)), [0, 0]);
+    let no_rows = string_bytes(lists(StringArray::from(Vec::<&str>::new()), &[], None));
+    assert_eq!((no_rows.len(), no_rows.dtype().unwrap().id()), (0, TypeId::Int64));
+
+    let numbers = ListArray::from_iter_primitive::<Int32Type, _, _>([Some([Some(1)])]);
+    let batch = RecordBatch::try_from_iter([("v", Arc::new(numbers) as ArrayRef)]).unwrap();
+    let frame = DataFrame::from_record_batch(&runtime, &batch).unwrap();
+    let error = frame.series("v").unwrap().on(runtime.exec()).list().string_bytes().unwrap_err();
+    assert_eq!(error.code(), ErrorCode::TypeMismatch);
+}
+
 fn explode_repeats_rows_and_skips_elements_under_null_lists() {
     let lists = ListArray::new(
         Arc::new(Field::new("item", ArrowDataType::Int32, true)),
@@ -1595,6 +1815,10 @@ pub(super) const CASES: &[(&str, fn())] = &[
         into_lit_and_into_expr_resolve_unambiguously_after_glob_import,
     ),
     ("expr_tests::lit_f64_broadcasts", lit_f64_broadcasts),
+    (
+        "expr_tests::list_string_bytes_counts_the_strings_of_each_list",
+        list_string_bytes_counts_the_strings_of_each_list,
+    ),
     ("expr_tests::lit_string_broadcasts", lit_string_broadcasts),
     ("expr_tests::lit_null_broadcasts_typed_nulls", lit_null_broadcasts_typed_nulls),
     (
@@ -1674,6 +1898,19 @@ pub(super) const CASES: &[(&str, fn())] = &[
     ("expr_tests::bitor_bool", bitor_bool),
     ("expr_tests::pow_builder", pow_builder),
     ("expr_tests::pow_builder_scalar_without_lit", pow_builder_scalar_without_lit),
+    (
+        "expr_tests::pow_checked_fails_only_for_a_valid_zero_base_with_a_negative_exponent",
+        pow_checked_fails_only_for_a_valid_zero_base_with_a_negative_exponent,
+    ),
+    (
+        "expr_tests::pow_checked_is_exact_where_float64_represents_the_result",
+        pow_checked_is_exact_where_float64_represents_the_result,
+    ),
+    (
+        "expr_tests::pow_checked_rounds_one_operation_and_is_pow_otherwise",
+        pow_checked_rounds_one_operation_and_is_pow_otherwise,
+    ),
+    ("expr_tests::is_distinct_from_takes_every_nan_as_one_value", is_distinct_from_takes_every_nan_as_one_value),
     ("expr_tests::floor_div_builder", floor_div_builder),
     ("expr_tests::abs_builder", abs_builder),
     ("expr_tests::sqrt_builder", sqrt_builder),

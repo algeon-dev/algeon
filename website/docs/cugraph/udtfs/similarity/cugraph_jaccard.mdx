@@ -35,7 +35,7 @@ Select these columns in `edges`. See [vertex ID limits](../../graph-inputs.mdx#v
 | --- | --- | --- | --- |
 | `src` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | source vertex identifier |
 | `dst` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | destination vertex identifier |
-| `weight` | no | `Float32`, `Float64` | optional edge weight |
+| `weight` | no | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `Float32`, `Float64` | optional edge weight; an Int64 or UInt64 column is accepted only when every value is an integer literal that Float64 represents exactly, written in a select list, in VALUES or in each branch of a UNION; the literals may pass through a subquery, a CTE, WHERE, DISTINCT, ORDER BY or LIMIT, but not through a view, a join, UNNEST or GROUP BY |
 | `edge_id` | no | `Int32`, `Int64` | optional edge identifier |
 
 | Input | Required | Columns | Description |
@@ -60,8 +60,8 @@ Requires an undirected graph (`directed=false`). [Graph Inputs](../../graph-inpu
 
 | Column | Type | Nullable | Description |
 | --- | --- | --- | --- |
-| `first` | `Int64\|Utf8` | no | First vertex from the explicit candidate-pair relation. |
-| `second` | `Int64\|Utf8` | no | Second vertex from the explicit candidate-pair relation. |
+| `first` | `Int32\|Int64\|Utf8` | no | First vertex from the explicit candidate-pair relation. |
+| `second` | `Int32\|Int64\|Utf8` | no | Second vertex from the explicit candidate-pair relation. |
 | `similarity` | `Float64` | no | Similarity coefficient for the explicit candidate pair. |
 
 ## Examples
@@ -74,9 +74,10 @@ import Examples from '../../_examples/cugraph_jaccard.mdx';
 
 - similarity is explicit-pair only; all-pairs candidate generation and all-pairs top-k search are not exposed
 - vertex_pairs is a required relation with canonical first and second columns
-- candidate-pair columns must match the graph vertex domain; logical string graphs accept Utf8, LargeUtf8, or Utf8View independently per column
+- candidate-pair columns are integers for an integer graph and strings for a logical string graph, where each column can be Utf8, LargeUtf8, or Utf8View
 - null candidate-pair values are rejected at execution and are never dropped
 - candidate pairs are a multiset: duplicate, reversed, and self pairs remain distinct output rows
 - result rows have no global ordering; use ORDER BY when order is required
 - providing edges.weight selects weighted similarity; omitting it selects unit-weight similarity
+- edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight, or one above zero that is not larger than the smallest normal number of its type, fails the call
 - cuGraph requires directed=false so the graph is constructed as an undirected/symmetric view

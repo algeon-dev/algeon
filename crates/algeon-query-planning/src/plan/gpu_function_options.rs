@@ -528,7 +528,8 @@ pub(crate) fn canonicalize_options(
         let Some(value) = object.get_mut(option.name) else {
             if option.required {
                 return Err(GpuOptionValidationError::new(
-                    "missing_or_invalid_option",
+                    // The reason of a SQL call without the argument.
+                    "missing_argument",
                     format!(
                         "{family} option '{}' is required and must be {}",
                         option.name,

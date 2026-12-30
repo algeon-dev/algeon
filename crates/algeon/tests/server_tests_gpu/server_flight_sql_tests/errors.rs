@@ -324,3 +324,279 @@ async fn a_write_inside_explain_is_refused_like_the_bare_write() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     server.abort();
 }
+
+/// The code, the kind, the gRPC code and a part of the message that a client
+/// gets for a failed operation.
+type ClientFailure = (&'static str, &'static str, Code, &'static str);
+
+/// cuDF gives a zero divisor and a zero base with a negative exponent one
+/// code, so they share a sentence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_checked_operations_name_their_cause_on_the_gpu() {
+    const FAILURE: ClientFailure = (
+        "rapids_invalid_input",
+        "invalid_input",
+        Code::InvalidArgument,
+        "the query divides by zero or raises zero to a negative power in a row whose operands are not null",
+    );
+    assert_failed_checked_operations("native_required", FAILURE, FAILURE).await;
+}
+
+/// DataFusion has a typed error for the zero divisor alone, so its message for
+/// the zero base stays masked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_division_names_its_cause_on_datafusion() {
+    assert_failed_checked_operations(
+        "functions_only",
+        (
+            "invalid_request",
+            "invalid_input",
+            Code::InvalidArgument,
+            "the query divides by zero in a row whose operands are not null",
+        ),
+        ("internal", "internal", Code::Internal, "internal server error"),
+    )
+    .await;
+}
+
+async fn assert_failed_checked_operations(mode: &str, division: ClientFailure, power: ClientFailure) {
+    let (listener, addr) = free_local_addr();
+    let env = std::collections::BTreeMap::from([("ALGEON_SERVER_NATIVE_EXECUTION_MODE", mode.to_string())]);
+    let mut config = test_server_config_with_env(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let dir = tempfile::tempdir().unwrap();
+    write_update_edges_parquet(&dir.path().join("edges.parquet"));
+    config.data_root = Some(dir.path().to_path_buf());
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+
+    // A bound value stays out of the error, and the cause does not.
+    for (sql, parameter, (code, kind, grpc_code, message), cause) in [
+        ("SELECT 10 / src AS v FROM edges", None, division, "by zero"),
+        ("SELECT $1 / src AS v FROM edges", Some(8675309), division, "by zero"),
+        ("SELECT src FROM edges WHERE 10 % src = 1", None, division, "by zero"),
+        ("SELECT CAST(10 AS DECIMAL(5, 2)) / CAST(src AS DECIMAL(5, 2)) AS v FROM edges", None, division, "by zero"),
+        ("SELECT POWER(src, -1) AS v FROM edges", None, power, "zero raised to a negative power"),
+    ] {
+        let info = match parameter {
+            None => client.execute(sql.to_string(), None).await.unwrap(),
+            Some(value) => {
+                let mut prepared = client.prepare(sql.to_string(), None).await.unwrap();
+                let value = Arc::new(Int64Array::from(vec![value])) as ArrayRef;
+                prepared.set_parameters(RecordBatch::try_from_iter([("p0", value)]).unwrap()).unwrap();
+                prepared.execute().await.unwrap()
+            },
+        };
+        let status = match client.do_get(info.endpoint[0].ticket.clone().unwrap()).await {
+            Ok(stream) => unwrap_flight_status(stream.try_collect::<Vec<_>>().await.unwrap_err()),
+            Err(error) => unwrap_flight_status(error),
+        };
+        assert_eq!(status.code(), grpc_code, "{sql}: {status:?}");
+        assert_error_metadata(&status, code, kind, "permanent");
+        assert!(status.message().contains(message), "{sql}: {}", status.message());
+        assert!(!format!("{status:?}").contains("8675309"), "{sql}: {status:?}");
+        if parameter.is_none() {
+            let stats = get_query_stats_raw(&mut client, &query_id_from_status(&status)).await;
+            assert!(stats.contains(cause), "{sql}: {stats}");
+        }
+    }
+    server.abort();
+}
+
+/// A default gRPC client drops the whole status of a response whose metadata
+/// exceeds its limit, so a caller's name of any length has to leave the code,
+/// the reason and the facts of the rejection in it.
+#[cfg(feature = "cugraph")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_very_long_name_leaves_the_rejection_within_the_metadata_limit_of_a_grpc_client() {
+    use tonic::metadata::KeyAndValueRef;
+
+    /// The soft limit of gRPC's C core, which counts 32 bytes more for each entry.
+    const GRPC_METADATA_SOFT_LIMIT: usize = 8 * 1024;
+    let (listener, addr) = free_local_addr();
+    let env = std::collections::BTreeMap::from([("ALGEON_SERVER_CUGRAPH_ENABLED", "true".to_string())]);
+    let mut config = test_server_config_with_env(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+
+    const EDGES: &str = "(SELECT * FROM (VALUES (1, 2)) AS t(src, dst))";
+    for name in ["n".repeat(70_000), "訂".repeat(3_000)] {
+        for (sql, reason, cut) in [
+            (
+                format!("SELECT * FROM cugraph_pagerank(edges => {EDGES}, \"{name}\" => 1)"),
+                Some("unknown_option"),
+                "argument",
+            ),
+            (format!("SELECT * FROM \"cugraph_{name}\"(edges => {EDGES})"), Some("unknown_gpu_function"), "message"),
+            (
+                format!(
+                    "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, 1.0 AS \"{name}\" FROM {EDGES} AS e))"
+                ),
+                Some("unrecognized_relation_column"),
+                "message",
+            ),
+            (
+                format!("SELECT \"{name}\" FROM cugraph_pagerank(edges => {EDGES}) AS p"),
+                Some("column_not_found"),
+                "column",
+            ),
+        ] {
+            let status = unwrap_flight_status(client.execute(sql, None).await.unwrap_err());
+            let metadata = |key| status.metadata().get(key).map(|value| value.to_str().unwrap());
+            assert!(metadata("x-algeon-error-code").is_some(), "{status:?}");
+            assert!(metadata("x-algeon-query-id").is_some(), "{status:?}");
+            assert_eq!(metadata("x-algeon-reason"), reason, "{status:?}");
+            let omitted = metadata("x-algeon-omitted-facts").unwrap_or_default();
+            assert!(omitted.split(',').any(|fact| fact == cut), "{cut}: {status:?}");
+            assert!(status.message().contains("..."), "{status:?}");
+
+            // Percent encoding gives a byte at most three.
+            let entries = status.metadata().iter().map(|entry| match entry {
+                KeyAndValueRef::Ascii(key, value) => key.as_str().len() + value.len() + 32,
+                KeyAndValueRef::Binary(key, value) => key.as_str().len() + value.as_encoded_bytes().len() + 32,
+            });
+            let escaped = |byte: u8| if byte.is_ascii_graphic() { 1 } else { 3 };
+            let message: usize = status.message().bytes().map(escaped).sum();
+            assert!(entries.sum::<usize>() + message < GRPC_METADATA_SOFT_LIMIT, "{message}: {status:?}");
+        }
+    }
+    server.abort();
+}
+
+/// Every rejection says in the log what is wrong by its code, its operation and
+/// its log-safe facts. The names and the values that the caller wrote are in the
+/// status and the query statistics.
+#[cfg(all(feature = "cugraph", feature = "cuvs", feature = "cuml"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_rejection_writes_a_name_of_its_statement_to_the_log() {
+    const NAME: &str = "zq_marker";
+    const EDGES: &str = "(SELECT * FROM (VALUES (1, 2), (2, 3)) AS t(src, dst))";
+    const VECTORS: &str = "(SELECT * FROM (VALUES (1, 0.5, 1.5), (2, 2.5, 3.5)) AS t(id, d0, d1))";
+    let logs = CapturedLogs::default();
+    let writer = logs.clone();
+    // The most detailed filter that the error page gives. DataFusion logs whole
+    // plans at `debug`.
+    tracing_subscriber::fmt()
+        .with_env_filter("info,algeon=debug")
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .init();
+    let (listener, addr) = free_local_addr();
+    let env = std::collections::BTreeMap::from(
+        [("ALGEON_SERVER_NATIVE_EXECUTION_MODE", "native_required"), ("ALGEON_SERVER_CUGRAPH_ENABLED", "true")]
+            .map(|(key, value)| (key, value.to_string())),
+    );
+    let mut config = test_server_config_with_env(env);
+    declare_test_gpu_ownership(&mut config);
+    config.bind_addr = addr;
+    let server = tokio::spawn(async move { serve_with_listener(config, listener).await });
+    let mut client = connect_with_retry(addr).await;
+
+    let queries = [
+        // DataFusion's parser and planner.
+        format!("SELEC {NAME}"),
+        format!("SELECT * FROM {NAME}"),
+        format!("SELECT {NAME} FROM {EDGES} AS e"),
+        format!("SELECT {NAME}(src) FROM {EDGES} AS e"),
+        format!("SELECT a.src AS {NAME}, a.dst AS {NAME} FROM {EDGES} AS a"),
+        format!("SELECT * FROM {EDGES} AS {NAME}, {EDGES} AS {NAME}"),
+        format!("SELECT src + '{NAME}' FROM {EDGES} AS e"),
+        // Names of a call.
+        format!("SELECT * FROM cugraph_{NAME}(edges => {EDGES})"),
+        format!("SELECT * FROM cuvs_{NAME}(input => {VECTORS})"),
+        format!("SELECT * FROM cugraph_pagerank(edges => {EDGES}, {NAME} => 1)"),
+        format!("SELECT * FROM cugraph_pagerank(edges => {EDGES}, {NAME} => {EDGES})"),
+        format!("SELECT * FROM cuvs_kmeans(input => {VECTORS}, n_clusters => 1, metric => 'sqeuclidean', {NAME} => 1)"),
+        format!("SELECT * FROM cuml_tsvd(input => {VECTORS}, n_components => 1, {NAME} => 1)"),
+        // Values of a call.
+        format!("SELECT * FROM cugraph_pagerank(edges => {EDGES}, construction_policy => '{NAME}')"),
+        format!("SELECT * FROM cugraph_pagerank(edges => {EDGES}, alpha => '{NAME}')"),
+        format!("SELECT * FROM cugraph_bfs(edges => {EDGES}, source_vertex => '{NAME}')"),
+        format!("SELECT * FROM cuvs_kmeans(input => {VECTORS}, n_clusters => 1, metric => '{NAME}')"),
+        format!("SELECT * FROM cuml_tsvd(input => {VECTORS}, n_components => '{NAME}')"),
+        format!("SELECT * FROM cuml_forest_predict(input => {VECTORS}, model => '{NAME}', model_format => 'xgboost_json')"),
+        // Columns of a relation.
+        format!("SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst AS {NAME} FROM {EDGES} AS e))"),
+        format!("SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, 1.0 AS {NAME} FROM {EDGES} AS e))"),
+        format!("SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, '{NAME}' AS weight FROM {EDGES} AS e))"),
+        format!(
+            "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst FROM {EDGES} AS e ORDER BY src + dst), \
+             duplicate_edges => '{NAME}')"
+        ),
+        format!(
+            "SELECT * FROM cuvs_kmeans(input => (SELECT id, CAST(d0 AS REAL) AS d0, d1 AS {NAME} FROM {VECTORS} AS v), \
+             n_clusters => 1, metric => 'sqeuclidean')"
+        ),
+        format!(
+            "SELECT * FROM cuvs_kmeans(input => (SELECT id, d0, '{NAME}' AS {NAME} FROM {VECTORS} AS v), \
+             n_clusters => 1, metric => 'sqeuclidean')"
+        ),
+        format!(
+            "SELECT * FROM cuvs_kmeans(input => (SELECT id, d0, make_array(d1) AS {NAME} FROM {VECTORS} AS v), \
+             n_clusters => 1, metric => 'sqeuclidean')"
+        ),
+        format!(
+            "SELECT * FROM cuvs_kmeans(input => (SELECT id, d0 FROM {VECTORS} AS v), n_clusters => 1, \
+             metric => 'sqeuclidean', passthrough_columns => ['{NAME}'])"
+        ),
+        format!(
+            "SELECT * FROM cuml_tsvd(input => (SELECT id, d0, '{NAME}' AS {NAME} FROM {VECTORS} AS v), n_components => 1)"
+        ),
+        // Values that fail while the call runs.
+        "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, -1.0 AS weight FROM (VALUES (1, 2)) AS zq_marker(src, \
+         dst)))"
+            .to_string(),
+        // Plans that need DataFusion.
+        format!("SELECT {NAME}, median({NAME}) FROM (SELECT src AS {NAME} FROM {EDGES} AS e) AS e GROUP BY ROLLUP({NAME})"),
+        format!("SELECT DATE '2024-01-01' + src * INTERVAL '1 day' AS {NAME} FROM {EDGES} AS {NAME}"),
+        format!("SELECT CAST(CAST(src AS DOUBLE) AS VARCHAR) || '{NAME}' AS {NAME} FROM {EDGES} AS {NAME}"),
+        // Metadata functions.
+        format!("SELECT * FROM gpu_describe_function('{NAME}')"),
+        format!("SELECT {NAME} FROM gpu_list_functions()"),
+    ];
+    let mut defects = Vec::new();
+    for sql in &queries {
+        for sql in [sql.clone(), format!("EXPLAIN GPU {sql}"), format!("EXPLAIN GPU VERBOSE {sql}")] {
+            logs.take();
+            let rejected = match client.execute(sql.clone(), None).await {
+                Err(_) => true,
+                Ok(info) => match client.do_get(info.endpoint[0].ticket.clone().unwrap()).await {
+                    Err(_) => true,
+                    Ok(stream) => stream.try_collect::<Vec<_>>().await.is_err(),
+                },
+            };
+            let logs = logs.take();
+            if !rejected && !sql.starts_with("EXPLAIN GPU") {
+                defects.push(format!("not rejected: {sql}"));
+            }
+            if rejected && !logs.contains("converted adapter error to Flight SQL status") {
+                defects.push(format!("not logged: {sql}: {logs}"));
+            }
+            defects.extend(logs.lines().filter(|line| line.contains(NAME)).map(|line| format!("{sql}: {line}")));
+        }
+    }
+    assert!(defects.is_empty(), "{defects:#?}");
+    server.abort();
+}
+
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl CapturedLogs {
+    fn take(&self) -> String {
+        String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
+    }
+}
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}

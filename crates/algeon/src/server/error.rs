@@ -8,13 +8,20 @@ use tonic::{
     transport::Error as TonicTransportError,
 };
 
-use crate::server::{
-    adapter_error::{
-        DataFusionErrorExt, Error, ErrorCode, ErrorKind, ErrorLogDiagnostics, ErrorSourceDiagnostics, ErrorStatus,
-        Facts, FailedStatement, classify,
-        client::{client_actionable_kind, client_datafusion_error_message, client_message, datafusion_error_variant},
+use crate::{
+    report::Blocking,
+    server::{
+        adapter_error::{
+            DataFusionErrorExt, Error, ErrorCode, ErrorKind, ErrorLogDiagnostics, ErrorSourceDiagnostics, ErrorStatus,
+            Facts, FailedStatement, breaks_line, classify,
+            client::{
+                client_actionable_kind, client_datafusion_error_message, client_message, datafusion_error_variant,
+                datafusion_failure,
+            },
+            message_can_quote_statement,
+        },
+        observability::CapturedError,
     },
-    observability::CapturedError,
 };
 
 /// Flight SQL response metadata keys
@@ -63,6 +70,62 @@ pub const REASON_METADATA_KEY: &str = "x-algeon-reason";
 ///
 /// Included only when the corresponding client-safe error projection provides it.
 pub const RULE_METADATA_KEY: &str = "x-algeon-rule";
+/// ASCII metadata key for the SQL name of the GPU function whose relation or
+/// call was rejected.
+///
+/// Example value: `cugraph_personalized_pagerank`.
+pub const FUNCTION_NAME_METADATA_KEY: &str = "x-algeon-function-name";
+/// ASCII metadata key for the relation argument that has the rejected field.
+///
+/// Example value: `edges`.
+pub const RELATION_ROLE_METADATA_KEY: &str = "x-algeon-relation-role";
+/// ASCII metadata key for the argument of a GPU function call that was
+/// rejected, required or not declared.
+///
+/// Example value: `metric`.
+pub const ARGUMENT_METADATA_KEY: &str = "x-algeon-argument";
+/// ASCII metadata key for the name of the rejected field.
+///
+/// Example value: `weight`.
+pub const FIELD_METADATA_KEY: &str = "x-algeon-field";
+/// ASCII metadata key for the Arrow type of the rejected field.
+///
+/// Example value: `Int64`.
+pub const ACTUAL_TYPE_METADATA_KEY: &str = "x-algeon-actual-type";
+/// ASCII metadata key for the Arrow types to cast the rejected field to, as a
+/// JSON array of strings.
+///
+/// Example value: `["Float32","Float64"]`.
+pub const EXPECTED_TYPES_METADATA_KEY: &str = "x-algeon-expected-types";
+/// ASCII metadata key for the accepted shapes of the rejected field in words,
+/// from a function that has no list of types to cast to.
+///
+/// Example value: `Int32, Int64, Utf8, LargeUtf8, or Utf8View`.
+pub const EXPECTED_TYPE_METADATA_KEY: &str = "x-algeon-expected-type";
+/// ASCII metadata key for a column name that the statement uses and no relation
+/// or more than one relation has, quoted where SQL needs quotes to keep it.
+///
+/// Example value: `edges."Src"`.
+pub const COLUMN_METADATA_KEY: &str = "x-algeon-column";
+/// ASCII metadata key that tells whether a cast to at least one expected type
+/// can change a value. `false` means that every expected type keeps every
+/// value. Absent when no type is accepted or the column is not numeric.
+///
+/// Example value: `true`.
+pub const PRECISION_LOSS_POSSIBLE_METADATA_KEY: &str = "x-algeon-precision-loss-possible";
+/// ASCII metadata key for the code of the change that lets the query plan.
+/// Absent when no fixed sentence is right for every query with this rejection.
+///
+/// Example value: `cast_to_double`.
+pub const REMEDY_CODE_METADATA_KEY: &str = "x-algeon-remedy-code";
+/// ASCII metadata key for the kind of that change.
+///
+/// Example value: `user_action`.
+pub const REMEDY_KIND_METADATA_KEY: &str = "x-algeon-remedy-kind";
+/// ASCII metadata key for the fixed sentence of that change.
+///
+/// Example value: `Cast the input column to DOUBLE if precision loss is acceptable.`
+pub const REMEDY_METADATA_KEY: &str = "x-algeon-remedy";
 /// Flight status metadata key for the SQL option needed to satisfy the failed capability contract.
 ///
 /// Included only when the corresponding client-safe error projection provides it.
@@ -81,15 +144,31 @@ pub const REQUESTED_ALLOCATION_BYTES_METADATA_KEY: &str = "x-algeon-requested-al
 pub const BUDGET_BYTES_METADATA_KEY: &str = "x-algeon-budget-bytes";
 pub const BUDGET_CURRENT_BYTES_METADATA_KEY: &str = "x-algeon-budget-current-bytes";
 pub const BUDGET_PEAK_BYTES_METADATA_KEY: &str = "x-algeon-budget-peak-bytes";
-/// Lists client-detail fact keys withheld from Flight metadata because their
-/// values are not transmittable ASCII (comma-joined fact keys).
+/// Lists the fact keys, joined by commas, whose metadata is not the full value:
+/// a value that is not transmittable ASCII or that exceeds the bound of the
+/// whole status is absent, and a longer value than the size limit is cut. The
+/// key `message` stands for a cut status message.
 pub const OMITTED_FACTS_METADATA_KEY: &str = "x-algeon-omitted-facts";
 
 /// Maximum bytes for one client-detail metadata value. Longer ASCII values
-/// are truncated with a `...` marker; the full diagnosis stays available in
-/// the status message and query stats. The fact-metadata key set is fixed, so
-/// this per-value bound is also a fixed total bound by construction.
+/// are truncated with a `...` marker and listed under
+/// [`OMITTED_FACTS_METADATA_KEY`]. A fixed remedy sentence fits.
 const MAX_CLIENT_FACT_METADATA_VALUE_BYTES: usize = 256;
+
+/// Maximum bytes of a status message on the wire. gRPC sends the message as a
+/// percent-encoded header, so a space has three bytes and a Chinese character
+/// has nine.
+const MAX_CLIENT_STATUS_MESSAGE_BYTES: usize = 4_096;
+
+/// Maximum bytes of the status message and all error metadata, counted like an
+/// HTTP/2 header list. A gRPC client drops the whole status of a response with
+/// more than 8 KB of metadata by default. The remaining 1 KB is for the query
+/// and correlation ids, the list of omitted facts and gRPC's own headers.
+const MAX_CLIENT_STATUS_BYTES: usize = 7 * 1_024;
+
+/// Bytes that HTTP/2 adds to the name and the value of a header when it counts
+/// a header list.
+const HEADER_LIST_ENTRY_BYTES: usize = 32;
 
 /// Server lifecycle result type carrying [`ServerError`].
 pub type Result<T> = std::result::Result<T, ServerError>;
@@ -416,26 +495,22 @@ pub(super) fn datafusion_error_to_captured_error(
     if let Some(adapter_error) = error.find_algeon_error() {
         return CapturedError::from_adapter_error(adapter_error);
     }
-    let code = classify(error, statement);
     let message = client_datafusion_error_message(error);
-    let datafusion_error = datafusion_error_variant(error);
-    let mut facts = Facts::new();
-    facts.insert_log_safe("datafusion_error", datafusion_error.to_string());
-    CapturedError::from_datafusion_error(error, code, operation, message, facts)
+    CapturedError::from_datafusion_error(error, &datafusion_failure(error, operation, statement), message)
 }
 
 pub(crate) fn adapter_error_to_status(error: &Error) -> Status {
     // Caller schema identifiers reach the wire status only: the logged client
     // message is the text without them, like `error_message`.
     let client = client_message(error);
-    let message = client.status_message();
-    let log_message = client.logged;
-    let diagnostics = ErrorLogDiagnostics::from_error(error);
-    // Caller SQL can put an object-store URI into DataFusion's text; the log
-    // redacts it as the cause and source-path fields already do.
-    let error_message = redact_uri_tokens(error.message());
-    let log_message = redact_uri_tokens(&log_message);
-    let log_messages = adapter_status_log_messages(&error_message, &log_message, &diagnostics);
+    let (message, message_cut) = bounded_status_message(client.status_message());
+    let diagnostics = ErrorLogDiagnostics::of_statement(error);
+    // The message of a rejection can name what the caller wrote. Its code, its
+    // operation and its log-safe facts identify it in the log, and
+    // `GetQueryStats` has the text.
+    let messages =
+        (!message_can_quote_statement(error)).then(|| [error.message(), client.logged.as_str()].map(redact_uri_tokens));
+    let log_messages = adapter_status_log_messages(messages.as_ref(), &diagnostics);
     // The logged `error_message` is owner-authored adapter text: foreign
     // DataFusion text enters it only through the bounded
     // `client_datafusion_error_message` constructor, and foreign source chains
@@ -451,7 +526,7 @@ pub(crate) fn adapter_error_to_status(error: &Error) -> Status {
                 error_kind = error.kind().as_str(),
                 error_status = error.status().as_str(),
                 error_operation = error.operation(),
-                error_message = error_message.as_str(),
+                error_message = log_messages.error_message,
                 error_cause = log_messages.cause,
                 error_source_path = diagnostics.source_path(),
                 error_diagnostics_truncated = log_messages.diagnostics_truncated,
@@ -485,7 +560,44 @@ pub(crate) fn adapter_error_to_status(error: &Error) -> Status {
             | ErrorKind::Internal => Status::internal(message),
         },
     };
-    status_with_error_metadata(status, error)
+    status_with_error_metadata(status, error, message_cut)
+}
+
+/// `message` and whether it was cut to [`MAX_CLIENT_STATUS_MESSAGE_BYTES`]. The
+/// middle goes: a long caller name stands between the sentence that says what
+/// is wrong and the one that says what to do.
+fn bounded_status_message(message: String) -> (String, bool) {
+    const MARKER: &str = "...";
+    if status_message_wire_bytes(&message) <= MAX_CLIENT_STATUS_MESSAGE_BYTES {
+        return (message, false);
+    }
+    let half = (MAX_CLIENT_STATUS_MESSAGE_BYTES - MARKER.len()) / 2;
+    let mut left = half;
+    let start: String = message.chars().take_while(|character| fits(&mut left, *character)).collect();
+    let mut left = half;
+    let end: String = message.chars().rev().take_while(|character| fits(&mut left, *character)).collect();
+    (format!("{start}{MARKER}{}", end.chars().rev().collect::<String>()), true)
+}
+
+/// Takes the wire bytes of `character` from `left`, or returns false.
+fn fits(left: &mut usize, character: char) -> bool {
+    let remaining = left.checked_sub(status_character_wire_bytes(character));
+    *left = remaining.unwrap_or(*left);
+    remaining.is_some()
+}
+
+fn status_message_wire_bytes(message: &str) -> usize {
+    message.chars().map(status_character_wire_bytes).sum()
+}
+
+/// Bytes of `character` in the `grpc-message` header, whose encoder escapes
+/// these characters and every byte outside printable ASCII.
+fn status_character_wire_bytes(character: char) -> usize {
+    match character {
+        '"' | '#' | '%' | '<' | '>' | '`' | '?' | '{' | '}' => 3,
+        '!'..='~' => 1,
+        _ => 3 * character.len_utf8(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -529,6 +641,7 @@ fn adapter_status_log_level(code: ErrorCode) -> AdapterStatusLogLevel {
 
 #[derive(Debug, PartialEq, Eq)]
 struct AdapterStatusLogMessages<'a> {
+    error_message: Option<&'a str>,
     cause: Option<&'a str>,
     diagnostics_truncated: Option<bool>,
     client_message: Option<&'a str>,
@@ -546,14 +659,15 @@ fn adapter_status_log_facts(error: &Error) -> AdapterStatusLogFacts {
 }
 
 fn adapter_status_log_messages<'a>(
-    error_message: &'a str,
-    client_message: &'a str,
+    messages: Option<&'a [String; 2]>,
     diagnostics: &'a ErrorLogDiagnostics,
 ) -> AdapterStatusLogMessages<'a> {
+    let error_message = messages.map(|[error, _]| error.as_str());
     AdapterStatusLogMessages {
-        cause: diagnostics.cause().filter(|cause| *cause != error_message),
+        error_message,
+        cause: diagnostics.cause().filter(|cause| error_message != Some(*cause)),
         diagnostics_truncated: diagnostics.truncated().then_some(true),
-        client_message: (client_message != error_message).then_some(client_message),
+        client_message: messages.map(|[_, client]| client.as_str()).filter(|client| error_message != Some(*client)),
     }
 }
 
@@ -575,59 +689,87 @@ pub(super) fn status_source_diagnostics(status: &Status) -> (Option<String>, Opt
 /// facts use an explicit per-key allowlist below: values must be transmittable
 /// ASCII metadata and are capped at
 /// [`MAX_CLIENT_FACT_METADATA_VALUE_BYTES`] with a `...` marker. Values that
-/// cannot cross the wire (for example non-ASCII schema details) are omitted
-/// and listed under [`OMITTED_FACTS_METADATA_KEY`]; the full diagnosis stays
-/// available in the status message and query stats. The key set is fixed, so
-/// the per-value bound is also a fixed total bound by construction.
-fn status_with_error_metadata(mut status: Status, error: &Error) -> Status {
-    insert_metadata(status.metadata_mut(), ERROR_CODE_METADATA_KEY, error.code().as_str());
-    insert_metadata(status.metadata_mut(), ERROR_KIND_METADATA_KEY, error.kind().as_str());
-    insert_metadata(status.metadata_mut(), ERROR_STATUS_METADATA_KEY, error.status().as_str());
-    insert_metadata(status.metadata_mut(), ERROR_OPERATION_METADATA_KEY, error.operation());
-    let diagnostics = ErrorSourceDiagnostics::from_source(error.source_error());
-    if diagnostics.chain().is_some() || diagnostics.root_cause().is_some() {
-        status.set_source(Arc::new(StatusSourceDiagnostics {
-            source_chain: diagnostics.chain().map(str::to_string),
-            root_cause: diagnostics.root_cause().map(str::to_string),
-        }));
+/// cannot cross the wire (non-ASCII schema details and control characters) and
+/// values past [`MAX_CLIENT_STATUS_BYTES`] are omitted.
+/// [`OMITTED_FACTS_METADATA_KEY`] lists the keys of all of them. The detail, the
+/// subject and the remedy are absent for an error of a masked kind.
+fn status_with_error_metadata(mut status: Status, error: &Error, message_cut: bool) -> Status {
+    let message_bytes = status_message_wire_bytes(status.message());
+    let mut wire = ClientMetadata {
+        metadata: status.metadata_mut(),
+        remaining: MAX_CLIENT_STATUS_BYTES.saturating_sub(message_bytes),
+        omitted: Vec::new(),
+    };
+    for (metadata_key, fact_key, value) in [
+        (ERROR_CODE_METADATA_KEY, "error_code", error.code().as_str()),
+        (ERROR_KIND_METADATA_KEY, "error_kind", error.kind().as_str()),
+        (ERROR_STATUS_METADATA_KEY, "error_status", error.status().as_str()),
+        (ERROR_OPERATION_METADATA_KEY, "error_operation", error.operation()),
+    ] {
+        wire.insert(metadata_key, fact_key, Some(value));
     }
-    let mut omitted: Vec<&'static str> = Vec::new();
+    // The facts that decide what the caller does next come first, so a status
+    // near its bound keeps them.
+    for (metadata_key, key) in [
+        (REASON_METADATA_KEY, "reason"),
+        (FUNCTION_NAME_METADATA_KEY, "function_name"),
+        (RELATION_ROLE_METADATA_KEY, "relation_role"),
+        (ARGUMENT_METADATA_KEY, "argument"),
+    ] {
+        wire.insert(metadata_key, key, error.rejection_fact(key).as_deref());
+    }
+    let actionable = client_actionable_kind(error);
+    if actionable {
+        for (metadata_key, key) in [
+            (REMEDY_CODE_METADATA_KEY, "remedy_code"),
+            (REMEDY_KIND_METADATA_KEY, "remedy_kind"),
+            (REMEDY_METADATA_KEY, "remedy"),
+        ] {
+            wire.insert(metadata_key, key, error.remedy_fact(key));
+        }
+    }
+    let detail = error.visible_client_detail();
     for (metadata_key, detail_key) in [
         (UNSUPPORTED_COLUMN_METADATA_KEY, "unsupported_column"),
         (UNSUPPORTED_COLUMN_TYPE_METADATA_KEY, "unsupported_column_type"),
         (UNSUPPORTED_COLUMN_ROLE_METADATA_KEY, "unsupported_column_role"),
-        (BLOCKING_SUBJECT_METADATA_KEY, "blocking_subject"),
+        (FIELD_METADATA_KEY, "field"),
+        (ACTUAL_TYPE_METADATA_KEY, "actual_type"),
+        (EXPECTED_TYPES_METADATA_KEY, "expected_types"),
+        (PRECISION_LOSS_POSSIBLE_METADATA_KEY, "precision_loss_possible"),
+        (COLUMN_METADATA_KEY, "column"),
     ] {
-        let value = error.client_detail().and_then(|detail| detail.value(detail_key));
-        insert_metadata_value(status.metadata_mut(), metadata_key, detail_key, value, &mut omitted);
+        wire.insert(metadata_key, detail_key, detail.and_then(|detail| detail.value(detail_key)).as_deref());
     }
-    insert_fact_metadata(status.metadata_mut(), PREDICATE_ROLE_METADATA_KEY, error, "predicate_role", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), REASON_METADATA_KEY, error, "reason", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), RULE_METADATA_KEY, error, "rule", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), BLOCKING_KIND_METADATA_KEY, error, "blocking_kind", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), REQUIRED_OPTION_METADATA_KEY, error, "required_option", &mut omitted);
-    if client_actionable_kind(error) {
-        insert_fact_metadata(status.metadata_mut(), NATIVE_MESSAGE_METADATA_KEY, error, "native_message", &mut omitted);
+    if actionable {
+        if detail.is_some() {
+            wire.insert_fact(EXPECTED_TYPE_METADATA_KEY, error, "expected_type");
+        }
+        wire.insert_fact(BLOCKING_KIND_METADATA_KEY, error, "blocking_kind");
+        let blocking = error.blocking();
+        wire.insert(BLOCKING_SUBJECT_METADATA_KEY, "blocking_subject", blocking.as_ref().map(Blocking::text));
     }
-    insert_fact_metadata(status.metadata_mut(), ALGORITHM_METADATA_KEY, error, "algorithm", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), ITERATIONS_METADATA_KEY, error, "iterations", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), MAX_ITERATIONS_METADATA_KEY, error, "max_iterations", &mut omitted);
-    insert_fact_metadata(status.metadata_mut(), TOLERANCE_METADATA_KEY, error, "tolerance", &mut omitted);
+    for (metadata_key, key) in [
+        (PREDICATE_ROLE_METADATA_KEY, "predicate_role"),
+        (RULE_METADATA_KEY, "rule"),
+        (REQUIRED_OPTION_METADATA_KEY, "required_option"),
+    ] {
+        wire.insert_fact(metadata_key, error, key);
+    }
+    if actionable {
+        wire.insert_fact(NATIVE_MESSAGE_METADATA_KEY, error, "native_message");
+    }
+    for (metadata_key, key) in [
+        (ALGORITHM_METADATA_KEY, "algorithm"),
+        (ITERATIONS_METADATA_KEY, "iterations"),
+        (MAX_ITERATIONS_METADATA_KEY, "max_iterations"),
+        (TOLERANCE_METADATA_KEY, "tolerance"),
+    ] {
+        wire.insert_fact(metadata_key, error, key);
+    }
     if error.kind() == ErrorKind::ResourceExhausted {
-        insert_fact_metadata(
-            status.metadata_mut(),
-            NATIVE_OPERATION_METADATA_KEY,
-            error,
-            "native_operation",
-            &mut omitted,
-        );
-        insert_fact_metadata(
-            status.metadata_mut(),
-            BUDGET_OPERATION_METADATA_KEY,
-            error,
-            "budget_operation",
-            &mut omitted,
-        );
+        wire.insert_fact(NATIVE_OPERATION_METADATA_KEY, error, "native_operation");
+        wire.insert_fact(BUDGET_OPERATION_METADATA_KEY, error, "budget_operation");
         // Byte counts come directly from typed `MemoryDiagnostics`, so native
         // numbers are formatted once at the wire boundary and never re-parsed.
         if let Some(memory) = error.memory_diagnostics() {
@@ -641,54 +783,59 @@ fn status_with_error_metadata(mut status: Status, error: &Error) -> Status {
                 (BUDGET_CURRENT_BYTES_METADATA_KEY, "budget_current_bytes", memory.budget_current_bytes),
                 (BUDGET_PEAK_BYTES_METADATA_KEY, "budget_peak_bytes", memory.budget_peak_bytes),
             ] {
-                let value = value.map(|bytes| bytes.to_string());
-                insert_metadata_value(status.metadata_mut(), metadata_key, fact_key, value.as_deref(), &mut omitted);
+                wire.insert(metadata_key, fact_key, value.map(|bytes| bytes.to_string()).as_deref());
             }
         }
+    }
+    let mut omitted = wire.omitted;
+    if message_cut {
+        omitted.push("message");
     }
     if !omitted.is_empty()
         && let Ok(marker) = MetadataValue::try_from(omitted.join(","))
     {
         status.metadata_mut().insert(OMITTED_FACTS_METADATA_KEY, marker);
     }
+    let diagnostics = ErrorSourceDiagnostics::from_source(error.source_error());
+    if diagnostics.chain().is_some() || diagnostics.root_cause().is_some() {
+        status.set_source(Arc::new(StatusSourceDiagnostics {
+            source_chain: diagnostics.chain().map(str::to_string),
+            root_cause: diagnostics.root_cause().map(str::to_string),
+        }));
+    }
     status
 }
 
-fn insert_metadata(metadata: &mut MetadataMap, key: &'static str, value: &'static str) {
-    if let Ok(value) = MetadataValue::try_from(value) {
-        metadata.insert(key, value);
-    }
+/// The error metadata of one status, up to [`MAX_CLIENT_STATUS_BYTES`].
+struct ClientMetadata<'a> {
+    metadata: &'a mut MetadataMap,
+    remaining: usize,
+    omitted: Vec<&'static str>,
 }
 
-fn insert_fact_metadata(
-    metadata: &mut MetadataMap,
-    metadata_key: &'static str,
-    error: &Error,
-    fact_key: &'static str,
-    omitted: &mut Vec<&'static str>,
-) {
-    insert_metadata_value(metadata, metadata_key, fact_key, error.fact_value(fact_key), omitted);
-}
-
-fn insert_metadata_value(
-    metadata: &mut MetadataMap,
-    metadata_key: &'static str,
-    fact_key: &'static str,
-    value: Option<&str>,
-    omitted: &mut Vec<&'static str>,
-) {
-    let Some(value) = value else {
-        return;
-    };
-    if !value.is_ascii() {
-        omitted.push(fact_key);
-        return;
+impl ClientMetadata<'_> {
+    fn insert_fact(&mut self, metadata_key: &'static str, error: &Error, fact_key: &'static str) {
+        self.insert(metadata_key, fact_key, error.fact_value(fact_key));
     }
-    let (value, _) = truncate_metadata_value(value, MAX_CLIENT_FACT_METADATA_VALUE_BYTES);
-    if let Ok(value) = MetadataValue::try_from(value.as_str()) {
-        metadata.insert(metadata_key, value);
-    } else {
-        omitted.push(fact_key);
+
+    fn insert(&mut self, metadata_key: &'static str, fact_key: &'static str, value: Option<&str>) {
+        let Some(value) = value else {
+            return;
+        };
+        if !value.is_ascii() || value.contains(breaks_line) {
+            self.omitted.push(fact_key);
+            return;
+        }
+        let (value, cut) = truncate_metadata_value(value, MAX_CLIENT_FACT_METADATA_VALUE_BYTES);
+        let entry_bytes = metadata_key.len() + value.len() + HEADER_LIST_ENTRY_BYTES;
+        let wire_value = MetadataValue::try_from(value.as_str()).ok().zip(self.remaining.checked_sub(entry_bytes));
+        if cut || wire_value.is_none() {
+            self.omitted.push(fact_key);
+        }
+        if let Some((value, remaining)) = wire_value {
+            self.metadata.insert(metadata_key, value);
+            self.remaining = remaining;
+        }
     }
 }
 
@@ -745,9 +892,10 @@ mod tests {
         capability::CapabilityReason,
         error::{
             ClientDetail, QueryFailure,
-            client::{MASKED_INTERNAL_ERROR_MESSAGE, MAX_CLIENT_DATAFUSION_MESSAGE_BYTES},
+            client::{MASKED_INTERNAL_ERROR_MESSAGE, MAX_CLIENT_DATAFUSION_MESSAGE_BYTES, client_failure},
         },
-        gpu_functions::dense_relation_errors::DenseRelationErrorContext,
+        gpu_coverage::{CAST_TO_DOUBLE, rejection_remedies},
+        gpu_functions::{GpuCallProblem, dense_relation_errors::DenseRelationErrorContext},
         native::{ParquetReadStrategyConfig, lower_physical_plan_to_native},
         planner::{FinalPlanDisposition, native},
         report::{GpuCandidate, NotSupportedDetail, PlanningReport, UnsupportedColumnDetail},
@@ -836,7 +984,8 @@ mod tests {
         assert!(!diagnostics.chain().unwrap().contains("ParserError("));
 
         let log_diagnostics = ErrorLogDiagnostics::from_error(&adapter);
-        let log_messages = adapter_status_log_messages(adapter.message(), adapter.message(), &log_diagnostics);
+        let messages = [adapter.message(), adapter.message()].map(str::to_string);
+        let log_messages = adapter_status_log_messages(Some(&messages), &log_diagnostics);
         assert_eq!(log_messages.cause, None, "parser text echoes SQL tokens and stays out of the log");
         assert_eq!(log_messages.diagnostics_truncated, None);
         assert_eq!(log_messages.client_message, None);
@@ -855,9 +1004,15 @@ mod tests {
             .with_source(TestSourceError::leaf("same human message"));
         let diagnostics = ErrorLogDiagnostics::from_error(&error);
 
+        let messages = [error.message(), error.message()].map(str::to_string);
         assert_eq!(
-            adapter_status_log_messages(error.message(), error.message(), &diagnostics),
-            AdapterStatusLogMessages { cause: None, diagnostics_truncated: None, client_message: None }
+            adapter_status_log_messages(Some(&messages), &diagnostics),
+            AdapterStatusLogMessages {
+                error_message: Some(error.message()),
+                cause: None,
+                diagnostics_truncated: None,
+                client_message: None,
+            }
         );
     }
 
@@ -1357,7 +1512,10 @@ mod tests {
 
     #[test]
     fn query_memory_cap_message_names_the_operation_request_peak_and_grant() {
-        let status = adapter_error_to_status(&native_memory_failure(QueryErrorCode::QueryMemoryLimitExceeded));
+        let error = native_memory_failure(QueryErrorCode::QueryMemoryLimitExceeded);
+        let status = adapter_error_to_status(&error);
+        let captured = CapturedError::from_adapter_error(&error);
+        assert!(captured.facts.contains(&("budget_operation".to_string(), "dataframe::sort".to_string())));
 
         assert_eq!(status.code(), Code::ResourceExhausted);
         assert_eq!(
@@ -2140,13 +2298,13 @@ mod tests {
         assert!(retained.starts_with(&"x".repeat(200)), "{retained}");
         assert!(captured.facts.contains(&("error_facts_truncated".to_string(), "true".to_string())));
 
-        // URI-like detail: metadata carries the ASCII wire value raw while
-        // retained capture sanitizes it like every other retained fact.
+        // Only the caller reads the capture, so it has a URI as the metadata
+        // does.
         let uri = strict_rejection_error("s3://bucket/secret/key", "Utf8");
         let status = adapter_error_to_status(&uri);
         assert_metadata_value(&status, UNSUPPORTED_COLUMN_METADATA_KEY, "s3://bucket/secret/key");
         let captured = CapturedError::from_adapter_error(&uri);
-        assert!(captured.facts.contains(&("unsupported_column".to_string(), "<redacted-uri>".to_string())));
+        assert!(captured.facts.contains(&("unsupported_column".to_string(), "s3://bucket/secret/key".to_string())));
     }
 
     #[test]
@@ -2249,7 +2407,10 @@ mod tests {
             native::final_plan_requirement_error(plan.as_ref(), FinalPlanDisposition::DataFusion, Some(&report));
 
         assert!(!error.message().contains(COLUMN), "{}", error.message());
-        assert_eq!(error.client_detail().and_then(|detail| detail.value("unsupported_column")), Some(COLUMN));
+        assert_eq!(
+            error.client_detail().and_then(|detail| detail.value("unsupported_column")).as_deref(),
+            Some(COLUMN)
+        );
         assert!(!error.facts().log_safe_projection().rendered().unwrap_or_default().contains(COLUMN));
 
         let (status, logs) = with_captured_logs(|| adapter_error_to_status(&error));
@@ -2296,16 +2457,16 @@ mod tests {
     #[test]
     fn logged_messages_redact_object_store_uris_the_status_keeps() {
         const URI: &str = "s3://customer-bucket/private/key.parquet";
-        let error = Error::new(
-            ErrorCode::InvalidRequest,
-            "algeon_datafusion.server.test.uri",
-            format!("the location {URI} is not a table"),
-        );
+        let error =
+            |code| Error::new(code, "algeon_datafusion.server.test.uri", format!("the location {URI} is not a table"));
 
-        let (status, logs) = with_captured_logs(|| adapter_error_to_status(&error));
-
+        let (_, logs) = with_captured_logs(|| adapter_error_to_status(&error(ErrorCode::Internal)));
         assert!(logs.contains("<redacted-uri>"), "{logs}");
         assert!(!logs.contains("s3://"), "{logs}");
+
+        // The caller wrote the location, so the log has nothing of the message.
+        let (status, logs) = with_captured_logs(|| adapter_error_to_status(&error(ErrorCode::InvalidRequest)));
+        assert!(!logs.contains("the location"), "{logs}");
         assert!(status.message().contains(URI), "{status:?}");
     }
 
@@ -2422,10 +2583,228 @@ mod tests {
         assert!(!logs.contains("訂單金額"), "{logs}");
     }
 
+    /// The relation field of a rejected call follows the same rules as the
+    /// blocking subject: bounded ASCII in the metadata, all of it in the
+    /// statistics, and nothing of the caller's schema in the logs.
+    #[test]
+    fn relation_field_projections_are_bounded_and_keep_identifiers_out_of_logs() {
+        let rejection = |field: &str| {
+            Error::new(ErrorCode::UnsupportedType, TEST_OPERATION, "a relation column has an unsupported type")
+                .with_log_safe_fact("reason", "unsupported_weight_dtype")
+                .with_client_detail(ClientDetail::RelationField {
+                    function_name: "cugraph_pagerank",
+                    relation_role: "edges",
+                    field: field.to_string(),
+                    actual_type: Some(DataType::Int64),
+                    expected_types: vec![DataType::Float32, DataType::Float64],
+                    precision_loss_possible: Some(true),
+                })
+                .with_remedy(CAST_TO_DOUBLE)
+        };
+        // The second long name fits, and the subject around it does not.
+        let long = "w".repeat(2 * MAX_CLIENT_FACT_METADATA_VALUE_BYTES);
+        let nearly_long = "w".repeat(230);
+        for (field, omitted) in [
+            ("weight", None),
+            ("訂單金額", Some("field,blocking_subject")),
+            (&long, Some("field,blocking_subject")),
+            (&nearly_long, Some("blocking_subject")),
+        ] {
+            let error = rejection(field);
+            let (status, logs) = with_captured_logs(|| adapter_error_to_status(&error));
+            for (key, expected) in [
+                (BLOCKING_KIND_METADATA_KEY, "relation_field"),
+                (FUNCTION_NAME_METADATA_KEY, "cugraph_pagerank"),
+                (RELATION_ROLE_METADATA_KEY, "edges"),
+                (ACTUAL_TYPE_METADATA_KEY, "Int64"),
+                (EXPECTED_TYPES_METADATA_KEY, r#"["Float32","Float64"]"#),
+                (PRECISION_LOSS_POSSIBLE_METADATA_KEY, "true"),
+                (REMEDY_CODE_METADATA_KEY, "cast_to_double"),
+                (REMEDY_KIND_METADATA_KEY, "user_action"),
+                (REMEDY_METADATA_KEY, CAST_TO_DOUBLE.guidance),
+            ] {
+                assert_metadata_value(&status, key, expected);
+            }
+            let metadata = |key| status.metadata().get(key).map(|value| value.to_str().unwrap());
+            assert_eq!(metadata(OMITTED_FACTS_METADATA_KEY), omitted);
+            assert_eq!(metadata(FIELD_METADATA_KEY).is_none(), !field.is_ascii());
+            if field.len() > MAX_CLIENT_FACT_METADATA_VALUE_BYTES {
+                let value = metadata(FIELD_METADATA_KEY).unwrap();
+                assert_eq!(value.len(), MAX_CLIENT_FACT_METADATA_VALUE_BYTES);
+                assert!(value.ends_with("..."), "{value}");
+            }
+            // The caller has the remedy as a sentence of its own, so the status
+            // text is the rejection alone.
+            assert!(!status.message().contains(CAST_TO_DOUBLE.guidance), "{}", status.message());
+
+            let captured = CapturedError::from_adapter_error(&error);
+            let retained = |key: &str| captured.facts.iter().find(|(fact, _)| fact == key).map(|(_, value)| value);
+            let cut = field.is_ascii().then_some(omitted).flatten().map(|_| "true");
+            assert_eq!(retained("error_facts_truncated").map(String::as_str), cut, "{:?}", captured.facts);
+            assert!(field.starts_with(retained("field").unwrap().trim_end_matches("...")), "{:?}", captured.facts);
+            assert_eq!(retained("remedy").map(String::as_str), Some(CAST_TO_DOUBLE.guidance));
+            assert!(logs.contains("cast_to_double"), "{logs}");
+            // `weight` is also a part of the reason code.
+            assert!(field == "weight" || !logs.contains(field), "{logs}");
+        }
+    }
+
+    /// The engine rejects the values of a call while the call runs. The caller
+    /// gets the facts that a planning rejection has, and the logs do not get
+    /// the name of the column.
+    #[test]
+    fn a_native_rejection_of_the_values_of_a_call_states_its_facts() {
+        const SENTENCE: &str = "change the values";
+        let native = |code, reason: &'static str| {
+            QueryError::new(code, "query_engine.graph.edge_weights", "cugraph_sssp: the edges relation has a value")
+                .with_fact("cugraph_operation", "cugraph_sssp")
+                .with_fact("function_name", "cugraph_sssp")
+                .with_fact("reason", reason)
+                .with_fact("remedy", SENTENCE)
+        };
+        let of_column =
+            |code, reason| native(code, reason).with_fact("relation_role", "edges").with_fact("field", "kilometers");
+        let input = QueryErrorCode::GraphInputInvalid;
+        let subject = "field `edges.kilometers` of cugraph_sssp";
+        for (native, reason, column, remedy) in [
+            (
+                of_column(input, "weight_sum_overflow").with_fact("remedy_code", "cast_to_double"),
+                "weight_sum_overflow",
+                true,
+                Some("cast_to_double"),
+            ),
+            (
+                of_column(input, "weight_sum_overflow").with_fact("remedy_code", "scale_down_values"),
+                "weight_sum_overflow",
+                true,
+                Some("scale_down_values"),
+            ),
+            (of_column(input, "weight_out_of_range"), "weight_out_of_range", true, Some("filter_invalid_values")),
+            // The right change depends on the weights.
+            (of_column(input, "weight_sum_overflow"), "weight_sum_overflow", true, None),
+            (of_column(input, "distance_step_too_small"), "distance_step_too_small", true, None),
+            (native(input, "positions_not_finite"), "positions_not_finite", false, Some("reduce_layout_values")),
+            // A code that the catalog does not have.
+            (
+                of_column(input, "weight_out_of_range").with_fact("remedy_code", "remove_edges"),
+                "weight_out_of_range",
+                true,
+                None,
+            ),
+        ] {
+            let remedy = remedy.map(|code| *rejection_remedies().iter().find(|remedy| remedy.code == code).unwrap());
+            let error = Error::from_native_with_blocking_diagnostics(TEST_OPERATION, "the call failed", native);
+            let (status, logs) = with_captured_logs(|| adapter_error_to_status(&error));
+            let captured = CapturedError::from_adapter_error(&error);
+            let log_safe =
+                error.facts().log_safe_projection().retained_entries().into_iter().collect::<BTreeMap<_, _>>();
+            let role = column.then_some("edges");
+            let failure = client_failure(&DataFusionError::from(error), FailedStatement::Other);
+            for (metadata_key, key, expected) in [
+                (REASON_METADATA_KEY, "reason", Some(reason)),
+                (BLOCKING_KIND_METADATA_KEY, "blocking_kind", column.then_some("relation_field")),
+                (BLOCKING_SUBJECT_METADATA_KEY, "blocking_subject", column.then_some(subject)),
+                (FUNCTION_NAME_METADATA_KEY, "function_name", Some("cugraph_sssp")),
+                (RELATION_ROLE_METADATA_KEY, "relation_role", role),
+                (FIELD_METADATA_KEY, "field", column.then_some("kilometers")),
+                (REMEDY_CODE_METADATA_KEY, "remedy_code", remedy.map(|remedy| remedy.code)),
+                (REMEDY_KIND_METADATA_KEY, "remedy_kind", remedy.map(|remedy| remedy.kind.as_str())),
+                (REMEDY_METADATA_KEY, "remedy", remedy.map(|remedy| remedy.guidance)),
+            ] {
+                let metadata = status.metadata().get(metadata_key).map(|value| value.to_str().unwrap());
+                let retained = captured.facts.iter().find(|(fact, _)| fact == key).map(|(_, value)| value.as_str());
+                assert_eq!((metadata, retained), (expected, expected), "{reason}: {key}: {captured:?}");
+                if ["reason", "function_name", "relation_role"].contains(&key) {
+                    assert_eq!(failure.facts.get(key).map(String::as_str), expected, "{reason}: {key}");
+                }
+            }
+            assert_eq!(failure.blocking.as_ref().map(|blocking| blocking.text()), column.then_some(subject));
+            assert_eq!(failure.remedy, remedy, "{reason}");
+            // The message states what the engine advises for these values.
+            assert!(status.message().contains(SENTENCE), "{}", status.message());
+            for fact in [("reason", Some(reason)), ("function_name", Some("cugraph_sssp")), ("relation_role", role)] {
+                assert_eq!((fact.0, log_safe.get(fact.0).map(String::as_str)), fact, "{reason}: {log_safe:?}");
+            }
+            assert!(!logs.contains("kilometers"), "{logs}");
+        }
+
+        let masked =
+            of_column(QueryErrorCode::Internal, "weight_out_of_range").with_fact("remedy_code", "cast_to_double");
+        let error = Error::from_native_with_blocking_diagnostics(TEST_OPERATION, "the call failed", masked);
+        let status = adapter_error_to_status(&error);
+        for key in
+            [BLOCKING_SUBJECT_METADATA_KEY, FUNCTION_NAME_METADATA_KEY, FIELD_METADATA_KEY, REMEDY_CODE_METADATA_KEY]
+        {
+            assert!(status.metadata().get(key).is_none(), "{key}");
+        }
+    }
+
+    /// An error whose text stays on the server names no part of the query on
+    /// any surface, whatever its producer attached.
+    #[test]
+    fn a_masked_error_carries_no_subject_or_remedy() {
+        let details = [
+            ClientDetail::RelationField {
+                function_name: "cugraph_pagerank",
+                relation_role: "edges",
+                field: "sentinel".to_string(),
+                actual_type: Some(DataType::Int64),
+                expected_types: vec![DataType::Float64],
+                precision_loss_possible: Some(true),
+            },
+            ClientDetail::RelationFieldName {
+                function_name: "cuml_dbscan".into(),
+                relation_role: "input".into(),
+                field: "sentinel".to_string(),
+            },
+        ];
+        for detail in details {
+            let error = |code| {
+                Error::new(code, TEST_OPERATION, "a relation column is wrong")
+                    .with_client_detail(detail.clone())
+                    .with_remedy(CAST_TO_DOUBLE)
+            };
+            assert!(error(ErrorCode::InvalidRequest).blocking().is_some());
+            for code in [ErrorCode::Internal, ErrorCode::SourceDependencyFailure, ErrorCode::HostMemoryExhausted] {
+                let error = error(code);
+                assert_eq!((error.blocking(), error.remedy(), error.rejection_reason()), (None, None, None));
+                assert!(error.visible_client_detail().is_none());
+
+                let status = adapter_error_to_status(&error);
+                for key in [
+                    REASON_METADATA_KEY,
+                    BLOCKING_KIND_METADATA_KEY,
+                    BLOCKING_SUBJECT_METADATA_KEY,
+                    FUNCTION_NAME_METADATA_KEY,
+                    RELATION_ROLE_METADATA_KEY,
+                    FIELD_METADATA_KEY,
+                    ACTUAL_TYPE_METADATA_KEY,
+                    EXPECTED_TYPES_METADATA_KEY,
+                    PRECISION_LOSS_POSSIBLE_METADATA_KEY,
+                    REMEDY_CODE_METADATA_KEY,
+                    REMEDY_KIND_METADATA_KEY,
+                    REMEDY_METADATA_KEY,
+                ] {
+                    assert!(status.metadata().get(key).is_none(), "{code:?}: {key}");
+                }
+                let captured = CapturedError::from_adapter_error(&error);
+                let error = DataFusionError::from(error);
+                let problem = GpuCallProblem::from_error(&error, "invalid_call");
+                let failure = QueryFailure::from(error);
+                for output in
+                    [format!("{status:?}"), format!("{captured:?}"), format!("{problem:?}"), failure.client_message()]
+                {
+                    assert!(!output.contains("sentinel"), "{output}");
+                    assert!(!output.contains(CAST_TO_DOUBLE.guidance), "{output}");
+                    assert!(!output.contains("cast_to_double"), "{output}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn caller_identifier_rejections_keep_identifiers_out_of_message_and_logs() {
         const FIELD: &str = "sentinel_feature_column";
-        const ACTUAL_TYPE: &str = "List(Field { name: \"sentinel_item\" })";
         let context = DenseRelationErrorContext {
             family: "cuML",
             operation_fact: "cuml_operation",
@@ -2442,9 +2821,14 @@ mod tests {
         )
         .with_fact("reason", "missing_feature_column")
         .with_fact("column", FIELD);
+        let actual_type =
+            DataType::new_list(DataType::Struct(vec![Field::new("sentinel_item", DataType::Int64, true)].into()), true);
         let cases = [
-            (context.unsupported_type("cuml_tsvd", "input", FIELD, ACTUAL_TYPE, "Float32"), Code::Unimplemented),
-            (context.field_not_found("cuml_tsvd", "input", FIELD), Code::InvalidArgument),
+            (context.unsupported_type("cuml_tsvd", "input", FIELD, &actual_type, "Float32"), Code::Unimplemented),
+            (
+                context.relation_field("cuml_tsvd", "input", &DFSchema::empty(), FIELD).unwrap_err(),
+                Code::InvalidArgument,
+            ),
             (context.input_ordering_key_not_projected("cuml_tsvd", "input", FIELD.to_string()), Code::InvalidArgument),
             (
                 Error::from_native_with_blocking_diagnostics(
