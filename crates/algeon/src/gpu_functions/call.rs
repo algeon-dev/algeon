@@ -208,7 +208,7 @@ fn is_untyped_parameter(plan: &LogicalPlan, index: usize) -> bool {
     }
 }
 
-/// `error`, or its rejection for a parameter without a type when it rejects the
+/// `error`, restated by [`Error::of_untyped_parameter`] when it rejects the
 /// type of one of the `untyped` columns.
 fn name_untyped_parameter(error: DataFusionError, untyped: &[(&'static str, String)]) -> DataFusionError {
     let Some(rejection) = error.find_algeon_error() else { return error };

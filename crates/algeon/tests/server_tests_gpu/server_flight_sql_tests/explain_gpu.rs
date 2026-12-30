@@ -634,6 +634,32 @@ async fn a_rejected_summary_states_what_the_corrected_call_needs() {
     assert_eq!(metadata(REMEDY_CODE_METADATA_KEY), Some("cast_parameter"));
     client.prepare(parameter("CAST($1 AS DOUBLE)"), None).await.unwrap();
 
+    // Integer vertices accept an edge ID of some type, so there the missing type
+    // is what rejects the parameter. String vertices accept none: a cast cannot
+    // answer that rejection, which is the same with and without one.
+    let edge_ids = |vertices: &str, edge_id: &str| {
+        format!("SELECT * FROM cugraph_pagerank(edges => (SELECT {vertices}, {edge_id} AS edge_id))")
+    };
+    let integers = "1 AS src, 2 AS dst";
+    let status = unwrap_flight_status(client.prepare(edge_ids(integers, "$1"), None).await.unwrap_err());
+    let metadata = |key| status.metadata().get(key).and_then(|value| value.to_str().ok());
+    assert_eq!(metadata(REASON_METADATA_KEY), Some("parameter_without_type"));
+    assert_eq!(metadata(REMEDY_CODE_METADATA_KEY), Some("cast_parameter"));
+    client.prepare(edge_ids(integers, "CAST($1 AS BIGINT)"), None).await.unwrap();
+    for (edge_id, actual_type) in [("$1", None), ("CAST($1 AS BIGINT)", Some("Int64"))] {
+        let sql = edge_ids("'a' AS src, 'b' AS dst", edge_id);
+        let status = unwrap_flight_status(client.prepare(sql.clone(), None).await.unwrap_err());
+        let metadata = |key| status.metadata().get(key).and_then(|value| value.to_str().ok());
+        assert_eq!(metadata(FIELD_METADATA_KEY), Some("edge_id"), "{sql}");
+        assert_eq!(metadata(REASON_METADATA_KEY), Some("edge_id_with_mapped_vertices"), "{sql}");
+        assert_eq!(metadata(ACTUAL_TYPE_METADATA_KEY), actual_type, "{sql}");
+        assert_eq!(metadata(REMEDY_CODE_METADATA_KEY), None, "{sql}");
+        assert!(!status.message().contains("cast the parameter"), "{sql}: {}", status.message());
+        let stats = get_query_stats_raw(&mut client, &query_id_from_status(&status)).await;
+        assert!(stats.contains("\nfact.reason=edge_id_with_mapped_vertices\n"), "{sql}: {stats}");
+        assert!(!stats.contains("fact.remedy_code="), "{sql}: {stats}");
+    }
+
     // The parameter value reaches no surface, and the facts of the call do.
     let sql = RECOMMEND.replace("p.vertex <> 123", "p.vertex <> $1");
     let status = unwrap_flight_status(client.prepare(sql, None).await.unwrap_err());

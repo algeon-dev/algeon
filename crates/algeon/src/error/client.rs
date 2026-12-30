@@ -26,7 +26,7 @@ use super::{
     classify, datafusion_error_human_message, rejection::FUNCTION_ALIAS_REQUIRED, truncate_with_marker,
 };
 use crate::{
-    gpu_coverage::{ALIAS_EACH_CALL, QueryGpuRemedy},
+    gpu_coverage::{ALIAS_EACH_CALL, CAST_PARAMETER, QueryGpuRemedy},
     report::Blocking,
 };
 
@@ -130,7 +130,8 @@ fn render_message(error: &Error, internal_message: &str) -> ClientMessage {
     let status =
         client_native_message(error, &logged).map_or_else(|| logged.clone(), |native| format!("{logged}: {native}"));
     let detail = error.visible_client_detail();
-    let mut text = detail.map_or_else(|| status.clone(), |detail| client_schema_detail_message(detail, &status));
+    let mut text =
+        detail.map_or_else(|| status.clone(), |detail| client_schema_detail_message(detail, error.remedy(), &status));
     if error.code() == ErrorCode::SizeOverflow
         && let Some(column) = error.fact_value("column")
     {
@@ -549,7 +550,7 @@ fn size_overflow_site(error: &Error) -> String {
 /// them as a [`ClientDetail`]. The text is composed here, so the identifiers
 /// reach the query caller and never the log. Kinds whose client text is
 /// generic keep it generic.
-fn client_schema_detail_message(detail: &ClientDetail, client_message: &str) -> String {
+fn client_schema_detail_message(detail: &ClientDetail, remedy: Option<QueryGpuRemedy>, client_message: &str) -> String {
     match detail {
         ClientDetail::UnsupportedColumn { name, data_type, role } => {
             format!("GPU execution does not support {role} column `{name}` with Arrow type `{data_type}`")
@@ -557,9 +558,11 @@ fn client_schema_detail_message(detail: &ClientDetail, client_message: &str) -> 
         ClientDetail::RelationField { field, actual_type: Some(actual_type), .. } => {
             format!("{client_message} (field '{field}' has Arrow type `{actual_type}`)")
         },
-        ClientDetail::RelationField { field, actual_type: None, .. } => format!(
-            "{client_message} (field '{field}' is a statement parameter without a type; cast the parameter in the SQL)"
-        ),
+        ClientDetail::RelationField { field, actual_type: None, .. } => {
+            // A cast does not answer every rejection of such a parameter.
+            let advice = if remedy == Some(CAST_PARAMETER) { "; cast the parameter in the SQL" } else { "" };
+            format!("{client_message} (field '{field}' is a statement parameter without a type{advice})")
+        },
         // A function names a column it requires in its message, which is not
         // caller text.
         ClientDetail::RelationFieldName { field, .. } if client_message.contains(&format!("'{field}'")) => {

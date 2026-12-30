@@ -170,8 +170,10 @@ The summary row of a query that fails before native planning uses these kinds.
   change a value and `false` if all of them keep every value. It is absent if no
   type is accepted or the column is not numeric.
 - A statement parameter without a cast has no type when the statement is
-  prepared. A relation field with such a value has the reason
-  `parameter_without_type` and no `actual_type`.
+  prepared, so a relation field with such a value has no `actual_type`. Its
+  reason is `parameter_without_type` if the function accepts the field with some
+  type. Otherwise a cast cannot help, and the field keeps its own reason, such as
+  `edge_id_with_mapped_vertices`.
 - `column` has its qualifier and the quotes that SQL needs to keep the name, such
   as `edges."Src"` or `"null"`. DataFusion folds a name without quotes to
   lowercase first.

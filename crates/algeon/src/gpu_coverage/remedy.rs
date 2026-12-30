@@ -40,7 +40,8 @@ pub(crate) const MATCH_VERTEX_TYPES: QueryGpuRemedy = QueryGpuRemedy::new(
     "Give every vertex column and vertex option of the call the same type.",
 );
 
-/// A relation column that is a statement parameter without a cast.
+/// A relation column that is rejected only because it is a statement parameter
+/// without a cast.
 pub(crate) const CAST_PARAMETER: QueryGpuRemedy = QueryGpuRemedy::new(
     "cast_parameter",
     QueryGpuRemedyKind::UserAction,

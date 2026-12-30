@@ -23,7 +23,8 @@ pub(crate) const AMBIGUOUS_COLUMN: &str = "ambiguous_column";
 /// `reason` of a GPU function that one relation calls twice without an alias.
 pub(super) const FUNCTION_ALIAS_REQUIRED: &str = "function_alias_required";
 
-/// `reason` of a relation field that is a statement parameter without a cast.
+/// `reason` of a relation field that is rejected only because it is a statement
+/// parameter without a cast.
 const PARAMETER_WITHOUT_TYPE: &str = "parameter_without_type";
 
 /// The facts a rejected `EXPLAIN GPU` summary states beside its subject, by the
@@ -185,20 +186,28 @@ impl Error {
 
     /// This rejection of a relation field by its type, for a field that is a
     /// statement parameter without a cast. DataFusion gives such a parameter the
-    /// type `Null`, which is not the type of its value.
+    /// type `Null`, which is not the type of its value, so the rejection states
+    /// no type for the field.
+    ///
+    /// The missing type caused the rejection only if the function accepts the
+    /// field with some type. The reason and the remedy then ask for a cast. A
+    /// rejection that holds for every type keeps its own.
     pub(crate) fn of_untyped_parameter(&self) -> Self {
         let mut error = self.clone_with_message(self.message());
+        // A family that accepts shapes it cannot list as types describes them.
+        let mut accepts_a_type = self.fact_value("expected_type").is_some();
+        if let Some(ClientDetail::RelationField { actual_type, expected_types, precision_loss_possible, .. }) =
+            error.details.as_mut().and_then(|details| details.client_detail.as_mut())
+        {
+            accepts_a_type |= !expected_types.is_empty();
+            *actual_type = None;
+            *precision_loss_possible = None;
+        }
+        if !accepts_a_type {
+            return error;
+        }
         for key in ["reason", "remedy_code", "remedy_kind"] {
             error.facts.remove(key);
-        }
-        if let Some(details) = error.details.as_mut() {
-            details.remedy = None;
-            if let Some(ClientDetail::RelationField { actual_type, precision_loss_possible, .. }) =
-                details.client_detail.as_mut()
-            {
-                *actual_type = None;
-                *precision_loss_possible = None;
-            }
         }
         error.with_log_safe_fact("reason", PARAMETER_WITHOUT_TYPE).with_remedy(CAST_PARAMETER)
     }

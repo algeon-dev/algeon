@@ -903,6 +903,24 @@ mod cugraph {
                     "actual_type": "Int64",
                 }),
             ),
+            // A parameter without a type is not the cause here, so a cast of it
+            // is no remedy.
+            (
+                "SELECT * FROM cugraph_bfs(
+                     edges => (SELECT CAST(buyer AS VARCHAR) AS src, CAST(item AS VARCHAR) AS dst,
+                               $1 AS edge_id FROM purchases), source_vertex => 'a')"
+                    .to_string(),
+                "required_gpu_operation_unsupported",
+                None,
+                json!({
+                    "kind": "relation_field",
+                    "text": "field `edges.edge_id` of cugraph_bfs, a statement parameter without a type",
+                    "reason": "edge_id_with_mapped_vertices",
+                    "function_name": "cugraph_bfs",
+                    "relation_role": "edges",
+                    "field": "edge_id",
+                }),
+            ),
             // No cast makes text a weight in every query.
             (
                 "SELECT * FROM cugraph_pagerank(
