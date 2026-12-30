@@ -35,12 +35,11 @@ use super::{
     types::{QueryHotCounterSnapshot, QueryPhase, QueryTerminal},
     *,
 };
-use crate::server::{
-    adapter_error::{Error as AdapterError, ErrorCode as AdapterErrorCode},
-    error::adapter_error_to_status,
+use crate::{
+    error::{Error as AdapterError, ErrorCode as AdapterErrorCode},
     planner::NativePlanningDiagnostics,
     report::{GpuCandidate, PlanningReport},
-    shutdown_token::ShutdownCause,
+    server::{error::adapter_error_to_status, shutdown_token::ShutdownCause},
 };
 
 #[derive(Debug)]

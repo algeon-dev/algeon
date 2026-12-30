@@ -35,12 +35,12 @@ use super::{
     query_timeout_error, referenced_table_names, status_with_query_id_and_correlation_id, tracing_correlation_id,
     validate_query, verify_ddl_targets, verify_forest_model_identity,
 };
-use crate::{gpu_functions::plan_statement, server::attempt::QueryAttempt};
+use crate::{attempt::QueryAttempt, planner::statement::plan_statement};
 
 /// Keeps a Flight-owned cancellation path ahead of the attempt stream's drop
 /// implementation. A client disconnect may discard this wrapper at any poll
 /// boundary; its `Drop` cancels the attempt before Rust
-/// drops the inner [`crate::server::attempt::AttemptStream`], so terminalization observes
+/// drops the inner [`crate::attempt::AttemptStream`], so terminalization observes
 /// `Cancelled` before any client-drop outcome can be recorded. A statement
 /// that must stop ends the stream with that error as its last item.
 struct FlightExecutionBody {

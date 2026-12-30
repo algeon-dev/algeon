@@ -26,9 +26,6 @@ use crate::{
     error::client::MASKED_INTERNAL_ERROR_MESSAGE,
     gpu_functions::{GPU_DESCRIBE_FUNCTION_FUNCTION, GPU_LIST_FUNCTIONS_FUNCTION, GPU_VALIDATE_CALL_FUNCTION},
     server::{
-        adapter_session::{
-            ALGEON_NATIVE_COUNT_ONLY_PHYSICAL_OPTIMIZER_RULE_NAME, ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME,
-        },
         coordinator::{CoordinatorArtifact, QueryTerminalOutcome, RetainedUnavailableReason},
         error::{
             ERROR_CODE_METADATA_KEY, ERROR_KIND_METADATA_KEY, ERROR_OPERATION_METADATA_KEY, ERROR_STATUS_METADATA_KEY,
@@ -36,7 +33,10 @@ use crate::{
         },
         shutdown_token::ShutdownCause,
     },
-    session::AlgeonSessionStateBuilderExt,
+    session::{
+        ALGEON_NATIVE_COUNT_ONLY_PHYSICAL_OPTIMIZER_RULE_NAME, ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME,
+        AlgeonSessionStateBuilderExt,
+    },
 };
 
 #[derive(Clone, Default)]

@@ -7,7 +7,7 @@ use std::sync::{
 
 use tokio_util::sync::{CancellationToken, WaitForCancellationFuture};
 
-use super::adapter_error::{Error, ErrorCode};
+use crate::error::{Error, ErrorCode};
 
 /// What started the drain of a server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -15,7 +15,7 @@ use super::{
     status_with_query_id_and_correlation_id, table_type_to_flight_sql, tracing_correlation_id,
     verify_forest_model_identity, verify_update_plan,
 };
-use crate::{attempt::AttemptOptions, server::adapter_error::Result as AdapterResult};
+use crate::{attempt::AttemptOptions, error::Result as AdapterResult};
 
 impl DatafusionAlgeonFlightSqlService {
     pub(super) async fn execute_update_sql(

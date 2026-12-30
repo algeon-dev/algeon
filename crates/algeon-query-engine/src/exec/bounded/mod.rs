@@ -41,7 +41,6 @@ use super::{edge_null_filter, execute_graph_algorithm_sanitized};
 use crate::rapids_backend::rapids_analysis_context;
 
 // Bounded execution ownership is divided among the modules below.
-// - pipeline: the bounded execution facade.
 // - compiled: the shared compiled pipeline runtime.
 // - remaining modules: bounded runtime/operator support; none owns a separate
 //   admission or reporting mode.
@@ -55,7 +54,6 @@ pub(in crate::exec) mod join;
 mod operator;
 mod partition_row_policy;
 mod partition_target_policy;
-pub(in crate::exec) mod pipeline;
 mod resident;
 mod source_batching_policy;
 
@@ -70,6 +68,7 @@ use chunks::{
     JOIN_LEAF_READ_AHEAD_BOUNDARY, SourceReadAhead, SourceReadSizing, SourceReadUnit, SourceRunStart,
     concatenate_source_read_outputs, read_local_parquet_chunks_required_only,
 };
+use compiled::execute_compiled_pipeline;
 pub(in crate::exec) use facts::RuntimeResourceFacts;
 use facts::attach_source_batch_resource_facts;
 use final_sort::{
@@ -101,13 +100,16 @@ use operator::{
 };
 pub(in crate::exec::bounded) use partition_row_policy::BoundedPartitionRowPolicy;
 pub(in crate::exec::bounded) use partition_target_policy::BoundedPartitionTargetPolicy;
-use pipeline::execute_bounded_pipeline;
 pub(in crate::exec) use resident::{CommittedPartial, ResidentGpuFrame};
 pub(in crate::exec::bounded) use source_batching_policy::BoundedSourceBatchingPolicy;
 
-/// Entry from `exec` into bounded execution. The cancellation check here is
-/// the last one before the compiled pipeline takes over; later checks sit at
-/// task and chunk boundaries inside it.
+/// Entry from `exec` into bounded execution. Blocking; the caller is the
+/// attempt's root pool job, and the admitted artifact supplies plan, policy
+/// and pipeline together so execution cannot pair a plan with a pipeline
+/// compiled under another policy.
+///
+/// The cancellation check here is the last one before the compiled pipeline
+/// takes over; later checks sit at task and chunk boundaries inside it.
 pub(super) fn execute_bounded_query_plan(
     context: &ExecutionContext,
     admitted: &AdmittedPlan,
@@ -117,7 +119,7 @@ pub(super) fn execute_bounded_query_plan(
     observation_scope: Option<&RuntimeExecutionObservationScope>,
 ) -> Result<QueryOutput> {
     context.check_cancellation("query_engine.exec.bounded.execute_query_plan")?;
-    execute_bounded_pipeline(context, admitted, gpu_inputs, vector_search, metrics, observation_scope)
+    execute_compiled_pipeline(context, admitted, gpu_inputs, vector_search, metrics, observation_scope)
 }
 
 /// Decides once whether `plan` runs as a compiled pipeline and returns the

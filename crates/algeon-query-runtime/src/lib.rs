@@ -11,5 +11,3 @@ pub mod native_error;
 pub mod object_store_error;
 pub mod observability;
 pub mod runtime;
-
-mod triage_metrics;

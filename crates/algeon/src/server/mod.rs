@@ -31,17 +31,14 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::{Server, server::TcpIncoming};
 use tonic_health::pb::health_server::HealthServer;
 
-pub(crate) use crate::{
-    attempt, backend, capability, cugraph_sql, cuml_sql, error as adapter_error, gpu_coverage, native_exec,
-    native_report, planner, report, session as adapter_session,
-};
 use crate::{
+    backend::{GpuBackend, GpuDeviceInstallationBounds, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy},
     build_info::build_info,
+    cugraph_sql::CUGRAPH_OPERATION_REGISTRY,
+    error::{Error, ErrorCode, Result as AdapterResult},
     server::{
-        backend::{GpuBackend, GpuDeviceInstallationBounds, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy},
         config::{ConfigSources, non_default_settings},
         copy::CopyOutputs,
-        cugraph_sql::CUGRAPH_OPERATION_REGISTRY,
         forced_exit::{ExitWatchdog, exit_after_gpu_fault},
         health::ServerHealth,
         otlp::MetricsExportTask,
@@ -107,8 +104,8 @@ pub fn backend_from_server_config(config: &ServerConfig) -> Result<GpuBackend> {
 /// A rejected configuration keeps its setting, value, and accepted range in
 /// the server message. The startup log line prints the message in full, while
 /// it bounds the cause chain.
-fn backend_build_error(error: adapter_error::Error) -> ServerError {
-    if error.code() == adapter_error::ErrorCode::InvalidConfiguration {
+fn backend_build_error(error: Error) -> ServerError {
+    if error.code() == ErrorCode::InvalidConfiguration {
         return ServerError::session(format!("invalid server configuration: {}", error.message()), error);
     }
     ServerError::session("failed to initialize query service admission", error)
@@ -152,7 +149,7 @@ pub trait TableListRefresher: Send + Sync {
     ///
     /// A failure must leave the names `schema` already lists in place: the
     /// server logs the error and answers `GetTables` from them.
-    async fn refresh(&self, schema: &dyn SchemaProvider) -> adapter_error::Result<()>;
+    async fn refresh(&self, schema: &dyn SchemaProvider) -> AdapterResult<()>;
 }
 
 /// Builder for the embeddable Flight SQL server.
@@ -460,13 +457,9 @@ fn bind_error(addr: SocketAddr, error: std::io::Error) -> ServerError {
     // `ServerError::session` keeps an adapter error's code, operation and facts.
     ServerError::session(
         message.clone(),
-        adapter_error::Error::new(
-            adapter_error::ErrorCode::ServerTransportFailure,
-            "algeon_datafusion.server.transport",
-            message,
-        )
-        .with_fact("bind_addr", addr)
-        .with_source(error),
+        Error::new(ErrorCode::ServerTransportFailure, "algeon_datafusion.server.transport", message)
+            .with_fact("bind_addr", addr)
+            .with_source(error),
     )
 }
 

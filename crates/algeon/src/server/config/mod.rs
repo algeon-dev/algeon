@@ -17,14 +17,12 @@ use super::{
     error::{Result, ServerError},
 };
 use crate::{
-    server::{
-        backend::{GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy, VectorIndexStoreConfig},
-        coordinator::QueryCoordinatorConfig,
-        cugraph_sql::{CugraphGraphConstructionPolicy, CugraphGraphOptions},
-        cuml_sql::CumlModelStoreConfig,
-        native_exec::{NativeExecutionConfig, S3SourceStorageProfile, SourceChunking},
-        planner::NativeOptimizerConfig,
-    },
+    backend::{GpuDeviceConfig, GpuDeviceProfile, GpuMemoryOwnership, GpuQueuePolicy, VectorIndexStoreConfig},
+    cugraph_sql::{CugraphGraphConstructionPolicy, CugraphGraphOptions},
+    cuml_sql::CumlModelStoreConfig,
+    native_exec::{NativeExecutionConfig, S3SourceStorageProfile, SourceChunking},
+    planner::NativeOptimizerConfig,
+    server::coordinator::QueryCoordinatorConfig,
     session::RECOMMENDED_METADATA_CACHE_LIMIT_BYTES,
 };
 

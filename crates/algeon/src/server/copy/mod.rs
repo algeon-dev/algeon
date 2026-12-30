@@ -40,12 +40,15 @@ use query_runtime::runtime::{S3CreateOnlyStore, SourceStorageProfile};
 use tokio::task::spawn_blocking;
 
 use super::{
-    adapter_error::{Error, ErrorCode, FailedStatement, Result},
     config::ServerConfig,
     coordinator::QueryBackgroundLease,
     error::{Result as ServerResult, ServerError},
 };
-use crate::{native::S3_STORAGE_PROFILE_ID, s3_storage::fallback_region};
+use crate::{
+    error::{Error, ErrorCode, FailedStatement, Result},
+    native::S3_STORAGE_PROFILE_ID,
+    s3_storage::fallback_region,
+};
 
 mod staging;
 mod target;

@@ -5,10 +5,10 @@ use std::{fmt::Write, sync::Arc};
 use tokio::task::spawn_blocking;
 
 use crate::{
+    attempt::{AttemptOptions, QueryAttempt},
+    backend::{GpuBackend, GpuDeviceConfig, GpuQueuePolicy},
     error::Result,
     server::{
-        attempt::{AttemptOptions, QueryAttempt},
-        backend::{GpuBackend, GpuDeviceConfig, GpuQueuePolicy},
         config::ServerConfig,
         error::{Result as ServerResult, ServerError},
     },
@@ -250,10 +250,9 @@ mod tests {
     use parquet::arrow::ArrowWriter;
 
     use super::*;
-    use crate::server::{
+    use crate::{
         backend::{GpuDeviceMemoryLimit, GpuDeviceProfile, GpuMemoryOwnership},
-        backend_from_server_config,
-        config::ALGEON_SERVER_CONFIG_FILE_ENV,
+        server::{backend_from_server_config, config::ALGEON_SERVER_CONFIG_FILE_ENV},
     };
 
     fn write_holder_parquet(path: &std::path::Path) {

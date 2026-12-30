@@ -1,7 +1,7 @@
 //! Flight SQL native-planning diagnostics surface.
 //!
 //! The retained native optimizer rule keeps the stable
-//! [`crate::server::report::PlanningReport`] for "why was this not native?". This module
+//! [`crate::report::PlanningReport`] for "why was this not native?". This module
 //! logs that evidence without adding a public reporting API:
 //!
 //! - [`log_native_planning_report_for_tables`] emits a debug line with selection
@@ -12,7 +12,7 @@
 //! - [`FlightSqlNativeNotSupportedClass`], read from [`CapabilityReason::facts`], buckets
 //!   common capability-miss codes so log searches do not need to enumerate every variant.
 
-use crate::server::{
+use crate::{
     capability::{CapabilityReason, FlightSqlNativeNotSupportedClass},
     report::{CandidateOutcome, CandidateShape, DataLayoutFixableNotSupported, PlanningReport},
 };
@@ -100,7 +100,7 @@ fn first_not_supported_blocking_kind(report: &PlanningReport) -> Option<&'static
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::report::{GpuCandidate, PlanningReport};
+    use crate::report::{GpuCandidate, PlanningReport};
 
     #[test]
     fn first_not_supported_reason_returns_first_not_supported_outcome() {

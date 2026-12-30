@@ -203,7 +203,7 @@ mod tests {
     use tokio::time::{sleep, timeout};
 
     use super::*;
-    use crate::server::adapter_error::{DataFusionErrorExt, ErrorCode};
+    use crate::error::{DataFusionErrorExt, ErrorCode};
 
     /// Starts `sql` with two partitions, so that a `UNION ALL` spawns its branches.
     async fn start(sql: &str, stop: &CancellationToken) -> (SendableRecordBatchStream, Weak<TaskContext>) {

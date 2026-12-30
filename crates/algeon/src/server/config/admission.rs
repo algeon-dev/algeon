@@ -2,7 +2,7 @@ use super::{
     ConfigSources, Duration, GpuDeviceProfile, GpuQueuePolicy, Result, ServerError, checked_config_duration,
     file::{ServerAdmissionDeviceProfileFileConfig, ServerAdmissionFileConfig},
 };
-use crate::server::backend::{GpuDeviceInstallationBounds, GpuDeviceMemoryLimit};
+use crate::backend::{GpuDeviceInstallationBounds, GpuDeviceMemoryLimit};
 
 pub(super) fn server_queue_policy(file: &ServerAdmissionFileConfig, sources: &ConfigSources) -> Result<GpuQueuePolicy> {
     let mut policy = GpuQueuePolicy::default();

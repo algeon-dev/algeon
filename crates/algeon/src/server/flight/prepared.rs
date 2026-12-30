@@ -11,7 +11,7 @@ use super::{
     ParameterBinding, StatementExecutionDomain, StatementParameters, explained_statement, ownership::Owner,
     verify_no_data_write, verify_sql_statement_namespace, verify_update_ddl,
 };
-use crate::server::adapter_error::Result;
+use crate::error::Result;
 
 /// A live Flight SQL prepared statement.
 ///

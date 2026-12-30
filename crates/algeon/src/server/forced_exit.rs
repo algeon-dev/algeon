@@ -10,7 +10,8 @@ use std::{
 use tokio::{runtime::Builder as RuntimeBuilder, time::sleep_until};
 use tokio_util::sync::CancellationToken;
 
-use super::{Result, backend::GpuBackend, coordinator::QueryCoordinator, shutdown_signal};
+use super::{Result, coordinator::QueryCoordinator, shutdown_signal};
+use crate::backend::GpuBackend;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ForcedExit {

@@ -17,16 +17,18 @@ use datafusion::{
 use futures::StreamExt;
 use url::Url;
 
-use crate::server::{
-    adapter_error::Error as AdapterError,
-    adapter_session::AlgeonSessionStateBuilderExt,
+use crate::{
     backend::GpuBackend,
-    config::{CugraphServerConfig, ServerConfig},
     cugraph_sql::CugraphSqlConfig,
     cuml_sql::CumlSqlConfig,
-    error::{Result as ServerResult, ServerError},
-    flight::{verify_ddl_targets, verify_update_ddl},
-    observability::RedactedSql,
+    error::Error as AdapterError,
+    server::{
+        config::{CugraphServerConfig, ServerConfig},
+        error::{Result as ServerResult, ServerError},
+        flight::{verify_ddl_targets, verify_update_ddl},
+        observability::RedactedSql,
+    },
+    session::AlgeonSessionStateBuilderExt,
 };
 
 /// Builds the server's base DataFusion session bound to a shared GPU backend.
