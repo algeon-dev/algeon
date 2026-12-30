@@ -2726,12 +2726,31 @@ async fn cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input(
         ("minimum_spanning_tree", directed, "(0, 1, '-3e38'), (1, 0, '-3e38'), (1, 2, '-inf')"),
         // The sum of the infinite pair is NaN.
         ("minimum_spanning_tree", directed, "(0, 1, '3e38'), (1, 0, '3e38'), (1, 2, 'inf'), (2, 1, 'NaN')"),
-        // The finite weights overflow before the infinite one is added.
-        ("minimum_spanning_tree", directed, "(0, 1, '3e38'), (1, 0, '3e38'), (0, 1, '-inf')"),
-        ("minimum_spanning_tree", directed, "(0, 1, '-3e38'), (1, 0, '-3e38'), (0, 1, 'inf')"),
     ] {
         let outcome = run(function, &values(weights), options).await;
         assert_values_rejected(outcome, function, field, "weight_sum_overflow", &rule("FLOAT"), TO_DOUBLE);
+    }
+    // The finite weights of one pair overflow in some orders of the rows only.
+    // SQL does not fix the order, so the call fails in every order, and the
+    // remedy gives a sum in every order.
+    for (data_type, large) in [("FLOAT", "3e38"), ("DOUBLE", "1.7e308")] {
+        for [first, second, third] in [
+            ["-inf", large, large],
+            [large, large, "-inf"],
+            [large, large, "-LARGE"],
+            [large, "-LARGE", large],
+            ["-LARGE", large, large],
+        ] {
+            let edges = format!("(0, 1, '{first}'), (1, 0, '{second}'), (0, 1, '{third}')");
+            let edges = values(&edges.replace("LARGE", large)).replace("AS FLOAT", &format!("AS {data_type}"));
+            let (remedy, followed) =
+                if data_type == "FLOAT" { (TO_DOUBLE, "CAST(weight AS DOUBLE)") } else { (SCALE, "weight / 1e10") };
+            let outcome = run("minimum_spanning_tree", &edges, directed).await;
+            let rule = rule(data_type);
+            assert_values_rejected(outcome, "minimum_spanning_tree", field, "weight_sum_overflow", &rule, remedy);
+            let followed = format!("SELECT src, dst, {followed} AS weight FROM ({edges}) AS edges");
+            assert_eq!(run("minimum_spanning_tree", &followed, directed).await.expect(&followed), 2, "{followed}");
+        }
     }
     let outcome = run("minimum_spanning_tree", &values("(0, 1, 'inf'), (1, 0, '-inf'), (1, 2, '1')"), directed).await;
     assert_values_rejected(
@@ -2754,8 +2773,10 @@ async fn cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input(
         ("sssp", source, "(0, 1, 'inf'), (0, 1, '1'), (0, 2, '1e38'), (1, 2, '1')", 3),
         ("minimum_spanning_tree", directed, "(0, 1, 'inf'), (1, 0, 'inf'), (1, 2, '-inf'), (2, 1, '1')", 4),
         ("minimum_spanning_tree", directed, "(0, 1, 'NaN'), (1, 0, '1'), (1, 2, '1')", 4),
-        // The infinite weight comes first and stays the sum.
-        ("minimum_spanning_tree", directed, "(0, 1, '-inf'), (1, 0, '3e38'), (0, 1, '3e38')", 2),
+        // The finite weights of each pair fit the type.
+        ("minimum_spanning_tree", directed, "(0, 1, '3e38'), (1, 0, '1e37'), (0, 1, '-inf')", 2),
+        ("minimum_spanning_tree", directed, "(0, 1, '2e38'), (1, 0, '-1e38'), (1, 2, '3e38'), (2, 1, '1')", 4),
+        ("sssp", source, "(0, 1, '3e38'), (0, 1, '-1e38'), (0, 2, '3e38')", 3),
     ] {
         assert_eq!(run(function, &values(weights), options).await.expect(weights), rows, "{function} on {weights}");
     }
@@ -2827,7 +2848,7 @@ async fn cugraph_sql_gpu_sssp_ends_and_misses_no_reachable_vertex() {
     let bfs = "use cugraph_bfs, which ignores weights, to find the reachable vertices";
     let multiply = "multiply every weight by the same large number";
     let to_double = "cast the weight column to DOUBLE";
-    let too_far = "set a cutoff of at most that distance";
+    let too_far = "set a cutoff of at most ";
     let subnormal = "a weight between zero and 1.1754944e-38, the smallest normal FLOAT";
     for (edges, rule, remedy) in [
         (cycle("0", "FLOAT"), "a mean weight of zero, ", bfs),
@@ -2842,28 +2863,35 @@ async fn cugraph_sql_gpu_sssp_ends_and_misses_no_reachable_vertex() {
         assert_values_rejected(outcome, "sssp", ("edges", "weight"), "distance_step_too_small", rule, remedy);
     }
 
-    let steps = "weights too far apart: the search ends after 524288 steps of ";
+    let steps = "weights too far apart: a search of at most 524288 steps is certain to find only distances below ";
     // No single edge is as long as the path.
     let path = "(0, 1000, '0.75'), (1000, 1001, '0.75')";
     for data_type in ["FLOAT", "DOUBLE"] {
         for (edges, options, found) in [
-            (path, "", "a reachable vertex is at a distance of 2.52160"),
+            (path, "", ["1.26080", "a reachable vertex is at that distance or more"]),
             // Vertex 1000 is nearer than the cutoff, and the search cannot
             // tell whether vertex 1001 is.
-            (path, ", cutoff => 1.0", "a reachable vertex may be at a distance of 2.52160"),
-            ("(0, 1000, '1.05'), (0, 1001, '1.01')", ", cutoff => 1.02", "a reachable vertex may be at a distance of "),
+            (path, ", cutoff => 1.0", ["1.26080", "a reachable vertex may be at that distance or more"]),
+            (
+                "(0, 1000, '1.05'), (0, 1001, '1.01')",
+                ", cutoff => 1.02",
+                ["", "a reachable vertex may be at that distance or more"],
+            ),
         ] {
             let failure = run(&dense(data_type, edges), 0, options).await.expect_err(edges);
-            assert!(failure.client_message().contains(found), "{}", failure.client_message());
+            let client = failure.client_message();
+            assert!(found.iter().all(|part| client.contains(part)), "{client}");
+            let remedy = failure.algeon_error().and_then(|error| error.fact_value("remedy")).unwrap().to_owned();
+            assert!(remedy.starts_with(too_far), "{remedy}");
             let reason = "distance_step_too_small";
-            assert_values_rejected(Err(failure), "sssp", ("edges", "weight"), reason, steps, too_far);
+            assert_values_rejected(Err(failure), "sssp", ("edges", "weight"), reason, steps, &remedy);
         }
         for (edges, source, options, at_zero, others) in [
-            (path, 0, ", cutoff => 0.0252", 1000, vec![(1000, None), (1001, None)]),
+            (path, 0, ", cutoff => 0.0126", 1000, vec![(1000, None), (1001, None)]),
             (
                 "(0, 1000, '0.75'), (1000, 1001, '0.75'), (0, 1002, '0.0001')",
                 0,
-                ", cutoff => 0.0252",
+                ", cutoff => 0.0126",
                 1000,
                 vec![(1000, None), (1001, None), (1002, Some(0.0001))],
             ),
@@ -2924,12 +2952,7 @@ async fn cugraph_sql_gpu_sssp_ends_and_misses_no_reachable_vertex() {
         let remedy = typed.fact_value("remedy").unwrap();
         assert!(remedy.starts_with(change), "{remedy}");
         assert!(failure.client_message().contains(remedy), "{}", failure.client_message());
-        let cutoff = if change == too_far {
-            let message = typed.fact_value("native_message").unwrap();
-            message.split_once("at a distance of ").unwrap().1.split_once(' ').unwrap().0
-        } else {
-            remedy.split_once("a cutoff of at most ").unwrap().1
-        };
+        let cutoff = remedy.split_once("a cutoff of at most ").unwrap().1;
         let followed_type = if change.starts_with("cast") { "DOUBLE" } else { data_type };
         let followed =
             format!("SELECT src, dst, CAST(weight AS {followed_type}){factor} AS weight FROM ({edges}) AS edges");
@@ -5213,8 +5236,8 @@ mod gpu_exclusive {
     /// Every edge of a call without weights costs 1, and the number of steps has
     /// the same limit. The farthest vertex is nearer than the number of vertices, so
     /// a search can need too many steps only with more than 32 edges for each step,
-    /// and it takes all of them before the call fails. Alone on the device that is
-    /// about 35 s, and several times as long beside other GPU tests.
+    /// and it takes all of them before the call fails. Beside other GPU tests that
+    /// takes several times as long as alone on the device.
     #[tokio::test]
     async fn cugraph_sql_gpu_sssp_without_weights_ends_after_the_same_steps() {
         let (_backend, ctx) = default_backend_cugraph_sql_context();
@@ -5257,8 +5280,63 @@ mod gpu_exclusive {
             assert_eq!(typed.fact_value(key), value, "{key}: {typed:?}");
         }
         let client = failure.client_message();
-        for part in ["the search ends after 524288 steps of 1.084", "is at a distance of 5.68", "use cugraph_bfs"] {
+        for part in ["certain to find only distances below 2.842", "is at that distance or more", "use cugraph_bfs"] {
             assert!(client.contains(part), "{client}");
         }
+    }
+
+    /// The reach of a search is a number of the weight type, also if the number
+    /// of steps is no power of two, which needs millions of edges without
+    /// renumbering. A vertex at the reach is no vertex without a path, and the
+    /// cutoff that the message names is sufficient.
+    #[tokio::test]
+    async fn cugraph_sql_gpu_sssp_reports_a_vertex_at_its_reach() {
+        let (_backend, ctx) = default_backend_cugraph_sql_context();
+        for (table, last) in [("hubs", 2101), ("spokes", 8191)] {
+            let sql = format!(
+                "CREATE TABLE {table} AS SELECT CAST(value AS INT) AS v FROM generate_series(0, {last}) AS s (value)"
+            );
+            ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        }
+        let run = async |options: &str| {
+            // Vertex 17,219,585 is at a distance of 15,041,629, and the unrounded
+            // reach is 15,041,629.28.
+            let sql = format!(
+                "SELECT count(*) AS reached, CAST(max(distance) AS DOUBLE) AS farthest \
+                 FROM cugraph_sssp(edges => (SELECT CAST(0 AS INT) AS src, h.v * 8192 + s.v + 1 AS dst, CAST(1 AS FLOAT) AS weight \
+                                             FROM hubs AS h CROSS JOIN spokes AS s \
+                                             UNION ALL SELECT 2, 17219585, CAST(15041628 AS FLOAT)), \
+                                   source_vertex => 0, renumber => false{options}) \
+                 WHERE distance < 1e30"
+            );
+            ctx.sql(&sql).await.expect(&sql).collect().await.map_err(QueryFailure::from)
+        };
+        let failure = run("").await.expect_err("the last vertex is at the reach");
+        let typed = failure.algeon_error().expect("typed rejection");
+        assert_eq!(typed.fact_value("reason"), Some("distance_step_too_small"), "{typed:?}");
+        assert_eq!(typed.fact_value("remedy"), Some("set a cutoff of at most 1.5041629e7"), "{typed:?}");
+        let batches = run(", cutoff => 1.5041629e7").await.unwrap();
+        let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+        let reached = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        let farthest = batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap().value(0);
+        assert_eq!((reached, farthest), (17_219_585, 1.0));
+    }
+
+    /// A vertex at 99% of the reach gets its distance after about 2^18 steps.
+    #[tokio::test]
+    async fn cugraph_sql_gpu_sssp_finds_a_vertex_near_its_last_step() {
+        let (_backend, ctx) = default_backend_cugraph_sql_context();
+        let sql = "SELECT count(*) AS reached, CAST(max(distance) AS DOUBLE) AS farthest \
+                   FROM cugraph_sssp(edges => (\
+                        SELECT CAST(a.value AS INT) AS src, CAST(b.value AS INT) AS dst, CAST(0 AS FLOAT) AS weight \
+                        FROM generate_series(0, 999) AS a (value) CROSS JOIN generate_series(0, 999) AS b (value) \
+                        UNION ALL SELECT 0, 1000, CAST('0.0063' AS FLOAT) \
+                        UNION ALL SELECT 1001, 1002, CAST('0.75' AS FLOAT)), source_vertex => 0) \
+                   WHERE distance < 1e30";
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+        let reached = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        let farthest = batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap().value(0);
+        assert_eq!((reached, farthest), (1_001, f64::from(0.0063_f32)));
     }
 }

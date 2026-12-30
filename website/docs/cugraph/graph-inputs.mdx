@@ -106,9 +106,10 @@ PageRank if it divides a score by a very large `FLOAT` weight. Cast `FLOAT`
 weights to `DOUBLE`, or multiply or divide every weight by the same number. The
 scores stay the same.
 
-With `duplicate_edges => 'sum'`, a sum of finite weights that is too large for
-the type of the column also fails the call. The error names a change to make,
-such as a cast to `DOUBLE`.
+With `duplicate_edges => 'sum'`, finite weights whose sum is too large for the
+type of the column also fail the call. For `cugraph_minimum_spanning_tree`, this
+is the sum without the signs, so that the order of the rows does not matter. The
+error names a change to make, such as a cast to `DOUBLE`.
 
 `cugraph_minimum_spanning_tree` accepts every weight, but with
 `duplicate_edges => 'sum'` the edges of one pair cannot have the weights
@@ -137,8 +138,13 @@ the longest path.
 A search ends after at most 524,288 steps. In a test with one RTX PRO 6000, all
 of them took about 35 seconds when most steps found no vertex. A long path takes
 extra time for each of its edges: a search along a path of 200,000 edges took 99
-seconds. The call fails if a vertex that it has to report is farther away than
-the last step. If an edge has a very large weight such as `1e9` to mean
+seconds.
+
+The steps can be shorter than the formula says, because cuGraph rounds when it
+adds the weights. Algeon therefore counts on half of the steps, which is 262,144.
+For `FLOAT` weights with `renumber => false` and more than 15 million edges,
+one thread can add all the weights, and the number falls as the edges increase.
+The call fails if a vertex that it has to report is farther away than that. If an edge has a very large weight such as `1e9` to mean
 "no road", leave the edge out, lower the weight, or set `cutoff`. The error
 message states the largest `cutoff` that the search can reach.
 
@@ -148,7 +154,7 @@ got no distance, a `cutoff` beyond the last step or an infinite weight can also 
 the cause. Algeon cannot tell which, and the call fails.
 
 Without a `weight` column, every edge costs 1 and the same limit applies. It can
-only affect a graph with more than 16 million edges. Use `cugraph_bfs` for such a
+only affect a graph with more than 8 million edges. Use `cugraph_bfs` for such a
 graph, which returns the same distances as integers.
 
 An edge with an infinite weight counts as no edge. The call fails if the
@@ -159,7 +165,9 @@ vertices without a path.
 The call also fails if the mean weight or the length of a step is zero or less
 than four times the [smallest normal number](#weight-range) of the type, or if a
 `FLOAT` weight is above zero but smaller than that number. The steps could then
-have no length. The error message names a change to make.
+have no length. For `FLOAT` weights with `renumber => false` and more than 15
+million edges, the factor of four grows with the number of edges. The error
+message names a change to make.
 
 ## Construction options
 
