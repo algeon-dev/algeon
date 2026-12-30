@@ -13,9 +13,8 @@ use arrow::{
 };
 use cudf::{DataFrame, Runtime, Series, TypeId};
 use cuvs::{
-    CagraElement, CagraIndex, CagraSearchParams, CuvsResources, DeviceBuffer, IndexShape, IvfElement, IvfFlatIndex,
-    IvfFlatSearchParams, IvfPqIndex, IvfPqSearchParams, MatrixLayout, OwnedMatrix, RowFilter, StreamPoolCoverage,
-    ValidatedDeviceTensor,
+    CagraElement, CagraIndex, CuvsResources, DeviceBuffer, IndexShape, IvfElement, IvfFlatIndex, IvfPqIndex,
+    MatrixLayout, OwnedMatrix, RowFilter, StreamPoolCoverage, ValidatedDeviceTensor,
 };
 use query_planning::{
     error::QueryErrorKind,
@@ -30,11 +29,13 @@ use query_runtime::runtime::cache::resident_vector_index::{
 };
 
 use super::{
-    StoredIndexLoad,
-    enabled::{
-        EXECUTE_OPERATION, NATIVE_OPERATION, after_index_build, cagra_index_params, cagra_search_algo,
-        ivf_flat_index_params, ivf_pq_index_params, lists_within, observe_native, with_owned_relation_matrix,
+    EXECUTE_OPERATION, NATIVE_OPERATION, StoredIndexLoad,
+    enabled::{after_index_build, observe_native},
+    params::{
+        cagra_index_params, cagra_search_params, ivf_flat_index_params, ivf_flat_search_params, ivf_pq_index_params,
+        ivf_pq_search_params,
     },
+    tensor::with_owned_relation_matrix,
 };
 use crate::exec::{
     ExecutionContext, NodeId, QueryError, QueryErrorCode, Result, cudf_query_error, cuvs_query_error,
@@ -106,23 +107,18 @@ impl<T: CagraElement + IvfElement> ResidentIndex<T> {
     ) -> Result<()> {
         match (&self.index, search) {
             (AnnIndex::IvfFlat(index), VectorIndexSearch::IvfFlat { n_probes }) => {
-                let params = IvfFlatSearchParams { n_probes: lists_within(n_probes, self.rows) };
+                let params = ivf_flat_search_params(n_probes, self.rows);
                 index.search_into(resources, queries, k, params, filter, neighbors, distances).map(|_| ())
             },
             (AnnIndex::IvfPq(index), VectorIndexSearch::IvfPq { n_probes }) => {
-                let params = IvfPqSearchParams { n_probes: lists_within(n_probes, self.rows) };
+                let params = ivf_pq_search_params(n_probes, self.rows);
                 index.search_into(resources, queries, k, params, filter, neighbors, distances).map(|_| ())
             },
             (
                 AnnIndex::Cagra(index),
                 VectorIndexSearch::Cagra { itopk_size, search_width, max_iterations, search_algo },
             ) => {
-                let params = CagraSearchParams {
-                    itopk_size: itopk_size as usize,
-                    search_width: search_width as usize,
-                    max_iterations: max_iterations as usize,
-                    search_algo: cagra_search_algo(search_algo),
-                };
+                let params = cagra_search_params(itopk_size, search_width, max_iterations, search_algo);
                 index.search_into(resources, queries, k, params, filter, neighbors, distances).map(|_| ())
             },
             _ => return Err(mismatched_index()),
