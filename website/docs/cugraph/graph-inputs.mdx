@@ -91,20 +91,30 @@ edges.
 
 | Function | Rejected weights |
 | --- | --- |
-| PageRank, personalized PageRank, ForceAtlas2, Jaccard, Sorensen, overlap | Negative, NaN or infinite, or a sum too large for the type of the column |
-| Cosine | Negative, NaN or infinite, or a sum of squares too large for the type of the column, such as `FLOAT` weights of `1e20` |
+| PageRank, personalized PageRank, Jaccard, Sorensen, overlap | Negative, NaN or infinite, a sum too large for the type of the column, or a weight above zero and below the smallest normal number of the type |
+| Cosine | Negative, NaN or infinite, a sum of squares too large for the type of the column, such as `FLOAT` weights of `1e20`, or a weight above zero whose square is below the smallest normal number of the type |
+| ForceAtlas2 | Negative, NaN or infinite, or a sum too large for the type of the column |
 | SSSP | Negative or NaN, all zero, or [too far apart](#sssp-weights) |
+
+The smallest normal number is about `1.2e-38` for `FLOAT` and `2.2e-308` for
+`DOUBLE`. For cosine, the smallest weight above zero is about `1.1e-19` for
+`FLOAT` and `1.5e-154` for `DOUBLE`. With smaller weights, the sums in cuGraph
+lose digits or become zero, and the scores can be wrong. Cast `FLOAT` weights to
+`DOUBLE`, or multiply every weight by the same number. The scores stay the same.
 
 With `duplicate_edges => 'sum'`, a sum of finite weights that is too large for
 the type of the column also fails the call. The error names a change to make,
 such as a cast to `DOUBLE`.
 
-Otherwise, `cugraph_minimum_spanning_tree` accepts every weight. ForceAtlas2 with
-`edge_weight_influence => 0` and the other functions ignore the column.
+`cugraph_minimum_spanning_tree` accepts every weight, but its duplicate edges
+cannot have the weights `Infinity` and `-Infinity`, which have no sum.
+ForceAtlas2 with `edge_weight_influence => 0` and the other functions ignore the
+column.
 
-The `value` of `personalization` cannot be negative, NaN or infinite, and its sum
-must fit the type of the edge weights. If the sum is too large, divide every
-value by the same number. The scores stay the same.
+The `value` of `personalization` cannot be negative, NaN or infinite, and at
+least one value must be above zero. Only the ratios of the values matter. Algeon
+scales them before it converts them to the type of the edge weights, so very
+small and very large values keep their ratios.
 
 ForceAtlas2 computes in `FLOAT` for weights of either type. If a position it
 returns is not finite, the call fails. Very large weights, a large
@@ -116,19 +126,28 @@ pass finite attributes of moderate size.
 
 SSSP visits vertices in order of distance, in steps of 32 times the mean weight
 divided by the mean number of edges per vertex. Its run time grows with the
-largest weight divided by the mean weight. If an edge has a very large weight
-such as `1e9` to mean "no road", leave the edge out, lower the weight, or set
-`cutoff`.
+largest distance divided by the length of a step.
 
-If a step is too small to change a distance as large as the largest weight below
-the `cutoff`, the search may not end, and the call fails. It also fails if a
-`FLOAT` weight is above zero but smaller than the smallest normal `FLOAT`, about
-`1.2e-38`. The error message names a change to make.
+A search ends after at most 524,288 steps, and all of them took about 35 seconds
+in a test with one RTX PRO 6000. The call fails if a vertex that it has to
+report is farther away. If an edge has a very large weight such as `1e9` to mean
+"no road", leave the edge out, lower the weight, or set `cutoff`. The error
+message states the largest `cutoff` that the search can reach.
 
-The check does not follow paths. It can reject a search that would end, and a
-path of several heavy edges can still keep a `FLOAT` search from ending. `DOUBLE`
-weights avoid both problems, but not a long run time if the weights are far
-apart.
+A heavy edge that the search does not need causes no error, for example an edge
+that no path from the source reaches. With a `cutoff` beyond the last step, or
+with an infinite weight, Algeon cannot always tell whether a vertex was missed,
+and the call can fail although none was.
+
+An edge with an infinite weight counts as no edge. The call fails if the
+distance of a reachable vertex is too large for the type of the weights. The
+largest value of the type counts as too large, because the result uses it for
+vertices without a path.
+
+If the mean weight is zero in the type of the column, the steps have no length
+and the call fails. It also fails if a `FLOAT` weight is above zero but smaller
+than the smallest normal `FLOAT`, about `1.2e-38`. The error message names a
+change to make.
 
 ## Construction options
 

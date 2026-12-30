@@ -207,12 +207,15 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
     if algorithm == CugraphAlgorithm::Sssp {
         limitations.extend([
             "omitting edges.weight assigns unit cost 1 to every edge",
-            "a call fails when its edges.weight values are all zero, when a FLOAT weight is above zero and below the smallest normal FLOAT, or when the search threshold cannot reach the largest weight below the cutoff; the check can reject a search that would end, and a path of several such edges can still keep a FLOAT search from ending; DOUBLE weights avoid both FLOAT limits, but not a long run time when weights are far apart",
+            "a call fails when its edges.weight values are all zero, or when a FLOAT weight is above zero and below the smallest normal FLOAT",
+            "the search ends after a fixed number of steps, each 32 times the mean weight divided by the mean number of edges per vertex; a call fails when a vertex that it has to report is farther away, or may be, and the error states the largest cutoff that avoids this",
+            "a call fails when the weights of a path to a reachable vertex add up to the largest value of the weight type or more",
+            "an edge with an infinite weight counts as no edge",
         ]);
     }
     if algorithm == CugraphAlgorithm::PersonalizedPageRank {
         limitations.push(
-            "personalization.value must be zero or greater with a finite sum in the type of the edge weights; a negative, NaN or infinite value fails the call",
+            "personalization.value must be finite and zero or greater, with at least one value above zero; any other value fails the call",
         );
     }
     let definition = algorithm.native_algorithm().definition();
@@ -221,11 +224,14 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
         GraphWeightDomain::NonNegative => {
             Some("edges.weight must be zero or greater; a negative or NaN weight fails the call")
         },
-        GraphWeightDomain::NonNegativeFiniteSum => Some(
+        GraphWeightDomain::NonNegativeFiniteSum if algorithm == CugraphAlgorithm::ForceAtlas2 => Some(
             "edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight fails the call",
         ),
+        GraphWeightDomain::NonNegativeFiniteSum => Some(
+            "edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight, or one between zero and the smallest normal number of its type, fails the call",
+        ),
         GraphWeightDomain::NonNegativeFiniteSumOfSquares => Some(
-            "edges.weight must be zero or greater with a finite sum of squares; a negative, NaN or infinite weight fails the call",
+            "edges.weight must be zero or greater with a finite sum of squares; a negative, NaN or infinite weight, or one between zero and the square root of the smallest normal number of its type, fails the call",
         ),
     });
     limitations.extend(reproducibility_limitation(algorithm));

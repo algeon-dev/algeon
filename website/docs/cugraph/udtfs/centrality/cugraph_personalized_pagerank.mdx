@@ -75,6 +75,6 @@ import Examples from '../../_examples/cugraph_personalized_pagerank.mdx';
 
 ## Limits
 
-- personalization.value must be zero or greater with a finite sum in the type of the edge weights; a negative, NaN or infinite value fails the call
-- edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight fails the call
+- personalization.value must be finite and zero or greater, with at least one value above zero; any other value fails the call
+- edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight, or one between zero and the smallest normal number of its type, fails the call
 - calls without an edge weight column repeat between runs; with one, scores can differ in the last digits because out-weight sums accumulate with floating-point atomics
