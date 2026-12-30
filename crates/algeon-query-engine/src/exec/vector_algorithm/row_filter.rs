@@ -13,7 +13,7 @@ use cuvs::{CuvsResources, RowFilter};
 use query_planning::plan::VectorRowFilter;
 use query_runtime::metrics::VectorRowFilterCounts;
 
-use super::enabled::{EXECUTE_OPERATION, NATIVE_OPERATION};
+use super::{EXECUTE_OPERATION, NATIVE_OPERATION};
 use crate::exec::{
     ExecutionContext, GpuDataFrame, NodeId, QueryError, QueryErrorCode, Result, VectorSearchShard,
     cudf_interop_query_error, cudf_query_error, cuvs_query_error,

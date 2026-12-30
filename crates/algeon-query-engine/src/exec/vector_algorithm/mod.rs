@@ -14,13 +14,19 @@ mod disabled;
 #[cfg(feature = "cuvs")]
 mod enabled;
 #[cfg(feature = "cuvs")]
+mod params;
+#[cfg(feature = "cuvs")]
 mod resident_index;
 #[cfg(feature = "cuvs")]
 mod row_filter;
 mod short_queries;
+#[cfg(feature = "cuvs")]
+mod tensor;
 
 use arrow::datatypes::DataType;
 use cudf::{TypeId, ops::col};
+#[cfg(feature = "cuvs")]
+use cuvs::CuvsResources;
 #[cfg(not(feature = "cuvs"))]
 pub(in crate::exec) use disabled::vector_algorithm_execution_unavailable;
 #[cfg(feature = "cuvs")]
@@ -37,6 +43,8 @@ use query_planning::{
         VectorRelationBinding,
     },
 };
+#[cfg(feature = "cuvs")]
+use query_runtime::observability::RuntimeOperatorStageIdentity;
 use query_runtime::{
     metrics::VectorRowFilterCounts,
     runtime::{
@@ -46,12 +54,33 @@ use query_runtime::{
 };
 pub use short_queries::ShortVectorQueries;
 
+#[cfg(feature = "cuvs")]
+use crate::exec::NodeId;
 use crate::{
     exec::{ExecutionContext, cudf_query_error},
     rapids_backend::rapids_backend,
 };
 
+#[cfg(feature = "cuvs")]
+const EXECUTE_OPERATION: &str = "query_engine.vector_algorithm.execute";
+#[cfg(feature = "cuvs")]
+const NATIVE_OPERATION: &str = "query_engine.vector_algorithm.native";
 const SIZE_OPERATION: &str = "query_engine.vector_algorithm.dataset_size";
+
+#[cfg(feature = "cuvs")]
+fn vector_identity(
+    node_id: NodeId,
+    algorithm: VectorAlgorithm,
+    resources: &CuvsResources,
+    native_version: (u16, u16, u16),
+) -> RuntimeOperatorStageIdentity {
+    RuntimeOperatorStageIdentity::new()
+        .with_node_id(node_id.to_string())
+        .with_vector_algorithm(algorithm.as_str())
+        .with_execution_binding_id(resources.binding_id().get())
+        .with_device_ordinal(resources.device().ordinal())
+        .with_native_version(native_version.0, native_version.1, native_version.2)
+}
 
 /// Counts the rows that the Boolean `column` of a row filter relation keeps.
 #[cfg(feature = "cuvs")]
