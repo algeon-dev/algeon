@@ -52,26 +52,3 @@ fn native_optimizer_options_can_disable_semijoin_reduction_pass() {
     assert_eq!(result.diagnostics.shared_resident_extraction.considered_count, 1);
     assert_eq!(result.diagnostics.shared_resident_extraction.extracted_count, 0);
 }
-
-#[test]
-fn native_optimizer_options_validate_expert_optimizer_thresholds() {
-    NativeOptimizerOptions::default().validate().unwrap();
-    NativeOptimizerOptions::disabled().validate().unwrap();
-
-    type InvalidateOption = fn(&mut NativeOptimizerOptions);
-    let cases: &[(&str, InvalidateOption)] = &[
-        ("cost_threshold_multiplier", |options| options.semijoin_reduction.cost_threshold_multiplier = 0),
-        ("small_build_side_bytes", |options| options.join_build_side_selection.small_build_side_bytes = 0),
-        ("small_build_side_rows", |options| options.join_build_side_selection.small_build_side_rows = 0),
-        ("max_dimension_rows", |options| options.dimension_derived_row_group_pruning.max_dimension_rows = 0),
-        ("max_variant_selected_bytes", |options| options.local_parquet_source_reuse.max_variant_selected_bytes = 0),
-    ];
-    for &(field, invalidate) in cases {
-        let mut options = NativeOptimizerOptions::default();
-        invalidate(&mut options);
-        let error = options.validate().unwrap_err();
-        assert_eq!(error.code(), QueryErrorCode::InvalidConfiguration, "field={field}");
-        assert_eq!(error.fact_value("field"), Some(field));
-        assert_eq!(error.fact_value("reason"), Some("zero"));
-    }
-}

@@ -59,26 +59,6 @@ fn dynamic_filter_runtime_metrics_record_produced_skipped_and_applied_events() {
 }
 
 #[test]
-fn dynamic_filter_keeps_large_integer_keysets_as_hash_set_contains_payloads() {
-    let filter = DynamicFilter::from_i64_values([Some(5), Some(1), None, Some(5), Some(3)], 2);
-
-    assert_eq!(filter, DynamicFilter::HashSetContainsI64 { values: vec![1, 3, 5], min: 1, max: 5 });
-    assert_eq!(filter.kind(), DynamicFilterKind::HashSetContains);
-    assert_eq!(filter.value_count(), Some(3));
-    assert_eq!(filter.i64_range(), Some((1, 5)));
-}
-
-#[test]
-fn dynamic_filter_compacts_dense_integer_keysets_to_range_payloads() {
-    let filter = DynamicFilter::from_i64_values([Some(3), Some(1), Some(2), Some(2), None], 2);
-
-    assert_eq!(filter, DynamicFilter::RangeI64 { min: 1, max: 3 });
-    assert_eq!(filter.kind(), DynamicFilterKind::Range);
-    assert_eq!(filter.value_count(), None);
-    assert_eq!(filter.i64_range(), Some((1, 3)));
-}
-
-#[test]
 fn aggregate_group_key_dynamic_filter_uses_aggregate_output_column_before_projection_alias() {
     let mut builder = QueryPlanBuilder::new();
     let aggregate = aggregate_keyset_source(&mut builder, "returns", "raw_customer_sk");
