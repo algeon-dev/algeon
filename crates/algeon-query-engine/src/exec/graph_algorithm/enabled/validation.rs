@@ -538,6 +538,8 @@ const MAX_STEPS: u32 = 1 << 19;
 /// Weights of one SSSP call, read before graph construction takes the edges.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SsspWeights {
+    /// Whether the call has no weights, so that every edge has the weight 1.
+    unit: bool,
     weight_type: WeightType,
     edges: usize,
     sum: f64,
@@ -554,16 +556,15 @@ pub(super) struct SsspWeights {
 }
 
 impl SsspWeights {
-    /// Reads the weights of `edges`. `None` for a call without weights, which
-    /// has unit costs.
+    /// Reads the weights of `edges`.
     pub(super) fn read(
         context: &ExecutionContext,
         spec: &GraphAlgorithmSpec,
         edges: &DataFrame,
         cutoff: Option<f64>,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Self> {
         let Some(weight) = spec.edge_columns.weight.as_deref() else {
-            return Ok(None);
+            return Ok(Self::unit(edges.num_rows(), cutoff));
         };
         let runtime = context.runtime()?;
         let weights = SummedColumn::weights(&runtime, spec, edges, weight)?;
@@ -576,7 +577,8 @@ impl SsspWeights {
         let has_subnormal = weight_type == WeightType::Float
             && weights.min()?.is_some_and(|min| min < smallest_normal)
             && weights.max_below(smallest_normal)?.is_some_and(|max| max > 0.0);
-        Ok(Some(Self {
+        Ok(Self {
+            unit: false,
             weight_type,
             edges: edges.num_rows(),
             sum: weights.sum()?,
@@ -584,7 +586,29 @@ impl SsspWeights {
             heaviest,
             has_infinite: max == Some(f64::INFINITY),
             has_subnormal,
-        }))
+        })
+    }
+
+    /// The weights of a graph without weights. `cugraph_sssp` gives each edge
+    /// the weight 1, in the `FLOAT` type that `cugraph_graph_create_sg` selects
+    /// for such a graph.
+    ///
+    /// The step is 32 divided by the mean degree, so it is never zero. The
+    /// farthest vertex is nearer than the number of vertices, so only a graph
+    /// with more than 32 times [`MAX_STEPS`] edges can need more steps.
+    fn unit(edges: usize, cutoff: Option<f64>) -> Self {
+        let weight_type = WeightType::Float;
+        let cutoff = cutoff.map(|cutoff| weight_type.round(cutoff));
+        Self {
+            unit: true,
+            weight_type,
+            edges,
+            sum: weight_type.round(edges as f64),
+            cutoff,
+            heaviest: (edges > 0 && cutoff.is_none_or(|cutoff| cutoff > 1.0)).then_some(1.0),
+            has_infinite: false,
+            has_subnormal: false,
+        }
     }
 
     /// The search of a graph with these edges and `vertices`, or a rejection of
@@ -673,11 +697,13 @@ fn rejected_edge_weights(
     problem: impl Display,
     remedy: Remedy,
 ) -> QueryError {
-    let field = spec.edge_columns.weight.as_deref().unwrap_or("weight");
     let problem = format_args!("the edges relation has {problem}");
-    rejected_call(spec, EDGE_WEIGHTS_OPERATION, reason, problem, remedy)
-        .with_fact("relation_role", "edges")
-        .with_fact("field", field)
+    let error =
+        rejected_call(spec, EDGE_WEIGHTS_OPERATION, reason, problem, remedy).with_fact("relation_role", "edges");
+    match spec.edge_columns.weight.as_deref() {
+        Some(field) => error.with_fact("field", field),
+        None => error,
+    }
 }
 
 /// An SSSP search that ends after at most [`MAX_STEPS`] steps.
@@ -696,19 +722,6 @@ pub(super) struct SsspSearch {
     reach: f64,
 }
 
-/// What the largest distance found says about the distances of a search.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SearchResult {
-    /// Every distance that the call asked for was found.
-    Complete,
-    /// Complete if the search reached every vertex that has a path from the
-    /// source.
-    CompleteIfAllReached,
-    /// A distance can be missing, and the number of vertices with a path does
-    /// not decide it.
-    Unknown,
-}
-
 impl SsspSearch {
     /// The cutoff for cuGraph.
     pub(super) fn cutoff(self) -> f64 {
@@ -723,7 +736,9 @@ impl SsspSearch {
     ///
     /// `distances` holds the distance of every vertex. `vertices_with_a_path`
     /// counts the vertices that a search without weights reaches, and runs only
-    /// if the distances leave the question open.
+    /// if the distances leave the question open. A vertex whose distance is
+    /// below `reach` always gets it, so the search missed none if it reached
+    /// every vertex that has a path.
     pub(super) fn ensure_complete(
         self,
         runtime: &Runtime,
@@ -740,48 +755,36 @@ impl SsspSearch {
         let distances = distances.on(runtime.exec());
         let farthest =
             max_value_below(&distances, runtime, weight_type, weight_type.max()).map_err(read_error)?.unwrap_or(0.0);
-        match self.result(farthest) {
-            SearchResult::Complete => Ok(()),
-            SearchResult::Unknown => Err(self.missed_distance(spec, "may be")),
-            SearchResult::CompleteIfAllReached => {
-                let reached = below(&distances, weight_type, weight_type.max())
-                    .and_then(|reached| reached.on(runtime.exec()).sum_value::<i64>())
-                    .map_err(read_error)?;
-                let with_a_path = vertices_with_a_path()?;
-                if usize::try_from(reached).is_ok_and(|reached| reached == with_a_path) {
-                    return Ok(());
-                }
-                Err(self.missed_distance(spec, "is"))
-            },
+        if self.finds_every_distance(farthest) {
+            return Ok(());
         }
+        let reached = below(&distances, weight_type, weight_type.max())
+            .and_then(|reached| reached.on(runtime.exec()).sum_value::<i64>())
+            .map_err(read_error)?;
+        let with_a_path = vertices_with_a_path()?;
+        if usize::try_from(reached).is_ok_and(|reached| reached == with_a_path) {
+            return Ok(());
+        }
+        let (reason, problem, remedy) = self.shortfall();
+        Err(rejected_edge_weights(spec, reason, problem, remedy))
     }
 
-    /// What `farthest`, the largest distance found, says about the result.
+    /// Whether `farthest`, the largest distance found, shows that `reach`
+    /// dropped nothing. Every distance that cuGraph computes is at most
+    /// `farthest` plus the heaviest edge.
+    fn finds_every_distance(self, farthest: f64) -> bool {
+        let SsspWeights { weight_type, heaviest, .. } = self.weights;
+        self.drops_only_what_the_call_drops() || weight_type.round(farthest + heaviest.unwrap_or(0.0)) < self.reach
+    }
+
+    /// The reason, the problem and the remedy of a call whose search reached
+    /// fewer vertices than have a path from the source.
     ///
-    /// Every distance that cuGraph computes is at most `farthest` plus the
-    /// heaviest edge, so none was dropped if that is below `reach`. Otherwise,
-    /// a vertex whose distance is below `reach` always gets it, so the search
-    /// missed none if it reached every vertex that has a path. A cutoff or an
-    /// infinite weight leaves out vertices that have one.
-    fn result(self, farthest: f64) -> SearchResult {
-        let SsspWeights { weight_type, cutoff, heaviest, has_infinite, .. } = self.weights;
-        if self.drops_only_what_the_call_drops() || weight_type.round(farthest + heaviest.unwrap_or(0.0)) < self.reach {
-            SearchResult::Complete
-        } else if cutoff.is_none() && !has_infinite {
-            SearchResult::CompleteIfAllReached
-        } else {
-            SearchResult::Unknown
-        }
-    }
-
-    /// The rejection of a call for a vertex that `is` or `may be` out of reach.
-    fn missed_distance(self, spec: &GraphAlgorithmSpec, is: &str) -> QueryError {
-        let (reason, problem, remedy) = self.shortfall(is);
-        rejected_edge_weights(spec, reason, problem, remedy)
-    }
-
-    fn shortfall(self, is: &str) -> (&'static str, String, Remedy) {
-        let Self { weights: SsspWeights { weight_type, .. }, step, reach } = self;
+    /// A cutoff and an infinite weight also leave out vertices that have one,
+    /// so with either the search may have missed nothing.
+    fn shortfall(self) -> (&'static str, String, Remedy) {
+        let Self { weights: SsspWeights { unit, weight_type, cutoff, has_infinite, .. }, step, reach } = self;
+        let is = if cutoff.is_none() && !has_infinite { "is" } else { "may be" };
         if reach == weight_type.max() {
             let remedy = match weight_type {
                 WeightType::Float => Remedy::CAST_WEIGHT_TO_DOUBLE,
@@ -791,27 +794,34 @@ impl SsspSearch {
             return (WEIGHT_SUM_OVERFLOW, problem, remedy);
         }
         let [step, reach] = [step, reach].map(|value| weight_type.shortest(value));
+        let (cause, remedy) = if unit {
+            let remedy =
+                "use cugraph_bfs, which counts the edges of the same paths, or set a cutoff of at most that distance";
+            ("paths that are too long for its mean number of edges per vertex", remedy)
+        } else {
+            let remedy = "leave out the edges with the largest weights, lower those weights, or set a cutoff of at \
+                          most that distance";
+            ("weights too far apart", remedy)
+        };
         let problem = format!(
-            "weights too far apart: the search ends after {MAX_STEPS} steps of {step}, and a reachable vertex {is} at \
-             a distance of {reach} or more"
+            "{cause}: the search ends after {MAX_STEPS} steps of {step}, and a reachable vertex {is} at a distance of \
+             {reach} or more"
         );
-        let remedy = Remedy::sentence(
-            "leave out the edges with the largest weights, lower those weights, or set a cutoff of at most that \
-             distance",
-        );
+        let remedy = Remedy::sentence(remedy);
         ("distance_step_too_small", problem, remedy)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_STEPS, SearchResult, SsspSearch, SsspWeights, WeightType, factors_to_unit_range};
+    use super::{MAX_STEPS, SsspSearch, SsspWeights, WeightType, factors_to_unit_range};
 
     const DENSE_VERTICES: usize = 1_002;
 
     /// 1,000,000 zero weights among 1,000 vertices and a path of two edges with
     /// the weight 0.75.
     const DENSE: SsspWeights = SsspWeights {
+        unit: false,
         weight_type: WeightType::Float,
         edges: 1_000_002,
         sum: 1.5,
@@ -882,11 +892,9 @@ mod tests {
     }
 
     /// The largest distance found, the heaviest edge and the cutoff decide
-    /// whether a search that stopped at its reach is complete.
+    /// whether a search that stopped at its reach needs a second one.
     #[test]
-    fn sssp_result_is_complete_when_no_distance_was_out_of_reach() {
-        use SearchResult::{Complete, CompleteIfAllReached, Unknown};
-
+    fn sssp_finds_every_distance_when_none_was_out_of_reach() {
         let float_max = f64::from(f32::MAX);
         // A step of 4.8e-8, and a reach of about 0.0252.
         let reach = search(DENSE, DENSE_VERTICES).reach;
@@ -895,25 +903,35 @@ mod tests {
             |weight_type, weight| SsspWeights { weight_type, edges: 2, sum: weight, heaviest: Some(weight), ..DENSE };
         let dense = |cutoff, heaviest| SsspWeights { cutoff, heaviest, ..DENSE };
         for (weights, vertices, farthest, expected) in [
-            (DENSE, DENSE_VERTICES, 0.0, CompleteIfAllReached),
-            (SsspWeights { weight_type: WeightType::Double, ..DENSE }, DENSE_VERTICES, 0.0, CompleteIfAllReached),
-            (dense(None, Some(0.02)), DENSE_VERTICES, 0.005, Complete),
-            (dense(None, Some(0.02)), DENSE_VERTICES, 0.006, CompleteIfAllReached),
-            (dense(Some(reach), Some(0.02)), DENSE_VERTICES, 0.02, Complete),
-            (dense(Some(1.0), Some(0.75)), DENSE_VERTICES, 0.0, Unknown),
-            (dense(Some(0.5), Some(0.0)), DENSE_VERTICES, 0.0, Complete),
-            (dense(Some(0.5), None), DENSE_VERTICES, 0.0, Complete),
+            (DENSE, DENSE_VERTICES, 0.0, false),
+            (SsspWeights { weight_type: WeightType::Double, ..DENSE }, DENSE_VERTICES, 0.0, false),
+            (dense(None, Some(0.02)), DENSE_VERTICES, 0.005, true),
+            (dense(None, Some(0.02)), DENSE_VERTICES, 0.006, false),
+            (dense(Some(reach), Some(0.02)), DENSE_VERTICES, 0.02, true),
+            (dense(Some(1.0), Some(0.75)), DENSE_VERTICES, 0.0, false),
+            (dense(Some(0.5), Some(0.0)), DENSE_VERTICES, 0.0, true),
+            (dense(Some(0.5), None), DENSE_VERTICES, 0.0, true),
             // The largest value marks a vertex that is not reached.
-            (edge(WeightType::Float, float_max), 3, 0.0, CompleteIfAllReached),
-            (edge(WeightType::Float, 3e38), 3, 3e38, CompleteIfAllReached),
-            (edge(WeightType::Double, f64::MAX), 3, 0.0, CompleteIfAllReached),
-            (edge(WeightType::Double, 3e38), 3, 3e38, Complete),
+            (edge(WeightType::Float, float_max), 3, 0.0, false),
+            (edge(WeightType::Float, 3e38), 3, 3e38, false),
+            (edge(WeightType::Double, f64::MAX), 3, 0.0, false),
+            (edge(WeightType::Double, 3e38), 3, 3e38, true),
             // An infinite weight makes every step infinite and is no edge.
-            (SsspWeights { sum: f64::INFINITY, has_infinite: true, ..edge(WeightType::Float, 1.0) }, 3, 1.0, Complete),
-            (SsspWeights { sum: f64::INFINITY, has_infinite: true, ..edge(WeightType::Float, 3e38) }, 3, 3e38, Unknown),
+            (SsspWeights { sum: f64::INFINITY, has_infinite: true, ..edge(WeightType::Float, 1.0) }, 3, 1.0, true),
+            (SsspWeights { sum: f64::INFINITY, has_infinite: true, ..edge(WeightType::Float, 3e38) }, 3, 3e38, false),
+            // A clique of 6,000 vertices and a path of 6,200 edges. Its end is
+            // at 6,201, and the reach is about 5,685.
+            (SsspWeights::unit(36_006_200, None), 12_200, 5_683.0, true),
+            (SsspWeights::unit(36_006_200, None), 12_200, 5_685.0, false),
+            (SsspWeights::unit(36_006_200, Some(5_000.0)), 12_200, 4_999.0, true),
+            (SsspWeights::unit(36_006_200, Some(6_000.0)), 12_200, 5_685.0, false),
+            // Every edge is dropped.
+            (SsspWeights::unit(36_006_200, Some(1.0)), 12_200, 0.0, true),
+            // The longest path of the largest graph within `MAX_STEPS`.
+            (SsspWeights::unit(1 << 24, None), 5_000, 4_998.0, true),
         ] {
             let search = search(weights, vertices);
-            assert_eq!(search.result(farthest), expected, "{search:?} {farthest}");
+            assert_eq!(search.finds_every_distance(farthest), expected, "{search:?} {farthest}");
             assert!(search.cutoff() <= search.reach && search.cutoff().is_finite(), "{search:?}");
         }
     }
@@ -929,26 +947,35 @@ mod tests {
         };
         let too_far = "leave out the edges with the largest weights, lower those weights, or set a cutoff of at most \
                        that distance";
+        let unit =
+            "use cugraph_bfs, which counts the edges of the same paths, or set a cutoff of at most that distance";
+        let reason = "distance_step_too_small";
+        let steps = "the search ends after 524288 steps of ";
+        let is = "a reachable vertex is at a distance of ";
+        let may_be = "a reachable vertex may be at a distance of ";
         for (weights, vertices, reason, problem, remedy) in [
-            (DENSE, DENSE_VERTICES, "distance_step_too_small", "ends after 524288 steps of 4.8", too_far),
+            (DENSE, DENSE_VERTICES, reason, [steps, is], too_far),
+            (SsspWeights { cutoff: Some(1.0), ..DENSE }, DENSE_VERTICES, reason, [steps, may_be], too_far),
+            (SsspWeights::unit(36_006_200, None), 12_200, reason, [steps, is], unit),
+            (SsspWeights::unit(36_006_200, Some(6e3)), 12_200, reason, [steps, may_be], unit),
             (
                 large(WeightType::Float),
                 3,
                 "weight_sum_overflow",
-                "over a path may be too large for FLOAT",
+                ["over a path is too large", "FLOAT"],
                 "cast the weight column to DOUBLE",
             ),
             (
-                large(WeightType::Double),
+                SsspWeights { has_infinite: true, ..large(WeightType::Double) },
                 3,
                 "weight_sum_overflow",
-                "over a path may be too large for DOUBLE",
+                ["over a path may be too large", "DOUBLE"],
                 "divide every weight by the same number",
             ),
         ] {
-            let shortfall = search(weights, vertices).shortfall("may be");
+            let shortfall = search(weights, vertices).shortfall();
             assert_eq!((shortfall.0, shortfall.2.text), (reason, remedy));
-            assert!(shortfall.1.contains(problem), "{}", shortfall.1);
+            assert!(problem.iter().all(|part| shortfall.1.contains(part)), "{}", shortfall.1);
         }
     }
 

@@ -135,9 +135,13 @@ report is farther away. If an edge has a very large weight such as `1e9` to mean
 message states the largest `cutoff` that the search can reach.
 
 A heavy edge that the search does not need causes no error, for example an edge
-that no path from the source reaches. With a `cutoff` beyond the last step, or
-with an infinite weight, Algeon cannot always tell whether a vertex was missed,
-and the call can fail although none was.
+that no path from the source reaches. If a vertex that has a path from the source
+got no distance, a `cutoff` beyond the last step or an infinite weight can also be
+the cause. Algeon cannot tell which, and the call fails.
+
+Without a `weight` column, every edge costs 1 and the same limit applies. It can
+only affect a graph with more than 16 million edges. Use `cugraph_bfs` for such a
+graph, which returns the same distances as integers.
 
 An edge with an infinite weight counts as no edge. The call fails if the
 distance of a reachable vertex is too large for the type of the weights. The

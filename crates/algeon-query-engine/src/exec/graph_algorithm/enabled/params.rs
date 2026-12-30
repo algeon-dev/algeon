@@ -287,18 +287,10 @@ pub(super) fn force_atlas2_params(params: &GraphForceAtlas2Params) -> Result<For
     })
 }
 
-pub(super) fn sssp_params(cutoff: Option<f64>) -> Result<SsspParams> {
-    let cutoff = cutoff
-        .map(|value| {
-            NonNegativeF64::new(value)
-                .map_err(map_cugraph_error("query_engine.graph_algorithm.sssp_params", "invalid cuGraph SSSP cutoff"))
-        })
-        .transpose()?;
-    let mut p = SsspParams::default().with_predecessors();
-    if let Some(cutoff) = cutoff {
-        p = p.with_cutoff(cutoff);
-    }
-    Ok(p)
+pub(super) fn sssp_params(cutoff: f64) -> Result<SsspParams> {
+    let cutoff = NonNegativeF64::new(cutoff)
+        .map_err(map_cugraph_error("query_engine.graph_algorithm.sssp_params", "invalid cuGraph SSSP cutoff"))?;
+    Ok(SsspParams::default().with_predecessors().with_cutoff(cutoff))
 }
 
 pub(super) fn k_core_params(params: &GraphKCoreParams, directed: bool) -> Result<KCoreParams> {

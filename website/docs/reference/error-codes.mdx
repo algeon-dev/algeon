@@ -101,7 +101,8 @@ cuGraph checks the `weight` column of `edges`, the `value` column of
 `personalization` and the ForceAtlas2 positions while the call runs, so
 `EXPLAIN GPU` does not report these rejections. They have the code
 `graph_input_invalid`, `x-algeon-function-name` and one of the reasons below.
-The first three reasons also have the subject, the relation and the field.
+The first three reasons also have the subject, the relation and the field, except
+for `cugraph_sssp` without a `weight` column, which has only the relation.
 
 | `x-algeon-reason` | Meaning | `x-algeon-remedy-code` |
 | --- | --- | --- |

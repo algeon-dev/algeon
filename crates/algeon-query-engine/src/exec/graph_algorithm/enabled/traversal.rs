@@ -1402,16 +1402,12 @@ pub(super) fn execute_sssp(
         options,
         "algeon_datafusion_cugraph_sssp",
         |runtime, entered, graph| {
-            let search = weights
-                .map(|weights| {
-                    let vertices = graph.vertex_count().map_err(map_cugraph_error(
-                        "query_engine.graph_algorithm.sssp",
-                        "failed to count the cuGraph SSSP vertices",
-                    ))?;
-                    weights.search(spec, vertices)
-                })
-                .transpose()?;
-            let sssp_p = sssp_params(search.map_or(params.cutoff, |search| Some(search.cutoff())))?;
+            let vertices = graph.vertex_count().map_err(map_cugraph_error(
+                "query_engine.graph_algorithm.sssp",
+                "failed to count the cuGraph SSSP vertices",
+            ))?;
+            let search = weights.search(spec, vertices)?;
+            let sssp_p = sssp_params(search.cutoff())?;
             let frame = match vertex_type {
                 TypeId::Int32 => {
                     let source = i32::try_from(source_vertex).map_err(|_| {
@@ -1449,7 +1445,7 @@ pub(super) fn execute_sssp(
     )
 }
 
-/// Runs SSSP and checks that a bounded `search` found every distance that the
+/// Runs SSSP and checks that the bounded `search` found every distance that the
 /// call asked for. `unreached` is the BFS distance of a vertex without a path.
 #[expect(clippy::too_many_arguments, reason = "the graph, the call and the vertex type stay explicit")]
 fn sssp_typed<V>(
@@ -1458,7 +1454,7 @@ fn sssp_typed<V>(
     graph: &mut cugraph::Graph<cugraph::Forward>,
     spec: &GraphAlgorithmSpec,
     params: &SsspParams,
-    search: Option<SsspSearch>,
+    search: SsspSearch,
     source: V,
     unreached: V,
 ) -> Result<DataFrame>
@@ -1472,9 +1468,6 @@ where
         "query_engine.graph_algorithm.sssp_result",
         "failed to convert cuGraph SSSP result to cudf DataFrame",
     ))?;
-    let Some(search) = search else {
-        return Ok(frame);
-    };
     let read_error = |error| {
         cudf_query_error("query_engine.graph_algorithm.sssp_result", "failed to read the cuGraph distances", error)
     };

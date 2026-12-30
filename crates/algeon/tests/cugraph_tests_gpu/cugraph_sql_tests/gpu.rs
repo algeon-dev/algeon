@@ -2862,6 +2862,10 @@ async fn cugraph_sql_gpu_sssp_ends_and_misses_no_reachable_vertex() {
             ("(0, 1000, '1')", 1000, "", 1, (0..1000).map(|vertex| (vertex, None)).collect()),
             ("(0, 1000, '5')", 0, ", cutoff => 4.5", 1000, vec![(1000, None)]),
             ("(0, 1000, '1')", 0, ", cutoff => 1", 1000, vec![(1000, None)]),
+            // A cutoff beyond the last step fails no call that succeeds
+            // without one.
+            ("(1000, 1001, '1')", 0, ", cutoff => 2", 1000, vec![(1000, None), (1001, None)]),
+            ("(0, 1000, '1'), (1, 1000, '0')", 0, ", cutoff => 2", 1001, vec![]),
         ] {
             let context = format!("{data_type} {edges} from {source}{options}");
             let found = run(&dense(data_type, edges), source, options).await.expect(&context);
@@ -2905,6 +2909,18 @@ async fn cugraph_sql_gpu_sssp_ends_and_misses_no_reachable_vertex() {
             values("FLOAT", "(0, 1, '3e38'), (1, 2, '3e38')"),
             ", cutoff => 3.2e38",
             (1, vec![(1, float(3e38)), (2, None)]),
+        ),
+        // The heaviest edge could take a path past the largest FLOAT, but every
+        // vertex that has a path has a distance.
+        (
+            values("FLOAT", "(0, 1, '3e38'), (1, 2, '0'), (0, 2, 'inf')"),
+            "",
+            (1, vec![(1, float(3e38)), (2, float(3e38))]),
+        ),
+        (
+            values("FLOAT", "(0, 1, '3e38'), (1, 2, '0')"),
+            ", cutoff => 1e39",
+            (1, vec![(1, float(3e38)), (2, float(3e38))]),
         ),
         // The remedies of the rejections above.
         (values("DOUBLE", "(0, 1, '3e38'), (1, 2, '3e38')"), "", (1, vec![(1, Some(3e38)), (2, Some(6e38))])),
@@ -5049,4 +5065,60 @@ async fn cugraph_sql_gpu_bfs_include_edges_empty_after_drop_is_explicit_error() 
     assert_eq!(algeon.fact_value("predicate_role"), Some("include_edges"));
     assert_eq!(algeon.fact_value("input_rows"), Some("2"));
     assert_eq!(algeon.fact_value("null_rows_dropped"), Some("2"));
+}
+
+mod gpu_exclusive {
+    use super::{ErrorCode, Float64Array, Int64Array, QueryFailure, default_backend_cugraph_sql_context};
+
+    /// Every edge of a call without weights costs 1, and the number of steps has
+    /// the same limit. The farthest vertex is nearer than the number of vertices, so
+    /// a search can need too many steps only with more than 32 edges for each step,
+    /// and it takes all of them before the call fails. Alone on the device that is
+    /// about 35 s, and several times as long beside other GPU tests.
+    #[tokio::test]
+    async fn cugraph_sql_gpu_sssp_without_weights_ends_after_the_same_steps() {
+        let (_backend, ctx) = default_backend_cugraph_sql_context();
+        // A clique of 6,000 vertices, and a path from it to vertex 12,199. A cross
+        // join on the GPU is faster than an import of its rows.
+        for sql in [
+            "CREATE TABLE clique AS SELECT CAST(value AS INT) AS v FROM generate_series(0, 5999) AS s (value)",
+            "CREATE TABLE path AS SELECT CAST(value AS INT) AS src, CAST(value + 1 AS INT) AS dst \
+             FROM generate_series(5999, 12198) AS s (value)",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        let run = async |options: &str| {
+            let sql = format!(
+                "SELECT count(*) AS reached, CAST(max(distance) AS DOUBLE) AS farthest \
+                 FROM cugraph_sssp(edges => (SELECT a.v AS src, b.v AS dst FROM clique AS a CROSS JOIN clique AS b \
+                                             UNION ALL SELECT src, dst FROM path), source_vertex => 0{options}) \
+                 WHERE distance < 1e30"
+            );
+            ctx.sql(&sql).await.expect(&sql).collect().await.map_err(QueryFailure::from)
+        };
+
+        // Vertex 5,999 is at a distance of 1.
+        let batches = run(", cutoff => 100").await.unwrap();
+        let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+        let reached = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        let farthest = batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap().value(0);
+        assert_eq!((reached, farthest), (6_098, 99.0));
+
+        let failure = run("").await.expect_err("the last vertex is out of reach");
+        let typed = failure.algeon_error().expect("typed rejection");
+        assert_eq!(typed.code(), ErrorCode::GraphInputInvalid, "{typed:?}");
+        for (key, value) in [
+            ("reason", Some("distance_step_too_small")),
+            ("relation_role", Some("edges")),
+            // The call has no weight column to name.
+            ("field", None),
+            ("remedy_code", None),
+        ] {
+            assert_eq!(typed.fact_value(key), value, "{key}: {typed:?}");
+        }
+        let client = failure.client_message();
+        for part in ["the search ends after 524288 steps of 1.084", "is at a distance of 5.68", "use cugraph_bfs"] {
+            assert!(client.contains(part), "{client}");
+        }
+    }
 }
