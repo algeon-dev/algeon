@@ -1,4 +1,7 @@
-use query_planning::correlation::{PlanNodeId, QueryId, TraceId};
+use query_planning::{
+    correlation::{PlanNodeId, QueryId, TraceId},
+    triage::{TriageCode, TriageSeverity, TriageSignal, TriageSummary, TriageVerdict},
+};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -45,6 +48,19 @@ impl QueryMetrics {
                 "aggregate_strategy_decisions": self.aggregate_strategy_decisions.iter().map(AggregateStrategyDecisionMetrics::to_json).collect::<Vec<_>>(),
             },
         })
+    }
+
+    fn triage_summary(&self) -> TriageSummary {
+        let mut signals = Vec::new();
+        if self.retry_resource_exhausted_count > 0 {
+            signals.push(TriageSignal::new(
+                TriageSeverity::Warning,
+                TriageCode::ResourceExhausted,
+                format!("{} allocation(s) were rejected at the query memory cap", self.retry_resource_exhausted_count),
+            ));
+        }
+        let verdict = if signals.is_empty() { TriageVerdict::Healthy } else { TriageVerdict::Degraded };
+        TriageSummary::new(verdict, signals)
     }
 
     /// Where these rows came from and whether they are all the detail there
