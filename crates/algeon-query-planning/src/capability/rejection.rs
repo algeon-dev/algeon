@@ -59,8 +59,6 @@ pub enum Reason {
     UnsupportedJoinNodeCapability,
     /// The sort node cannot be bound to a native strategy.
     UnsupportedSortNodeCapability,
-    /// A post-join residual predicate requires the one-shot equijoin path.
-    PostJoinResidualFilterRequiresOneShotEquiJoin,
     /// The keyed hash build exceeds the admitted strategy bounds.
     LargeKeyedHashJoinStrategyUnsupported,
     /// Edge normalization was rejected for the supplied operation, type or expression.
@@ -77,7 +75,8 @@ pub enum Reason {
     UnsupportedFilterExpressionCapability,
     /// A grouping-key expression cannot be evaluated by the backend.
     UnsupportedAggregateGroupExpressionCapability,
-    /// A residual join expression cannot be evaluated by the backend.
+    /// A residual join expression cannot be evaluated by the backend, or not
+    /// in the join that carries it.
     UnsupportedJoinResidualExpressionCapability,
     /// A sort-key expression cannot be evaluated by the backend.
     UnsupportedSortExpressionCapability,
@@ -203,9 +202,6 @@ impl Reason {
             Self::UnsupportedAggregateNodeCapability => "unsupported_aggregate_node_capability",
             Self::UnsupportedJoinNodeCapability => "unsupported_join_node_capability",
             Self::UnsupportedSortNodeCapability => "unsupported_sort_node_capability",
-            Self::PostJoinResidualFilterRequiresOneShotEquiJoin => {
-                "post_join_residual_filter_requires_one_shot_equi_join"
-            },
             Self::LargeKeyedHashJoinStrategyUnsupported => "large_keyed_hash_join_strategy_unsupported",
             Self::UnsupportedEdgeNormalizeNodeCapability(_) => "unsupported_edge_normalize_node_capability",
             Self::UnsupportedGraphAlgorithmNodeCapability(_) => "unsupported_graph_algorithm_node_capability",
@@ -296,7 +292,6 @@ impl Reason {
             Self::UnsupportedAggregateNodeCapability => CapabilityRejectionCategory::UnsupportedNodeOperator,
             Self::UnsupportedJoinNodeCapability => CapabilityRejectionCategory::UnsupportedNodeOperator,
             Self::UnsupportedSortNodeCapability => CapabilityRejectionCategory::UnsupportedNodeOperator,
-            Self::PostJoinResidualFilterRequiresOneShotEquiJoin => CapabilityRejectionCategory::UnsupportedNodeOperator,
             Self::LargeKeyedHashJoinStrategyUnsupported => CapabilityRejectionCategory::UnsupportedNodeOperator,
             Self::UnsupportedEdgeNormalizeNodeCapability(part) => part.category(),
             Self::UnsupportedGraphAlgorithmNodeCapability(part) => part.category(),

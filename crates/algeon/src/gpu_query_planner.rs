@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use datafusion::{
     catalog::Session,
     common::{DataFusionError, Result},
-    execution::context::QueryPlanner,
+    execution::{SessionState, context::QueryPlanner},
     logical_expr::{
         Explain, ExplainFormat, LogicalPlan, PlanType, StringifiedPlan, ToStringifiedPlan, planner::RelationPlanner,
     },
@@ -14,7 +14,10 @@ use datafusion::{
     physical_planner::{DefaultPhysicalPlanner, ExtensionPlanner, PhysicalPlanner},
 };
 
-use crate::native_exec::project_plan_for_display;
+use crate::{
+    native_exec::project_plan_for_display, planner::native::Invocation,
+    session::installed_algeon_native_optimizer_config,
+};
 
 /// Physical planner composing caller extension planners with the extension
 /// planner of each installed GPU SQL family.
@@ -93,11 +96,27 @@ impl QueryPlanner for AlgeonQueryPlanner {
         session: &dyn Session,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let planner = DefaultPhysicalPlanner::with_extension_planners(self.extension_planners());
+        let planning_state = with_planning_invocation(session);
+        let session = planning_state.as_ref().map_or(session, |state| state as &dyn Session);
         if let LogicalPlan::Explain(explain) = logical_plan {
             return plan_explain(&planner, explain, logical_plan, session).await;
         }
         planner.create_physical_plan(logical_plan, session).await
     }
+}
+
+/// `session` with an invocation of its own, when it plans under none. The
+/// stages of the native rewrite share what one planning pass learned through
+/// the invocation, such as whether the query requires a row order.
+fn with_planning_invocation(session: &dyn Session) -> Option<SessionState> {
+    if Invocation::of_options(session.config_options()).is_some() {
+        return None;
+    }
+    installed_algeon_native_optimizer_config(session)?;
+    let mut state = session.as_any().downcast_ref::<SessionState>()?.clone();
+    let runtime_env = Arc::clone(state.runtime_env());
+    Invocation::detached().install(state.config_mut(), &runtime_env);
+    Some(state)
 }
 
 /// Plans `EXPLAIN` while projecting native execution wrappers into per-node

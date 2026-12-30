@@ -1,7 +1,7 @@
 //! Coverage validation context, preflight, and error classification.
 
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{BTreeMap, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::Arc,
 };
@@ -18,14 +18,16 @@ use query_planning::{execution_contracts::SourceChunkPlanningMode, mode::Statist
 
 use super::{
     ALGEON_EXPLAIN_COVERAGE_FUNCTION, COVERAGE_VALIDATOR_RECURSION_REASON_CODE, GPU_COVERAGE_REJECTION_REASON_FACT,
-    model::{QueryGpuRejectionPhase, QueryGpuValidatedUnder},
+    model::{QueryGpuRejectionPhase, QueryGpuRemedy, QueryGpuValidatedUnder},
     recursion_guard::query_mentions_coverage_table_function,
 };
 use crate::{
     error::{
-        DataFusionErrorExt, Error, ErrorCode, ErrorSourceDiagnostics, FailedStatement, Result, client::client_failure,
+        DataFusionErrorExt, Error, ErrorCode, ErrorSourceDiagnostics, FailedStatement, Result,
+        client::{ClientFailure, client_failure},
     },
     planner::NativeOptimizerConfig,
+    report::Blocking,
     session::installed_algeon_native_optimizer_config,
 };
 
@@ -48,6 +50,9 @@ pub(super) struct QueryGpuRejection {
     pub(super) source_error_status: Option<&'static str>,
     /// Client-safe text, shared by every client-visible surface.
     pub(super) detail: String,
+    pub(super) blocking: Option<Blocking>,
+    pub(super) remedy: Option<QueryGpuRemedy>,
+    pub(super) facts: BTreeMap<&'static str, String>,
     /// Source-chain text for in-process callers. Never serialized.
     pub(super) trusted_diagnostic: String,
 }
@@ -63,6 +68,9 @@ impl QueryGpuRejection {
             phase,
             reason_code: reason_code.into(),
             source_error_status: None,
+            blocking: None,
+            remedy: None,
+            facts: BTreeMap::new(),
             trusted_diagnostic: detail.clone(),
             detail,
         }
@@ -70,10 +78,11 @@ impl QueryGpuRejection {
 
     /// Projects the failure as a client sees it: the code and the status
     /// message that executing the statement returns, without its pointer to
-    /// `EXPLAIN GPU`. The source-chain text of the error stays in
-    /// `trusted_diagnostic`.
+    /// `EXPLAIN GPU`, with the typed subject and remedy the error carries. The
+    /// source-chain text of the error stays in `trusted_diagnostic`.
     pub(super) fn from_datafusion_error(phase: QueryGpuRejectionPhase, error: &DataFusionError) -> Self {
-        let (code, detail) = client_failure(error, FailedStatement::Other);
+        let ClientFailure { code, text: detail, blocking, remedy, facts } =
+            client_failure(error, FailedStatement::Other);
         let adapter_error = error.find_algeon_error();
         let reason_code = adapter_error
             .and_then(|adapter_error| adapter_error.fact_value(GPU_COVERAGE_REJECTION_REASON_FACT))
@@ -89,6 +98,9 @@ impl QueryGpuRejection {
             reason_code,
             source_error_status: adapter_error.map(|adapter_error| adapter_error.status().as_str()),
             detail,
+            blocking,
+            remedy,
+            facts,
             trusted_diagnostic,
         }
     }
@@ -186,17 +198,20 @@ pub(crate) fn coverage_validator_recursion_error() -> Error {
     .with_fact(GPU_COVERAGE_REJECTION_REASON_FACT, COVERAGE_VALIDATOR_RECURSION_REASON_CODE)
 }
 
-pub(super) fn preflight_single_query(state: &SessionState, sql: &str) -> Option<QueryGpuRejection> {
+pub(super) fn preflight_single_query(
+    state: &SessionState,
+    sql: &str,
+) -> std::result::Result<DfSqlStatement, Box<QueryGpuRejection>> {
     let options = state.config().options();
     let dialect_config = options.sql_parser.dialect;
     let Some(dialect) = dialect_from_str(dialect_config) else {
-        return Some(QueryGpuRejection::new(
+        return Err(Box::new(QueryGpuRejection::new(
             QueryGpuRejectionPhase::Parsing,
             ErrorCode::DataFusionPlanning.as_str(),
             format!("unsupported SQL dialect configured for validation: {dialect_config}"),
-        ));
+        )));
     };
-    let statements = match DFParserBuilder::new(sql)
+    let mut statements = match DFParserBuilder::new(sql)
         .with_dialect(dialect.as_ref())
         .with_recursion_limit(options.sql_parser.recursion_limit.get())
         .build()
@@ -204,42 +219,38 @@ pub(super) fn preflight_single_query(state: &SessionState, sql: &str) -> Option<
     {
         Ok(statements) => statements,
         Err(error) => {
-            return Some(QueryGpuRejection::from_datafusion_error(QueryGpuRejectionPhase::Parsing, &error));
+            return Err(Box::new(QueryGpuRejection::from_datafusion_error(QueryGpuRejectionPhase::Parsing, &error)));
         },
     };
     if statements.is_empty() {
-        return Some(QueryGpuRejection::new(
+        return Err(Box::new(QueryGpuRejection::new(
             QueryGpuRejectionPhase::Parsing,
             "empty_sql",
             "validate_query expects a SQL query statement",
-        ));
+        )));
     }
     if statements.len() != 1 {
-        return Some(QueryGpuRejection::new(
+        return Err(Box::new(QueryGpuRejection::new(
             QueryGpuRejectionPhase::Parsing,
             "multi_statement_unsupported",
             format!("validate_query expects exactly one query statement, got {}", statements.len()),
-        ));
+        )));
     }
-    match statements.front() {
-        Some(DfSqlStatement::Statement(statement)) => match statement.as_ref() {
-            SqlStatement::Query(query) if query_mentions_coverage_table_function(query) => {
-                Some(coverage_validator_recursion_rejection())
-            },
-            SqlStatement::Query(_) => None,
-            _ => Some(QueryGpuRejection::new(
-                QueryGpuRejectionPhase::Parsing,
-                "non_query_statement_unsupported",
-                "validate_query v1 supports SELECT/query statements only",
-            )),
-        },
-        Some(_) => Some(QueryGpuRejection::new(
-            QueryGpuRejectionPhase::Parsing,
-            "non_query_statement_unsupported",
-            "validate_query v1 supports SELECT/query statements only",
-        )),
-        None => unreachable!("empty statements are handled before statement matching"),
+    let statement = statements.pop_front().expect("one statement was parsed");
+    if let DfSqlStatement::Statement(sql_statement) = &statement
+        && let SqlStatement::Query(query) = sql_statement.as_ref()
+    {
+        return if query_mentions_coverage_table_function(query) {
+            Err(Box::new(coverage_validator_recursion_rejection()))
+        } else {
+            Ok(statement)
+        };
     }
+    Err(Box::new(QueryGpuRejection::new(
+        QueryGpuRejectionPhase::Parsing,
+        "non_query_statement_unsupported",
+        "validate_query v1 supports SELECT/query statements only",
+    )))
 }
 
 pub(super) fn classify_physical_planning_error(error: &DataFusionError) -> QueryGpuRejectionPhase {

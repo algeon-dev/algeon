@@ -20,9 +20,8 @@ use super::{
     combine_scan_limits, lower_required_file_source_projection_exprs, lower_source_filter_and_projection,
     node_output_schema, preserve_resolved_source_diagnostics, reader_predicate_proves_local_parquet_at_most_one_row,
     required_scan_projection, required_scan_projection_needs_native_projection,
-    required_scan_projection_requires_native_projection, required_scan_projection_schema,
-    required_source_scan_output_indices, source_bindings_for_schema, source_reader_pushdown_predicate,
-    source_unique_key_columns,
+    required_scan_projection_requires_native_projection, required_source_scan_output_indices,
+    source_bindings_for_schema, source_reader_pushdown_predicate, source_unique_key_columns,
 };
 use crate::{
     capability::CapabilityReason,
@@ -96,7 +95,7 @@ pub(super) fn lower_local_parquet_source_input(
     let source_output_schema = native_source_output_schema(file_scan, &column_requirements)?;
 
     if let Some(scan_projection) = scan_projection {
-        for projection_expr in required_scan_projection(scan_projection, &column_requirements.scan_output_columns) {
+        for projection_expr in required_scan_projection(scan_projection, &column_requirements.scan_output_indices) {
             validate_physical_expr_contract(projection_expr.expr, &table_schema)?;
         }
     }
@@ -217,9 +216,11 @@ pub(super) fn lower_local_parquet_source_input(
     } else {
         source_node
     };
+    // Only the native projection can rename an output.
+    let mut projected_bindings = None;
     let scan_output_node = if let Some(scan_projection) = scan_projection {
         let required_scan_projection =
-            required_scan_projection(scan_projection, &column_requirements.scan_output_columns);
+            required_scan_projection(scan_projection, &column_requirements.scan_output_indices);
         // A projection that computes or renames columns runs before any
         // filter, whose predicate reads the projected columns. Without a
         // filter, it also runs when it only drops source columns, unless the
@@ -234,8 +235,11 @@ pub(super) fn lower_local_parquet_source_input(
                     source_exec.schema(),
                 )?
         {
-            let expressions = lower_required_file_source_projection_exprs(&required_scan_projection, &table_schema)?;
-            let schema = required_scan_projection_schema(&required_scan_projection, source_exec.schema())?;
+            let projected = RequiredFields::only(column_requirements.scan_output_indices.clone());
+            let (schema, bindings) = executable_schema_and_bindings(&source_exec.schema(), &projected)?;
+            let expressions =
+                lower_required_file_source_projection_exprs(&required_scan_projection, &table_schema, &bindings)?;
+            projected_bindings = Some(bindings);
             builder.add_projection(scan_input_node, projection_outputs(expressions, &schema)?)?
         } else {
             scan_input_node
@@ -250,7 +254,8 @@ pub(super) fn lower_local_parquet_source_input(
     // A post-scan filter can narrow nullability, so the output reads the
     // schema the builder derived for the node.
     let scan_output_schema = node_output_schema(builder, scan_output_node)?;
-    let scan_output_bindings = source_bindings_for_schema(&scan_output_schema, source_exec.schema());
+    let scan_output_bindings =
+        projected_bindings.unwrap_or_else(|| source_bindings_for_schema(&scan_output_schema, source_exec.schema()));
     let scan_output = LoweredNativeInput::with_bindings(scan_output_node, scan_output_schema, scan_output_bindings);
     if let Some(filter) = filter {
         lower_source_filter_and_projection(builder, scan_output, filter, reader_pushdown_covers_filter, demand)

@@ -18,7 +18,7 @@ use algeon::{
         CUML_TSVD_FUNCTION, CUML_UMAP_FUNCTION, CumlAlgoExec, CumlLogicalNode, CumlModelStoreConfig, CumlOperation,
         CumlSqlConfig, GpuOptionKind, MlRelationRole, cuml_options_json_schema,
     },
-    error::{DataFusionErrorExt, ErrorCode},
+    error::{ClientDetail, DataFusionErrorExt, ErrorCode},
     gpu_coverage::validate_query,
     planner::{GpuExecutionMode, NativeOptimizerConfig},
     session::AlgeonSessionStateBuilderExt,
@@ -714,7 +714,7 @@ async fn named_binder_accepts_reordering_and_rejects_bad_arguments() {
         ("SELECT * FROM cuml_tsvd(input => (SELECT id, d0, d1 FROM vectors))", "missing_argument"),
         (
             "SELECT * FROM cuml_tsvd(input => (SELECT id, d0, d1 FROM vectors), n_components => 1, bogus => 1)",
-            "unknown_argument",
+            "unknown_option",
         ),
         ("SELECT * FROM cuml_tsvd((SELECT id, d0, d1 FROM vectors), 1)", "positional_argument_not_supported"),
     ] {
@@ -745,7 +745,7 @@ async fn supervised_sql_bindings_check_labels_dimensions_and_predict_id_type() {
     for (statement, reason) in [
         (
             "SELECT * FROM cuml_logistic_regression(training => (SELECT id, d0, d1, label FROM training_vectors))",
-            "missing_argument",
+            "missing_relation",
         ),
         (
             "SELECT * FROM cuml_logistic_regression((SELECT id, d0, d1, label FROM training_vectors), (SELECT id, d0, d1 FROM vectors))",
@@ -754,6 +754,14 @@ async fn supervised_sql_bindings_check_labels_dimensions_and_predict_id_type() {
         (
             "SELECT * FROM cuml_logistic_regression(training => (SELECT id, d0, d1 FROM vectors), predict => (SELECT id, d0, d1 FROM vectors))",
             "missing_label",
+        ),
+        (
+            "SELECT * FROM cuml_logistic_regression(training => (SELECT a.id, b.id, a.d0, a.d1, a.label FROM training_vectors a JOIN training_vectors b ON true), predict => (SELECT id, d0, d1 FROM vectors))",
+            "ambiguous_column",
+        ),
+        (
+            "SELECT * FROM cuml_logistic_regression(training => (SELECT a.id, a.d0, a.d1, a.label, b.label FROM training_vectors a JOIN training_vectors b ON true), predict => (SELECT id, d0, d1 FROM vectors))",
+            "ambiguous_column",
         ),
         (
             "SELECT * FROM cuml_logistic_regression(training => (SELECT id, d0, d1, label FROM training_vectors), predict => (SELECT id, d0, d1, label FROM training_vectors))",
@@ -775,6 +783,25 @@ async fn supervised_sql_bindings_check_labels_dimensions_and_predict_id_type() {
         } else {
             assert_eq!(typed.fact_value("reason"), Some(reason), "{statement}: {error}");
         }
+        let (role, field) = match reason {
+            "missing_label" => ("training", "label"),
+            "ambiguous_column" if statement.contains("b.label") => ("training", "label"),
+            "ambiguous_column" => ("training", "id"),
+            "predict_relation_has_label" => ("predict", "label"),
+            // The relation has one feature column.
+            "feature_dimension_mismatch" => ("predict", "d0"),
+            _ => continue,
+        };
+        assert_eq!(typed.fact_value("relation_role"), Some(role), "{statement}");
+        assert_eq!(
+            typed.client_detail(),
+            Some(&ClientDetail::RelationFieldName {
+                function_name: CUML_LOGISTIC_REGRESSION_FUNCTION.into(),
+                relation_role: role.into(),
+                field: field.to_string(),
+            }),
+            "{statement}"
+        );
     }
 }
 
@@ -805,7 +832,7 @@ async fn random_forest_sql_rejects_wrong_labels_and_classifier_only_criterion() 
     );
     assert_eq!(
         ctx.state().create_logical_plan(&sql).await.unwrap_err().find_algeon_error().unwrap().fact_value("reason"),
-        Some("unknown_argument")
+        Some("unknown_option")
     );
     let schema = cuml_options_json_schema(CumlOperation::RandomForestRegressor);
     assert!(schema["properties"]["max_leaves"].get("default").is_none());
@@ -1237,8 +1264,8 @@ async fn forest_predict_binds_wide_columns_by_the_stored_feature_names() {
             let error = error.find_algeon_error().unwrap();
             assert_eq!(error.fact_value("reason"), Some("forest_feature_names_mismatch"), "{model}: {columns}");
             let detail = error.client_detail().unwrap();
-            assert_eq!(detail.value("missing_features"), missing, "{model}: {columns}");
-            assert_eq!(detail.value("extra_features"), extra, "{model}: {columns}");
+            assert_eq!(detail.value("missing_features").as_deref(), missing, "{model}: {columns}");
+            assert_eq!(detail.value("extra_features").as_deref(), extra, "{model}: {columns}");
             assert_eq!(error.message().contains("case-sensitive"), missing == Some("'Country'"), "{}", error.message());
         }
     }
@@ -1517,7 +1544,7 @@ async fn forest_predict_catalog_validation_binds_models_and_reports_an_unconfigu
     let options = serde_json::json!({"model": "escape/../x.json", "model_format": "xgboost_json"});
     assert_eq!(validate(models.context(), options).await.0.as_deref(), Some("model_path_rejected"));
     let options = serde_json::json!({"model": "xgb_binary_logistic.json"});
-    assert_eq!(validate(models.context(), options).await.0.as_deref(), Some("missing_or_invalid_option"));
+    assert_eq!(validate(models.context(), options).await.0.as_deref(), Some("missing_argument"));
 
     let unconfigured = context();
     let listed = unconfigured

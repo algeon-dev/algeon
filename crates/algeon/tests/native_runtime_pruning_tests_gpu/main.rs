@@ -776,19 +776,23 @@ async fn native_runtime_parquet_sorting_columns_scan_matches_cpu() {
     let path = dir.join("input.parquet");
     write_sorting_columns_parquet_file(&path);
 
-    let cpu_plan = sql_plan(&path, SessionConfig::new(), "SELECT key, payload FROM bench LIMIT 3").await;
-    assert!(
-        cpu_plan.properties().output_ordering().is_some(),
-        "Parquet sorting_columns metadata should infer scan output ordering"
-    );
-    let cpu_batches = collect(Arc::clone(&cpu_plan), Arc::new(TaskContext::default())).await.unwrap();
-    let native_plan = native_datafusion_sql_plan(&path, "SELECT key, payload FROM bench LIMIT 3").await;
-    assert_algeon_native_exec(&native_plan, "sorting_columns scan should optimize to native exec");
-    assert_eq!(native_plan.properties().output_ordering(), cpu_plan.properties().output_ordering());
+    // Only a query with an ORDER BY makes the native plan promise the order.
+    for (sql, ordered) in [
+        ("SELECT key, payload FROM bench LIMIT 3", false),
+        ("SELECT key, payload FROM bench ORDER BY key LIMIT 3", true),
+    ] {
+        let cpu_plan = sql_plan(&path, SessionConfig::new(), sql).await;
+        let cpu_ordering = cpu_plan.properties().output_ordering();
+        assert!(cpu_ordering.is_some(), "Parquet sorting_columns metadata should infer scan output ordering");
+        let cpu_batches = collect(Arc::clone(&cpu_plan), Arc::new(TaskContext::default())).await.unwrap();
+        let native_plan = native_datafusion_sql_plan(&path, sql).await;
+        assert_algeon_native_exec(&native_plan, "sorting_columns scan should optimize to native exec");
+        assert_eq!(native_plan.properties().output_ordering(), cpu_ordering.filter(|_| ordered), "{sql}");
 
-    let native_batches = collect(native_plan, Arc::new(TaskContext::default())).await.unwrap();
+        let native_batches = collect(native_plan, Arc::new(TaskContext::default())).await.unwrap();
 
-    assert_batches_equal(&cpu_batches, &native_batches);
+        assert_batches_equal(&cpu_batches, &native_batches);
+    }
 
     fs::remove_dir_all(dir).unwrap();
 }

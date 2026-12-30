@@ -97,6 +97,9 @@ pub(super) fn execute_similarity(
             )
             .with_fact("algorithm", spec.algorithm.as_str())
             .with_fact("input_role", "vertex_pairs")
+            .with_fact("reason", "null_value")
+            .with_fact("relation_role", "vertex_pairs")
+            .with_fact("field", if first.null_count() != 0 { "first" } else { "second" })
             .with_fact("first_null_count", first.null_count())
             .with_fact("second_null_count", second.null_count()));
         }

@@ -201,7 +201,6 @@ pub query_planning::capability::Reason::OutputLineageProjectionColumnResolution
 pub query_planning::capability::Reason::OutputLineageProjectionFieldIndexOutOfRange
 pub query_planning::capability::Reason::OutputLineageWindowMissingInput
 pub query_planning::capability::Reason::PlanValidation(query_planning::capability::UnsupportedPart)
-pub query_planning::capability::Reason::PostJoinResidualFilterRequiresOneShotEquiJoin
 pub query_planning::capability::Reason::ProjectionTransparentResidencyConsumerNotProjection
 pub query_planning::capability::Reason::ProjectionTransparentResidencyMissingProducer
 pub query_planning::capability::Reason::ProjectionTransparentResidencyMissingProjection
@@ -564,6 +563,7 @@ pub fn query_planning::datatypes::arrow_fixed_width_byte_size(&arrow_schema::dat
 pub fn query_planning::datatypes::cast_can_fail_at_runtime(&arrow_schema::datatype::DataType, &arrow_schema::datatype::DataType) -> bool
 pub fn query_planning::datatypes::diagnostic_arrow_type(&arrow_schema::datatype::DataType) -> alloc::string::String
 pub fn query_planning::datatypes::is_arrow_fixed_width(&arrow_schema::datatype::DataType) -> bool
+pub fn query_planning::datatypes::is_ast_arithmetic_type(&arrow_schema::datatype::DataType) -> bool
 pub fn query_planning::datatypes::is_ast_cast_target(&arrow_schema::datatype::DataType) -> bool
 pub fn query_planning::datatypes::is_narrow_decimal_carry_type(&arrow_schema::datatype::DataType) -> bool
 pub fn query_planning::datatypes::is_supported_arrow_cast(&arrow_schema::datatype::DataType, &arrow_schema::datatype::DataType, &dyn query_planning::backend::BackendCapabilities) -> bool
@@ -874,6 +874,8 @@ pub enum query_planning::expr::AggregateFunction
 pub query_planning::expr::AggregateFunction::ArrayAgg
 pub query_planning::expr::AggregateFunction::Avg
 pub query_planning::expr::AggregateFunction::Count
+pub query_planning::expr::AggregateFunction::FirstValue
+pub query_planning::expr::AggregateFunction::LastValue
 pub query_planning::expr::AggregateFunction::Max
 pub query_planning::expr::AggregateFunction::Median
 pub query_planning::expr::AggregateFunction::Min
@@ -890,6 +892,7 @@ pub const fn query_planning::expr::AggregateFunction::as_str(self) -> &'static s
 pub const fn query_planning::expr::AggregateFunction::is_floating_statistical(self) -> bool
 pub const fn query_planning::expr::AggregateFunction::is_order_sensitive(self) -> bool
 pub const fn query_planning::expr::AggregateFunction::reads_whole_group(self) -> bool
+pub const fn query_planning::expr::AggregateFunction::selects_row(self) -> bool
 pub const fn query_planning::expr::AggregateFunction::statistical_ddof(self) -> core::option::Option<u32>
 pub enum query_planning::expr::BinaryOp
 pub query_planning::expr::BinaryOp::Add
@@ -907,6 +910,7 @@ pub query_planning::expr::BinaryOp::Modulo
 pub query_planning::expr::BinaryOp::Multiply
 pub query_planning::expr::BinaryOp::NotEq
 pub query_planning::expr::BinaryOp::Or
+pub query_planning::expr::BinaryOp::Power
 pub query_planning::expr::BinaryOp::ShiftLeft
 pub query_planning::expr::BinaryOp::ShiftRight
 pub query_planning::expr::BinaryOp::Subtract
@@ -1051,6 +1055,7 @@ pub fn query_planning::expr::Expr::binary_with_output_type(Self, query_planning:
 pub fn query_planning::expr::Expr::case(alloc::vec::Vec<query_planning::expr::CaseWhen>, Self) -> Self
 pub fn query_planning::expr::Expr::cast(Self, arrow_schema::datatype::DataType) -> Self
 pub fn query_planning::expr::Expr::children(&self) -> impl core::iter::traits::iterator::Iterator<Item = &query_planning::expr::Expr>
+pub fn query_planning::expr::Expr::children_mut(&mut self) -> impl core::iter::traits::iterator::Iterator<Item = &mut query_planning::expr::Expr>
 pub fn query_planning::expr::Expr::column(impl core::convert::Into<alloc::string::String>) -> Self
 pub fn query_planning::expr::Expr::columns(&self) -> impl core::iter::traits::iterator::Iterator<Item = &query_planning::expr::ColumnRef>
 pub fn query_planning::expr::Expr::concat(alloc::vec::Vec<Self>) -> Self
@@ -1179,12 +1184,16 @@ pub query_planning::expr::AggregateExpr::distinct: bool
 pub query_planning::expr::AggregateExpr::expr: query_planning::expr::Expr
 pub query_planning::expr::AggregateExpr::filter: core::option::Option<query_planning::expr::Expr>
 pub query_planning::expr::AggregateExpr::function: query_planning::expr::AggregateFunction
+pub query_planning::expr::AggregateExpr::ignore_nulls: bool
 pub query_planning::expr::AggregateExpr::parameter: core::option::Option<query_planning::expr::LiteralValue>
+pub query_planning::expr::AggregateExpr::row_position: core::option::Option<query_planning::expr::Expr>
 impl query_planning::expr::AggregateExpr
 pub fn query_planning::expr::AggregateExpr::new(query_planning::expr::AggregateFunction, query_planning::expr::Expr, impl core::convert::Into<alloc::string::String>) -> Self
 pub fn query_planning::expr::AggregateExpr::with_distinct(self, bool) -> Self
 pub fn query_planning::expr::AggregateExpr::with_filter(self, core::option::Option<query_planning::expr::Expr>) -> Self
+pub fn query_planning::expr::AggregateExpr::with_ignore_nulls(self, bool) -> Self
 pub fn query_planning::expr::AggregateExpr::with_parameter(self, core::option::Option<query_planning::expr::LiteralValue>) -> Self
+pub fn query_planning::expr::AggregateExpr::with_row_position(self, core::option::Option<query_planning::expr::Expr>) -> Self
 pub struct query_planning::expr::AggregateSpec
 pub query_planning::expr::AggregateSpec::aggr_exprs: alloc::vec::Vec<query_planning::expr::AggregateExpr>
 pub query_planning::expr::AggregateSpec::group_exprs: alloc::vec::Vec<query_planning::expr::Expr>
@@ -1229,6 +1238,7 @@ pub struct query_planning::expr::SortSpec
 pub query_planning::expr::SortSpec::expressions: alloc::vec::Vec<query_planning::expr::SortExpr>
 impl query_planning::expr::SortSpec
 pub fn query_planning::expr::SortSpec::new(alloc::vec::Vec<query_planning::expr::SortExpr>) -> Self
+pub fn query_planning::expr::power_can_fail(core::option::Option<f64>, core::option::Option<f64>) -> bool
 pub mod query_planning::mode
 pub enum query_planning::mode::CapabilityEnvelopeStatus
 pub query_planning::mode::CapabilityEnvelopeStatus::Admitted
@@ -2359,6 +2369,11 @@ pub fn query_planning::plan::GraphVertexIdTypeSupport::accepts_arrow_data_type(s
 pub const fn query_planning::plan::GraphVertexIdTypeSupport::supported_dtypes_label(self) -> &'static str
 impl core::fmt::Display for query_planning::plan::GraphVertexIdTypeSupport
 pub fn query_planning::plan::GraphVertexIdTypeSupport::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum query_planning::plan::GraphWeightDomain
+pub query_planning::plan::GraphWeightDomain::Any
+pub query_planning::plan::GraphWeightDomain::NonNegative
+pub query_planning::plan::GraphWeightDomain::NonNegativeFiniteSum
+pub query_planning::plan::GraphWeightDomain::NonNegativeFiniteSumOfSquares
 pub enum query_planning::plan::GraphWeightPolicy
 pub query_planning::plan::GraphWeightPolicy::Ignored
 pub query_planning::plan::GraphWeightPolicy::Optional
@@ -2956,6 +2971,7 @@ pub const fn query_planning::plan::GraphOperationDefinition::required_graph_dire
 pub fn query_planning::plan::GraphOperationDefinition::result_schema_for_params(&self, &query_planning::plan::GraphAlgorithmParams) -> arrow_schema::schema::SchemaRef
 pub const fn query_planning::plan::GraphOperationDefinition::source_vertex_requirement(&self) -> query_planning::plan::GraphSourceVertexRequirement
 pub fn query_planning::plan::GraphOperationDefinition::unreachable_sentinel_columns(&self, &query_planning::plan::GraphAlgorithmParams) -> &'static [&'static str]
+pub fn query_planning::plan::GraphOperationDefinition::weight_domain(&self, &query_planning::plan::GraphAlgorithmParams) -> query_planning::plan::GraphWeightDomain
 pub const fn query_planning::plan::GraphOperationDefinition::weight_policy(&self) -> query_planning::plan::GraphWeightPolicy
 pub struct query_planning::plan::GraphOutDegreesAllParams
 pub struct query_planning::plan::GraphPageRankParams
@@ -3456,6 +3472,7 @@ pub const query_planning::plan::NEIGHBOR_ORDINAL_COLUMN: &str
 pub const query_planning::plan::RELATION_ID_TYPES: &[query_planning::plan::RelationIdType]
 pub fn query_planning::plan::canonicalize_cuml_options(query_planning::plan::CumlOperation, &str) -> core::result::Result<serde_json::map::Map<alloc::string::String, serde_json::value::Value>, query_planning::plan::GpuOptionValidationError>
 pub fn query_planning::plan::canonicalize_cuvs_options(query_planning::plan::CuvsOperation, &str) -> core::result::Result<serde_json::map::Map<alloc::string::String, serde_json::value::Value>, query_planning::plan::GpuOptionValidationError>
+pub fn query_planning::plan::edge_plan_has_reverse_edges(&query_planning::plan::QueryPlan, &str, &str) -> bool
 pub fn query_planning::plan::edge_plan_has_simple_directed_edge_topology(&query_planning::plan::QueryPlan, &str, &str) -> bool
 pub fn query_planning::plan::graph_residency_descriptor_for_edge_plan(&query_planning::plan::QueryPlan, &query_planning::plan::GraphAlgorithmSpec) -> query_planning::plan::GraphResidencyPlanAnalysis
 pub fn query_planning::plan::graph_residency_descriptor_for_local_parquet_source(&query_planning::source::LocalParquetSource, &query_planning::plan::GraphAlgorithmSpec) -> query_planning::plan::GraphResidencyPlanAnalysis

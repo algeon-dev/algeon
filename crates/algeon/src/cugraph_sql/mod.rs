@@ -15,6 +15,7 @@ mod error;
 #[cfg(feature = "cugraph")]
 mod exec;
 mod gpu_family;
+mod input_types;
 mod logical;
 mod options;
 /// Registry of cuGraph parity specs shared by parity tests and oracle-refresh tooling.
@@ -61,8 +62,7 @@ pub use registry::{
 pub(crate) use relation_planner::cugraph_relation_planner;
 pub(crate) use types::{
     CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_ID_COLUMN, CUGRAPH_EDGE_SOURCE_COLUMN, CUGRAPH_EDGE_WEIGHT_COLUMN,
-    CugraphVertexIdDomain, PredicateSourceColumnRole, result_schema_for_vertex_domain,
-    validate_similarity_pair_table_schema, vertex_id_domain_for_call,
+    CugraphVertexIdDomain, PredicateSourceColumnRole, result_schema_for_vertex_domain, vertex_id_domain_for_call,
 };
 #[cfg(feature = "cugraph")]
 pub(crate) use types::{

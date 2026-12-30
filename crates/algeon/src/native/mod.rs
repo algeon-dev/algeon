@@ -9,11 +9,11 @@
 //! for the demand of its parent, and returns a `NativeLoweringResult`. The
 //! `plan` is `Some` only when the report holds a single selected candidate;
 //! it then has a host sink in the DataFusion output schema, schema metadata
-//! included. Ordering is not enforced here.
-//! `reestablish_declared_output_ordering_if_needed` runs after the native
-//! optimizer, because the optimizer may change what the plan reproduces. A
-//! candidate the IR cannot express is a reported decline; a lowered plan that
-//! breaks an IR invariant is an adapter defect and an error.
+//! included, and `row_order` names the operator that orders the result when its
+//! parent reads that order. `check_native_row_orders` runs after the native
+//! optimizer, which may move or remove operators. A candidate the IR cannot
+//! express is a reported decline; a lowered plan that breaks an IR invariant is
+//! an adapter defect and an error.
 //!
 //! The translation contract lives in `website/docs/design/native-lowering.mdx`.
 
@@ -27,7 +27,9 @@ mod lowering;
 mod lowering_tests;
 mod normalize;
 mod operator_support;
+mod order_keys;
 mod pruning;
+mod reverse_scan;
 mod source;
 mod struct_fields;
 mod table_format_pruning_policy;
@@ -38,13 +40,17 @@ use std::sync::Arc;
 use arrow::datatypes::{FieldRef as ArrowFieldRef, SchemaRef as ArrowSchemaRef};
 use cudf::interop::arrow_host::is_supported_arrow_type;
 use datafusion::{
-    physical_expr::{LexOrdering, PhysicalExpr, PhysicalSortExpr, expressions::Column},
-    physical_plan::ExecutionPlan,
+    datasource::{physical_plan::FileScanConfig, source::DataSourceExec},
+    physical_expr::{LexOrdering, PhysicalExpr},
+    physical_plan::{
+        ExecutionPlan,
+        aggregates::{AggregateExec, AggregateMode},
+    },
 };
 use excluded_rows::attach_excluded_rows;
 pub(crate) use expression_contract::{
     ExpressionCapability, ExpressionRejection, ExpressionRejectionKind, ExpressionRejectionSubject, LiteralText,
-    RenderedSql, contains_fallible_operation, truncate_sql,
+    MAX_CASE_REWRITE_NODES, RenderedSql, contains_fallible_operation, truncate_sql,
 };
 #[cfg(test)]
 pub(crate) use footers::footer_parses_on_this_thread;
@@ -52,18 +58,21 @@ pub(crate) use footers::{FooterCache, FooterScope};
 pub use footers::{cache_remote_parquet_footer, cached_remote_parquet_footer};
 use lowering::lower_normalized_plan;
 use normalize::{
-    NormalizedNativeAggregate, NormalizedNativeInput, NormalizedNativeLiteralSource,
-    make_declared_ordered_hash_join_fetch_explicit, normalize_native_plan, plan_rows_are_ordered,
+    NormalizedNativeAggregate, NormalizedNativeInput, NormalizedNativeLiteralSource, normalize_native_plan,
+    plan_rows_are_ordered, restore_result_order,
 };
 pub(crate) use operator_support::first_join_operator;
-pub(crate) use pruning::scan_predicate_exactly_matches_filter;
+use order_keys::keep_order_keys_of_joins;
+pub(crate) use pruning::{scan_applies_its_own_predicate, scan_predicate_exactly_matches_filter};
 use query_planning::{
     datatypes::diagnostic_arrow_type,
     error::QueryError,
-    expr::{Expr as NativeExpr, SortExpr as NativeSortExpr, SortSpec as NativeSortSpec},
-    plan::{NodeId as NativeNodeId, PlanNode as NativePlanNode, QueryNode, QueryPlan as NativeQueryPlan},
+    expr::SortSpec as NativeSortSpec,
+    plan::{NodeId as NativeNodeId, PlanNode as NativePlanNode, QueryPlan as NativeQueryPlan},
     source::{SourceDiagnostics as NativeSourceDiagnostics, SourceNode as NativeSourceNode},
 };
+use reverse_scan::read_reversed_scans_forward;
+pub(crate) use reverse_scan::reads_rows_in_reverse;
 use source::source_diagnostics_for_normalized_plan;
 pub(crate) use source::{
     ParquetReadStrategyConfig, PlannedHostParquetFiles, S3_STORAGE_PROFILE_ID, ambient_s3_endpoint,
@@ -77,12 +86,12 @@ pub(crate) use source::{
 };
 use struct_fields::read_struct_fields_as_columns;
 pub(crate) use validate::floating_statistical_aggregate_input_is_partitioned;
-use validate::{native_zero_column_count_source_is_safe, validate_sort_ordering};
+use validate::{native_zero_column_count_source_is_safe, written_function_name};
 
 use crate::{
     capability::CapabilityReason,
     error::{Error, ErrorCode, Result},
-    report::{GpuCandidate, NotSupportedDetail, PlanBlocker, PlanningReport, UnsupportedColumnDetail},
+    report::{AggregateDefect, NotSupportedDetail, PlanBlocker, PlanningReport, UnsupportedColumnDetail},
 };
 
 /// Rejection raised while lowering a normalized candidate.
@@ -211,8 +220,6 @@ impl ExpressionRejection {
     }
 }
 
-pub(in crate::native) const DECLARED_OUTPUT_ORDERING_SORT_OPERATOR: &str = "SortExec";
-
 /// What one lowering produced: at most one selected plan, the candidate
 /// outcomes, and the source diagnostics of the scans it inspected. Diagnostics
 /// are present for declined candidates too, so a report can describe a scan
@@ -223,6 +230,9 @@ pub(crate) struct NativeLoweringResult {
     pub(crate) plan: Option<NativeQueryPlan>,
     pub(crate) report: PlanningReport,
     pub(crate) source_diagnostics: Vec<NativeSourceDiagnostics>,
+    /// What orders the rows of `plan`, when its parent reads them in the order
+    /// DataFusion planned.
+    pub(crate) row_order: Option<NativeRowOrder>,
 }
 
 impl NativeLoweringResult {
@@ -247,7 +257,8 @@ impl NativeLoweringResult {
     }
 }
 
-/// Lowers a physical plan using the final native rewrite rules.
+/// Lowers a physical plan using the final native rewrite rules. The result
+/// follows the row order DataFusion planned.
 ///
 /// A candidate the native IR cannot express is reported as not supported. A
 /// lowered plan that breaks the IR construction invariants is an error.
@@ -255,14 +266,24 @@ pub(crate) fn lower_physical_plan_to_native(
     plan: Arc<dyn ExecutionPlan>,
     source_reads: &ParquetReadStrategyConfig,
 ) -> Result<NativeLoweringResult> {
-    lower_physical_plan_to_native_with_mode(plan, NativeLoweringMode::Final, source_reads)
+    lower_ordered_physical_plan_to_native(plan, ResultOrder::Required, source_reads)
+}
+
+/// [`lower_physical_plan_to_native`] for a caller that knows whether the order
+/// of the result is read.
+pub(crate) fn lower_ordered_physical_plan_to_native(
+    plan: Arc<dyn ExecutionPlan>,
+    result_order: ResultOrder,
+    source_reads: &ParquetReadStrategyConfig,
+) -> Result<NativeLoweringResult> {
+    lower_physical_plan_to_native_with_mode(plan, NativeLoweringMode::Final, result_order, source_reads)
 }
 
 pub(crate) fn lower_count_only_physical_plan_to_native(
     plan: Arc<dyn ExecutionPlan>,
     source_reads: &ParquetReadStrategyConfig,
 ) -> Result<NativeLoweringResult> {
-    lower_physical_plan_to_native_with_mode(plan, NativeLoweringMode::CountOnly, source_reads)
+    lower_physical_plan_to_native_with_mode(plan, NativeLoweringMode::CountOnly, ResultOrder::Required, source_reads)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,6 +295,7 @@ enum NativeLoweringMode {
 fn lower_physical_plan_to_native_with_mode(
     plan: Arc<dyn ExecutionPlan>,
     mode: NativeLoweringMode,
+    result_order: ResultOrder,
     source_reads: &ParquetReadStrategyConfig,
 ) -> Result<NativeLoweringResult> {
     let _footers = FooterScope::enter();
@@ -285,6 +307,14 @@ fn lower_physical_plan_to_native_with_mode(
         )
         .with_source(error)
     })?;
+    let plan = read_reversed_scans_forward(plan).map_err(|error| {
+        Error::new(
+            ErrorCode::Internal,
+            "algeon_datafusion.native.lower",
+            "failed to replace a reversed Parquet scan with a sort",
+        )
+        .with_source(error)
+    })?;
     let plan = read_struct_fields_as_columns(plan).map_err(|error| {
         Error::new(
             ErrorCode::Internal,
@@ -293,14 +323,21 @@ fn lower_physical_plan_to_native_with_mode(
         )
         .with_source(error)
     })?;
-    let normalized = normalize_native_plan(plan.as_ref()).map(|normalized| match mode {
-        NativeLoweringMode::Final => make_declared_ordered_hash_join_fetch_explicit(
-            normalized,
-            plan.properties().output_ordering(),
-            plan.schema(),
-        ),
-        NativeLoweringMode::CountOnly => normalized,
-    });
+    let plan = match mode {
+        NativeLoweringMode::Final => keep_order_keys_of_joins(plan, result_order).map_err(|error| {
+            Error::new(
+                ErrorCode::Internal,
+                "algeon_datafusion.native.lower",
+                "failed to keep the keys of a planned row order in the output of a join",
+            )
+            .with_source(error)
+        })?,
+        // The probe selects no plan with a join.
+        NativeLoweringMode::CountOnly => plan,
+    };
+    let reads_order = result_order == ResultOrder::Required && plan_rows_are_ordered(plan.as_ref());
+    let normalized = normalize_native_plan(plan.as_ref(), result_order)
+        .map(|normalized| if reads_order { restore_result_order(normalized, plan.as_ref()) } else { normalized });
     match normalized {
         // The probe lowers only a root aggregate that reads no column of a
         // local Parquet or memory source. Every other candidate is left to the
@@ -332,29 +369,43 @@ fn lower_physical_plan_to_native_with_mode(
                 plan: None,
                 report,
                 source_diagnostics: source_diagnostics_for_normalized_plan(&normalized, source_reads),
+                row_order: None,
             })
         },
         Ok(normalized) => {
-            match lower_normalized_plan(&normalized, plan_rows_are_ordered(plan.as_ref()), source_reads) {
+            let lowered = lower_normalized_plan(&normalized, reads_order, source_reads).and_then(|native_plan| {
+                let row_order = if reads_order { native_row_order(&native_plan) } else { None };
+                if reads_order && row_order.is_none() {
+                    return Err(
+                        unreproducible_ordering(DECLARED_OUTPUT_ORDERING, plan.properties().output_ordering()).into()
+                    );
+                }
+                Ok((native_plan, row_order))
+            });
+            match lowered {
                 Err(LoweringFailure::Invalid(error)) => Err(Error::from_native(
                     "algeon_datafusion.native.lower",
                     "native lowering built a malformed native plan",
                     error,
                 )),
                 Err(LoweringFailure::Rejected(rejection)) => {
-                    let column = (rejection.reason() == CapabilityReason::UnsupportedType)
+                    let of_type = rejection.reason() == CapabilityReason::UnsupportedType;
+                    let aggregate = of_type.then(|| unsupported_aggregate_result(plan.as_ref())).flatten();
+                    let column = (of_type && aggregate.is_none())
                         .then(|| unsupported_column_for_normalized_plan(&normalized, plan.schema()))
                         .flatten();
-                    let (reason, detail) = rejection.into_detail(column);
+                    let (reason, mut detail) = rejection.into_detail(column);
+                    detail.blocker = aggregate.map(Box::new).or(detail.blocker);
                     let mut report = PlanningReport::new();
                     report.push_not_supported_with_detail(normalized.candidate.clone(), reason, detail);
                     Ok(NativeLoweringResult {
                         plan: None,
                         report,
                         source_diagnostics: source_diagnostics_for_normalized_plan(&normalized, source_reads),
+                        row_order: None,
                     })
                 },
-                Ok(mut native_plan) => {
+                Ok((mut native_plan, row_order)) => {
                     // The Arrow schema at the DataFusion boundary can carry
                     // schema-level metadata. Preserve that contract at the host
                     // sink while keeping the native IR itself DataFusion-free.
@@ -365,12 +416,10 @@ fn lower_physical_plan_to_native_with_mode(
                             error,
                         )
                     })?;
-                    // The declared output ordering is enforced after the native
-                    // optimizer, which may change what the plan reproduces.
                     let source_diagnostics = source_diagnostics_for_native_plan(&native_plan);
                     let mut report = PlanningReport::new();
-                    report.push_selected(normalized.candidate.clone());
-                    Ok(NativeLoweringResult { plan: Some(native_plan), report, source_diagnostics })
+                    report.push_selected(normalized.candidate);
+                    Ok(NativeLoweringResult { plan: Some(native_plan), report, source_diagnostics, row_order })
                 },
             }
         },
@@ -389,7 +438,7 @@ fn lower_physical_plan_to_native_with_mode(
                     ..NotSupportedDetail::default()
                 },
             );
-            Ok(NativeLoweringResult { plan: None, report, source_diagnostics: Vec::new() })
+            Ok(NativeLoweringResult { plan: None, report, source_diagnostics: Vec::new(), row_order: None })
         },
     }
 }
@@ -400,6 +449,30 @@ fn unsupported_column_for_normalized_plan(
 ) -> Option<UnsupportedColumnDetail> {
     unsupported_column_for_schema(&output_schema, "projected")
         .or_else(|| unsupported_column_for_input(&normalized.input))
+}
+
+/// An aggregate of `plan` that returns a type without a native form for an
+/// argument that has one. The columns above it have the type of its result,
+/// but a change to them removes nothing.
+fn unsupported_aggregate_result(plan: &dyn ExecutionPlan) -> Option<PlanBlocker> {
+    // A partial stage returns state columns in place of results.
+    let aggregate =
+        plan.downcast_ref::<AggregateExec>().filter(|aggregate| *aggregate.mode() != AggregateMode::Partial);
+    let of_node = aggregate.and_then(|aggregate| {
+        let schema = aggregate.schema();
+        let results = schema.fields().iter().skip(schema.fields().len().checked_sub(aggregate.aggr_expr().len())?);
+        let mut calls = aggregate.aggr_expr().iter().zip(results).filter(|(call, result)| {
+            let arguments = call.expressions();
+            let mut types = arguments.iter().map(|argument| argument.data_type(&aggregate.input_schema()));
+            !is_supported_arrow_type(result.data_type())
+                && types.all(|data_type| data_type.is_ok_and(|data_type| is_supported_arrow_type(&data_type)))
+        });
+        calls.next().map(|(call, result)| PlanBlocker::Aggregate {
+            function: written_function_name(call).to_string(),
+            defect: AggregateDefect::ResultType(result.data_type().clone()),
+        })
+    });
+    of_node.or_else(|| plan.children().into_iter().find_map(|child| unsupported_aggregate_result(child.as_ref())))
 }
 
 /// The aggregate below the root projections, sorts and limits.
@@ -423,6 +496,7 @@ fn unsupported_column_for_input(input: &NormalizedNativeInput<'_>) -> Option<Uns
                 return Some(detail);
             }
             unsupported_column_for_schema(&source.scan.schema(), "source")
+                .or_else(|| unsupported_column_for_scan_projection(source.scan))
         },
         NormalizedNativeInput::GpuResidentSource(source) => {
             unsupported_column_for_schema(&source.source_exec.schema(), "source")
@@ -446,8 +520,10 @@ fn unsupported_column_for_input(input: &NormalizedNativeInput<'_>) -> Option<Uns
         },
         NormalizedNativeInput::Limit(limit) => unsupported_column_for_input(&limit.input),
         NormalizedNativeInput::Aggregate(aggregate) => {
-            unsupported_column_for_schema(&aggregate.aggregate_output_schema, "aggregate")
-                .or_else(|| unsupported_column_for_input(&aggregate.input))
+            // DataFusion renames the keys of a grouping that it adds for a
+            // `DISTINCT` call, and the input has the name of the table.
+            unsupported_column_for_input(&aggregate.input)
+                .or_else(|| unsupported_column_for_schema(&aggregate.aggregate_output_schema, "aggregate"))
         },
         NormalizedNativeInput::Sort(sort) => sort
             .sort
@@ -470,6 +546,15 @@ fn unsupported_column_for_input(input: &NormalizedNativeInput<'_>) -> Option<Uns
         NormalizedNativeInput::Union(union) => unsupported_column_for_schema(&union.union.schema(), "union")
             .or_else(|| union.inputs.iter().find_map(unsupported_column_for_input)),
     }
+}
+
+/// A column of the table, such as a partition column, that the expressions of a
+/// scan read and its output does not have.
+fn unsupported_column_for_scan_projection(scan: &DataSourceExec) -> Option<UnsupportedColumnDetail> {
+    let file_source = scan.data_source().downcast_ref::<FileScanConfig>()?.file_source();
+    let table = file_source.table_schema().table_schema();
+    let projection = file_source.projection()?;
+    projection.iter().find_map(|output| unsupported_column_for_expression(&output.expr, table, "source"))
 }
 
 fn unsupported_column_for_expression(
@@ -497,97 +582,108 @@ fn unsupported_column_detail(field: &ArrowFieldRef, role: &'static str) -> Unsup
     UnsupportedColumnDetail::new(field.name(), diagnostic_arrow_type(field.data_type()), role)
 }
 
-/// The row order a native plan's output must keep after the native optimizer.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum NativeOutputOrdering<'a> {
-    /// The rows carry no order the output must keep.
+/// Whether the parent of a plan reads its rows in the order DataFusion planned.
+///
+/// DataFusion declares an order also where nothing asks for one: over a table
+/// with a declared order, or Parquet files that record `sorting_columns`, a
+/// join or an aggregate reports the order of its input. Only a query with an
+/// `ORDER BY`, or an operator that requires ordered input, reads that order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultOrder {
+    Required,
+    NotRequired,
+    /// The query sorts nothing, so its limits can keep any rows too.
     Unordered,
-    /// DataFusion declares this ordering over the output columns.
-    Declared(&'a LexOrdering),
-    /// A sort orders the rows by keys a projection removed from the output.
-    /// No sort over the output columns reproduces it.
-    SortedByHiddenKeys,
 }
 
-impl<'a> NativeOutputOrdering<'a> {
-    /// The ordering `plan`'s output keeps, given `lowered`, the native plan
-    /// lowering built for `plan` before the native optimizer ran.
-    pub(crate) fn of(plan: &'a dyn ExecutionPlan, lowered: &NativeQueryPlan) -> Self {
-        match plan.properties().output_ordering() {
-            Some(ordering) => Self::Declared(ordering),
-            None if native_plan_output_is_sorted(lowered) => Self::SortedByHiddenKeys,
-            None => Self::Unordered,
+impl ResultOrder {
+    /// What the plan of an input requires when its parent reads its rows in no
+    /// order.
+    pub(crate) const fn of_unordered_input(self) -> Self {
+        match self {
+            Self::Required | Self::NotRequired => Self::NotRequired,
+            Self::Unordered => Self::Unordered,
         }
     }
+
+    /// Whether a limit keeps the first rows of the order DataFusion planned.
+    pub(crate) const fn limits_read_order(self) -> bool {
+        matches!(self, Self::Required | Self::NotRequired)
+    }
 }
 
-/// Enforces the orderings an optimized native plan must keep: every
-/// order-sensitive operator reads ordered input, and the output reproduces
-/// the plan's declared ordering, by an appended sort when needed. An output
-/// sorted by hidden keys must still reach its sort.
-pub(crate) fn reestablish_declared_output_ordering_if_needed(
-    native_plan: NativeQueryPlan,
-    ordering: NativeOutputOrdering<'_>,
-) -> std::result::Result<(NativeQueryPlan, bool), LoweringRejection> {
-    if !native_plan_order_sensitive_inputs_are_reproduced(&native_plan) {
-        return Err(unreproducible_ordering("window input ordering", None));
+/// What orders the output rows of a native plan.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NativeRowOrder {
+    /// A scan that returns its rows in the order of its files.
+    Scan,
+    Sort(NativeSortSpec),
+}
+
+/// The operator that orders the output rows of `plan`, read through the
+/// operators that keep their input's order. `None` when a join, an aggregate
+/// or another operator that keeps no order comes first.
+///
+/// `NormalizedNativeInput::keeps_row_order` applies the same rule before
+/// lowering.
+fn native_row_order(plan: &NativeQueryPlan) -> Option<NativeRowOrder> {
+    native_row_order_below(plan, plan.root_id())
+}
+
+fn native_row_order_below(plan: &NativeQueryPlan, mut node_id: NativeNodeId) -> Option<NativeRowOrder> {
+    let mut visited = Vec::new();
+    while !visited.contains(&node_id) {
+        visited.push(node_id);
+        node_id = match &plan.node(node_id)?.kind {
+            NativePlanNode::Sort(sort) => return Some(NativeRowOrder::Sort(sort.spec.clone())),
+            NativePlanNode::Source(source) => {
+                return match source.as_ref() {
+                    NativeSourceNode::LocalParquet(_) | NativeSourceNode::LiteralBatch(_) => Some(NativeRowOrder::Scan),
+                    NativeSourceNode::GpuResident(_) => None,
+                };
+            },
+            NativePlanNode::Filter(filter) => filter.input,
+            NativePlanNode::Projection(projection) => projection.input,
+            NativePlanNode::Limit(limit) => limit.input,
+            NativePlanNode::Window(window) => window.input,
+            NativePlanNode::Unnest(unnest) => unnest.input,
+            NativePlanNode::Aggregate(_)
+            | NativePlanNode::Join(_)
+            | NativePlanNode::Union(_)
+            | NativePlanNode::EdgeNormalize(_)
+            | NativePlanNode::GraphAlgorithm(_)
+            | NativePlanNode::VectorAlgorithm(_)
+            | NativePlanNode::MlAlgorithm(_) => return None,
+        };
     }
-    let ordering = match ordering {
-        NativeOutputOrdering::Unordered => return Ok((native_plan, false)),
-        NativeOutputOrdering::SortedByHiddenKeys if native_plan_output_is_sorted(&native_plan) => {
-            return Ok((native_plan, false));
+    None
+}
+
+/// Checks that the native optimizer kept the orders a plan needs: every
+/// ordered window reads ordered rows, and the operator that lowering placed to
+/// order the result still orders it. `required` is that operator, or `None`
+/// when no parent reads the order of the result.
+pub(crate) fn check_native_row_orders(
+    plan: &NativeQueryPlan,
+    required: Option<&NativeRowOrder>,
+) -> std::result::Result<(), LoweringRejection> {
+    let windows_read_ordered_rows = plan.nodes().iter().all(|node| match &node.kind {
+        NativePlanNode::Window(window) if !window.spec.order_by.is_empty() => {
+            native_row_order_below(plan, window.input).is_some()
         },
-        NativeOutputOrdering::SortedByHiddenKeys => {
-            return Err(unreproducible_ordering("output ordering by keys outside the output", None));
-        },
-        NativeOutputOrdering::Declared(ordering) => ordering,
-    };
-    if native_plan_reproduces_declared_output_ordering(&native_plan) {
-        return Ok((native_plan, false));
+        _ => true,
+    });
+    if !windows_read_ordered_rows {
+        return Err(unreproducible_ordering(WINDOW_INPUT_ORDERING, None));
     }
-    if !native_plan_can_append_declared_output_ordering_sort(&native_plan) {
-        return Err(unreproducible_ordering(DECLARED_OUTPUT_ORDERING, Some(ordering)));
+    if required.is_some() && native_row_order(plan).as_ref() != required {
+        return Err(unreproducible_ordering(DECLARED_OUTPUT_ORDERING, None));
     }
-    let sort_spec = declared_output_ordering_sort_spec(ordering, native_plan.root_node())?;
-    Ok((native_plan.with_appended_sort(sort_spec), true))
-}
-
-pub(crate) fn wrap_candidate_with_declared_output_ordering_sort(candidate: GpuCandidate) -> GpuCandidate {
-    candidate.with_outer_operator(DECLARED_OUTPUT_ORDERING_SORT_OPERATOR)
-}
-
-fn declared_output_ordering_sort_spec(
-    ordering: &LexOrdering,
-    output_node: &QueryNode,
-) -> std::result::Result<NativeSortSpec, LoweringRejection> {
-    if ordering.is_empty() {
-        return Err(unreproducible_ordering(DECLARED_OUTPUT_ORDERING, Some(ordering)));
-    }
-    let output_schema = output_node.output_schema();
-    validate_sort_ordering(ordering, output_schema)?;
-    let expressions = ordering
-        .iter()
-        .map(|sort_expr| declared_output_ordering_sort_expr(sort_expr, output_schema, ordering))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(NativeSortSpec::new(expressions))
-}
-
-fn declared_output_ordering_sort_expr(
-    sort_expr: &PhysicalSortExpr,
-    output_schema: &ArrowSchemaRef,
-    ordering: &LexOrdering,
-) -> std::result::Result<NativeSortExpr, LoweringRejection> {
-    let unreproducible = || unreproducible_ordering(DECLARED_OUTPUT_ORDERING, Some(ordering));
-    let column = sort_expr.expr.downcast_ref::<Column>().ok_or_else(unreproducible)?;
-    let field = output_schema.fields().get(column.index()).ok_or_else(unreproducible)?;
-    Ok(NativeSortExpr::new(
-        NativeExpr::column(field.name().as_str()),
-        sort_expr.options.descending,
-        sort_expr.options.nulls_first,
-    ))
+    Ok(())
 }
 
 const DECLARED_OUTPUT_ORDERING: &str = "declared output ordering";
+pub(crate) const WINDOW_INPUT_ORDERING: &str = "window input ordering";
 
 fn unreproducible_ordering(required_by: &'static str, ordering: Option<&LexOrdering>) -> LoweringRejection {
     LoweringRejection::blocked_by(
@@ -625,155 +721,6 @@ fn source_diagnostics_for_native_plan(plan: &NativeQueryPlan) -> Vec<NativeSourc
         .collect()
 }
 
-pub(crate) fn native_plan_reproduces_declared_output_ordering(plan: &NativeQueryPlan) -> bool {
-    native_node_reproduces_declared_output_ordering(plan, plan.root_id(), &mut Vec::new())
-}
-
-/// Whether a sort orders the output rows, read through the operators that
-/// keep their input's order.
-fn native_plan_output_is_sorted(plan: &NativeQueryPlan) -> bool {
-    let mut node_id = plan.root_id();
-    let mut visited = Vec::new();
-    while !visited.contains(&node_id) {
-        visited.push(node_id);
-        node_id = match plan.node(node_id).map(|node| &node.kind) {
-            Some(NativePlanNode::Sort(_)) => return true,
-            Some(NativePlanNode::Filter(filter)) => filter.input,
-            Some(NativePlanNode::Projection(projection)) => projection.input,
-            Some(NativePlanNode::Limit(limit)) => limit.input,
-            Some(NativePlanNode::Window(window)) => window.input,
-            Some(NativePlanNode::Unnest(unnest)) => unnest.input,
-            _ => return false,
-        };
-    }
-    false
-}
-
-fn native_plan_can_append_declared_output_ordering_sort(plan: &NativeQueryPlan) -> bool {
-    native_plan_order_sensitive_inputs_are_reproduced(plan)
-        && native_node_allows_declared_output_ordering_sort_append(plan, plan.root_id(), &mut Vec::new())
-}
-
-fn native_plan_order_sensitive_inputs_are_reproduced(plan: &NativeQueryPlan) -> bool {
-    plan.nodes().iter().all(|node| match &node.kind {
-        NativePlanNode::Window(window) if !window.spec.order_by.is_empty() => {
-            native_node_reproduces_declared_output_ordering(plan, window.input, &mut Vec::new())
-        },
-        _ => true,
-    })
-}
-
-fn native_node_allows_declared_output_ordering_sort_append(
-    plan: &NativeQueryPlan,
-    node_id: NativeNodeId,
-    stack: &mut Vec<NativeNodeId>,
-) -> bool {
-    if stack.contains(&node_id) {
-        return false;
-    }
-    let Some(node) = plan.node(node_id) else {
-        return false;
-    };
-    stack.push(node_id);
-    let allowed = match &node.kind {
-        NativePlanNode::Source(_) => true,
-        NativePlanNode::Filter(filter) => {
-            native_node_allows_declared_output_ordering_sort_append(plan, filter.input, stack)
-        },
-        NativePlanNode::Unnest(unnest) => {
-            native_node_allows_declared_output_ordering_sort_append(plan, unnest.input, stack)
-        },
-        NativePlanNode::Projection(projection) => {
-            native_node_allows_declared_output_ordering_sort_append(plan, projection.input, stack)
-        },
-        NativePlanNode::Aggregate(_) | NativePlanNode::Join(_) => true,
-        NativePlanNode::Sort(_) => true,
-        NativePlanNode::Limit(_)
-        | NativePlanNode::Window(_)
-        | NativePlanNode::Union(_)
-        | NativePlanNode::EdgeNormalize(_)
-        | NativePlanNode::GraphAlgorithm(_)
-        | NativePlanNode::VectorAlgorithm(_)
-        | NativePlanNode::MlAlgorithm(_) => false,
-    };
-    stack.pop();
-    allowed
-}
-
-fn native_node_reproduces_declared_output_ordering(
-    plan: &NativeQueryPlan,
-    node_id: NativeNodeId,
-    stack: &mut Vec<NativeNodeId>,
-) -> bool {
-    if stack.contains(&node_id) {
-        return false;
-    }
-    let Some(node) = plan.node(node_id) else {
-        return false;
-    };
-    stack.push(node_id);
-    let reproduced = match &node.kind {
-        NativePlanNode::Source(source) => match source.as_ref() {
-            NativeSourceNode::LocalParquet(_) | NativeSourceNode::LiteralBatch(_) => true,
-            NativeSourceNode::GpuResident(_) => false,
-        },
-        NativePlanNode::Filter(filter) => native_node_reproduces_declared_output_ordering(plan, filter.input, stack),
-        NativePlanNode::Unnest(unnest) => native_node_reproduces_declared_output_ordering(plan, unnest.input, stack),
-        NativePlanNode::Projection(projection) => {
-            native_node_reproduces_declared_output_ordering(plan, projection.input, stack)
-        },
-        NativePlanNode::Limit(limit) => native_node_reproduces_limit_output_ordering(plan, limit.input, stack),
-        NativePlanNode::Sort(_) => true,
-        NativePlanNode::Window(window) => native_node_reproduces_declared_output_ordering(plan, window.input, stack),
-        NativePlanNode::Aggregate(_)
-        | NativePlanNode::Join(_)
-        | NativePlanNode::Union(_)
-        | NativePlanNode::EdgeNormalize(_)
-        | NativePlanNode::GraphAlgorithm(_)
-        | NativePlanNode::VectorAlgorithm(_)
-        | NativePlanNode::MlAlgorithm(_) => false,
-    };
-    stack.pop();
-    reproduced
-}
-
-fn native_node_reproduces_limit_output_ordering(
-    plan: &NativeQueryPlan,
-    node_id: NativeNodeId,
-    stack: &mut Vec<NativeNodeId>,
-) -> bool {
-    if stack.contains(&node_id) {
-        return false;
-    }
-    let Some(node) = plan.node(node_id) else {
-        return false;
-    };
-    stack.push(node_id);
-    let reproduced = match &node.kind {
-        NativePlanNode::Source(source) => match source.as_ref() {
-            NativeSourceNode::LocalParquet(_) | NativeSourceNode::LiteralBatch(_) => true,
-            NativeSourceNode::GpuResident(_) => false,
-        },
-        NativePlanNode::Filter(filter) => native_node_reproduces_limit_output_ordering(plan, filter.input, stack),
-        NativePlanNode::Unnest(unnest) => native_node_reproduces_limit_output_ordering(plan, unnest.input, stack),
-        NativePlanNode::Projection(projection) => {
-            native_node_reproduces_limit_output_ordering(plan, projection.input, stack)
-        },
-        NativePlanNode::Sort(_) => true,
-        NativePlanNode::Window(window) => native_node_reproduces_limit_output_ordering(plan, window.input, stack),
-        NativePlanNode::Limit(_)
-        | NativePlanNode::Aggregate(_)
-        | NativePlanNode::Join(_)
-        | NativePlanNode::Union(_)
-        | NativePlanNode::EdgeNormalize(_)
-        | NativePlanNode::GraphAlgorithm(_)
-        | NativePlanNode::VectorAlgorithm(_)
-        | NativePlanNode::MlAlgorithm(_) => false,
-    };
-    stack.pop();
-    reproduced
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -783,104 +730,68 @@ mod tests {
         datatypes::{DataType, Field, Schema, SchemaRef},
         record_batch::RecordBatch,
     };
-    use cudf::testing;
     use datafusion::physical_expr::{
         LexOrdering, PhysicalSortExpr,
         expressions::{col, lit},
     };
     use query_planning::{
-        expr::{AggregateExpr, AggregateFunction, AggregateSpec, Expr, LimitSpec, LiteralValue, SortExpr, SortSpec},
+        expr::{AggregateExpr, AggregateFunction, AggregateSpec, Expr, LimitSpec, SortExpr, SortSpec},
         plan::{
             EdgeNormalizeSpec, GraphAlgorithm, GraphAlgorithmParams, GraphAlgorithmSpec, GraphConstructionOptions,
-            GraphConstructionPolicy, GraphEdgeColumnBindings, GraphPageRankParams, JoinSpec, JoinType,
+            GraphConstructionPolicy, GraphEdgeColumnBindings, GraphPageRankParams, JoinSpec, JoinType, NodeId,
             ProjectionOutput, QueryPlan, QueryPlanBuilder, WindowFunction, WindowSpec, graph_result_schema_for_params,
         },
         source::{GpuResidentSource, LiteralBatchSource, LocalParquetSource, SourceNode},
     };
 
     use super::{
-        CapabilityReason, LiteralText, NativeOutputOrdering, NativePlanNode, declared_output_ordering_sort_spec,
-        native_plan_reproduces_declared_output_ordering, reestablish_declared_output_ordering_if_needed,
+        CapabilityReason, DECLARED_OUTPUT_ORDERING, LiteralText, NativeRowOrder, check_native_row_orders,
+        native_row_order, unreproducible_ordering,
     };
 
-    fn order_reproduction_audit_accepts_local_parquet_filter_projection() {
-        let mut builder = QueryPlanBuilder::new();
-        let source = builder.add_source(SourceNode::LocalParquet(local_parquet_source()));
-        let filter = builder.add_filter(source, Expr::literal(LiteralValue::Boolean(true))).unwrap();
-        let projection = builder
-            .add_projection(
-                filter,
-                vec![ProjectionOutput::new(Expr::column("key"), Field::new("key", DataType::UInt32, false))],
-            )
-            .unwrap();
-        let plan = builder.finish_with_host_sink(projection).unwrap();
-
-        assert!(native_plan_reproduces_declared_output_ordering(&plan));
-    }
-
-    fn order_reproduction_audit_rejects_limit_over_order_breaking_input() {
-        let aggregate_schema = Arc::new(Schema::new(vec![
-            Field::new("key", DataType::UInt32, false),
-            Field::new("count_key", DataType::UInt64, false),
-        ]));
-        let mut builder = QueryPlanBuilder::new();
-        let source = builder.add_source(SourceNode::LocalParquet(local_parquet_source()));
-        let aggregate = builder
-            .add_aggregate(
-                source,
-                AggregateSpec::new(
-                    vec![Expr::column("key")],
-                    vec![AggregateExpr::new(AggregateFunction::Count, Expr::column("key"), "count_key")],
-                ),
-                Arc::clone(&aggregate_schema),
-            )
-            .unwrap();
-        let limit = builder.add_limit(aggregate, LimitSpec::fetch(1)).unwrap();
-        let plan = builder.finish_with_host_sink(limit).unwrap();
-
-        assert!(!native_plan_reproduces_declared_output_ordering(&plan));
-    }
-
-    fn order_reproduction_audit_accepts_native_sort() {
-        let mut builder = QueryPlanBuilder::new();
-        let source = builder.add_source(SourceNode::GpuResident(GpuResidentSource::new("input", key_schema())));
-        let sort =
-            builder.add_sort(source, SortSpec::new(vec![SortExpr::new(Expr::column("key"), false, false)])).unwrap();
-        let plan = builder.finish_with_host_sink(sort).unwrap();
-
-        assert!(native_plan_reproduces_declared_output_ordering(&plan));
+    /// The operator that orders the output is the last sort or scan below
+    /// operators that keep the order of their input.
+    #[test]
+    fn row_order_is_read_through_operators_that_keep_it() {
+        let sorted = |descending| {
+            Some(NativeRowOrder::Sort(SortSpec::new(vec![SortExpr::new(Expr::column("key"), descending, false)])))
+        };
+        let schema = key_schema();
+        let batch = RecordBatch::new_empty(Arc::clone(&schema));
+        let literal = SourceNode::LiteralBatch(LiteralBatchSource::new(schema, vec![batch]));
+        let resident = SourceNode::GpuResident(GpuResidentSource::new("input", key_schema()));
+        for (plan, expected) in [
+            (plan_over(local_parquet(), key_projection), Some(NativeRowOrder::Scan)),
+            (plan_over(literal, |_, source| source), Some(NativeRowOrder::Scan)),
+            (plan_over(resident, |_, source| source), None),
+            (plan_over(local_parquet(), |builder, source| key_sort(builder, source, true)), sorted(true)),
+            (window_plan(), Some(NativeRowOrder::Scan)),
+            (window_limit_plan(), sorted(false)),
+            (
+                plan_over(local_parquet(), |builder, source| {
+                    let aggregate = key_count(builder, source);
+                    builder.add_limit(aggregate, LimitSpec::fetch(1)).unwrap()
+                }),
+                None,
+            ),
+            (join_plan(), None),
+            (union_plan(), None),
+            (edge_normalize_plan(), None),
+            (graph_algorithm_plan(), None),
+        ] {
+            assert_eq!(native_row_order(&plan), expected, "{plan}");
+        }
     }
 
     #[test]
-    fn declared_output_ordering_can_be_reestablished_after_a_join() {
-        let plan = join_plan();
-        let schema = plan.output_schema();
-        let ordering =
-            LexOrdering::new([PhysicalSortExpr::new(col("key", schema).unwrap(), ArrowSortOptions::new(false, false))])
-                .expect("test ordering should be non-empty");
-
-        let (plan, appended) =
-            reestablish_declared_output_ordering_if_needed(plan, NativeOutputOrdering::Declared(&ordering))
-                .expect("a complete join output can be sorted before the host sink");
-
-        assert!(appended);
-        assert!(matches!(plan.root_node().kind, NativePlanNode::Sort(_)));
-        assert!(native_plan_reproduces_declared_output_ordering(&plan));
-    }
-
-    #[test]
-    fn declared_output_ordering_that_a_union_breaks_names_the_ordering() {
-        let plan = union_plan();
-        let schema = plan.output_schema();
+    fn an_order_that_no_operator_establishes_is_named_with_its_keys() {
         let ordering = LexOrdering::new([
-            PhysicalSortExpr::new(col("key", schema).unwrap(), ArrowSortOptions::new(false, false)),
+            PhysicalSortExpr::new(col("key", &key_schema()).unwrap(), ArrowSortOptions::new(false, false)),
             PhysicalSortExpr::new(lit(71_i64), ArrowSortOptions::new(true, true)),
         ])
         .expect("test ordering should be non-empty");
 
-        let rejection = reestablish_declared_output_ordering_if_needed(plan, NativeOutputOrdering::Declared(&ordering))
-            .expect_err("a union cannot take an appended sort");
-        let (reason, detail) = rejection.into_detail(None);
+        let (reason, detail) = unreproducible_ordering(DECLARED_OUTPUT_ORDERING, Some(&ordering)).into_detail(None);
         let blocking = detail.blocking().expect("the rejection names its ordering");
 
         assert_eq!(reason, CapabilityReason::NativeOrderedOutputUnsupported);
@@ -892,157 +803,57 @@ mod tests {
         );
     }
 
-    /// A scan reproduces the order of its file, not the order a sort by a
-    /// projected-away key gave the rows, so a plan whose output no longer
-    /// reaches that sort is rejected.
+    /// An optimized plan must keep the sort that lowering placed. A scan or a
+    /// sort by other directions orders the rows differently.
     #[test]
-    fn output_sorted_by_hidden_keys_needs_its_sort_after_optimization() {
-        let project_key = |builder: &mut QueryPlanBuilder, input| {
-            builder
-                .add_projection(
-                    input,
-                    vec![ProjectionOutput::new(Expr::column("key"), Field::new("key", DataType::UInt32, false))],
-                )
-                .unwrap()
+    fn an_order_that_the_optimizer_changed_is_rejected() {
+        let plan = |descending: Option<bool>| {
+            plan_over(local_parquet(), |builder, source| {
+                let input = match descending {
+                    Some(descending) => key_sort(builder, source, descending),
+                    None => source,
+                };
+                key_projection(builder, input)
+            })
         };
-        let mut builder = QueryPlanBuilder::new();
-        let source = builder.add_source(SourceNode::LocalParquet(local_parquet_source()));
-        let sort =
-            builder.add_sort(source, SortSpec::new(vec![SortExpr::new(Expr::column("key"), true, false)])).unwrap();
-        let projection = project_key(&mut builder, sort);
-        let sorted = builder.finish_with_host_sink(projection).unwrap();
-        let mut builder = QueryPlanBuilder::new();
-        let source = builder.add_source(SourceNode::LocalParquet(local_parquet_source()));
-        let projection = project_key(&mut builder, source);
-        let unsorted = builder.finish_with_host_sink(projection).unwrap();
+        let required = native_row_order(&plan(Some(true)));
 
-        let (_, appended) =
-            reestablish_declared_output_ordering_if_needed(sorted, NativeOutputOrdering::SortedByHiddenKeys)
-                .expect("the output still reads its sort");
-        assert!(!appended);
-        let rejection =
-            reestablish_declared_output_ordering_if_needed(unsorted, NativeOutputOrdering::SortedByHiddenKeys)
-                .expect_err("the scan does not reproduce the sort");
-        let (reason, detail) = rejection.into_detail(None);
-        assert_eq!(reason, CapabilityReason::NativeOrderedOutputUnsupported);
-        assert_eq!(
-            detail.blocking().expect("the rejection names its ordering").text(),
-            "output ordering by keys outside the output"
-        );
-    }
-
-    fn order_reproduction_audit_accepts_literal_batch_source() {
-        let schema = key_schema();
-        let batch = RecordBatch::new_empty(Arc::clone(&schema));
-        let mut builder = QueryPlanBuilder::new();
-        let source = builder.add_source(SourceNode::LiteralBatch(LiteralBatchSource::new(schema, vec![batch])));
-        let plan = builder.finish_with_host_sink(source).unwrap();
-
-        assert!(native_plan_reproduces_declared_output_ordering(&plan));
-    }
-
-    #[test]
-    fn declared_output_ordering_sort_spec_reuses_native_sort_key_type_admission() {
-        let schema = Arc::new(Schema::new(vec![Field::new(
-            "tags",
-            DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
-            false,
-        )]));
-        let ordering = LexOrdering::new([PhysicalSortExpr::new(
-            col("tags", &schema).unwrap(),
-            ArrowSortOptions::new(false, false),
-        )])
-        .expect("test ordering should be non-empty");
-        let batch = RecordBatch::new_empty(Arc::clone(&schema));
-        let mut builder = QueryPlanBuilder::new();
-        let source = builder.add_source(SourceNode::LiteralBatch(LiteralBatchSource::new(schema, vec![batch])));
-        let plan = builder.finish_with_host_sink(source).unwrap();
-
-        let rejection = declared_output_ordering_sort_spec(&ordering, plan.root_node())
-            .expect_err("list keys must stay rejected for appended declared-output ordering sorts");
-
-        assert_eq!(rejection.reason(), CapabilityReason::UnsupportedType);
-    }
-
-    fn order_reproduction_audit_rejects_gpu_resident_source() {
-        let mut builder = QueryPlanBuilder::new();
-        let source = builder.add_source(SourceNode::GpuResident(GpuResidentSource::new("input", key_schema())));
-        let plan = builder.finish_with_host_sink(source).unwrap();
-
-        assert!(!native_plan_reproduces_declared_output_ordering(&plan));
-    }
-
-    fn order_reproduction_audit_rejects_aggregate_join_union_edge_normalize_and_graph_algorithm() {
-        let cases = [aggregate_plan(), join_plan(), union_plan(), edge_normalize_plan(), graph_algorithm_plan()];
-
-        for plan in cases {
-            assert!(!native_plan_reproduces_declared_output_ordering(&plan), "{plan}");
+        check_native_row_orders(&plan(Some(true)), required.as_ref()).expect("the output still reads its sort");
+        check_native_row_orders(&plan(None), None).expect("no parent reads the order");
+        for changed in [Some(false), None] {
+            let rejection = check_native_row_orders(&plan(changed), required.as_ref())
+                .expect_err("another operator orders the output");
+            assert_eq!(rejection.reason(), CapabilityReason::NativeOrderedOutputUnsupported);
         }
     }
 
-    fn order_reproduction_audit_preserves_window_input_ordering() {
-        let plan = window_plan();
-        assert!(native_plan_reproduces_declared_output_ordering(&plan), "{plan}");
+    fn local_parquet() -> SourceNode {
+        SourceNode::LocalParquet(local_parquet_source())
     }
 
-    #[test]
-    fn mod_tc_order_cases_1() {
-        testing::run_named_cases(&[
-            (
-                "order_reproduction_audit_preserves_window_input_ordering_through_limit",
-                order_reproduction_audit_preserves_window_input_ordering_through_limit,
-            ),
-            (
-                "order_reproduction_audit_rejects_aggregate_join_union_edge_normalize_and_graph_algorithm",
-                order_reproduction_audit_rejects_aggregate_join_union_edge_normalize_and_graph_algorithm,
-            ),
-            (
-                "order_reproduction_audit_accepts_local_parquet_filter_projection",
-                order_reproduction_audit_accepts_local_parquet_filter_projection,
-            ),
-            (
-                "order_reproduction_audit_accepts_literal_batch_source",
-                order_reproduction_audit_accepts_literal_batch_source,
-            ),
-            (
-                "order_reproduction_audit_preserves_window_input_ordering",
-                order_reproduction_audit_preserves_window_input_ordering,
-            ),
-            ("order_reproduction_audit_accepts_native_sort", order_reproduction_audit_accepts_native_sort),
-            (
-                "order_reproduction_audit_rejects_gpu_resident_source",
-                order_reproduction_audit_rejects_gpu_resident_source,
-            ),
-            (
-                "order_reproduction_audit_rejects_limit_over_order_breaking_input",
-                order_reproduction_audit_rejects_limit_over_order_breaking_input,
-            ),
-        ]);
+    fn plan_over(source: SourceNode, build: impl FnOnce(&mut QueryPlanBuilder, NodeId) -> NodeId) -> QueryPlan {
+        let mut builder = QueryPlanBuilder::new();
+        let source = builder.add_source(source);
+        let root = build(&mut builder, source);
+        builder.finish_with_host_sink(root).unwrap()
     }
 
-    fn order_reproduction_audit_preserves_window_input_ordering_through_limit() {
-        let plan = window_limit_plan();
-        assert!(native_plan_reproduces_declared_output_ordering(&plan), "{plan}");
+    fn key_sort(builder: &mut QueryPlanBuilder, input: NodeId, descending: bool) -> NodeId {
+        builder.add_sort(input, SortSpec::new(vec![SortExpr::new(Expr::column("key"), descending, false)])).unwrap()
     }
 
-    fn aggregate_plan() -> QueryPlan {
-        let aggregate_schema = Arc::new(Schema::new(vec![
+    fn key_projection(builder: &mut QueryPlanBuilder, input: NodeId) -> NodeId {
+        let output = ProjectionOutput::new(Expr::column("key"), Field::new("key", DataType::UInt32, false));
+        builder.add_projection(input, vec![output]).unwrap()
+    }
+
+    fn key_count(builder: &mut QueryPlanBuilder, input: NodeId) -> NodeId {
+        let schema = Arc::new(Schema::new(vec![
             Field::new("key", DataType::UInt32, false),
             Field::new("count_key", DataType::UInt64, false),
         ]));
-        let mut builder = QueryPlanBuilder::new();
-        let source = builder.add_source(SourceNode::LocalParquet(local_parquet_source()));
-        let aggregate = builder
-            .add_aggregate(
-                source,
-                AggregateSpec::new(
-                    vec![Expr::column("key")],
-                    vec![AggregateExpr::new(AggregateFunction::Count, Expr::column("key"), "count_key")],
-                ),
-                aggregate_schema,
-            )
-            .unwrap();
-        builder.finish_with_host_sink(aggregate).unwrap()
+        let count = AggregateExpr::new(AggregateFunction::Count, Expr::column("key"), "count_key");
+        builder.add_aggregate(input, AggregateSpec::new(vec![Expr::column("key")], vec![count]), schema).unwrap()
     }
 
     fn window_plan() -> QueryPlan {

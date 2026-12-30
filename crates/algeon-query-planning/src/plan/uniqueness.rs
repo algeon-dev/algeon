@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{DataType, SchemaRef};
 
 use super::{JoinNode, JoinSide, JoinType, NodeId, PlanNode, QueryNode, WindowFunction};
 use crate::{
@@ -188,12 +188,29 @@ fn identity_source_column<'a>(expr: &'a Expr, input_schema: Option<&SchemaRef>) 
     }
 }
 
-/// The input column whose distinct values `expr` preserves one to one: a
-/// column, an alias or representation cast of one, a signed integer negation,
-/// or an integer column plus or minus a non-null literal of its own type.
-/// Wrapping negation and fixed offsets are bijections and preserve nulls.
-fn unique_source_column<'a>(expr: &'a Expr, input_schema: Option<&SchemaRef>) -> Option<&'a str> {
+/// The input column whose values `expr` returns: a column, an alias or
+/// representation cast of one, or an `Int32` column cast to `Int64`.
+pub(super) fn value_source_column<'a>(expr: &'a Expr, input_schema: Option<&SchemaRef>) -> Option<&'a str> {
     if let Some(column) = identity_source_column(expr, input_schema) {
+        return Some(column);
+    }
+    match expr {
+        Expr::Alias { expr, .. } => value_source_column(expr, input_schema),
+        Expr::Cast { expr, target_type: DataType::Int64 } => {
+            let column = identity_source_column(expr, input_schema)?;
+            let source_type = input_schema?.field_with_name(column).ok()?.data_type();
+            (*source_type == DataType::Int32).then_some(column)
+        },
+        _ => None,
+    }
+}
+
+/// The input column whose distinct values `expr` preserves one to one: a column
+/// whose values it returns, a signed integer negation of one, or an integer
+/// column plus or minus a non-null literal of its own type. Wrapping negation
+/// and fixed offsets are bijections and preserve nulls.
+fn unique_source_column<'a>(expr: &'a Expr, input_schema: Option<&SchemaRef>) -> Option<&'a str> {
+    if let Some(column) = value_source_column(expr, input_schema) {
         return Some(column);
     }
     let (left, right) = match expr {
@@ -305,6 +322,41 @@ mod tests {
                     builder.output_is_unique_on(shifted, &BTreeSet::from(["shifted".to_owned()])),
                     unique,
                     "{label}, nullable={nullable}"
+                );
+            }
+        }
+    }
+
+    /// Only `Int32` to `Int64` carries a key through a cast. A narrowing cast
+    /// fails or merges values, and a column without a key gains none.
+    #[test]
+    fn widening_cast_of_a_grouped_key_keeps_the_key() {
+        for nullable in [false, true] {
+            for (source_type, target_type, grouped, unique) in [
+                (DataType::Int32, DataType::Int64, true, true),
+                (DataType::Int64, DataType::Int32, true, false),
+                (DataType::Int64, DataType::Float64, true, false),
+                (DataType::Int32, DataType::Int64, false, false),
+            ] {
+                let schema = Arc::new(Schema::new(vec![Field::new("value", source_type.clone(), nullable)]));
+                let mut builder = QueryPlanBuilder::new();
+                let mut input = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::new(
+                    "/tmp/values.parquet",
+                    Arc::clone(&schema),
+                    vec!["value".to_owned()],
+                )));
+                if grouped {
+                    let keys = AggregateSpec::new(vec![Expr::column("value")], Vec::new());
+                    input = builder.add_aggregate(input, keys, schema).unwrap();
+                }
+                let cast = Expr::cast(Expr::column("value"), target_type.clone()).alias("wide");
+                let output = ProjectionOutput::new(cast, Field::new("wide", target_type.clone(), nullable));
+                let projected = builder.add_projection(input, vec![output]).unwrap();
+
+                assert_eq!(
+                    builder.output_is_unique_on(projected, &BTreeSet::from(["wide".to_owned()])),
+                    unique,
+                    "{source_type} to {target_type}, grouped={grouped}, nullable={nullable}"
                 );
             }
         }

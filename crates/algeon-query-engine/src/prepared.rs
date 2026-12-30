@@ -29,7 +29,7 @@ mod aggregate;
 pub(crate) use aggregate::{
     LoweredAggregate, grouped_aggregate_output_names, lower_aggregate_function, lower_aggregate_spec_keys,
     lower_avg_state_aggregations, lower_final_aggregate_spec, lower_partial_aggregate_spec,
-    lower_single_stage_grouped_aggregate_spec,
+    lower_single_stage_grouped_aggregate_spec, shared_row_state_index,
 };
 pub(crate) use query_planning::prepared::{
     AvgStateAliases, DataFusionExactHostAccumulator, aggregate_expr_is_exact_nunique, aggregate_spec_has_avg,
@@ -95,12 +95,8 @@ pub(crate) fn lower_expr(expr: &Expr) -> Result<CudfExpr> {
         Expr::UnaryMath { op, expr, output_type } => lower_unary_math(*op, expr, output_type),
         Expr::Round { expr, decimal_places, output_type } => lower_round(expr, *decimal_places, output_type),
         Expr::InList { expr, list, negated } => lower_in_list(expr, list, *negated),
-        Expr::IsDistinctFrom { left, right } => {
-            Ok(cudf_binary_expr(lower_expr(left)?, BinaryOperator::NullNotEquals, lower_expr(right)?))
-        },
-        Expr::IsNotDistinctFrom { left, right } => {
-            Ok(cudf_binary_expr(lower_expr(left)?, BinaryOperator::NullEquals, lower_expr(right)?))
-        },
+        Expr::IsDistinctFrom { left, right } => Ok(lower_expr(left)?.is_distinct_from(lower_expr(right)?)),
+        Expr::IsNotDistinctFrom { left, right } => Ok(lower_expr(left)?.is_not_distinct_from(lower_expr(right)?)),
         Expr::Case { branches, else_expr } => lower_case(branches, else_expr),
         Expr::Extract { field, expr } => lower_extract(*field, expr),
         Expr::DateTrunc { field, expr, output_type } => lower_date_trunc(*field, expr, output_type),
@@ -404,6 +400,7 @@ fn lower_binary_with_expected_type(
         BinaryOp::Multiply => Ok(left * right),
         BinaryOp::Divide => Ok(left / right),
         BinaryOp::Modulo => Ok(left % right),
+        BinaryOp::Power => Ok(left.pow_checked(right)),
         BinaryOp::BitwiseAnd => Ok(cudf_binary_expr(left, BinaryOperator::BitwiseAnd, right)),
         BinaryOp::BitwiseOr => Ok(cudf_binary_expr(left, BinaryOperator::BitwiseOr, right)),
         BinaryOp::BitwiseXor => Ok(cudf_binary_expr(left, BinaryOperator::BitwiseXor, right)),
@@ -916,6 +913,8 @@ mod tests {
             CudfExpr::Literal(_) => "literal",
             CudfExpr::BinaryOp { .. } => "binary_op",
             CudfExpr::BinaryOpWithType { .. } => "binary_op_with_type",
+            CudfExpr::PowChecked { .. } => "pow_checked",
+            CudfExpr::IsDistinctFrom { .. } => "is_distinct_from",
             CudfExpr::UnaryOp { .. } => "unary_op",
             CudfExpr::Round { .. } => "round",
             CudfExpr::Cast { .. } => "cast",

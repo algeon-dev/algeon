@@ -1,39 +1,32 @@
-use std::{ops::ControlFlow, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 
 use datafusion::{
-    common::{
-        Result as DataFusionResult, TableReference,
-        tree_node::{TreeNode, TreeNodeRecursion},
-    },
+    common::Result as DataFusionResult,
     logical_expr::{Show, ShowKind},
     sql::{
         parser::Statement as DataFusionSqlStatement,
-        sqlparser::ast::{
-            DescribeAlias, ObjectName, ObjectNamePart, Query as SqlQuery, ShowCreateObject, ShowStatementOptions,
-            Statement as SqlStatement, TableFactor, Visit, Visitor,
-        },
+        sqlparser::ast::{DescribeAlias, ShowCreateObject, ShowStatementOptions, Statement as SqlStatement},
     },
 };
 
 use super::{
-    ALGEON_NATIVE_COUNT_ONLY_PHYSICAL_OPTIMIZER_RULE_NAME, ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME,
     CommandPreparedStatementQuery, CoordinatorReportHandoffTerminal, CoordinatorTicketPayload, DataFusionError,
     DatafusionAlgeonFlightSqlService, Error, ErrorCode, ExplainGpuOutputMode, FailedStatement, FlightDescriptor,
     FlightEndpoint, FlightInfo, Instrument, Invocation, InvocationExecution, LogicalPlan, Message, MlForestModelDigest,
     ParameterBinding, ProstMessageExt, QueryCoordinatorError, QueryCoordinatorErrorKind, QueryPlanningLease,
-    SessionContext, SessionStateBuilder, StatementExecutionDomain, StatementTicketKind, Status, Ticket,
-    TicketStatementQuery, adapter_error_status, adapter_error_to_status_and_capture, arrow_error_to_status_and_capture,
-    bind_parameters, coverage_schema, datafusion_attempt_refusal, datafusion_error_to_status_and_capture,
-    flight_result_schema, forest_model_digests, has_placeholders, number_placeholders, placeholders_not_accepted,
+    SessionContext, StatementExecutionDomain, StatementTicketKind, Status, Ticket, TicketStatementQuery,
+    adapter_error_status, adapter_error_to_status_and_capture, arrow_error_to_status_and_capture, bind_parameters,
+    coverage_schema, datafusion_attempt_refusal, datafusion_error_to_status_and_capture, flight_result_schema,
+    forest_model_digests, has_placeholders, number_placeholders, placeholders_not_accepted,
     query_error_to_status_and_capture, status_with_query_id_and_correlation_id, verify_ddl_targets,
     verify_flight_info_plan,
 };
 use crate::{
-    build_info::{ALGEON_VERSION_FUNCTION, is_algeon_version_table_source},
     error::Result as AdapterResult,
-    gpu_functions::{
-        GPU_DESCRIBE_FUNCTION_FUNCTION, GPU_LIST_FUNCTIONS_FUNCTION, GPU_VALIDATE_CALL_FUNCTION,
-        is_builtin_gpu_metadata_table_source,
+    gpu_functions::plan_statement,
+    metadata_query::{
+        metadata_proof_error, metadata_session_state, query_sources_are_metadata, run_metadata_on_datafusion,
+        verify_metadata_query,
     },
     server::{
         attempt::{AttemptOptions, QueryAttempt},
@@ -65,8 +58,19 @@ impl DatafusionAlgeonFlightSqlService {
         &self,
         datafusion_statement: &DataFusionSqlStatement,
     ) -> StatementExecutionDomain {
-        let DataFusionSqlStatement::Statement(statement) = datafusion_statement else {
-            return StatementExecutionDomain::Data;
+        let statement = match datafusion_statement {
+            DataFusionSqlStatement::Statement(statement) => statement,
+            // `EXPLAIN` of a metadata query explains the plan that runs, and
+            // `EXPLAIN ANALYZE` runs it.
+            DataFusionSqlStatement::Explain(explain) => {
+                return match explain.statement.as_ref() {
+                    DataFusionSqlStatement::Statement(statement) if matches!(statement.as_ref(), SqlStatement::Query(query) if query_sources_are_metadata(query)) => {
+                        StatementExecutionDomain::Metadata
+                    },
+                    _ => StatementExecutionDomain::Data,
+                };
+            },
+            _ => return StatementExecutionDomain::Data,
         };
         match statement.as_ref() {
             SqlStatement::ShowTables {
@@ -98,70 +102,24 @@ impl DatafusionAlgeonFlightSqlService {
         // DataFusion plans these statements as a source-free `Show` node that
         // reads only catalog metadata. The accepted kinds are the statements
         // `classify_statement_candidate` admits.
-        let mut rejection = match plan {
+        match plan {
             LogicalPlan::Show(Show { kind, .. }) => match kind {
                 ShowKind::Describe { .. }
                 | ShowKind::Tables
                 | ShowKind::Columns { .. }
-                | ShowKind::CreateTable { .. } => {
-                    return Ok(());
+                | ShowKind::CreateTable { .. } => Ok(()),
+                ShowKind::Variables { .. } | ShowKind::Functions { .. } => {
+                    Err(metadata_proof_error(operation, "unsupported_show"))
                 },
-                ShowKind::Variables { .. } | ShowKind::Functions { .. } => Some("unsupported_show"),
             },
-            _ => None,
-        };
-        let mut saw_metadata_scan = false;
-        plan.apply(|node| {
-            match node {
-                LogicalPlan::TableScan(scan)
-                    if table_reference_is_information_schema(&scan.table_name)
-                        || is_builtin_gpu_metadata_table_source(&scan.source)
-                        || is_algeon_version_table_source(&scan.source) =>
-                {
-                    saw_metadata_scan = true;
-                },
-                LogicalPlan::TableScan(_) => rejection = Some("non_metadata_scan"),
-                LogicalPlan::Dml(_) => rejection = Some("dml"),
-                LogicalPlan::Copy(_) => rejection = Some("copy"),
-                LogicalPlan::Ddl(_) => rejection = Some("ddl"),
-                LogicalPlan::Extension(_) => rejection = Some("extension"),
-                _ => {},
-            }
-            Ok(if rejection.is_some() { TreeNodeRecursion::Stop } else { TreeNodeRecursion::Continue })
-        })
-        .expect("metadata logical-plan inspection is infallible");
-
-        let rejection = rejection.or((!saw_metadata_scan).then_some("missing_metadata_scan"));
-        if let Some(reason) = rejection {
-            return Err(Error::new(
-                ErrorCode::InvalidRequest,
-                operation,
-                "statement no longer satisfies the metadata execution-domain proof",
-            )
-            .with_log_safe_fact("metadata_proof_rejection", reason));
+            _ => verify_metadata_query(plan, operation),
         }
-        Ok(())
     }
 
     /// A per-query context without the Algeon rules: metadata statements plan
     /// and run on DataFusion only.
     pub(super) fn metadata_query_context(&self) -> SessionContext {
-        let rules = self
-            .ctx
-            .state()
-            .physical_optimizers()
-            .iter()
-            .filter(|rule| {
-                !matches!(
-                    rule.name(),
-                    ALGEON_NATIVE_COUNT_ONLY_PHYSICAL_OPTIMIZER_RULE_NAME | ALGEON_NATIVE_PHYSICAL_OPTIMIZER_RULE_NAME
-                )
-            })
-            .cloned()
-            .collect();
-        let state =
-            SessionStateBuilder::new_from_existing(self.ctx.state()).with_physical_optimizer_rules(rules).build();
-        SessionContext::new_with_state(state)
+        SessionContext::new_with_state(metadata_session_state(self.ctx.state()))
     }
 
     /// Execution inputs of a statement whose native metrics stay with its
@@ -187,11 +145,15 @@ impl DatafusionAlgeonFlightSqlService {
             let mut state = self.ctx.state();
             let runtime_env = Arc::clone(state.runtime_env());
             invocation.install(state.config_mut(), &runtime_env);
-            return Ok(SessionContext::new_with_state(state));
+            let context = SessionContext::new_with_state(state);
+            run_metadata_on_datafusion(&context);
+            return Ok(context);
         };
-        attempt
+        let context = attempt
             .planning_context(&self.ctx, execution)
-            .map_err(|error| datafusion_attempt_refusal(error, &self.shutdown_token))
+            .map_err(|error| datafusion_attempt_refusal(error, &self.shutdown_token))?;
+        run_metadata_on_datafusion(&context);
+        Ok(context)
     }
 
     /// Retain the immutable report at the attempt-owned seal point.
@@ -332,7 +294,7 @@ impl DatafusionAlgeonFlightSqlService {
                 if matches!(ticket_kind, StatementTicketKind::Statement) && has_placeholders(&statement) {
                     return Err(placeholders_not_accepted(operation).into());
                 }
-                let plan = query_state.statement_to_plan(statement).await?;
+                let plan = plan_statement(&query_state, statement).await?;
                 bind_parameters(plan, parameters.as_deref(), operation)
             }
                 .instrument(Self::query_stage_span(&tracing::Span::current(), "planning")) => {
@@ -612,65 +574,6 @@ fn show_options_are_empty(options: &ShowStatementOptions) -> bool {
         && options.filter_position.is_none()
 }
 
-fn query_sources_are_metadata(query: &SqlQuery) -> bool {
-    let mut proof = MetadataSourceCandidateProof::default();
-    let _ = query.visit(&mut proof);
-    proof.saw_source && !proof.rejected
-}
-
-#[derive(Default)]
-struct MetadataSourceCandidateProof {
-    saw_source: bool,
-    rejected: bool,
-}
-
-impl Visitor for MetadataSourceCandidateProof {
-    type Break = ();
-
-    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<Self::Break> {
-        let source_is_metadata = match factor {
-            TableFactor::Table { name, args: None, .. } => object_name_is_information_schema(name),
-            TableFactor::Table { name, args: Some(_), .. } | TableFactor::Function { name, .. } => {
-                object_name_is_builtin_metadata_function(name)
-            },
-            TableFactor::Derived { .. }
-            | TableFactor::NestedJoin { .. }
-            | TableFactor::Pivot { .. }
-            | TableFactor::Unpivot { .. } => return ControlFlow::Continue(()),
-            _ => false,
-        };
-        self.saw_source = true;
-        if source_is_metadata {
-            ControlFlow::Continue(())
-        } else {
-            self.rejected = true;
-            ControlFlow::Break(())
-        }
-    }
-}
-
-fn object_name_is_information_schema(name: &ObjectName) -> bool {
-    name.0
-        .iter()
-        .rev()
-        .nth(1)
-        .and_then(ObjectNamePart::as_ident)
-        .is_some_and(|ident| ident.value.eq_ignore_ascii_case("information_schema"))
-}
-
-fn object_name_is_builtin_metadata_function(name: &ObjectName) -> bool {
-    name.0.last().and_then(ObjectNamePart::as_ident).is_some_and(|ident| {
-        [
-            GPU_LIST_FUNCTIONS_FUNCTION,
-            GPU_DESCRIBE_FUNCTION_FUNCTION,
-            GPU_VALIDATE_CALL_FUNCTION,
-            ALGEON_VERSION_FUNCTION,
-        ]
-        .iter()
-        .any(|function| ident.value.eq_ignore_ascii_case(function))
-    })
-}
-
 fn show_columns_options_are_supported(options: &ShowStatementOptions) -> bool {
     options.starts_with.is_none()
         && options.limit.is_none()
@@ -680,15 +583,6 @@ fn show_columns_options_are_supported(options: &ShowStatementOptions) -> bool {
             .show_in
             .as_ref()
             .is_some_and(|show_in| show_in.parent_type.is_none() && show_in.parent_name.is_some())
-}
-
-fn table_reference_is_information_schema(reference: &TableReference) -> bool {
-    match reference {
-        TableReference::Partial { schema, .. } | TableReference::Full { schema, .. } => {
-            schema.as_ref() == "information_schema"
-        },
-        TableReference::Bare { .. } => false,
-    }
 }
 
 /// Rejects a replanned statement whose bound forest models differ from the

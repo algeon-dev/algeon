@@ -22,7 +22,7 @@ use datafusion::{
     },
     execution::object_store::ObjectStoreUrl,
     functions::{datetime, string, unicode},
-    functions_aggregate::{count::count_udaf, first_last::first_value_udaf, min_max::max_udaf, sum::sum_udaf},
+    functions_aggregate::{count::count_udaf, min_max::max_udaf, sum::sum_udaf},
     functions_window::row_number::row_number_udwf,
     logical_expr::{AggregateUDF, Operator, ScalarUDF, WindowFrame},
     parquet::{
@@ -56,7 +56,7 @@ use datafusion::{
     prelude::{ParquetReadOptions, SessionConfig, SessionContext},
 };
 use query_planning::{
-    expr::{AggregateExpr, AggregateFunction, BinaryOp, Expr, LimitSpec, LiteralValue},
+    expr::{AggregateExpr, AggregateFunction, BinaryOp, Expr, LimitSpec, LiteralValue, SortExpr},
     plan::{
         AggregateNode, JoinNode, JoinNullEquality as NativeJoinNullEquality,
         JoinOutputColumn as NativeJoinOutputColumn, JoinSide as NativeJoinSide, JoinType as NativeJoinType, NodeId,
@@ -194,7 +194,7 @@ fn rejected_candidate_remedy(result: &NativeLoweringResult) -> QueryGpuRemedy {
     let [CandidateOutcome::NotSupported { capability_reason, detail, .. }] = result.report.outcomes() else {
         panic!("expected one rejected native candidate: {:?}", result.report.outcomes());
     };
-    capability_reason.remedy(detail)
+    capability_reason.remedy(detail).expect("the rejected shape has a remedy")
 }
 
 /// Runs the native optimizer rule, which lowers the plan, optimizes the

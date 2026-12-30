@@ -161,6 +161,31 @@ fn aggregate_node_capability_rejects_mixed_median_and_floating_statistical_funct
 
 #[test]
 fn aggregate_node_capability_rejects_whole_group_aggregates_it_cannot_run() {
+    let rejected_rule = |expr: AggregateExpr, data_type: &DataType| {
+        let schema = |data_type: &DataType| Arc::new(Schema::new(vec![Field::new("value", data_type.clone(), true)]));
+        let output_type = match expr.function {
+            AggregateFunction::ArrayAgg => DataType::new_list(data_type.clone(), true),
+            AggregateFunction::StringAgg => DataType::LargeUtf8,
+            _ => data_type.clone(),
+        };
+        let mut builder = QueryPlanBuilder::new();
+        let source = builder.add_source(SourceNode::GpuResident(GpuResidentSource::new("input", schema(data_type))));
+        let aggregate_id =
+            builder.add_aggregate(source, AggregateSpec::new(vec![], vec![expr]), schema(&output_type)).unwrap();
+        let plan = builder.finish_gpu_resident(aggregate_id).unwrap();
+        let analysis = plan.capability_analysis(rapids_analysis_context(PlanningPolicy::default()));
+
+        let node = analysis.nodes.iter().find(|node| node.node_id == aggregate_id).expect("aggregate node capability");
+        match &node.executable {
+            CapabilityDecision::Rejected { reason, facts } => {
+                assert_eq!(*reason, Reason::UnsupportedAggregateExpressionCapability);
+                facts.get("rule").cloned()
+            },
+            _ => None,
+        }
+    };
+    let over_value = |function| AggregateExpr::new(function, Expr::column("value"), "value");
+
     let fraction = |value| Some(LiteralValue::Float64(value));
     let delimiter = || Some(LiteralValue::Utf8(",".to_string()));
     let timestamp = DataType::Timestamp(TimeUnit::Microsecond, None);
@@ -182,31 +207,28 @@ fn aggregate_node_capability_rejects_whole_group_aggregates_it_cannot_run() {
         (AggregateFunction::ArrayAgg, None, DataType::Utf8, None),
         (AggregateFunction::ArrayAgg, None, timestamp, Some(input_type)),
         (AggregateFunction::Sum, delimiter(), DataType::Int64, Some(parameter)),
+        (AggregateFunction::FirstValue, None, DataType::new_list(DataType::Float32, true), None),
+        (AggregateFunction::LastValue, delimiter(), DataType::Int64, Some(parameter)),
     ] {
         let case = format!("{function:?} {value:?} over {data_type:?}");
-        let schema = |data_type: &DataType| Arc::new(Schema::new(vec![Field::new("value", data_type.clone(), true)]));
-        let output_type = match function {
-            AggregateFunction::ArrayAgg => DataType::new_list(data_type.clone(), true),
-            AggregateFunction::StringAgg => DataType::LargeUtf8,
-            _ => data_type.clone(),
-        };
-        let expr = AggregateExpr::new(function, Expr::column("value"), "value").with_parameter(value);
-        let mut builder = QueryPlanBuilder::new();
-        let source = builder.add_source(SourceNode::GpuResident(GpuResidentSource::new("input", schema(&data_type))));
-        let aggregate_id =
-            builder.add_aggregate(source, AggregateSpec::new(vec![], vec![expr]), schema(&output_type)).unwrap();
-        let plan = builder.finish_gpu_resident(aggregate_id).unwrap();
-        let analysis = plan.capability_analysis(rapids_analysis_context(PlanningPolicy::default()));
-
-        let node = analysis.nodes.iter().find(|node| node.node_id == aggregate_id).expect("aggregate node capability");
-        let actual = match &node.executable {
-            CapabilityDecision::Rejected { reason, facts } => {
-                assert_eq!(*reason, Reason::UnsupportedAggregateExpressionCapability, "{case}");
-                facts.get("rule").map(String::as_str)
-            },
-            _ => None,
-        };
-        assert_eq!(actual, rejection, "{case}");
+        let expr = over_value(function).with_parameter(value);
+        assert_eq!(rejected_rule(expr, &data_type).as_deref(), rejection, "{case}");
+    }
+    for (function, rejection) in [
+        (AggregateFunction::FirstValue, None),
+        (AggregateFunction::LastValue, None),
+        (AggregateFunction::ArrayAgg, Some("ignore_nulls_requires_first_or_last_value")),
+        (AggregateFunction::Sum, Some("ignore_nulls_requires_first_or_last_value")),
+    ] {
+        let expr = over_value(function).with_ignore_nulls(true);
+        assert_eq!(rejected_rule(expr, &DataType::Int64).as_deref(), rejection, "{function:?} IGNORE NULLS");
+    }
+    for (function, rejection) in [
+        (AggregateFunction::LastValue, None),
+        (AggregateFunction::ArrayAgg, Some("row_position_requires_first_or_last_value")),
+    ] {
+        let expr = over_value(function).with_row_position(Some(Expr::column("value")));
+        assert_eq!(rejected_rule(expr, &DataType::Int32).as_deref(), rejection, "{function:?} by row position");
     }
 }
 

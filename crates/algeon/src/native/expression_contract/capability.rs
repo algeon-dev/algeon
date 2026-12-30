@@ -11,7 +11,7 @@ use datafusion::{
             to_date::ToDateFunc,
             to_timestamp::{ToTimestampFunc, ToTimestampSecondsFunc},
         },
-        math::{self, abs::AbsFunc, ceil::CeilFunc, floor::FloorFunc, round::RoundFunc},
+        math::{self, abs::AbsFunc, ceil::CeilFunc, floor::FloorFunc, power::PowerFunc, round::RoundFunc},
         regex::regexpreplace::RegexpReplaceFunc,
         string::{
             btrim::BTrimFunc, concat::ConcatFunc, contains::ContainsFunc, ends_with::EndsWithFunc, lower::LowerFunc,
@@ -31,6 +31,7 @@ use datafusion::{
         average::Avg,
         bool_and_or::{BoolAnd, BoolOr},
         count::Count,
+        first_last::{FirstValue, LastValue},
         median::Median,
         min_max::{Max, Min},
         percentile_cont::PercentileCont,
@@ -179,6 +180,8 @@ pub(in crate::native) enum ScalarFunctionKind {
     Extremum(ExtremumKind),
     Abs,
     UnaryMath(UnaryMathOp),
+    /// `power` and its alias `pow`.
+    Power,
     Round,
     NullIf,
 }
@@ -256,6 +259,8 @@ impl ScalarFunctionKind {
             Ok(Self::UnaryMath(UnaryMathOp::Floor))
         } else if implementation.is::<CeilFunc>() {
             Ok(Self::UnaryMath(UnaryMathOp::Ceil))
+        } else if implementation.is::<PowerFunc>() {
+            Ok(Self::Power)
         } else if implementation.is::<RoundFunc>() {
             Ok(Self::Round)
         } else if implementation.is::<NullIfFunc>() {
@@ -304,6 +309,10 @@ pub(in crate::native) fn native_aggregate_function_kind(fun: &AggregateUDF) -> O
         Some(NativeAggregateFunction::ArrayAgg)
     } else if implementation.is::<StringAgg>() {
         Some(NativeAggregateFunction::StringAgg)
+    } else if implementation.is::<FirstValue>() {
+        Some(NativeAggregateFunction::FirstValue)
+    } else if implementation.is::<LastValue>() {
+        Some(NativeAggregateFunction::LastValue)
     } else if implementation.is::<Stddev>() {
         Some(NativeAggregateFunction::StddevSamp)
     } else if implementation.is::<StddevPop>() {
@@ -333,6 +342,19 @@ pub(in crate::native) fn is_narrow_decimal_carry(data_type: &DataType) -> bool {
 
 pub(in crate::native) fn is_supported_native_cast(source_type: &DataType, target_type: &DataType) -> bool {
     is_supported_arrow_cast(source_type, target_type, rapids_backend())
+}
+
+/// Whether native lowering can cast a value of `data_type` to another type.
+pub(super) fn has_native_cast(data_type: &DataType) -> bool {
+    [
+        DataType::Int64,
+        DataType::Float64,
+        DataType::Decimal128(38, 0),
+        DataType::Utf8View,
+        DataType::Timestamp(TimeUnit::Nanosecond, None),
+    ]
+    .iter()
+    .any(|target| data_type != target && is_supported_native_cast(data_type, target))
 }
 
 pub(in crate::native) fn cast_capability(

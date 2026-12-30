@@ -10,6 +10,7 @@ use std::{
 
 use arrow::{
     array::{ArrayRef, Float64Array, Int64Array, StringArray},
+    compute::cast,
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
@@ -2344,6 +2345,28 @@ async fn distinct_edge_subquery_marks_undirected_edge_normalization_with_distinc
             false,
             true,
         ),
+        // A cast from INT to BIGINT keeps the pairs distinct. A narrowing cast
+        // proves nothing, and neither does widening pairs that can repeat.
+        (
+            &path,
+            "SELECT CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst FROM \
+             (SELECT DISTINCT CAST(src AS INT) AS src, CAST(dst AS INT) AS dst FROM edges) AS narrow",
+            false,
+            true,
+        ),
+        (
+            &path,
+            "SELECT CAST(src AS INT) AS src, CAST(dst AS INT) AS dst FROM \
+             (SELECT DISTINCT src, dst FROM edges) AS wide",
+            false,
+            false,
+        ),
+        (
+            &path,
+            "SELECT CAST(CAST(src AS INT) AS BIGINT) AS src, CAST(CAST(dst AS INT) AS BIGINT) AS dst FROM edges",
+            false,
+            false,
+        ),
         (&simple_directed_path, "SELECT src, dst, weight FROM edges", true, true),
         (&path, "SELECT src, dst FROM edges", false, false),
         (&path, "SELECT src, dst, weight FROM edges", true, false),
@@ -2366,6 +2389,100 @@ async fn distinct_edge_subquery_marks_undirected_edge_normalization_with_distinc
     }
 }
 
+/// A union of a scan and its endpoint swap holds the reverse of every edge, so
+/// an undirected call needs no normalization. The optimizer moves the swap and
+/// a widening cast into the scan. Branches that can read different rows, or
+/// name the same file column differently, prove nothing. Neither does a union
+/// with a third branch.
+#[tokio::test]
+async fn widening_cast_of_symmetric_edges_needs_no_normalization() {
+    let ctx = SessionContext::new();
+    let dir = tempfile::tempdir().unwrap();
+    for (table, data_type) in [("narrow", DataType::Int32), ("other", DataType::Int32), ("wide", DataType::Int64)] {
+        let endpoint = |values| cast(&(Arc::new(Int64Array::from(values)) as ArrayRef), &data_type).unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("src", endpoint(vec![0, 1, 2])),
+            ("dst", endpoint(vec![1, 2, 0])),
+            ("edge_id", endpoint(vec![7, 8, 9])),
+        ])
+        .unwrap();
+        let path = dir.path().join(format!("{table}.parquet"));
+        let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        ctx.register_parquet(table, path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+        let memory = MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap();
+        ctx.register_table(format!("memory_{table}"), Arc::new(memory)).unwrap();
+    }
+    // The same file with its columns declared in the other order.
+    let reordered = Schema::new(vec![
+        Field::new("dst", DataType::Int32, true),
+        Field::new("src", DataType::Int32, true),
+        Field::new("edge_id", DataType::Int32, true),
+    ]);
+    let path = dir.path().join("narrow.parquet");
+    ctx.register_parquet("reordered", path.to_str().unwrap(), ParquetReadOptions::default().schema(&reordered))
+        .await
+        .unwrap();
+    let mut spec = pagerank_spec();
+    spec.has_weight = false;
+    spec.graph_options.directed = false;
+    spec.graph_options.construction_policy = CugraphGraphConstructionPolicy::PythonCugraph;
+
+    let endpoints = "src, dst";
+    let widened = "CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst";
+    let narrowed = "CAST(src AS INT) AS src, CAST(dst AS INT) AS dst";
+    let mut cases = Vec::new();
+    for prefix in ["", "memory_"] {
+        let symmetric =
+            |table: &str| (format!("FROM {prefix}{table}"), format!("dst AS src, src AS dst FROM {prefix}{table}"));
+        cases.extend([
+            (endpoints, symmetric("narrow"), false),
+            (widened, symmetric("narrow"), false),
+            (narrowed, symmetric("wide"), true),
+            (endpoints, (symmetric("narrow").0, symmetric("other").1), true),
+            (endpoints, (symmetric("narrow").0, format!("src, dst FROM {prefix}narrow")), true),
+            (endpoints, (symmetric("narrow").0, format!("src, src AS dst FROM {prefix}narrow")), true),
+            (endpoints, (symmetric("narrow").0, format!("{} WHERE src > 0", symmetric("narrow").1)), true),
+            (
+                endpoints,
+                (format!("{} LIMIT 2", symmetric("narrow").0), format!("{} LIMIT 2", symmetric("narrow").1)),
+                true,
+            ),
+        ]);
+    }
+    cases.push((endpoints, ("FROM narrow".to_owned(), "src, dst FROM reordered".to_owned()), true));
+    // The third branch can add an edge without its reverse.
+    cases.push((
+        endpoints,
+        (
+            "FROM narrow".to_owned(),
+            "dst AS src, src AS dst FROM narrow) UNION ALL (SELECT src, dst FROM other".to_owned(),
+        ),
+        true,
+    ));
+    for (endpoints, (forward, reverse), normalizes) in cases {
+        let sql = format!(
+            "SELECT {endpoints} FROM (SELECT src, dst FROM ((SELECT src, dst {forward}) UNION ALL \
+             (SELECT {reverse})) AS e GROUP BY src, dst) AS symmetric"
+        );
+        let edge_source = ctx.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
+        let exec =
+            CugraphAlgoExec::try_new(spec.clone(), edge_source, vec![], None, None, NativeExecutionConfig::default())
+                .expect("undirected edge source should plan");
+        assert_eq!(exec.edge_normalize_inserted(), normalizes, "{sql}");
+    }
+
+    // The two directions of an edge can carry different IDs.
+    spec.has_edge_id = true;
+    let sql = "SELECT src, dst, MIN(edge_id) AS edge_id FROM (SELECT src, dst, edge_id FROM narrow UNION ALL \
+               SELECT dst AS src, src AS dst, edge_id + CAST(100 AS INT) AS edge_id FROM narrow) AS e GROUP BY src, dst";
+    let edge_source = ctx.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+    let exec = CugraphAlgoExec::try_new(spec, edge_source, vec![], None, None, NativeExecutionConfig::default())
+        .expect("undirected edge source with edge IDs should plan");
+    assert!(exec.edge_normalize_inserted());
+}
+
 #[tokio::test]
 async fn declared_edge_constraints_prove_distinct_pairs_on_their_projected_columns() {
     let dir = tempfile::tempdir().unwrap();
@@ -2376,14 +2493,24 @@ async fn declared_edge_constraints_prove_distinct_pairs_on_their_projected_colum
     spec.has_weight = false;
     spec.graph_options.construction_policy = CugraphGraphConstructionPolicy::PythonCugraph;
 
-    for (key, sql, distinct) in [
-        (Constraint::PrimaryKey(vec![0]), "SELECT src + 7 AS src, dst FROM edges", true),
-        (Constraint::Unique(vec![1, 0]), "SELECT dst AS src, src AS dst FROM edges", true),
-        (Constraint::Unique(vec![0, 2]), "SELECT src, dst FROM edges", false),
+    let narrow_schema = Arc::new(Schema::new(vec![
+        Field::new("src", DataType::Int32, false),
+        Field::new("dst", DataType::Int32, false),
+        Field::new("weight", DataType::Float64, false),
+    ]));
+    let widened = "SELECT CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst FROM edges";
+    let narrowed = "SELECT CAST(src AS INT) AS src, CAST(dst AS INT) AS dst FROM edges";
+    for (schema, key, sql, distinct) in [
+        (edge_schema(), Constraint::PrimaryKey(vec![0]), "SELECT src + 7 AS src, dst FROM edges", true),
+        (edge_schema(), Constraint::Unique(vec![1, 0]), "SELECT dst AS src, src AS dst FROM edges", true),
+        (edge_schema(), Constraint::Unique(vec![0, 2]), "SELECT src, dst FROM edges", false),
+        (Arc::clone(&narrow_schema), Constraint::PrimaryKey(vec![0, 1]), widened, true),
+        (narrow_schema, Constraint::Unique(vec![0, 2]), widened, false),
+        (edge_schema(), Constraint::PrimaryKey(vec![0, 1]), narrowed, false),
     ] {
         let url = ListingTableUrl::parse(path.to_str().unwrap()).unwrap();
         let options = ListingOptions::new(Arc::new(ParquetFormat::default())).with_file_extension(".parquet");
-        let config = ListingTableConfig::new(url).with_listing_options(options).with_schema(edge_schema());
+        let config = ListingTableConfig::new(url).with_listing_options(options).with_schema(schema);
         let table =
             ListingTable::try_new(config).unwrap().with_constraints(Constraints::new_unverified(vec![key.clone()]));
         ctx.register_table("edges", Arc::new(table)).unwrap();

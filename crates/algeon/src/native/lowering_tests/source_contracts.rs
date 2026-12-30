@@ -504,8 +504,8 @@ fn source_contracts_tc_pred_cases_1() {
             pushed_down_case_decimal_divide_predicate_uses_native_post_scan_filter,
         ),
         (
-            "pushed_down_parquet_predicate_with_different_filter_uses_native_post_scan_filter",
-            pushed_down_parquet_predicate_with_different_filter_uses_native_post_scan_filter,
+            "pushed_down_parquet_predicate_with_different_filter_applies_both",
+            pushed_down_parquet_predicate_with_different_filter_applies_both,
         ),
         (
             "pushed_down_parquet_predicate_with_filter_is_reader_pushdown",
@@ -632,7 +632,7 @@ fn pushed_down_integer_divide_predicate_stays_a_native_post_scan_filter() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-fn pushed_down_parquet_predicate_with_different_filter_uses_native_post_scan_filter() {
+fn pushed_down_parquet_predicate_with_different_filter_applies_both() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-pushed-predicate-mismatch");
     let path = dir.join("input.parquet");
     write_numeric_parquet_file(&path);
@@ -646,10 +646,14 @@ fn pushed_down_parquet_predicate_with_different_filter_uses_native_post_scan_fil
     assert!(matches!(result.report.outcomes()[0], CandidateOutcome::Selected { .. }));
     assert_eq!(result.source_diagnostics.len(), 1);
     assert!(result.source_diagnostics[0].direct_device_read);
-    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "native_post_scan_only");
+    assert_eq!(result.source_diagnostics[0].predicate_disposition.as_str(), "pruning_only");
     assert!(result.source_diagnostics[0].rejected_features.is_empty());
     let source = native_local_parquet_source(result.selected_plan());
-    assert!(source.reader_predicate.is_none());
+    assert_eq!(
+        source.reader_predicate.as_ref().map(ToString::to_string).as_deref(),
+        Some("(payload >= 20)"),
+        "the scan keeps the predicate that no filter above it holds"
+    );
     assert_eq!(native_filter_exprs(result.selected_plan()).len(), 1);
 
     fs::remove_dir_all(dir).unwrap();
@@ -1135,7 +1139,7 @@ fn native_required_error_names_the_missing_remote_footer() {
     assert_eq!(error.fact_value("reason"), Some("native_source_remote_footer_unavailable"));
     assert_eq!(error.fact_value("blocking_kind"), Some("source"));
     assert_eq!(
-        error.client_detail().and_then(|detail| detail.value("blocking_subject")),
+        error.client_detail().and_then(|detail| detail.value("blocking_subject")).as_deref(),
         Some("Parquet scan of 2 objects in `s3://bucket/`")
     );
 

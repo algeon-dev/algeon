@@ -243,7 +243,7 @@ fn benchmark_report_accepted_rows_include_bounded_status_contract_rows_and_resou
                 one_shot_join_materialization_bytes: 4096,
                 one_shot_join_output_bytes: 8192,
                 join_gather_map_bytes: 2048,
-                join_output_reservation_bytes: 4096,
+                join_output_reservation_bytes: Some(4096),
                 join_output_rows: 4,
                 join_output_bytes: 8192,
             }],

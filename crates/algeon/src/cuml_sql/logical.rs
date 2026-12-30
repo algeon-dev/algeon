@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 
 use super::{
     CumlOperation, CumlRelationBinding, CumlValidatedOptions, DenseVectorBinding,
-    error::{field_not_found, invalid_call, invalid_option, unsupported_type},
+    error::{invalid_call, invalid_option, invalid_relation, missing_label, relation_field, unsupported_type},
     model_store::ForestFeatureBinding,
     options::{CumlParams, dense_relation_function, validate_options},
 };
@@ -26,7 +26,10 @@ use crate::{
     error::{ClientDetail, Result},
     gpu_functions::{
         GpuFunctionInvocation,
-        dense_relation::{RelationPassthrough, known_row_count, passthrough_names},
+        dense_relation::{
+            RelationPassthrough, feature_column_types, feature_list_types, known_row_count, passthrough_names,
+            single_feature,
+        },
         fmt_input_orderings, input_ordering_expressions, input_orderings_with_expressions,
     },
 };
@@ -185,10 +188,7 @@ pub(super) fn relation_facts(
     let mut dimensions = Vec::with_capacity(inputs.len());
     for (input, binding) in inputs.iter().zip(bindings) {
         let role = binding.relation_role().as_str();
-        let id = input
-            .schema()
-            .field_with_unqualified_name(binding.id())
-            .map_err(|_| field_not_found(operation, role, binding.id()))?;
+        let id = relation_field(operation, role, input.schema(), binding.id())?;
         if RelationIdType::from_data_type(id.data_type()).is_none() {
             return Err(unsupported_type(
                 operation,
@@ -199,13 +199,8 @@ pub(super) fn relation_facts(
             ));
         }
         if role == "training" {
-            let label = binding
-                .label()
-                .ok_or_else(|| invalid_call(operation, "missing_label", "cuML training requires label"))?;
-            let field = input
-                .schema()
-                .field_with_unqualified_name(label)
-                .map_err(|_| field_not_found(operation, role, label))?;
+            let label = binding.label().ok_or_else(|| missing_label(operation, role))?;
+            let field = relation_field(operation, role, input.schema(), label)?;
             let target_type =
                 if operation == CumlOperation::RandomForestRegressor { DataType::Float32 } else { DataType::Int32 };
             if field.data_type() != &target_type {
@@ -218,12 +213,19 @@ pub(super) fn relation_facts(
                 ));
             }
         }
-        let has_label = input.schema().field_with_unqualified_name("label").is_ok()
+        let has_label = input.schema().has_column_with_unqualified_name("label")
             && !passthrough_names(passthrough, role).any(|name| name == "label");
         if role == "predict" && (binding.label().is_some() || has_label) {
-            return Err(invalid_call(operation, "predict_relation_has_label", "cuML predict relation must omit label"));
+            return Err(invalid_relation(
+                operation,
+                role,
+                Some("label"),
+                "predict_relation_has_label",
+                "cuML predict relation must omit label",
+            ));
         }
-        let dimension = feature_dimension(operation, input, role, binding.features())?;
+        let first = bindings.first().map(CumlRelationBinding::features).filter(|_| !dimensions.is_empty());
+        let dimension = feature_dimension(operation, input, role, binding.features(), first)?;
         if operation == CumlOperation::Tsvd && matches!(dimension, Some(0 | 1)) {
             return Err(invalid_call(
                 operation,
@@ -244,8 +246,10 @@ pub(super) fn relation_facts(
     if let [Some(training), Some(predict)] = dimensions.as_slice()
         && training != predict
     {
-        return Err(invalid_call(
+        return Err(invalid_relation(
             operation,
+            "predict",
+            single_feature(bindings[1].features()),
             "feature_dimension_mismatch",
             format!("cuML training dimension {training} differs from predict dimension {predict}"),
         ));
@@ -259,33 +263,30 @@ fn feature_dimension(
     input: &LogicalPlan,
     role: &'static str,
     features: &DenseVectorBinding,
+    first: Option<&DenseVectorBinding>,
 ) -> Result<Option<usize>> {
     match features {
         DenseVectorBinding::Columns(columns) => {
+            let expected = feature_column_types(&supported_elements(operation), columns, first);
             for column in columns {
-                let field = resolve_feature(operation, input, role, column)?;
-                require_feature_element(operation, role, column, field)?;
+                let field = relation_field(operation, role, input.schema(), column)?;
+                require_feature_element(operation, role, field, field, &expected)?;
             }
             Ok(Some(columns.len()))
         },
         DenseVectorBinding::VectorColumn(column) => {
-            let field = resolve_feature(operation, input, role, column)?;
+            let field = relation_field(operation, role, input.schema(), column)?;
+            let expected = feature_list_types(&supported_elements(operation));
             match field.data_type() {
                 DataType::FixedSizeList(element, dimension) if *dimension > 0 => {
-                    require_feature_element(operation, role, column, element)?;
+                    require_feature_element(operation, role, field, element, &expected)?;
                     Ok(Some(*dimension as usize))
                 },
                 DataType::List(element) | DataType::LargeList(element) => {
-                    require_feature_element(operation, role, column, element)?;
+                    require_feature_element(operation, role, field, element, &expected)?;
                     Ok(None)
                 },
-                actual => Err(unsupported_type(
-                    operation,
-                    role,
-                    column,
-                    actual,
-                    format!("FixedSizeList, List, or LargeList with {} elements", supported_elements(operation)),
-                )),
+                actual => Err(unsupported_type(operation, role, column, actual, expected)),
             }
         },
     }
@@ -432,22 +433,20 @@ fn bind_forest_features(
     options.with_feature_columns(operation, binding.relation_role(), names)
 }
 
-fn resolve_feature<'a>(
+/// Accepts the feature column `field` if its elements have a type that the
+/// operation declares. `element` is the column itself or the values of its
+/// lists. The descriptor's `feature_conversion` says how execution converts
+/// these features for the native call.
+fn require_feature_element(
     operation: CumlOperation,
-    input: &'a LogicalPlan,
     role: &'static str,
-    name: &str,
-) -> Result<&'a FieldRef> {
-    input.schema().field_with_unqualified_name(name).map_err(|_| field_not_found(operation, role, name))
-}
-
-/// Accepts a wide feature column, or a list column's element field, of an
-/// element type the operation declares. The descriptor's `feature_conversion`
-/// says how execution converts these features for the native call.
-fn require_feature_element(operation: CumlOperation, role: &'static str, name: &str, field: &FieldRef) -> Result<()> {
+    field: &FieldRef,
+    element: &FieldRef,
+    expected: &str,
+) -> Result<()> {
     let supported = operation.descriptor().vector_element_support;
-    if VectorElementType::from_data_type(field.data_type()).is_none_or(|element| !supported.contains(&element)) {
-        return Err(unsupported_type(operation, role, name, field.data_type(), supported_elements(operation)));
+    if VectorElementType::from_data_type(element.data_type()).is_none_or(|element| !supported.contains(&element)) {
+        return Err(unsupported_type(operation, role, field.name(), field.data_type(), expected));
     }
     Ok(())
 }

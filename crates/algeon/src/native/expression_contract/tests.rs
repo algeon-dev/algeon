@@ -22,8 +22,8 @@ use datafusion::{
 };
 use query_planning::{
     expr::{
-        AggregateFunction as NativeAggregateFunction, DatePart as NativeDatePart, Expr as NativeExpr,
-        LiteralValue as NativeLiteralValue, StringLengthUnit, UnaryMathOp,
+        AggregateFunction as NativeAggregateFunction, BinaryOp as NativeBinaryOp, DatePart as NativeDatePart,
+        Expr as NativeExpr, LiteralValue as NativeLiteralValue, StringLengthUnit, UnaryMathOp,
     },
     plan::{JoinSide as NativeJoinSide, JoinType as NativeJoinType},
 };
@@ -351,12 +351,41 @@ fn join_residual_cast_to_an_ast_target_that_can_fail_evaluates_after_matching() 
 }
 
 #[test]
-fn join_residual_rejects_cross_input_expressions_neither_evaluator_runs() {
+fn join_residual_moves_a_cast_into_the_branches_of_a_case_unless_it_can_fail() {
     let (left_schema, right_schema, schema) = join_residual_schemas();
     let column = |name: &str| col(name, &schema).unwrap();
-    let validate = |expr: Arc<dyn PhysicalExpr>| {
-        validate_join_residual(&join_residual_filter(expr, &schema), &left_schema, &right_schema, KEYED_INNER_JOIN)
-            .map(|_| ())
+    // `n < CAST(CASE WHEN n > r THEN r END AS target)`
+    let compared = |target: &DataType| {
+        let when = binary(column("n"), Operator::Gt, column("r"), &schema).unwrap();
+        let case = Arc::new(CaseExpr::try_new(None, vec![(when, column("r"))], None).unwrap());
+        let cast = |expr| Arc::new(CastExpr::new(expr, target.clone(), None)) as Arc<dyn PhysicalExpr>;
+        join_residual_filter(binary(cast(column("n")), Operator::Lt, cast(case), &schema).unwrap(), &schema)
+    };
+    let left_join = Some((&NativeJoinType::Left, NativeJoinSide::Right));
+
+    let filter = compared(&DataType::Decimal128(12, 0));
+    let validated = validate_join_residual(&filter, &left_schema, &right_schema, left_join).unwrap();
+    let sides = validated.materializations().iter().map(|site| site.side).collect::<Vec<_>>();
+    assert_eq!(sides, [DataFusionJoinSide::Left, DataFusionJoinSide::Right], "each input computes its own cast");
+
+    let filter = compared(&DataType::Int8);
+    let rejection = validate_join_residual(&filter, &left_schema, &right_schema, left_join).unwrap_err();
+    assert_eq!(
+        rejection.subject(),
+        &ExpressionRejectionSubject::Cast { source: DataType::Int32, target: DataType::Int8 }
+    );
+}
+
+#[test]
+fn join_residual_keeps_what_the_ast_lacks_only_where_a_filter_runs_on_matched_pairs() {
+    let (left_schema, right_schema, schema) = join_residual_schemas();
+    let column = |name: &str| col(name, &schema).unwrap();
+    let rejection_without_the_filter = |expr: Arc<dyn PhysicalExpr>| {
+        let filter = join_residual_filter(expr, &schema);
+        let validated = validate_join_residual(&filter, &left_schema, &right_schema, KEYED_INNER_JOIN).unwrap();
+        assert!(validated.evaluates_after_matching());
+        let left_join = Some((&NativeJoinType::Left, NativeJoinSide::Right));
+        validate_join_residual(&filter, &left_schema, &right_schema, left_join).unwrap_err()
     };
 
     let concatenation = binary(
@@ -366,27 +395,12 @@ fn join_residual_rejects_cross_input_expressions_neither_evaluator_runs() {
         &schema,
     )
     .unwrap();
-    let rejection = validate(concatenation).unwrap_err();
+    let rejection = rejection_without_the_filter(concatenation);
     assert_eq!(rejection.capability(), ExpressionCapability::JoinResidualShape);
     assert!(matches!(
         rejection.subject(),
         ExpressionRejectionSubject::BinaryOperator { operator: Operator::StringConcat, .. }
     ));
-
-    let sum = binary(column("n"), Operator::Plus, column("r"), &schema).unwrap();
-    let widened = binary(
-        Arc::new(CastExpr::new(sum, DataType::Decimal128(12, 0), None)),
-        Operator::Gt,
-        lit(ScalarValue::Decimal128(Some(5), 12, 0)),
-        &schema,
-    )
-    .unwrap();
-    let rejection = validate(widened).unwrap_err();
-    assert_eq!(rejection.capability(), ExpressionCapability::JoinResidualCastTarget);
-    assert_eq!(
-        rejection.subject(),
-        &ExpressionRejectionSubject::Cast { source: DataType::Int32, target: DataType::Decimal128(12, 0) }
-    );
 
     let difference = binary(column("n"), Operator::Minus, column("r"), &schema).unwrap();
     let distance = binary(
@@ -396,13 +410,42 @@ fn join_residual_rejects_cross_input_expressions_neither_evaluator_runs() {
         &schema,
     )
     .unwrap();
-    let rejection = validate(distance).unwrap_err();
+    let rejection = rejection_without_the_filter(distance);
     assert_eq!(rejection.capability(), ExpressionCapability::JoinResidualScalarFunction);
     assert_eq!(rejection.subject(), &ExpressionRejectionSubject::ScalarFunction("abs".to_string()));
+}
 
-    // An inner join runs a null-aware comparison as a post-join filter.
-    validate(binary(column("n"), Operator::IsDistinctFrom, column("r"), &schema).unwrap())
-        .expect("a cross-input IS DISTINCT FROM stays in the residual");
+#[test]
+fn join_residual_keeps_a_null_aware_comparison_of_both_inputs_in_every_join() {
+    let filter = |data_type: DataType, operator: Operator| {
+        let field = |name: &str| Field::new(name, data_type.clone(), true);
+        let schema = Arc::new(Schema::new(vec![field("l"), field("r")]));
+        let residual = binary(col("l", &schema).unwrap(), operator, col("r", &schema).unwrap(), &schema).unwrap();
+        let sides = [DataFusionJoinSide::Left, DataFusionJoinSide::Right];
+        let filter = JoinFilter::new(residual, sides.map(|side| ColumnIndex { index: 0, side }).to_vec(), schema);
+        (filter, Arc::new(Schema::new(vec![field("l")])), Arc::new(Schema::new(vec![field("r")])))
+    };
+    let joins = [
+        KEYED_INNER_JOIN,
+        Some((&NativeJoinType::LeftSemi, NativeJoinSide::Right)),
+        Some((&NativeJoinType::Left, NativeJoinSide::Right)),
+        Some((&NativeJoinType::Full, NativeJoinSide::Right)),
+        Some((&NativeJoinType::LEFT_ANTI, NativeJoinSide::Right)),
+        Some((&NativeJoinType::LeftSemi, NativeJoinSide::Left)),
+        None,
+    ];
+    for operator in [Operator::IsDistinctFrom, Operator::IsNotDistinctFrom] {
+        for data_type in
+            [DataType::Int32, DataType::Utf8, DataType::Decimal128(12, 2), DataType::Float32, DataType::Float64]
+        {
+            let (filter, left, right) = filter(data_type.clone(), operator);
+            for join in joins {
+                let validated = validate_join_residual(&filter, &left, &right, join)
+                    .unwrap_or_else(|error| panic!("{operator} over {data_type} in {join:?}: {error:?}"));
+                assert!(!validated.evaluates_after_matching() && validated.materializations().is_empty());
+            }
+        }
+    }
 }
 
 #[test]
@@ -590,6 +633,47 @@ fn timestamp_and_duration_counts_cast_to_int64_but_zoned_timestamps_are_rejected
     let rejection = validate_physical_expr_contract(&to_int64(col("zoned", &schema).unwrap()), &schema).unwrap_err();
     assert_eq!(rejection.capability(), ExpressionCapability::CastPair);
     assert_eq!(rejection.subject(), &ExpressionRejectionSubject::Cast { source: zoned, target: DataType::Int64 });
+}
+
+#[test]
+fn power_restricts_its_base_inside_case_branches_only_where_it_can_fail() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("x", DataType::Float64, true),
+        Field::new("y", DataType::Float64, true),
+        Field::new("n", DataType::Int64, true),
+        Field::new("flag", DataType::Boolean, true),
+    ]));
+    let column = |name: &str| col(name, &schema).unwrap();
+    let float = |value: f64| lit(ScalarValue::Float64(Some(value)));
+    let power = |base, exponent| scalar_function("power", math::power(), vec![base, exponent], DataType::Float64);
+    let lowered_base = |expr: &NativeExpr| match expr {
+        NativeExpr::Binary { left, op: NativeBinaryOp::Power, .. } => (**left).clone(),
+        other => panic!("not a power: {other:?}"),
+    };
+
+    for (expr, can_fail) in [
+        (power(column("x"), column("y")), true),
+        (power(column("x"), float(-1.0)), true),
+        (power(float(-0.0), column("y")), true),
+        (power(column("x"), float(2.0)), false),
+        (power(column("x"), float(f64::NAN)), false),
+        (power(float(2.0), column("y")), false),
+    ] {
+        assert_validation_lowering_parity("power", &expr, &schema);
+        assert_eq!(fallible_operand(&expr, &schema).is_some(), can_fail, "{expr}");
+        let plain = lower_physical_expr_for_test(&expr, &schema).unwrap();
+        assert!(!matches!(lowered_base(&plain), NativeExpr::Case { .. }), "{expr} outside a CASE runs on every row");
+
+        let guarded: Arc<dyn PhysicalExpr> =
+            Arc::new(CaseExpr::try_new(None, vec![(column("flag"), Arc::clone(&expr))], None).unwrap());
+        let NativeExpr::Case { branches, .. } = lower_physical_expr_for_test(&guarded, &schema).unwrap() else {
+            panic!("{guarded} is not a CASE");
+        };
+        assert_eq!(matches!(lowered_base(&branches[0].then), NativeExpr::Case { .. }), can_fail, "{expr}");
+    }
+
+    let uncoerced = power(column("n"), float(2.0));
+    assert!(validate_physical_expr_contract(&uncoerced, &schema).is_err(), "DataFusion casts both arguments");
 }
 
 #[test]
@@ -1112,10 +1196,63 @@ fn join_residual_checked_arithmetic_filters_matched_pairs_and_is_rejected_where_
         );
     }
 
+    // `POWER` fails for a zero base with a negative exponent, which the AST
+    // does not check either.
+    let power = |base, exponent| scalar_function("power", math::power(), vec![base, exponent], DataType::Float64);
+    let half = || lit(ScalarValue::Float64(Some(0.5)));
+    for (label, residual) in [
+        (
+            "power of one input",
+            op(
+                op(power(column("f"), column("f")), Operator::Gt, half()),
+                Operator::And,
+                op(column("l"), Operator::Lt, column("r")),
+            ),
+        ),
+        ("power across both inputs", op(power(column("f"), column("g")), Operator::Gt, half())),
+    ] {
+        let filter = filter(residual);
+        let validated = validate_join_residual(&filter, &left_schema, &right_schema, KEYED_INNER_JOIN).unwrap();
+        assert!(validated.evaluates_after_matching(), "{label}");
+        assert!(validated.materializations().is_empty(), "{label}");
+        let rejection = validate_join_residual(&filter, &left_schema, &right_schema, left_join).unwrap_err();
+        assert_eq!(rejection.capability(), ExpressionCapability::JoinResidualScalarFunction, "{label}");
+        assert_eq!(rejection.subject(), &ExpressionRejectionSubject::ScalarFunction("power".to_string()), "{label}");
+    }
+    // The AST evaluates a small literal exponent as a product, in every join.
+    // Its `pow` is not exact, so any other call that cannot fail runs after
+    // matching or rejects the join.
+    let difference = || op(column("f"), Operator::Minus, column("g"));
+    let float = |value| lit(ScalarValue::Float64(Some(value)));
+    for exponent in [1.0, 2.0, 3.0, 4.0] {
+        let filter = filter(op(power(difference(), float(exponent)), Operator::Gt, half()));
+        for join in [KEYED_INNER_JOIN, left_join, None] {
+            let validated = validate_join_residual(&filter, &left_schema, &right_schema, join).unwrap();
+            assert!(!validated.evaluates_after_matching(), "{exponent} {join:?}");
+            assert!(validated.materializations().is_empty(), "{exponent} {join:?}");
+        }
+    }
+    for (label, call) in [
+        ("exponent 0", power(difference(), float(0.0))),
+        ("exponent 0.5", power(difference(), float(0.5))),
+        ("exponent 5", power(difference(), float(5.0))),
+        ("literal base", power(float(2.0), difference())),
+        ("nested", power(power(difference(), float(2.0)), float(2.0))),
+    ] {
+        let filter = filter(op(call, Operator::Gt, half()));
+        let validated = validate_join_residual(&filter, &left_schema, &right_schema, KEYED_INNER_JOIN).unwrap();
+        assert!(validated.evaluates_after_matching(), "{label}");
+        for join in [left_join, None] {
+            let rejection = validate_join_residual(&filter, &left_schema, &right_schema, join).unwrap_err();
+            assert_eq!(rejection.capability(), ExpressionCapability::JoinResidualScalarFunction, "{label}");
+            let power = ExpressionRejectionSubject::ScalarFunction("power".to_string());
+            assert_eq!(rejection.subject(), &power, "{label}");
+        }
+    }
+
     // A floating-point `%` cannot fail, but the AST has no verified
     // remainder, and the AST casts a sum to no decimal type. The filter over
-    // matched pairs evaluates both when a checked operation already runs the
-    // residual there.
+    // matched pairs evaluates both, alone or beside a checked operation.
     let remainder =
         op(op(column("f"), Operator::Modulo, column("g")), Operator::Gt, lit(ScalarValue::Float64(Some(0.5))));
     let widened_sum: Arc<dyn PhysicalExpr> =
@@ -1125,10 +1262,12 @@ fn join_residual_checked_arithmetic_filters_matched_pairs_and_is_rejected_where_
         ("floating-point %", remainder, ExpressionCapability::JoinResidualShape),
         ("cast of a sum to a decimal", widened, ExpressionCapability::JoinResidualCastTarget),
     ] {
-        let rejection =
-            validate_join_residual(&filter(Arc::clone(&post_join_only)), &left_schema, &right_schema, KEYED_INNER_JOIN)
-                .unwrap_err();
-        assert_eq!(rejection.capability(), capability, "{label} alone runs in the AST");
+        let alone = filter(Arc::clone(&post_join_only));
+        let validated = validate_join_residual(&alone, &left_schema, &right_schema, KEYED_INNER_JOIN)
+            .unwrap_or_else(|error| panic!("{label} alone: {error:?}"));
+        assert!(validated.evaluates_after_matching(), "{label} alone");
+        let rejection = validate_join_residual(&alone, &left_schema, &right_schema, left_join).unwrap_err();
+        assert_eq!(rejection.capability(), capability, "{label} has no filter in a left join");
 
         let division = op(op(column("l"), Operator::Divide, column("r")), Operator::Gt, one());
         let filter = filter(op(post_join_only, Operator::And, division));
@@ -1281,6 +1420,10 @@ fn every_supported_scalar_function_kind_validates_then_lowers() {
         (
             ScalarFunctionKind::UnaryMath(UnaryMathOp::Ceil),
             scalar_function("ceil", math::ceil(), vec![number()], DataType::Float64),
+        ),
+        (
+            ScalarFunctionKind::Power,
+            scalar_function("power", math::power(), vec![number(), number()], DataType::Float64),
         ),
         (
             ScalarFunctionKind::Round,

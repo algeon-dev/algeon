@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use query_planning::{
     capability::JoinForm,
     error::Result,
@@ -90,11 +92,23 @@ impl CompiledGpuTaskExecutor<'_> {
         self.produce_hash_join_build_dynamic_filters(node_id, node, &[input_frame.frame.frame()])?;
         let choice =
             self.select_join_build_strategy(task, node_id, node, &input_frame.frame, input_frame.device_bytes())?;
+        let left_match = match task_join_plan(task, node_id)?.form() {
+            JoinForm::KeyedResidual { left_match: true } | JoinForm::KeyedLeftMatch => {
+                let right = node.inputs[1];
+                let input = self.plan.node(right).ok_or_else(|| {
+                    invalid("compiled join task references a missing plan node")
+                        .with_fact("compiled_task_id", task.id())
+                        .with_fact("plan_node_id", right)
+                })?;
+                Some(Arc::clone(input.output_schema()))
+            },
+            _ => None,
+        };
         execute_bounded_compiled_join_build_from_resident_frame(
             &mut self.execution,
             node_id,
             node,
-            task_join_plan(task, node_id)?.form(),
+            left_match,
             choice.strategy(),
             self.policy.keyed_hash_join,
             input_frame,

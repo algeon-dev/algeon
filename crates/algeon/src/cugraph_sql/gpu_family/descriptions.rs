@@ -1,4 +1,4 @@
-use query_planning::plan::GraphVertexIdTypeSupport;
+use query_planning::plan::{GraphVertexIdTypeSupport, GraphWeightDomain};
 use serde_json::{Value, json};
 
 use crate::cugraph_sql::{CugraphAlgorithm, stable_result_schema};
@@ -189,6 +189,8 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
             "duplicate, missing, and extra ForceAtlas2 side-input vertices are rejected at execution",
             "radius, mobility, mass, x, and y side-input columns must be Float32",
             "prevent_overlapping=true requires a radius binding",
+            "edge_weight_influence=0 ignores edges.weight, so the call accepts every weight",
+            "a call fails when a returned position is not finite, which very large weights, vertex attributes, initial positions or options can cause",
         ]);
     }
     if is_similarity(algorithm) {
@@ -203,8 +205,49 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
         ]);
     }
     if algorithm == CugraphAlgorithm::Sssp {
-        limitations.push("omitting edges.weight assigns unit cost 1 to every edge");
+        limitations.extend([
+            "omitting edges.weight assigns unit cost 1 to every edge",
+            "a call fails when the mean of edges.weight, or a search step, is zero or less than four times the smallest normal number of the weight type, or when a FLOAT weight is above zero and below the smallest normal FLOAT; for FLOAT weights with renumber=false and more than 15 million edges, the first limit grows with the number of edges",
+            "the search ends after a fixed number of steps, each 32 times the mean weight divided by the mean number of edges per vertex; a call fails when a vertex that it has to report is farther away, or may be, and the error states the largest cutoff that avoids this",
+            "a call fails when the distance of a reachable vertex is the largest value of the weight type or more",
+            "an edge with an infinite weight counts as no edge",
+        ]);
     }
+    if algorithm == CugraphAlgorithm::PersonalizedPageRank {
+        limitations.push(
+            "personalization.value must be finite and zero or greater, with at least one value above zero; any other value fails the call",
+        );
+    }
+    let definition = algorithm.native_algorithm().definition();
+    limitations.extend(match definition.weight_domain(&definition.default_params()) {
+        GraphWeightDomain::Any => None,
+        GraphWeightDomain::NonNegative => {
+            Some("edges.weight must be zero or greater; a negative or NaN weight fails the call")
+        },
+        GraphWeightDomain::NonNegativeFiniteSum if algorithm == CugraphAlgorithm::ForceAtlas2 => Some(
+            "edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight fails the call",
+        ),
+        GraphWeightDomain::NonNegativeFiniteSum
+            if matches!(algorithm, CugraphAlgorithm::PageRank | CugraphAlgorithm::PersonalizedPageRank) =>
+        {
+            Some(
+                "edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight, one between zero and the smallest normal number of its type, or a FLOAT weight above 2^64, fails the call",
+            )
+        },
+        GraphWeightDomain::NonNegativeFiniteSum
+            if matches!(algorithm, CugraphAlgorithm::Jaccard | CugraphAlgorithm::Overlap) =>
+        {
+            Some(
+                "edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight, or one above zero that is not larger than the smallest normal number of its type, fails the call",
+            )
+        },
+        GraphWeightDomain::NonNegativeFiniteSum => Some(
+            "edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight, or one between zero and the smallest normal number of its type, fails the call",
+        ),
+        GraphWeightDomain::NonNegativeFiniteSumOfSquares => Some(
+            "edges.weight must be zero or greater with a finite sum of squares; a negative, NaN or infinite weight, or one between zero and the square root of the smallest normal number of its type, fails the call",
+        ),
+    });
     limitations.extend(reproducibility_limitation(algorithm));
     if matches!(
         algorithm.native_algorithm().vertex_id_type_support(),
@@ -212,7 +255,7 @@ pub(super) fn limitations_json(algorithm: CugraphAlgorithm) -> String {
     ) {
         limitations.extend([
             "the native graph type indexes Int32 vertices only; Int64 and string vertex columns run through a per-call codebook that fails when the distinct vertex count exceeds Int32::MAX",
-            "edge_id columns are rejected when Int64 vertices are mapped to Int32 ids",
+            "edge_id columns are rejected beside Int64 or string vertices, and an Int64 edge_id is rejected beside Int32 vertices",
         ]);
     }
     if algorithm.native_algorithm().definition().required_graph_directedness() == Some(false) {

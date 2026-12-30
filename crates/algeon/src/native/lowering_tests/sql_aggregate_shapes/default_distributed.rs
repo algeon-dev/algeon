@@ -302,13 +302,6 @@ fn default_distributed_tc_distagg_cases_1() {
                 .expect("case runtime")
                 .block_on(distributed_aggregate_distinct_expr_is_rejected())
         }),
-        ("distributed_aggregate_order_by_expr_is_rejected", || {
-            TestRuntimeBuilder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("case runtime")
-                .block_on(distributed_aggregate_order_by_expr_is_rejected())
-        }),
         ("distributed_aggregate_without_partial_source_shape_is_rejected", || {
             TestRuntimeBuilder::new_current_thread()
                 .enable_all()
@@ -432,37 +425,6 @@ async fn distributed_aggregate_distinct_expr_is_rejected() {
         let distinct = aggregate_expr_like(original, sum_udaf(), partial_aggregate.input().schema(), true, vec![]);
         Arc::new(partial_aggregate.with_new_aggr_exprs(vec![distinct]))
     });
-
-    let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
-
-    assert_distributed_aggregate_rejection(&result, CapabilityReason::NativeDistributedAggregateUnsupported);
-
-    fs::remove_dir_all(dir).unwrap();
-}
-
-async fn distributed_aggregate_order_by_expr_is_rejected() {
-    let dir = unique_temp_dir("algeon-datafusion-native-lowering-distributed-order-by-mutation");
-    let path = dir.join("input.parquet");
-    write_numeric_parquet_file(&path);
-    let plan = sql_benchmark_plan(&path, SessionConfig::new()).await;
-    let plan = with_rewritten_distributed_partial_and_final_aggregate(
-        plan,
-        |partial_aggregate| {
-            let input_schema = partial_aggregate.input().schema();
-            let order_by =
-                vec![PhysicalSortExpr::new(col("key", &input_schema).unwrap(), ArrowSortOptions::new(false, false))];
-            let original = &partial_aggregate.aggr_expr()[0];
-            let ordered = aggregate_expr_like(original, first_value_udaf(), input_schema, false, order_by);
-            Arc::new(partial_aggregate.with_new_aggr_exprs(vec![ordered]))
-        },
-        |final_aggregate| {
-            let input_schema = final_aggregate.input().schema();
-            let order_by =
-                vec![PhysicalSortExpr::new(col("key", &input_schema).unwrap(), ArrowSortOptions::new(false, false))];
-            let original = &final_aggregate.aggr_expr()[0];
-            aggregate_expr_on_column_like(original, first_value_udaf(), input_schema, 1, false, order_by)
-        },
-    );
 
     let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
 

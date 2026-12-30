@@ -44,10 +44,10 @@ mod stream_fanout_replay;
 use std::collections::BTreeMap;
 
 pub use access::local_parquet_source;
-pub(crate) use access::reader_projection_indices;
 use access::{
     consumers_by_node, simple_projection_column, simple_projection_column_single_alias, unique_join_output_for_name,
 };
+pub(crate) use access::{predicate_columns, reader_projection_indices};
 pub use aggregate_join_pushdown::{
     AGGREGATE_JOIN_PUSHDOWN_RULE_NAME, AggregateJoinPushdownCandidateDiagnostics, AggregateJoinPushdownDiagnostics,
     AggregateJoinPushdownOptions, AggregateJoinPushdownRejectedReason,

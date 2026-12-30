@@ -141,6 +141,40 @@ impl LiteralValue {
         }
     }
 
+    /// The day count of an interval literal of whole days. `None` for an
+    /// interval of months or of part of a day, for one whose day count or its
+    /// negation leaves `Int32`, and for any other literal.
+    #[doc(hidden)]
+    pub fn fixed_interval_days(&self) -> Option<i32> {
+        const NANOS_PER_DAY: i64 = 86_400_000_000_000;
+        let Self::IntervalMonthDayNano { months: 0, days, nanoseconds } = self else {
+            return None;
+        };
+        if nanoseconds % NANOS_PER_DAY != 0 {
+            return None;
+        }
+        days.checked_add(i32::try_from(nanoseconds / NANOS_PER_DAY).ok()?).filter(|days| *days != i32::MIN)
+    }
+
+    /// Whether adding this interval literal to a `datetime_type` value needs no
+    /// finer resolution than the type has. libcudf offsets a date by whole days
+    /// and a timestamp by whole units. Arrow drops the rest from each result.
+    #[doc(hidden)]
+    pub fn interval_fits_datetime_resolution(&self, datetime_type: &DataType) -> bool {
+        let Self::IntervalMonthDayNano { nanoseconds, .. } = self else {
+            return false;
+        };
+        let resolution = match datetime_type {
+            DataType::Date32 => 86_400_000_000_000,
+            DataType::Timestamp(TimeUnit::Second, _) => 1_000_000_000,
+            DataType::Timestamp(TimeUnit::Millisecond, _) => 1_000_000,
+            DataType::Timestamp(TimeUnit::Microsecond, _) => 1_000,
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => 1,
+            _ => return false,
+        };
+        nanoseconds % resolution == 0
+    }
+
     /// Zero of an integer type, or `None` for any other type. Count merging
     /// uses it to read a merged global count's null as zero.
     pub(crate) fn integer_zero(data_type: &DataType) -> Option<Self> {

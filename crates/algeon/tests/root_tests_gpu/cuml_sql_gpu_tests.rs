@@ -348,7 +348,7 @@ fn assert_null_input_error(error: &DataFusionError, function: &str, role: &str, 
     assert_eq!(typed.fact_value("relation_role"), Some(role), "{error}");
     assert_eq!(typed.fact_value("reason"), Some(reason), "{error}");
     let detail = typed.client_detail().expect("the null column travels as client detail");
-    assert_eq!(detail.value("column"), Some(column), "{error}");
+    assert_eq!(detail.value("column").as_deref(), Some(column), "{error}");
 }
 
 async fn hdbscan_and_umap_wide_and_fixed_list_sql_return_stable_shapes() {

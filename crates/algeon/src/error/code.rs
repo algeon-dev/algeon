@@ -96,6 +96,8 @@ error_codes! {
     /// SQL text could not be parsed.
     SqlParse => "sql_parse", InvalidInput, Permanent;
     /// The server request envelope or handle was invalid for the operation.
+    /// Also a division by zero in a DataFusion operator, which no RAPIDS library
+    /// reported.
     InvalidRequest => "invalid_request", InvalidInput, Permanent;
     /// A server, backend, or device configuration value is invalid or
     /// inconsistent with the discovered hardware.

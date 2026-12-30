@@ -88,6 +88,30 @@ cudf_status_t cudf_decimal_scaled_divide_ex(cudf_column_view_handle lhs,
                                             cudf_column_handle* out,
                                             cudf_exec_options_t const* options);
 
+/// Raises a FLOAT64 column to a FLOAT64 column. Zeros, infinities and NaN follow
+/// IEEE 754, and a row is null where either operand is null. A result that a
+/// FLOAT64 represents is exact. A result is correctly rounded where one
+/// multiplication or division gives it from exact powers of the base, or where
+/// it is the square root of a power of the base that is itself a FLOAT64. This
+/// includes the exponents 2, 0.5, 1 and -1. The CUDA `pow` gives every other
+/// result.
+/// Sets `out_zero_to_negative` to 1 and returns no column when a row with two
+/// valid operands raises a zero to a negative exponent.
+/// `options` must name an explicit valid device and non-NULL stream/MR.
+/// `options->mr` must outlive the returned column.
+cudf_status_t cudf_float64_power_vv_ex(cudf_column_view_handle base,
+                                       cudf_column_view_handle exponent,
+                                       int32_t* out_zero_to_negative,
+                                       cudf_column_handle* out,
+                                       cudf_exec_options_t const* options);
+
+/// `cudf_float64_power_vv_ex` with one exponent for every row.
+cudf_status_t cudf_float64_power_vs_ex(cudf_column_view_handle base,
+                                       cudf_scalar_handle exponent,
+                                       int32_t* out_zero_to_negative,
+                                       cudf_column_handle* out,
+                                       cudf_exec_options_t const* options);
+
 #ifdef __cplusplus
 }
 #endif

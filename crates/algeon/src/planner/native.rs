@@ -44,7 +44,7 @@ use crate::{
     capability::CapabilityReason,
     cugraph_sql::is_feature_disabled_execution_plan,
     error::{ClientDetail, Error, ErrorCode, Result},
-    native::LiteralText,
+    native::{LiteralText, ResultOrder},
     native_exec::{
         AlgeonNativeExec, GpuFunctionHostOccurrenceExec, NativeExecutionConfig,
         admission::{QueryAdmissionSource, wrap_plan_with_native_admission},
@@ -68,7 +68,7 @@ mod shared_resident;
 
 use attempt::{
     NativeOptimizationAttempt, NativeReplacementSink, optimize_count_only_native_plan, optimize_final_native_plan,
-    peel_cooperative_native_exec,
+    peel_cooperative_native_exec, required_result_order,
 };
 pub use capability_envelope::{
     NativeCapabilityAcceptedCandidateDiagnostics, NativeCapabilityCompiledGraphDiagnostics,
@@ -144,19 +144,19 @@ pub(crate) fn final_plan_requirement_error(
             // and role, like the cast, function, or expression text, quote
             // the query caller's own schema and SQL, so they travel as client
             // detail, out of `message()`, which the server logs verbatim.
-            error = match detail.blocking_column() {
-                Some(column) => error.with_client_detail(ClientDetail::UnsupportedColumn {
+            if let Some(column) = detail.blocking_column() {
+                error = error.with_client_detail(ClientDetail::UnsupportedColumn {
                     name: column.name.clone(),
                     data_type: column.data_type.clone(),
                     role: column.role,
-                }),
-                None => {
-                    let masked = detail.blocking_with(LiteralText::Masked).map(|masked| masked.text().to_string());
-                    error.with_blocking_subject(blocking.text().to_string(), masked)
-                },
+                });
             }
-            .with_log_safe_fact("reason", capability_reason.code())
-            .with_log_safe_fact("blocking_kind", blocking.kind());
+            error = error.with_plan_blocking(blocking, detail.blocking_with(LiteralText::Masked));
+        }
+        // The `reason_code` of the candidate, as in its row of the report.
+        error = error.with_log_safe_fact("reason", capability_reason.code());
+        if let Some(remedy) = capability_reason.remedy(detail) {
+            error = error.with_remedy(remedy);
         }
     }
     error
@@ -403,6 +403,15 @@ impl AlgeonNativePhysicalOptimizerRule {
         invocation: Option<&Invocation>,
         optimizer_options: &OptimizerOptions,
     ) -> DataFusionResult<(Arc<dyn ExecutionPlan>, Option<PlanningReport>)> {
+        let result_order = match (self.stage, invocation) {
+            (NativeOptimizerStage::CountOnlyProbe, Some(invocation)) => {
+                let result_order = required_result_order(plan.as_ref());
+                invocation.record_result_order(result_order);
+                result_order
+            },
+            (NativeOptimizerStage::Final, Some(invocation)) => invocation.take_result_order(),
+            (_, None) => ResultOrder::Required,
+        };
         // A plan already rooted in its admission node is final. DataFusion can
         // run the optimizer pipeline over it again (`optimize_with_diagnostics`,
         // coverage), and the binding below must run once per plan.
@@ -456,6 +465,7 @@ impl AlgeonNativePhysicalOptimizerRule {
             )?,
             (None, true, NativeOptimizerStage::Final) => optimize_final_native_plan(
                 Arc::clone(&plan),
+                result_order,
                 native_execution_config,
                 native_optimizer_options,
                 datafusion_cpu_allowed,
@@ -893,6 +903,8 @@ fn lowered_native_plan(plan: &dyn ExecutionPlan) -> Option<&QueryPlan> {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef};
     #[cfg(feature = "cugraph")]
     use datafusion::physical_plan::coop::CooperativeExec;
@@ -1159,7 +1171,7 @@ mod tests {
                 .expect("typed adapter error")
                 .client_detail()
                 .and_then(|detail| detail.value("unsupported_column"))
-                .map(str::to_string)
+                .map(Cow::into_owned)
         };
         let invocation_a = Invocation::detached();
         let mut options_a = ConfigOptions::default();
@@ -1189,6 +1201,23 @@ mod tests {
             unsupported_column_name(&invocation_b.planning_diagnostics().expect("invocation B record")),
             "b_col"
         );
+    }
+
+    /// The limits of a plan lose their order only when every query of the
+    /// invocation is known to sort nothing.
+    #[test]
+    fn limits_keep_their_order_unless_no_query_can_sort() {
+        let order_after = |queries: &[bool]| {
+            let invocation = Invocation::detached();
+            for can_sort in queries {
+                invocation.record_query_can_sort(*can_sort);
+            }
+            invocation.record_result_order(ResultOrder::NotRequired);
+            invocation.take_result_order()
+        };
+        assert_eq!(order_after(&[false, false]), ResultOrder::Unordered);
+        assert_eq!(order_after(&[true, false]), ResultOrder::NotRequired);
+        assert_eq!(order_after(&[]), ResultOrder::NotRequired);
     }
 
     /// Footers parsed while planning `SELECT SUM(value)` over a registered

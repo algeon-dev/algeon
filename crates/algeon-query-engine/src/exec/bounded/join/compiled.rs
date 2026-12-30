@@ -22,10 +22,15 @@ use std::{
     time::Instant,
 };
 
-use cudf::ops::ast::AstExpression;
+use arrow::datatypes::SchemaRef;
+use cudf::{
+    TypeId,
+    ops::{ast::AstExpression, col, lit},
+};
 use query_planning::{
-    capability::{JoinForm, JoinStrategy, KeyedHashJoinStrategyOptions, KeylessConditionalJoinKind},
+    capability::{JoinStrategy, KeyedHashJoinStrategyOptions, KeylessConditionalJoinKind},
     expr::{ColumnQualifier, ColumnRef},
+    naming::unique_alias_with_suffix,
 };
 use query_runtime::metrics::{JoinOperatorMetrics, OperatorMetrics};
 
@@ -34,12 +39,12 @@ use super::{
     BoundedPartitionTargetPolicy, BoundedRootHashJoinBuildState, BoundedRootHashJoinProbeState, DataFrame,
     DropDuplicatesOptions, DuplicateKeepOption, Exec, ExecutionContext, ExecutionMetrics, Expr, GpuDataFrame,
     GpuFilteredJoinBuildHandle, JoinNode, JoinOutputColumn, JoinSide, JoinType, MemoryControlPolicy, NodeId,
-    NullAwareAntiProbe, QueryError, QueryErrorCode, ResidentGpuFrame, Result, RetryFacts, RootHashJoinProbeChunk,
-    RootHashJoinProbeChunkOutputHints, attach_budget_token_failure_facts, bounded_invariant_violation,
-    bounded_join_leaf_local_parquet_source_frame_stream,
+    NullAwareAntiProbe, QueryError, QueryErrorCode, ResidentGpuFrame, ResidualInput, Result, RetryFacts,
+    RootHashJoinProbeChunk, RootHashJoinProbeChunkOutputHints, attach_budget_token_failure_facts,
+    bounded_invariant_violation, bounded_join_leaf_local_parquet_source_frame_stream,
     common::{
-        BoundedJoinSideFrame, join_side_output_upper_bound_bytes, prepare_bounded_join_side_input_from_resident_frame,
-        projected_output_columns_for_retained_sizing, release_bounded_join_side_frame, sum_bounds,
+        BoundedJoinSideFrame, prepare_bounded_join_side_input_from_resident_frame, release_bounded_join_side_frame,
+        reported_join_output_upper_bound_bytes, sum_bounds,
     },
     cudf_query_error, dataframe_cross_join_options, dataframe_mixed_join_options, dataframe_predicate_join_options,
     datafusion_order_columns, execute_bounded_root_hash_join_build_from_resident_frame,
@@ -52,7 +57,7 @@ use super::{
     null_aware_anti_probe_input, observe_device_memory_bytes, parallel_hash_probe_frame_stream, probe_side,
     projected_input_columns, projected_output_columns, release_bounded_root_hash_join_build_state,
     release_bounded_root_hash_join_probe_state, reorder_projected_cross_join_output, residual_input_columns,
-    reusable_hash_join_single_pass_inner_probe_supported, serial_probe_reason, side_metric,
+    reusable_hash_join_single_pass_inner_probe_supported, right_divisor_columns, serial_probe_reason, side_metric,
     stream_bounded_join_leaf_local_parquet_source, stream_bounded_join_leaf_local_parquet_source_serial,
     validate_executable_join_subset,
 };
@@ -208,14 +213,18 @@ pub(in crate::exec::bounded) struct BoundedCompiledPreparedJoinBuildState {
     strategy_options: KeyedHashJoinStrategyOptions,
     side: JoinSide,
     input: BoundedJoinSideFrame,
-    /// A semi or anti join building its left side, whose probe folds every
-    /// right chunk into per-left-row match state.
-    left_match: bool,
+    /// The planned schema of the right input of a semi or anti join building
+    /// its left side, whose probe folds every right chunk into per-left-row
+    /// match state.
+    left_match: Option<SchemaRef>,
 }
 
 impl BoundedCompiledPreparedJoinBuildState {
-    fn left_match(&self) -> bool {
-        self.left_match && matches!(self.strategy, JoinStrategy::MixedKeyedResidual | JoinStrategy::HashLeftMatch)
+    /// [`Self::left_match`] when the strategy also folds into match state.
+    fn left_match(&self) -> Option<SchemaRef> {
+        self.left_match
+            .clone()
+            .filter(|_| matches!(self.strategy, JoinStrategy::MixedKeyedResidual | JoinStrategy::HashLeftMatch))
     }
 }
 
@@ -655,12 +664,14 @@ impl ResidentFrameStreamSource for RootHashJoinProbeStreamSource {
 ///
 /// Reusable and filtered strategies build their cuDF structure here; the
 /// remaining strategies only project the build side and defer the join to the
-/// probe or materialize task. `input` is consumed on every path.
+/// probe or materialize task. `left_match` is the planned schema of the right
+/// input when the join form folds right chunks into match state over its left
+/// build side. `input` is consumed on every path.
 pub(in crate::exec::bounded) fn execute_bounded_compiled_join_build_from_resident_frame(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
     node: &JoinNode,
-    form: JoinForm,
+    left_match: Option<SchemaRef>,
     strategy: JoinStrategy,
     strategy_options: KeyedHashJoinStrategyOptions,
     input: ResidentGpuFrame,
@@ -690,7 +701,7 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_build_from_residen
                 strategy_options,
                 side,
                 input,
-                left_match: matches!(form, JoinForm::KeyedResidual { left_match: true } | JoinForm::KeyedLeftMatch),
+                left_match,
             }))
         },
     }
@@ -736,11 +747,12 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_residen
                 .map(BoundedCompiledJoinProbeState::Filtered)
         },
         BoundedCompiledJoinBuildState::Prepared(build) => {
-            if build.left_match() {
+            if let Some(right) = build.left_match() {
                 return execute_compiled_left_match_join_probe_from_frame_stream(
                     execution,
                     node,
                     build,
+                    &right,
                     ResidentFrameStreamPayload::new(vec![input]),
                 );
             }
@@ -794,7 +806,7 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_stream(
     let lazy_probe_supported = match &build {
         BoundedCompiledJoinBuildState::Hash(_) => output.is_stream() && stateless_streaming_probe_supported(node),
         BoundedCompiledJoinBuildState::Prepared(build) => {
-            build.left_match()
+            build.left_match().is_some()
                 || (output.is_stream()
                     && stateless_streaming_probe_supported(node)
                     && matches!(build.strategy, JoinStrategy::OneShotEqui | JoinStrategy::PartitionedHashEqui)
@@ -907,8 +919,8 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_frame_s
     outer: Option<&AggregateLaneDispatch>,
 ) -> Result<BoundedCompiledJoinProbeState> {
     match build {
-        BoundedCompiledJoinBuildState::Prepared(build) if build.left_match() => {
-            execute_compiled_left_match_join_probe_from_frame_stream(execution, node, build, inputs)
+        BoundedCompiledJoinBuildState::Prepared(build) if let Some(right) = build.left_match() => {
+            execute_compiled_left_match_join_probe_from_frame_stream(execution, node, build, &right, inputs)
         },
         BoundedCompiledJoinBuildState::Hash(build) if stateless_streaming_probe_supported(node) => {
             // Reusable build with parallel probe chunks: one table built once,
@@ -1458,10 +1470,14 @@ struct CompiledMixedJoinCall {
     predicate: AstExpression,
     options: cudf::DataFrameMixedJoinOptions,
     inputs_exchanged: bool,
+    /// Columns of the right input whose zeros a semi or anti join must tell
+    /// apart by sign ([`Self::with_zero_signs`]).
+    signed_zero_columns: Vec<String>,
 }
 
 impl CompiledMixedJoinCall {
-    fn lower(context: &ExecutionContext, node: &JoinNode) -> Result<Self> {
+    /// Lowers the join of the plan's `left` and `right` input.
+    fn lower(context: &ExecutionContext, node: &JoinNode, left: &DataFrame, right: &DataFrame) -> Result<Self> {
         let inputs_exchanged =
             node.spec.build_side == JoinSide::Left && matches!(node.spec.join_type, JoinType::Inner | JoinType::Full);
         let residual_columns = residual_input_columns(node)?;
@@ -1469,9 +1485,48 @@ impl CompiledMixedJoinCall {
             if inputs_exchanged { residual_columns.with_exchanged_cudf_inputs() } else { residual_columns };
         let left_keys = node.spec.keys.iter().map(|key| key.left.name().to_string()).collect::<Vec<_>>();
         let right_keys = node.spec.keys.iter().map(|key| key.right.name().to_string()).collect::<Vec<_>>();
-        let predicate = lower_join_residual_predicate(context, node, &residual_columns)?;
+        let inputs = [left, right].map(ResidualInput::Frame);
+        let predicate = lower_join_residual_predicate(context, node, &residual_columns, inputs)?;
         let options = dataframe_mixed_join_options(&left_keys, &right_keys, &residual_columns, node.spec.null_equality);
-        Ok(Self { predicate, options, inputs_exchanged })
+        let signed_zero_columns = match (&node.spec.join_type, &node.spec.residual_predicate) {
+            (JoinType::LeftSemi | JoinType::LeftAnti { .. }, Some(residual)) => {
+                right_divisor_columns(residual).into_iter().collect()
+            },
+            _ => Vec::new(),
+        };
+        Ok(Self { predicate, options, inputs_exchanged, signed_zero_columns })
+    }
+
+    /// The right input and the options of a semi or anti join, with a Boolean
+    /// predicate column for each floating-point column in
+    /// [`Self::signed_zero_columns`] that tells `-0.0` from `0.0`.
+    ///
+    /// cuDF keeps one right row of each set whose key and predicate columns are
+    /// equal, and evaluates the predicate on that row alone. Row equality
+    /// treats the two zeros as equal, but a division by them has different
+    /// results. The predicate does not read the added columns.
+    fn with_zero_signs(
+        &self,
+        right: &DataFrame,
+        overrides: Exec<'_>,
+    ) -> cudf::Result<(DataFrame, cudf::DataFrameMixedJoinOptions)> {
+        let mut signs = Vec::new();
+        for column in &self.signed_zero_columns {
+            if matches!(right.series(column)?.dtype()?.id(), TypeId::Float32 | TypeId::Float64) {
+                let name = unique_alias_with_suffix(&format!("__algeon_native_join_zero_sign_{column}"), |name| {
+                    right.column_names().contains(&name)
+                });
+                let reciprocal = lit(1.0f64) / col(column.as_str());
+                signs.push((name, reciprocal.lt(lit(0.0f64))));
+            }
+        }
+        if signs.is_empty() {
+            return Ok((right.clone(), self.options.clone()));
+        }
+        let names = self.options.right_predicate_column_names().iter().chain(signs.iter().map(|(name, _)| name));
+        let options = self.options.clone().right_predicate_columns(names.map(String::as_str));
+        let signs = signs.into_iter().map(|(name, sign)| sign.alias(name));
+        Ok((right.on(overrides).with_columns(signs)?, options))
     }
 
     fn size_data<'a>(
@@ -1494,13 +1549,17 @@ impl CompiledMixedJoinCall {
             JoinType::Full => {
                 cudf_left.on(overrides).mixed_full_join_size_data(cudf_right, predicate, options).map(pair)
             },
-            JoinType::LeftSemi => cudf_left
-                .on(overrides)
-                .mixed_left_semi_join_size_data(cudf_right, predicate, options)
+            JoinType::LeftSemi => self
+                .with_zero_signs(cudf_right, overrides)
+                .and_then(|(right, options)| {
+                    cudf_left.on(overrides).mixed_left_semi_join_size_data(&right, predicate, options)
+                })
                 .map(CompiledMixedSizeData::LeftOnly),
-            JoinType::LeftAnti { .. } => cudf_left
-                .on(overrides)
-                .mixed_left_anti_join_size_data(cudf_right, predicate, options)
+            JoinType::LeftAnti { .. } => self
+                .with_zero_signs(cudf_right, overrides)
+                .and_then(|(right, options)| {
+                    cudf_left.on(overrides).mixed_left_anti_join_size_data(&right, predicate, options)
+                })
                 .map(CompiledMixedSizeData::LeftOnly),
             JoinType::Cross | JoinType::LeftMark { .. } => unreachable!("validated by the mixed join strategy"),
         }
@@ -1754,40 +1813,12 @@ impl CompiledJoinIndices {
         expected_output_rows: u64,
         projection: &[JoinOutputColumn],
     ) -> Result<Option<u64>> {
-        match self {
-            Self::Pair { .. } => {
-                let left_projection = projected_output_columns_for_retained_sizing(projection, JoinSide::Left);
-                let right_projection = projected_output_columns_for_retained_sizing(projection, JoinSide::Right);
-                let left_bytes = join_side_output_upper_bound_bytes(
-                    execution,
-                    node_id,
-                    left,
-                    expected_output_rows,
-                    &left_projection,
-                    JoinSide::Left,
-                )?;
-                let right_bytes = join_side_output_upper_bound_bytes(
-                    execution,
-                    node_id,
-                    right,
-                    expected_output_rows,
-                    &right_projection,
-                    JoinSide::Right,
-                )?;
-                Ok(sum_bounds(left_bytes, right_bytes))
-            },
-            Self::LeftOnly(_) => {
-                let left_projection = projected_output_columns_for_retained_sizing(projection, JoinSide::Left);
-                join_side_output_upper_bound_bytes(
-                    execution,
-                    node_id,
-                    left,
-                    expected_output_rows,
-                    &left_projection,
-                    JoinSide::Left,
-                )
-            },
-        }
+        let sides = [(left, JoinSide::Left), (right, JoinSide::Right)];
+        let sides = match self {
+            Self::Pair { .. } => &sides[..],
+            Self::LeftOnly(_) => &sides[..1],
+        };
+        reported_join_output_upper_bound_bytes(execution, node_id, sides, expected_output_rows, projection)
     }
 
     fn materialize_output(

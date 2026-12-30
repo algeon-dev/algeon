@@ -11,7 +11,9 @@ use query_planning::{
 use super::{CompiledGpuResource, CompiledGpuTaskExecutor, CompiledPipelineState};
 use crate::exec::bounded::compiled::helpers::invalid;
 #[cfg(feature = "cugraph")]
-use crate::exec::bounded::compiled::helpers::{attach_task_facts, plan_node, single_output_resource};
+use crate::exec::bounded::compiled::helpers::{
+    attach_function_name, attach_task_facts, plan_node, single_output_resource,
+};
 #[cfg(feature = "cugraph")]
 use crate::exec::bounded::execute_bounded_graph_algorithm_from_inputs;
 
@@ -54,7 +56,10 @@ impl CompiledGpuTaskExecutor<'_> {
                 .with_fact("edge_input", graph.edge_input()));
         };
         let frame = execute_bounded_graph_algorithm_from_inputs(&mut self.execution, node_id, graph, edge, inputs)
-            .map_err(|error| attach_task_facts(error, task, node_id))?;
+            .map_err(|error| {
+                let error = attach_function_name(error, "cugraph", graph.spec.algorithm.definition().name);
+                attach_task_facts(error, task, node_id)
+            })?;
         Ok(vec![(output, CompiledGpuResource::new(frame))])
     }
 

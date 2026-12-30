@@ -28,9 +28,10 @@ use crate::{
         LoweringRejection,
         expression_contract::{
             MAX_ACTIVATION_NODES, ResolvedColumn, ScalarFunctionKind, SupportedBinaryOperator, ValidatedPhysicalExpr,
-            contains_fallible_operation, declared_decimal_divide_output_type, fallible_operand, ilike_regex_pattern,
-            is_list_carry_type, oversized_activation_rejection, physical_expr_data_type, regex_match_pattern,
-            resolve_column, validate_physical_expr_contract,
+            cast_of_untyped_null, contains_fallible_operation, declared_decimal_divide_output_type, fallible_operand,
+            ilike_regex_pattern, is_list_carry_type, is_null_literal, oversized_activation_rejection,
+            physical_expr_data_type, power_operands, regex_match_pattern, resolve_column,
+            validate_physical_expr_contract,
         },
         literal::{NativeLiteralContext, literal_i32, literal_string, native_literal_value, parse_yyyy_mm_dd_date32},
         lowering::FieldBinding,
@@ -264,6 +265,9 @@ fn lower_validated_physical_expr(
     if let Some(cast) = expr.downcast_ref::<CastExpr>() {
         let source_type = physical_expr_data_type(cast.expr(), input_schema)
             .expect("validated cast source must have a resolved type");
+        if let Some(null) = cast_of_untyped_null(cast) {
+            return lower_literal(&null);
+        }
         if let Some(value) = lower_literal_string_date32_cast(cast.expr(), cast.cast_type()) {
             return Ok(NativeExpr::literal(value));
         }
@@ -391,6 +395,9 @@ fn lower_regex_match(expr: NativeExpr, pattern: String, negated: bool) -> Native
     if negated { !matches } else { matches }
 }
 
+/// Lowers an `IN` list. The native form takes no NULL entry: `x IN (a, NULL)`
+/// is true or NULL, as `x IN (a) OR NULL` is, and `x NOT IN (a, NULL)` is false
+/// or NULL, as `x NOT IN (a) AND NULL` is.
 fn lower_in_list_expr(
     in_list: &InListExpr,
     validated: &ValidatedPhysicalExpr,
@@ -401,13 +408,20 @@ fn lower_in_list_expr(
     let list = in_list
         .list()
         .iter()
-        .map(|expr| {
-            let literal = expr.downcast_ref::<Literal>().expect("validated IN-list entries must be literals");
-            debug_assert!(!literal.value().is_null(), "null IN-list entries cannot carry a validation proof");
-            lower_validated_child_expr(expr, validated, scope)
-        })
+        .filter(|entry| !is_null_literal(entry))
+        .map(|entry| lower_validated_child_expr(entry, validated, scope))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(if in_list.negated() { NativeExpr::not_in_list(expr, list) } else { NativeExpr::in_list(expr, list) })
+    let has_null = list.len() < in_list.list().len();
+    let (in_list, operator) = if in_list.negated() {
+        (NativeExpr::not_in_list(expr, list), NativeBinaryOp::And)
+    } else {
+        (NativeExpr::in_list(expr, list), NativeBinaryOp::Or)
+    };
+    if !has_null {
+        return Ok(in_list);
+    }
+    let null = NativeExpr::literal(NativeLiteralValue::Null(ArrowDataType::Boolean));
+    Ok(NativeExpr::binary(in_list, operator, null))
 }
 
 /// Lowers a `CASE` so that native evaluation, which visits every row of every
@@ -546,6 +560,7 @@ fn lower_scalar_function_expr(
         ScalarFunctionKind::Extremum(kind) => lower_extremum_function(kind, function, validated, scope),
         ScalarFunctionKind::Abs => lower_abs_function(function, validated, scope),
         ScalarFunctionKind::UnaryMath(op) => lower_unary_math_function(op, function, validated, scope),
+        ScalarFunctionKind::Power => lower_power_function(function, validated, scope),
         ScalarFunctionKind::Round => lower_round_function(function, validated, scope),
         ScalarFunctionKind::NullIf => lower_nullif_function(function, validated, scope),
     }
@@ -780,6 +795,22 @@ fn lower_unary_math_function(
     Ok(NativeExpr::unary_math(op, lower_validated_child_expr(expr, validated, scope)?, output_type))
 }
 
+fn lower_power_function(
+    function: &ScalarFunctionExpr,
+    validated: &ValidatedPhysicalExpr,
+    scope: LoweringScope<'_>,
+) -> Result<NativeExpr, LoweringRejection> {
+    let (expr, input_schema) = (validated.expr(), validated.input_schema());
+    let [base, exponent] = power_operands(function).expect("validated POWER must have two arguments");
+    let mut base = lower_validated_child_expr(base, validated, scope)?;
+    if fallible_operand(expr, input_schema).is_some() {
+        base = scope
+            .restrict(base, ArrowDataType::Float64)
+            .ok_or_else(|| oversized_activation_rejection(expr, input_schema))?;
+    }
+    Ok(NativeExpr::binary(base, NativeBinaryOp::Power, lower_validated_child_expr(exponent, validated, scope)?))
+}
+
 fn lower_round_function(
     function: &ScalarFunctionExpr,
     validated: &ValidatedPhysicalExpr,
@@ -805,11 +836,14 @@ fn lower_nullif_function(
     let output_type = validated_scalar_output_type(function, validated);
     let left = lower_validated_child_expr(left, validated, scope)?;
     let right = lower_validated_child_expr(right, validated, scope)?;
+    // `NULLIF` is defined by `=`, under which a `NaN` equals nothing.
+    let equal = if output_type.is_floating() {
+        NativeExpr::binary(left.clone(), NativeBinaryOp::Eq, right)
+    } else {
+        NativeExpr::is_not_distinct_from(left.clone(), right)
+    };
     Ok(NativeExpr::case(
-        vec![NativeCaseWhen::new(
-            NativeExpr::is_not_distinct_from(left.clone(), right),
-            NativeExpr::literal(NativeLiteralValue::Null(output_type)),
-        )],
+        vec![NativeCaseWhen::new(equal, NativeExpr::literal(NativeLiteralValue::Null(output_type)))],
         left,
     ))
 }

@@ -79,15 +79,15 @@ impl TableProvider for GpuCoverageProvider {
             vec![vec![coverage_batch(&coverage, ExplainGpuOutputMode::Rows, None)?]],
         )?;
         let input = table.scan(state, projection, filters, limit).await?;
-        Ok(cpu_physical_boundary(input))
+        Ok(cpu_physical_boundary(input, ALGEON_EXPLAIN_COVERAGE_FUNCTION))
     }
 }
 
 /// Shared Arrow schema for `algeon_explain_coverage` and Flight SQL `EXPLAIN GPU`.
 ///
 /// The summary row carries complete machine-readable evidence in
-/// `coverage_json`; every candidate row promotes its reason, remedy, and
-/// blocking subject into first-class columns for tabular clients.
+/// `coverage_json`. A candidate row and the summary row of a rejected query
+/// have their reason, remedy and blocking subject in columns of their own.
 pub fn coverage_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("query_id", DataType::Utf8, true),
@@ -149,16 +149,18 @@ pub fn coverage_batch(
                 )
             },
             QueryGpuPlanningOutcome::Rejected(rejection) => {
-                let detail = serde_json::json!({
+                let mut detail = serde_json::json!({
                     "planning_outcome": "rejected",
                     "reason_code": rejection.reason_code,
                     "detail": rejection.detail,
+                    "blocking": rejection.blocking.as_ref().map(Blocking::to_json),
                     "confidence": "plan_time_only",
                     "planning_did_io": coverage.planning_did_io,
                     "runtime_caveat_count": coverage.runtime_caveats.len(),
-                })
-                .to_string();
-                ("rejected", None, None, "rejected_before_execution", Some(rejection.reason_code.clone()), detail)
+                });
+                rejection.insert_facts(&mut detail);
+                let reason_code = Some(rejection.reason_code.clone());
+                ("rejected", None, None, "rejected_before_execution", reason_code, detail.to_string())
             },
         };
 
@@ -174,10 +176,14 @@ pub fn coverage_batch(
     let mut outcome = vec![outcome_str.to_string()];
     let mut reason_code = vec![reason_code_val];
     let mut unsupported_category = vec![None];
-    let mut remedy_code = vec![None];
-    let mut remedy_kind = vec![None];
-    let mut remedy = vec![None];
-    let mut blocking = vec![None];
+    // A planned query runs, whatever its candidates report, so only a rejected
+    // summary names a subject and a remedy.
+    let summary_remedy = coverage.rejection().and_then(|rejection| rejection.remedy);
+    let summary_blocking = coverage.rejection().and_then(|rejection| rejection.blocking.as_ref());
+    let mut remedy_code = vec![summary_remedy.map(|remedy| remedy.code.to_string())];
+    let mut remedy_kind = vec![summary_remedy.map(|remedy| remedy.kind.as_str().to_string())];
+    let mut remedy = vec![summary_remedy.map(|remedy| remedy.guidance.to_string())];
+    let mut blocking = vec![summary_blocking.map(|blocking| blocking.text().to_string())];
     let mut detail_json = vec![Some(summary_detail)];
     let mut coverage_json = vec![Some(coverage.to_json().to_string())];
 

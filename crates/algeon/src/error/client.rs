@@ -8,17 +8,33 @@
 //! schema identifiers and native diagnostic text join only the caller text,
 //! never the logged one. Embedded callers receive no Flight-specific pointers.
 
-use datafusion::common::DataFusionError;
+use std::{borrow::Cow, collections::BTreeMap, ops::ControlFlow};
+
+use cudf::ErrorCode as CudfErrorCode;
+use datafusion::{
+    common::{Column, DataFusionError, SchemaError, TableReference, utils::quote_identifier},
+    sql::sqlparser::{
+        ast::{Expr as SqlExpr, visit_expressions},
+        dialect::GenericDialect,
+        parser::Parser,
+    },
+};
 use query_planning::error::bytes_with_gib;
 
 use super::{
-    ClientDetail, DataFusionErrorExt, Error, ErrorCode, ErrorKind, FailedStatement, classify,
-    datafusion_error_human_message, truncate_with_marker,
+    AMBIGUOUS_COLUMN, COLUMN_NOT_FOUND, ClientDetail, DataFusionErrorExt, Error, ErrorCode, ErrorKind, FailedStatement,
+    classify, datafusion_error_human_message, rejection::FUNCTION_ALIAS_REQUIRED, truncate_with_marker,
+};
+use crate::{
+    gpu_coverage::{ALIAS_EACH_CALL, CAST_PARAMETER, QueryGpuRemedy},
+    report::Blocking,
 };
 
 /// Operation of the temporary error that projects a foreign DataFusion error
 /// without an Algeon identity.
 const FOREIGN_FAILURE_OPERATION: &str = "algeon_datafusion.error.client_failure";
+/// Operation of the rejection of a relation that calls a GPU function twice.
+const REPEATED_CALL_OPERATION: &str = "algeon_datafusion.gpu_functions.repeated_call";
 
 /// Status message of the failure kinds whose raw text stays server-side. The
 /// query id travels in the `x-algeon-query-id` metadata of the same status.
@@ -37,6 +53,27 @@ const MAX_SERVER_DATAFUSION_TRAVERSAL_DEPTH: usize = 32;
 /// Closing clause of the status message that names a blocking plan element. It
 /// sends a caller who only has the status to the report, so the report omits it.
 const BLOCKING_SUBJECT_POINTER: &str = "EXPLAIN GPU lists every blocking candidate";
+
+/// Client text of a checked operation that cuDF rejected with its
+/// `DivisionByZero` code, which covers these two causes.
+const NATIVE_DIVISION_BY_ZERO: &str =
+    "the query divides by zero or raises zero to a negative power in a row whose operands are not null";
+/// Client text of Arrow's `DivideByZero`, which DataFusion returns for an
+/// integer or decimal division or remainder.
+const DATAFUSION_DIVISION_BY_ZERO: &str = "the query divides by zero in a row whose operands are not null";
+
+/// What a query caller sees when a statement fails.
+pub(crate) struct ClientFailure {
+    pub(crate) code: ErrorCode,
+    /// The Flight status message without its pointer to `EXPLAIN GPU`.
+    pub(crate) text: String,
+    /// The part of the query that planning rejected.
+    pub(crate) blocking: Option<Blocking>,
+    /// The one change that is right for every query rejected for this reason.
+    pub(crate) remedy: Option<QueryGpuRemedy>,
+    /// The reason and the parts of a function call that the status states.
+    pub(crate) facts: BTreeMap<&'static str, String>,
+}
 
 /// The texts a query caller sees for one failure.
 pub(crate) struct ClientMessage {
@@ -78,15 +115,23 @@ pub(crate) fn client_message(error: &Error) -> ClientMessage {
 }
 
 pub(super) fn embedded_message(error: &DataFusionError) -> String {
-    render_failure(error, FailedStatement::Other, "internal error while processing the query").1
+    render_failure(error, FailedStatement::Other, "internal error while processing the query").text
 }
 
 fn render_message(error: &Error, internal_message: &str) -> ClientMessage {
     let mut logged = client_status_message(error, internal_message);
+    // The code of the rejecting library is typed and the sentence is fixed, so
+    // both the caller and the log can have it.
+    if error.fact_value("cudf_code") == Some(CudfErrorCode::DivisionByZero.to_string().as_str())
+        && client_actionable_kind(error)
+    {
+        logged.push_str(&format!(": {NATIVE_DIVISION_BY_ZERO}"));
+    }
     let status =
         client_native_message(error, &logged).map_or_else(|| logged.clone(), |native| format!("{logged}: {native}"));
-    let detail = client_actionable_kind(error).then(|| error.client_detail()).flatten();
-    let mut text = detail.map_or_else(|| status.clone(), |detail| client_schema_detail_message(detail, &status));
+    let detail = error.visible_client_detail();
+    let mut text =
+        detail.map_or_else(|| status.clone(), |detail| client_schema_detail_message(detail, error.remedy(), &status));
     if error.code() == ErrorCode::SizeOverflow
         && let Some(column) = error.fact_value("column")
     {
@@ -128,13 +173,12 @@ fn client_native_message<'a>(error: &'a Error, status: &str) -> Option<&'a str> 
         .filter(|native| client_actionable_kind(error) && status == error.message() && !status.contains(native))
 }
 
-/// The code and the text a query caller sees when `error` fails a statement.
-/// The text is the Flight status message without its pointer to `EXPLAIN GPU`.
-pub(crate) fn client_failure(error: &DataFusionError, statement: FailedStatement) -> (ErrorCode, String) {
+/// What a query caller sees when `error` fails a statement.
+pub(crate) fn client_failure(error: &DataFusionError, statement: FailedStatement) -> ClientFailure {
     render_failure(error, statement, MASKED_INTERNAL_ERROR_MESSAGE)
 }
 
-fn render_failure(error: &DataFusionError, statement: FailedStatement, internal_message: &str) -> (ErrorCode, String) {
+fn render_failure(error: &DataFusionError, statement: FailedStatement, internal_message: &str) -> ClientFailure {
     let foreign;
     let adapter = match error.find_algeon_error() {
         Some(adapter) => adapter,
@@ -143,7 +187,13 @@ fn render_failure(error: &DataFusionError, statement: FailedStatement, internal_
             &foreign
         },
     };
-    (adapter.code(), render_message(adapter, internal_message).text)
+    ClientFailure {
+        code: adapter.code(),
+        text: render_message(adapter, internal_message).text,
+        blocking: adapter.blocking(),
+        remedy: adapter.remedy(),
+        facts: adapter.summary_facts(),
+    }
 }
 
 impl Error {
@@ -165,14 +215,90 @@ impl Error {
 }
 
 /// [`Error::from_datafusion_error`] without the source.
-fn datafusion_failure(error: &DataFusionError, operation: &'static str, statement: FailedStatement) -> Error {
+pub(crate) fn datafusion_failure(
+    error: &DataFusionError,
+    operation: &'static str,
+    statement: FailedStatement,
+) -> Error {
     let code = classify(error, statement);
     let adapter = Error::new(code, operation, datafusion_failure_sentence(code))
         .with_log_safe_fact("datafusion_error", datafusion_error_variant(error));
-    if datafusion_text_is_client_text(code) {
-        adapter.with_client_detail(ClientDetail::DataFusionText { text: client_datafusion_error_message(error) })
-    } else {
-        adapter
+    if !datafusion_text_is_client_text(code) {
+        return adapter;
+    }
+    let text = client_datafusion_error_message(error);
+    let DataFusionError::SchemaError(schema, _) = effective_datafusion_error(error) else {
+        return adapter.with_client_detail(ClientDetail::DataFusionText { text });
+    };
+    match schema.as_ref() {
+        SchemaError::FieldNotFound { field, .. } => adapter
+            .with_log_safe_fact("reason", COLUMN_NOT_FOUND)
+            .with_client_detail(ClientDetail::ColumnReference { column: sql_name(field), text }),
+        SchemaError::AmbiguousReference { field } => adapter
+            .with_log_safe_fact("reason", AMBIGUOUS_COLUMN)
+            .with_client_detail(ClientDetail::ColumnReference { column: sql_name(field), text }),
+        _ => adapter.with_client_detail(ClientDetail::DataFusionText { text }),
+    }
+}
+
+/// `column` as SQL that names it, with its qualifier.
+fn sql_name(column: &Column) -> String {
+    let qualifier = column.relation.iter().flat_map(|table| [table.catalog(), table.schema(), Some(table.table())]);
+    let parts = qualifier.flatten().chain([column.name.as_str()]);
+    parts
+        .map(|part| if names_itself(part) { Cow::from(part) } else { quoted(part).into() })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Whether SQL reads `name` without quotes as this name. DataFusion folds an
+/// unquoted name to lowercase, and the parser decides about the words of its
+/// own: `null` is a value, `current_date` a call, `from` ends the list, and
+/// `cube` starts a grouping set.
+fn names_itself(name: &str) -> bool {
+    if name.is_empty() || matches!(quote_identifier(name), Cow::Owned(_)) {
+        return false;
+    }
+    let sql = format!("SELECT {name}, {name} FROM t WHERE {name} IS NULL GROUP BY {name} ORDER BY {name}");
+    let mut read = 0;
+    let _ = visit_expressions(&Parser::parse_sql(&GenericDialect {}, &sql).unwrap_or_default(), |expression| {
+        read += usize::from(matches!(expression, SqlExpr::Identifier(identifier) if identifier.value == name));
+        ControlFlow::<()>::Continue(())
+    });
+    read == 5
+}
+
+/// The failure of a statement in which one relation calls `function_name` more
+/// than once without an alias. The caller established that from the parsed
+/// statement; `error` only names the qualifier that two relations share.
+pub(crate) fn repeated_call_failure(error: DataFusionError, function_name: &str) -> Error {
+    let code = classify(&error, FailedStatement::Other);
+    let text = format!(
+        "{}. The statement calls {function_name} more than once without an alias; give each call its own alias, such \
+         as {function_name}(...) AS a",
+        client_datafusion_error_message(&error)
+    );
+    Error::new(code, REPEATED_CALL_OPERATION, datafusion_failure_sentence(code))
+        .with_log_safe_fact("datafusion_error", datafusion_error_variant(&error))
+        .with_log_safe_fact("reason", FUNCTION_ALIAS_REQUIRED)
+        .with_client_detail(ClientDetail::RepeatedFunctionCall { function_name: function_name.to_string(), text })
+        .with_remedy(ALIAS_EACH_CALL)
+        .with_source(error)
+}
+
+/// The qualifier that two relations of one join share, when that is why
+/// `error` found a duplicate column.
+pub(crate) fn repeated_qualifier(error: &DataFusionError) -> Option<&TableReference> {
+    match effective_datafusion_error(error) {
+        DataFusionError::SchemaError(schema, _) => match schema.as_ref() {
+            SchemaError::DuplicateQualifiedField { qualifier, .. } => Some(qualifier),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -197,6 +323,8 @@ pub(super) fn datafusion_failure_sentence(code: ErrorCode) -> &'static str {
         ErrorCode::DataFusionPlanning => "DataFusion rejected the statement during planning",
         ErrorCode::UnsupportedOperator => "DataFusion does not implement a feature the statement uses",
         ErrorCode::Cancelled => "the statement was cancelled",
+        // The only DataFusion failure that `classify` gives this code.
+        ErrorCode::InvalidRequest => DATAFUSION_DIVISION_BY_ZERO,
         ErrorCode::HostMemoryExhausted => "DataFusion's host memory pool rejected a reservation",
         ErrorCode::SourceAccessDenied => "object storage denied access",
         ErrorCode::SourceUnauthenticated => "object storage rejected the credentials",
@@ -422,15 +550,27 @@ fn size_overflow_site(error: &Error) -> String {
 /// them as a [`ClientDetail`]. The text is composed here, so the identifiers
 /// reach the query caller and never the log. Kinds whose client text is
 /// generic keep it generic.
-fn client_schema_detail_message(detail: &ClientDetail, client_message: &str) -> String {
+fn client_schema_detail_message(detail: &ClientDetail, remedy: Option<QueryGpuRemedy>, client_message: &str) -> String {
     match detail {
         ClientDetail::UnsupportedColumn { name, data_type, role } => {
             format!("GPU execution does not support {role} column `{name}` with Arrow type `{data_type}`")
         },
-        ClientDetail::RelationField { field, data_type } => {
-            format!("{client_message} (field '{field}' has Arrow type `{data_type}`)")
+        ClientDetail::RelationField { field, actual_type: Some(actual_type), .. } => {
+            format!("{client_message} (field '{field}' has Arrow type `{actual_type}`)")
         },
-        ClientDetail::Field { name } => format!("{client_message} (field '{name}')"),
+        ClientDetail::RelationField { field, actual_type: None, .. } => {
+            // A cast does not answer every rejection of such a parameter.
+            let advice = if remedy == Some(CAST_PARAMETER) { "; cast the parameter in the SQL" } else { "" };
+            format!("{client_message} (field '{field}' is a statement parameter without a type{advice})")
+        },
+        // A function names a column it requires in its message, which is not
+        // caller text.
+        ClientDetail::RelationFieldName { field, .. } if client_message.contains(&format!("'{field}'")) => {
+            client_message.to_string()
+        },
+        ClientDetail::RelationFieldName { field: name, .. } | ClientDetail::Field { name } => {
+            format!("{client_message} (field '{name}')")
+        },
         ClientDetail::Column { name } => format!("{client_message} (column '{name}')"),
         ClientDetail::FeatureNames { missing, extra } => {
             let missing = (!missing.is_empty()).then(|| format!("missing from the input: {missing}"));
@@ -442,7 +582,9 @@ fn client_schema_detail_message(detail: &ClientDetail, client_message: &str) -> 
         },
         ClientDetail::OrderingKey { name } => format!("{client_message} (ORDER BY key '{name}')"),
         ClientDetail::BlockingSubject { text } => format!("GPU execution does not support {text}"),
-        ClientDetail::DataFusionText { text } => text.clone(),
+        ClientDetail::DataFusionText { text }
+        | ClientDetail::ColumnReference { text, .. }
+        | ClientDetail::RepeatedFunctionCall { text, .. } => text.clone(),
     }
 }
 

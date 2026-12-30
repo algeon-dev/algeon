@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use query_planning::expr::{CaseWhen, DatePart};
+use query_planning::expr::DatePart;
 
 use super::*;
 
@@ -85,7 +85,8 @@ fn native_query_rejects_unsupported_join_residual_cast_before_source_read() {
 
     assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
     assert_eq!(error.operation(), "query_engine.join.validate_residual");
-    assert_eq!(error.fact_value("target_type"), Some("Int32"));
+    assert_eq!(error.fact_value("reason"), Some("join_residual_cast_not_supported"));
+    assert_eq!(error.fact_value("expression_family"), Some("cast"));
     assert!(error.fact_value("path").is_none());
 }
 
@@ -108,7 +109,7 @@ fn native_query_rejects_post_join_residual_cast_without_native_support_before_so
 }
 
 #[test]
-fn native_query_rejects_join_residual_casts_and_integer_division_the_ast_cannot_check() {
+fn native_query_rejects_join_residual_operations_the_ast_cannot_check() {
     // An inner join runs a residual that can fail as the checked filter over
     // its matched pairs. A left join keeps its unmatched rows, so that filter
     // would change them and the residual must be one the AST evaluates.
@@ -134,8 +135,7 @@ fn native_query_rejects_join_residual_casts_and_integer_division_the_ast_cannot_
     );
     assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
     assert_eq!(error.operation(), "query_engine.join.validate_residual");
-    assert_eq!(error.fact_value("source_type"), Some("Float64"));
-    assert_eq!(error.fact_value("target_type"), Some("Int64"));
+    assert_eq!(error.fact_value("reason"), Some("join_residual_cast_not_supported"));
 
     // The AST has no cast over temporal values, although the cast itself cannot fail.
     for (column, data_type) in [
@@ -152,7 +152,7 @@ fn native_query_rejects_join_residual_casts_and_integer_division_the_ast_cannot_
             widened_id(1, "id", "right_id"),
         );
         let error = residual_validation_error_with_schema(
-            JoinType::Inner,
+            JoinType::Left,
             vec![id_join_key()],
             temporal_to_integer,
             temporal_schema,
@@ -160,11 +160,13 @@ fn native_query_rejects_join_residual_casts_and_integer_division_the_ast_cannot_
         );
         assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression, "{data_type:?}");
         assert_eq!(error.operation(), "query_engine.join.validate_residual", "{data_type:?}");
-        assert_eq!(error.fact_value("source_type"), Some(format!("{data_type:?}").as_str()));
-        assert_eq!(error.fact_value("target_type"), Some("Int64"));
+        assert_eq!(error.fact_value("reason"), Some("join_residual_cast_not_supported"), "{data_type:?}");
     }
 
-    for op in [BinaryOp::Divide, BinaryOp::Modulo] {
+    for (op, rule) in [
+        (BinaryOp::Divide, "join_residual_integer_division_not_supported"),
+        (BinaryOp::Modulo, "join_residual_operator_not_supported"),
+    ] {
         let integer_arithmetic = Expr::binary(
             Expr::binary(widened_id(0, "id", "left_id"), op, widened_id(1, "id", "right_id")),
             BinaryOp::Gt,
@@ -179,22 +181,84 @@ fn native_query_rejects_join_residual_casts_and_integer_division_the_ast_cannot_
         );
         assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression, "{op:?}");
         assert_eq!(error.operation(), "query_engine.join.validate_residual", "{op:?}");
-        assert!(error.message().contains("integer division or remainder"), "{op:?}: {error}");
+        assert_eq!(error.fact_value("reason"), Some(rule), "{op:?}: {error}");
+    }
+
+    // The AST `pow` is not exact where SQL `POWER` is, whether or not the operands rule out a failure.
+    let score = |side: usize, alias: &str| Expr::input_column(side, "score", alias);
+    let difference = Expr::binary(score(0, "left_score"), BinaryOp::Subtract, score(1, "right_score"));
+    for power in [
+        Expr::binary(score(0, "left_score"), BinaryOp::Power, score(1, "right_score")),
+        Expr::binary(difference, BinaryOp::Power, Expr::literal(LiteralValue::Float64(2.0))),
+    ] {
+        let error = residual_validation_error_with_schema(
+            JoinType::Left,
+            vec![id_join_key()],
+            Expr::binary(power, BinaryOp::Gt, Expr::literal(LiteralValue::Float64(1.0))),
+            Arc::clone(&schema),
+            vec!["id", "score"],
+        );
+        assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
+        assert_eq!(error.operation(), "query_engine.join.validate_residual");
+        assert_eq!(error.fact_value("reason"), Some("join_residual_power_not_supported"), "{error}");
+    }
+
+    let integer_power = Expr::binary(
+        Expr::binary(widened_id(0, "id", "left_id"), BinaryOp::Power, widened_id(1, "id", "right_id")),
+        BinaryOp::Gt,
+        Expr::literal(LiteralValue::Float64(1.0)),
+    );
+    for join_type in [JoinType::Left, JoinType::Inner] {
+        let error = residual_validation_error_with_schema(
+            join_type,
+            vec![id_join_key()],
+            integer_power.clone(),
+            Arc::clone(&schema),
+            vec!["id", "score"],
+        );
+        assert_eq!(error.code(), QueryErrorCode::UnsupportedType, "{error}");
     }
 }
 
+/// The join AST has none of these, and only an inner or semi join filters its
+/// matched pairs instead.
 #[test]
-fn native_query_rejects_unsupported_residual_expression_families_before_source_read() {
-    let cases = vec![
-        ("LIKE", Expr::like(Expr::input_column(0, "id", "left_id"), "1%")),
-        ("SUBSTRING", Expr::substring(Expr::input_column(0, "id", "left_id"), 1, Some(1))),
-        ("EXTRACT", Expr::extract(DatePart::Year, Expr::input_column(0, "id", "left_id"))),
+fn native_query_rejects_expression_families_the_outer_join_ast_lacks_before_source_read() {
+    let timestamp = DataType::Timestamp(TimeUnit::Nanosecond, None);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("name", DataType::Utf8, false),
+        Field::new("event_ts", timestamp.clone(), false),
+    ]));
+    let names = || Expr::concat(vec![Expr::input_column(0, "name", "l_name"), Expr::input_column(1, "name", "r_name")]);
+    let event = |input| Expr::input_column(input, "event_ts", "event_ts");
+    let day = |input| Expr::date_trunc(DatePart::Day, event(input), timestamp.clone());
+    let hour = |input| Expr::extract(DatePart::Hour, event(input));
+    let cases = [
+        ("LIKE", Expr::like(names(), "1%")),
+        (
+            "SUBSTRING",
+            Expr::binary(
+                Expr::substring(names(), 1, Some(1)),
+                BinaryOp::Eq,
+                Expr::literal(LiteralValue::Utf8("1".to_string())),
+            ),
+        ),
+        ("DATE_TRUNC", Expr::binary(day(0), BinaryOp::Eq, day(1))),
+        ("EXTRACT", Expr::binary(hour(0), BinaryOp::Gt, hour(1))),
     ];
 
     for (family, residual) in cases {
-        let error = residual_validation_error(JoinType::Inner, vec![id_join_key()], residual);
-        assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression, "{family}");
+        let error = residual_validation_error_with_schema(
+            JoinType::Left,
+            vec![id_join_key()],
+            residual,
+            Arc::clone(&schema),
+            vec!["id", "name", "event_ts"],
+        );
+        assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression, "{family}: {error}");
         assert_eq!(error.operation(), "query_engine.join.validate_residual", "{family}");
+        assert_eq!(error.fact_value("reason"), Some("join_residual_expression_family_not_supported"), "{family}");
         assert!(
             error.fact_value("expression").is_some_and(|expression| expression.contains(family)),
             "{family} should be visible in expression fact: {:?}",
@@ -202,90 +266,4 @@ fn native_query_rejects_unsupported_residual_expression_families_before_source_r
         );
         assert!(error.fact_value("path").is_none(), "{family}");
     }
-}
-
-#[test]
-fn native_query_rejects_post_join_date_trunc_residual_before_source_read() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new("event_ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
-    ]));
-    let left_ts = Expr::date_trunc(
-        DatePart::Day,
-        Expr::input_column(0, "event_ts", "left_event_ts"),
-        DataType::Timestamp(TimeUnit::Nanosecond, None),
-    );
-    let right_ts = Expr::date_trunc(
-        DatePart::Day,
-        Expr::input_column(1, "event_ts", "right_event_ts"),
-        DataType::Timestamp(TimeUnit::Nanosecond, None),
-    );
-    let residual = Expr::binary(
-        Expr::case(
-            vec![CaseWhen::new(
-                Expr::binary(
-                    Expr::input_column(0, "id", "left_id"),
-                    BinaryOp::Eq,
-                    Expr::input_column(1, "id", "right_id"),
-                ),
-                left_ts,
-            )],
-            right_ts.clone(),
-        ),
-        BinaryOp::Eq,
-        right_ts,
-    );
-
-    let error = residual_validation_error_with_schema(
-        JoinType::Inner,
-        vec![id_join_key()],
-        residual,
-        schema,
-        vec!["id", "event_ts"],
-    );
-
-    assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
-    assert_eq!(error.operation(), "query_engine.join.validate_residual");
-    assert!(
-        error.fact_value("expression").is_some_and(|expression| expression.contains("DATE_TRUNC")),
-        "DATE_TRUNC should be visible in expression fact: {:?}",
-        error.fact_value("expression")
-    );
-    assert!(error.fact_value("path").is_none());
-}
-
-#[test]
-fn native_query_rejects_post_join_extract_new_fields_before_source_read() {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
-        Field::new("event_ts", DataType::Timestamp(TimeUnit::Nanosecond, None), false),
-    ]));
-    let residual = Expr::binary(
-        Expr::case(
-            vec![CaseWhen::new(
-                Expr::binary(
-                    Expr::input_column(0, "id", "left_id"),
-                    BinaryOp::Eq,
-                    Expr::input_column(1, "id", "right_id"),
-                ),
-                Expr::extract(DatePart::Hour, Expr::input_column(0, "event_ts", "left_event_ts")),
-            )],
-            Expr::extract(DatePart::Hour, Expr::input_column(1, "event_ts", "right_event_ts")),
-        ),
-        BinaryOp::Gt,
-        Expr::literal(LiteralValue::Int32(0)),
-    );
-
-    let error = residual_validation_error_with_schema(
-        JoinType::Inner,
-        vec![id_join_key()],
-        residual,
-        schema,
-        vec!["id", "event_ts"],
-    );
-
-    assert_eq!(error.code(), QueryErrorCode::UnsupportedExpression);
-    assert_eq!(error.operation(), "query_engine.join.validate_residual");
-    assert_eq!(error.fact_value("field"), Some("HOUR"));
-    assert!(error.fact_value("path").is_none());
 }

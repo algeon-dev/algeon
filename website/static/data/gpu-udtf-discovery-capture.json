@@ -293,7 +293,7 @@
         "normalized_call_json": "{\"relations\":{\"edges\":{\"table\":\"analytics.follows\"}},\"options\":{\"alpha\":0.9,\"max_iter\":50,\"tol\":0.0001}}",
         "output_schema_json": "{}",
         "would_execute_gpu": false,
-        "details_json": "{\"edges\":{\"table\":\"analytics.follows\",\"resolved\":true,\"schema\":{\"fields\":[{\"name\":\"follower_id\",\"data_type\":\"Int64\",\"nullable\":true},{\"name\":\"followee_id\",\"data_type\":\"Int64\",\"nullable\":true}]}},\"path\":\"options.max_iter\",\"argument\":\"max_iter\"}"
+        "details_json": "{\"edges\":{\"table\":\"analytics.follows\",\"resolved\":true,\"schema\":{\"fields\":[{\"name\":\"follower_id\",\"data_type\":\"Int64\",\"nullable\":true},{\"name\":\"followee_id\",\"data_type\":\"Int64\",\"nullable\":true}]}},\"path\":\"options.max_iter\",\"argument\":\"max_iter\",\"other_problems\":[{\"path\":\"options.tol\",\"argument\":\"tol\",\"error_code\":\"unknown_option\",\"message\":\"unknown option 'tol' for cugraph_pagerank. Valid options: directed, renumber, construction_policy, duplicate_edges, alpha, tolerance, max_iterations, fail_on_nonconvergence.\"},{\"path\":\"relations.edges.fields.src\",\"relation_role\":\"edges\",\"field\":\"src\",\"remedy_code\":\"provide_relation_column\",\"remedy_kind\":\"user_action\",\"remedy\":\"Give the relation a column with the required name.\",\"error_code\":\"column_not_found\",\"message\":\"cuGraph edge child is missing canonical source column 'src'\"}]}"
       }
     ]
   }

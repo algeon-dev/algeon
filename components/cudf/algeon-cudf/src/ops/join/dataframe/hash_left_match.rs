@@ -60,8 +60,8 @@ impl DataFrameHashLeftMatchState {
         let operation = "dataframe::hash_left_match_state::new";
         let (left_keys, right_keys, _) =
             resolve_join_keys(options.on_keys(), options.left_on_keys(), options.right_on_keys(), operation)?;
-        validate_hash_join_key_names(&left_keys, operation)?;
-        validate_hash_join_key_names(&right_keys, operation)?;
+        validate_hash_join_keys(&left_keys, operation)?;
+        validate_hash_join_keys(&right_keys, operation)?;
         if left_keys.len() != right_keys.len() {
             return Err(merge_key_count_mismatch_error(operation, left_keys.len(), right_keys.len()));
         }

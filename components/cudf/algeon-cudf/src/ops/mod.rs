@@ -33,6 +33,7 @@ pub(crate) mod lists;
 pub mod lookup;
 pub mod materialization;
 pub mod partitioning;
+pub(crate) mod power;
 pub mod reduction;
 pub mod replace;
 pub mod reshape;

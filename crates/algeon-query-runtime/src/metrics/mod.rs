@@ -188,7 +188,10 @@ pub struct QueryMetrics {
     pub mixed_join_size_data_bytes: u64,
     /// Device bytes retained by one-shot join index maps while materializing output.
     pub one_shot_join_index_bytes: u64,
-    /// Reservation bytes requested for one-shot join output materialization.
+    /// Upper bounds of the bytes one-shot joins materialize, summed over the
+    /// joins that have a bound. A join with a residual predicate counts its
+    /// candidate pairs. A join that materializes a list of strings has no
+    /// bound and is not in the sum. No bytes are reserved.
     pub one_shot_join_materialization_bytes: u64,
     /// Observed device bytes of one-shot join output frames.
     pub one_shot_join_output_bytes: u64,

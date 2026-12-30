@@ -106,7 +106,9 @@ fn execute_global_aggregate_impl(
             AggregateFunction::Median
             | AggregateFunction::Percentile
             | AggregateFunction::ArrayAgg
-            | AggregateFunction::StringAgg => {
+            | AggregateFunction::StringAgg
+            | AggregateFunction::FirstValue
+            | AggregateFunction::LastValue => {
                 let outputs = whole_groups.as_ref().expect("a spec with a whole-group aggregate computed them above");
                 let output = outputs.series(expr.alias.as_str()).map_err(|error| {
                     cudf_query_error(
@@ -327,7 +329,9 @@ fn execute_scalar_reduction(
         AggregateFunction::Median
         | AggregateFunction::Percentile
         | AggregateFunction::ArrayAgg
-        | AggregateFunction::StringAgg => unreachable!("global whole-group aggregates are not scalar reductions"),
+        | AggregateFunction::StringAgg
+        | AggregateFunction::FirstValue
+        | AggregateFunction::LastValue => unreachable!("global whole-group aggregates are not scalar reductions"),
     }
     .map_err(|error| {
         cudf_query_error(
@@ -362,7 +366,9 @@ fn execute_scalar_reduction_with_budget(
         AggregateFunction::Median
         | AggregateFunction::Percentile
         | AggregateFunction::ArrayAgg
-        | AggregateFunction::StringAgg => unreachable!("global whole-group aggregates are not scalar reductions"),
+        | AggregateFunction::StringAgg
+        | AggregateFunction::FirstValue
+        | AggregateFunction::LastValue => unreachable!("global whole-group aggregates are not scalar reductions"),
     };
     let prepared = series.prepare_scalar_reduction(reduce_agg).map_err(|error| {
         cudf_query_error(

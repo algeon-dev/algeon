@@ -29,7 +29,8 @@ pub enum ErrorCode {
     /// required target range or exact representation.
     ValueOutOfRange,
     /// An integer or decimal division, or an integer remainder, had a zero
-    /// divisor in a row where both operands were valid.
+    /// divisor in a row where both operands were valid, or a checked power
+    /// raised zero to a negative exponent there.
     DivisionByZero,
     /// A row, column, or buffer index was out of bounds.
     IndexOutOfBounds,

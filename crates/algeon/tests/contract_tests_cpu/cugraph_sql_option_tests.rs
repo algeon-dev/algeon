@@ -1,13 +1,14 @@
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 use algeon::{
+    QueryFailure,
     cugraph_sql::{
         CUGRAPH_BFS_FUNCTION, CUGRAPH_ECG_FUNCTION, CUGRAPH_EIGENVECTOR_CENTRALITY_FUNCTION, CUGRAPH_HITS_FUNCTION,
         CUGRAPH_KATZ_CENTRALITY_FUNCTION, CUGRAPH_LEIDEN_FUNCTION, CUGRAPH_LOUVAIN_FUNCTION,
         CUGRAPH_MINIMUM_SPANNING_TREE_FUNCTION, CUGRAPH_PAGERANK_FUNCTION, CUGRAPH_PERSONALIZED_PAGERANK_FUNCTION,
         CUGRAPH_SPECTRAL_MODULARITY_MAXIMIZATION_FUNCTION, CUGRAPH_SSSP_FUNCTION, CugraphSqlConfig,
     },
-    error::{DataFusionErrorExt, ErrorCode},
+    error::{ClientDetail, DataFusionErrorExt, ErrorCode},
     gpu_functions::{GPU_DESCRIBE_FUNCTION_FUNCTION, GPU_LIST_FUNCTIONS_FUNCTION, GPU_VALIDATE_CALL_FUNCTION},
     session::AlgeonSessionStateBuilderExt,
 };
@@ -392,7 +393,7 @@ async fn cugraph_rejects_edge_columns_it_does_not_recognize() {
         let error = error.find_algeon_error().unwrap();
         assert_eq!(error.code(), ErrorCode::InvalidRequest, "{call}");
         assert_eq!(error.fact_value("reason"), Some("unrecognized_relation_column"), "{call}");
-        assert_eq!(error.client_detail().and_then(|detail| detail.value("column")), Some("usd"), "{call}");
+        assert_eq!(error.client_detail().and_then(|detail| detail.value("field")).as_deref(), Some("usd"), "{call}");
         assert!(error.message().contains("src, dst, weight"), "{call}: {}", error.message());
     }
     let renamed = "SELECT * FROM cugraph_pagerank(edges => (SELECT src, dst, usd AS weight FROM usd_edges))";
@@ -400,9 +401,12 @@ async fn cugraph_rejects_edge_columns_it_does_not_recognize() {
 
     let call = json!({"relations": {"edges": {"table": "usd_edges"}}, "options": {}});
     let batch =
-        collect(&ctx, &format!("SELECT valid, message FROM gpu_validate_call('cugraph_pagerank', '{call}')")).await;
-    assert!(!batch.column(0).as_any().downcast_ref::<BooleanArray>().unwrap().value(0));
-    assert!(text(&batch, "message", 0).unwrap().contains("weight"));
+        collect(&ctx, &format!("SELECT error_code, details_json FROM gpu_validate_call('cugraph_pagerank', '{call}')"))
+            .await;
+    assert_eq!(text(&batch, "error_code", 0).as_deref(), Some("unrecognized_relation_column"));
+    let details: Value = serde_json::from_str(&text(&batch, "details_json", 0).unwrap()).unwrap();
+    assert_eq!(details["path"], "relations.edges.fields.usd");
+    assert_eq!(details["remedy_code"], "rename_or_remove_column");
 }
 
 /// `duplicate_edges` rejects a rule that graph construction would not apply,
@@ -459,7 +463,7 @@ async fn cugraph_leiden_does_not_offer_the_ignored_theta_argument() {
     assert!(leiden.options_schema["properties"].get("theta").is_none());
     let overrides = Map::from_iter([("theta".to_string(), json!(1.0))]);
     let rejection = plan_rejection(&ctx, &leiden, &overrides).await.expect("theta must not plan");
-    assert_eq!(rejection.reason.as_deref(), Some("unknown_argument"));
+    assert_eq!(rejection.reason.as_deref(), Some("unknown_option"));
     let (valid, code, ..) = validate(&ctx, &leiden, &overrides).await;
     assert!(!valid);
     assert_eq!(code.as_deref(), Some(UNKNOWN_OPTION));
@@ -523,7 +527,7 @@ async fn cugraph_unknown_arguments_suggest_the_nearest_declared_name() {
 
         let rejection = plan_rejection(&ctx, &sssp, &overrides).await.expect("an undeclared argument must not plan");
         assert_eq!(rejection.code, ErrorCode::InvalidRequest, "{guess}");
-        assert_eq!(rejection.reason.as_deref(), Some("unknown_argument"), "{guess}");
+        assert_eq!(rejection.reason.as_deref(), Some("unknown_option"), "{guess}");
         for expected in [format!("unknown argument '{guess}'"), "Did you mean 'source_vertex'?".into(), "cutoff".into()]
         {
             assert!(rejection.message.contains(&expected), "{guess}: {}", rejection.message);
@@ -572,8 +576,8 @@ async fn cugraph_bfs_rejects_retired_output_options_in_sql_and_metadata() {
     for (option, value, expected_reason, expected_code) in [
         ("output_mode", json!("raw"), INVALID_VALUE, INVALID_VALUE),
         ("output_mode", json!("normalized"), INVALID_VALUE, INVALID_VALUE),
-        ("return_target_info", json!(true), "unknown_argument", UNKNOWN_OPTION),
-        ("return_target_info", json!(false), "unknown_argument", UNKNOWN_OPTION),
+        ("return_target_info", json!(true), "unknown_option", UNKNOWN_OPTION),
+        ("return_target_info", json!(false), "unknown_option", UNKNOWN_OPTION),
     ] {
         let overrides = Map::from_iter([(option.to_string(), value.clone())]);
         let rejection = plan_rejection(&ctx, &bfs, &overrides).await.expect("retired BFS option must not plan");
@@ -715,7 +719,7 @@ async fn cugraph_validation_reports_option_and_schema_problems_in_one_row() {
             .to_string();
     let batch = collect(
         &ctx,
-        &format!("SELECT valid, error_code, message FROM {GPU_VALIDATE_CALL_FUNCTION}('{CUGRAPH_PAGERANK_FUNCTION}', '{call}')"),
+        &format!("SELECT valid, error_code, message, details_json FROM {GPU_VALIDATE_CALL_FUNCTION}('{CUGRAPH_PAGERANK_FUNCTION}', '{call}')"),
     )
     .await;
     assert!(!batch.column(0).as_any().downcast_ref::<BooleanArray>().unwrap().value(0));
@@ -726,6 +730,55 @@ async fn cugraph_validation_reports_option_and_schema_problems_in_one_row() {
         assert!(message.contains(problem), "{problem}: {message}");
     }
     assert_eq!(message.matches("; ").count(), 2, "{message}");
+    // The details locate the first problem, and list the others the same way.
+    let details: Value = serde_json::from_str(&text(&batch, "details_json", 0).unwrap()).unwrap();
+    assert_eq!(details["edges"]["resolved"], true, "{details}");
+    let others = details["other_problems"].as_array().unwrap();
+    let paths = [&details, &others[0], &others[1]].map(|problem| problem["path"].as_str().unwrap());
+    assert_eq!((others.len(), paths), (2, ["options.alpha", "options.tolerance", "relations.edges.fields.src"]));
+    assert_eq!(
+        (&others[0]["error_code"], &others[1]["error_code"]),
+        (&json!(INVALID_VALUE), &json!("column_not_found"))
+    );
+    assert_eq!(others[1]["remedy_code"], "provide_relation_column");
+    for problem in others {
+        assert!(message.contains(problem["message"].as_str().unwrap()), "{message}: {problem}");
+    }
+}
+
+/// A request that names the wrong relations reports each role with its place.
+#[tokio::test]
+async fn validation_locates_every_wrong_relation_role() {
+    let ctx = cugraph_context();
+    let validate = async |call: Value| {
+        let sql = format!(
+            "SELECT error_code, message, details_json
+             FROM {GPU_VALIDATE_CALL_FUNCTION}('{CUGRAPH_PERSONALIZED_PAGERANK_FUNCTION}', '{call}')"
+        );
+        let batch = collect(&ctx, &sql).await;
+        let details: Value = serde_json::from_str(&text(&batch, "details_json", 0).unwrap()).unwrap();
+        (text(&batch, "error_code", 0).unwrap(), text(&batch, "message", 0).unwrap(), details)
+    };
+    let (code, message, details) =
+        validate(json!({"relations": {"edge": {"table": "edges"}, "seeds": {"table": "ppr_seeds"}}, "options": {}}))
+            .await;
+    assert_eq!(code, "unknown_relation_role");
+    assert_eq!(message.matches("; ").count(), 3, "{message}");
+    assert_eq!((&details["path"], &details["relation_role"]), (&json!("relations.edge"), &json!("edge")));
+    let others = details["other_problems"].as_array().unwrap().iter();
+    assert_eq!(
+        others.map(|problem| (&problem["error_code"], &problem["path"])).collect::<Vec<_>>(),
+        [
+            (&json!("unknown_relation_role"), &json!("relations.seeds")),
+            (&json!("missing_relation"), &json!("relations.edges")),
+            (&json!("missing_relation"), &json!("relations.personalization")),
+        ]
+    );
+
+    let (code, _, details) =
+        validate(json!({"relations": {"edges": {"table": "edges; DROP TABLE edges"}}, "options": {}})).await;
+    assert_eq!(code, "invalid_table_reference");
+    assert_eq!(details, json!({"path": "relations.edges", "relation_role": "edges"}));
 }
 
 #[tokio::test]
@@ -741,7 +794,8 @@ async fn cugraph_vertex_dtype_rejection_lists_the_supported_vertex_types() {
     assert_eq!(typed.code(), ErrorCode::UnsupportedType);
     assert_eq!(
         typed.message(),
-        "cuGraph cugraph_pagerank source column has unsupported dtype Float64; supported vertex types: Int32, Int64, Utf8, LargeUtf8, Utf8View"
+        "cugraph_pagerank edges column 'src' must have type Int32, Int64, Utf8, LargeUtf8 or Utf8View; \
+         a cast to an accepted type can change its values"
     );
 }
 
@@ -754,6 +808,7 @@ fn integer_vertex_context() -> SessionContext {
         ("edges_i64", &wide, &wide, &wide),
         ("edges_i32_i64", &narrow, &wide, &narrow),
         ("edges_i64_i32", &wide, &narrow, &narrow),
+        ("edges_wide_id", &narrow, &narrow, &wide),
     ] {
         let columns =
             [("src", src.clone()), ("dst", dst.clone()), ("weight", DataType::Float64), ("edge_id", id.clone())];
@@ -831,6 +886,13 @@ async fn cugraph_reads_mixed_integer_vertex_ids_as_int64() {
              initial_positions => (SELECT vertex, x, y FROM vertices_i64))",
             3,
         ),
+        // An edge ID has the vertex type, so a wide one widens the vertices.
+        ("cugraph_pagerank(edges => (SELECT src, dst, edge_id FROM edges_wide_id))", 2),
+        (
+            "cugraph_bfs(edges => (SELECT src, dst, edge_id FROM edges_i32), source_vertex => 1,
+             include_edge_ids => (SELECT edge_id FROM edges_wide_id))",
+            3,
+        ),
     ] {
         let plan = ctx.state().create_logical_plan(&format!("SELECT * FROM {call}")).await.expect(call);
         let types = vertex_types(plan.schema());
@@ -897,40 +959,465 @@ async fn cugraph_parameters_take_the_widened_vertex_type() {
     ctx.state().create_physical_plan(&bound).await.unwrap();
 }
 
-/// Only a mix of the two vertex types is widened. An edge ID follows the
-/// vertices and does not widen them.
+const EXACT_INTEGERS: [DataType; 6] =
+    [DataType::Int8, DataType::Int16, DataType::Int32, DataType::UInt8, DataType::UInt16, DataType::UInt32];
+
+/// Calls that read a weight or value column named by the placeholder, which
+/// the first item says how to select.
+const VALUE_COLUMN_CALLS: [(&str, &str); 4] = [
+    ("weight", "cugraph_sssp(edges => ({}), source_vertex => 1)"),
+    ("weight", "cugraph_minimum_spanning_tree(edges => ({}))"),
+    // This function ignores the weight and still checks its type.
+    ("weight", "cugraph_core_number(edges => ({}))"),
+    ("value", "cugraph_personalized_pagerank(edges => (SELECT src, dst FROM edges_i32), personalization => ({}))"),
+];
+
+/// The call with its weight or value column computed by `expression` in the
+/// relation `from`.
+fn value_column_call(column: &str, call: &str, expression: &str, from: &str) -> String {
+    let ids =
+        if column == "weight" { "CAST(1 AS INT) AS src, CAST(2 AS INT) AS dst" } else { "CAST(1 AS INT) AS vertex" };
+    call.replace("{}", &format!("SELECT {ids}, {expression} AS {column}{from}"))
+}
+
 #[tokio::test]
-async fn cugraph_rejects_other_column_type_mixes() {
+async fn cugraph_reads_narrow_integer_weights_and_values_as_double() {
+    let ctx = integer_vertex_context();
+    let floats = [DataType::Float32, DataType::Float64];
+    for data_type in EXACT_INTEGERS.iter().chain(&floats) {
+        ctx.deregister_table("numbers").unwrap();
+        register_table(&ctx, "numbers", &[("n", data_type.clone())]);
+        for (column, call) in VALUE_COLUMN_CALLS {
+            let call = value_column_call(column, call, "n", " FROM numbers");
+            let plan = ctx.state().create_logical_plan(&format!("SELECT * FROM {call}")).await.expect(&call);
+            let casts = plan.display_indent().to_string().matches("AS Float64)").count();
+            assert_eq!(casts, usize::from(!floats.contains(data_type)), "{call} with {data_type}");
+            ctx.state().create_physical_plan(&plan).await.expect(&call);
+        }
+    }
+}
+
+/// `Float64` has 53 significant bits, so the check reads the integer and not
+/// the result of a cast to `Float64` and back, which can return its input.
+#[tokio::test]
+async fn cugraph_reads_a_wide_integer_literal_only_when_double_represents_it() {
+    let ctx = integer_vertex_context();
+    register_table(&ctx, "wide", &[("n", DataType::Int64)]);
+    for view in ["one AS SELECT 1 AS n", "ones AS SELECT 1 AS n UNION ALL SELECT 2"] {
+        ctx.sql(&format!("CREATE VIEW {view}")).await.unwrap().collect().await.unwrap();
+    }
+    for (expression, from, accepted) in [
+        ("1", "", true),
+        ("0", "", true),
+        ("9007199254740992", "", true),
+        ("-9007199254740992", "", true),
+        ("9007199254740993", "", false),
+        ("-9007199254740993", "", false),
+        ("9007199254740994", "", true),
+        ("9223372036854775807", "", false),
+        ("-9223372036854775808", "", true),
+        ("18446744073709551615", "", false),
+        ("18446744073709549568", "", true),
+        // The literal is found through projections and aliases.
+        ("n", " FROM (SELECT m AS n FROM (SELECT 7 AS m) AS a) AS b WHERE n > 0", true),
+        ("n", " FROM (VALUES (1), (2)) AS v (n)", true),
+        ("n", " FROM (VALUES (1), (9007199254740993)) AS v (n)", false),
+        // Every branch of a union must hold such literals.
+        ("n", " FROM (SELECT 1 AS n UNION ALL SELECT 2) AS u", true),
+        ("n", " FROM (SELECT 1 AS n UNION SELECT 2 UNION SELECT 3) AS u", true),
+        ("n", " FROM (SELECT DISTINCT n FROM (VALUES (1), (2)) AS v (n) ORDER BY n LIMIT 1) AS u", true),
+        ("n", " FROM (SELECT 1 AS n UNION ALL SELECT 9007199254740993) AS u", false),
+        ("n", " FROM (SELECT 1 AS n UNION ALL SELECT n FROM wide) AS u", false),
+        ("n", " FROM (SELECT 1 AS n UNION SELECT n FROM one) AS u", false),
+        ("n", " FROM (SELECT 1 AS n UNION ALL SELECT COUNT(*) FROM wide) AS u", false),
+        ("n", " FROM (SELECT 1 AS n) AS a CROSS JOIN (SELECT 2 AS m) AS b", false),
+        ("n", " FROM (SELECT unnest([1, 2]) AS n) AS u", false),
+        ("n", " FROM (SELECT 1 AS n GROUP BY 1) AS u", false),
+        ("MAX(n)", " FROM (VALUES (1), (2)) AS v (n)", false),
+        // These columns are judged by their type.
+        ("n", " FROM wide", false),
+        ("n", " FROM ones", false),
+        ("n", " FROM one", false),
+        ("n", " FROM one AS renamed", false),
+        ("COUNT(*)", " FROM wide", false),
+        ("CAST(1 AS BIGINT)", "", false),
+        ("$1", "", false),
+        ("CAST($1 AS BIGINT)", "", false),
+        ("CAST(1 AS DECIMAL(10, 2))", "", false),
+    ] {
+        for (column, call) in VALUE_COLUMN_CALLS {
+            let call = value_column_call(column, call, expression, from);
+            let planned = ctx.state().create_logical_plan(&format!("SELECT * FROM {call}")).await;
+            assert_eq!(planned.is_ok(), accepted, "{call}: {:?}", planned.err());
+            if let Ok(plan) = planned {
+                assert!(plan.display_indent().to_string().contains("AS Float64)"), "{}", plan.display_indent());
+            }
+        }
+    }
+
+    let with = "WITH seeds AS (SELECT CAST(1 AS INT) AS vertex, 1 AS value)
+         SELECT * FROM cugraph_personalized_pagerank(edges => (SELECT src, dst FROM edges_i32),
+             personalization => (SELECT vertex, value FROM seeds), alpha => $1)";
+    let plan = ctx.state().create_logical_plan(with).await.unwrap();
+    let bound = plan.clone().with_param_values(vec![ScalarValue::from(0.5)]).unwrap();
+    assert_eq!(plan.schema(), bound.schema());
+    ctx.state().create_physical_plan(&bound).await.unwrap();
+}
+
+/// The catalog lists an edge ID type exactly when SQL planning and
+/// `gpu_validate_call` accept it beside integer vertices, for every function.
+#[tokio::test]
+async fn cugraph_edge_id_types_agree_with_the_catalog() {
+    let ctx = cugraph_context();
+    let candidates = [
+        DataType::Int16,
+        DataType::Int32,
+        DataType::Int64,
+        DataType::UInt32,
+        DataType::UInt64,
+        DataType::Float64,
+        DataType::Utf8,
+    ];
+    for data_type in &candidates {
+        register_table(
+            &ctx,
+            &format!("edges_{data_type}").to_lowercase(),
+            &[
+                ("src", DataType::Int32),
+                ("dst", DataType::Int32),
+                ("weight", DataType::Float64),
+                ("edge_id", data_type.clone()),
+            ],
+        );
+    }
+    for function in cugraph_functions(&ctx).await {
+        let mut described = describe(&ctx, &function).await;
+        let sql = format!("SELECT relation_roles_json FROM {GPU_DESCRIBE_FUNCTION_FUNCTION}('{function}')");
+        let roles: Value =
+            serde_json::from_str(&text(&collect(&ctx, &sql).await, "relation_roles_json", 0).unwrap()).unwrap();
+        let named = |items: &Value, name: &str| {
+            items.as_array().unwrap().iter().find(|item| item["name"] == name).cloned().expect(name)
+        };
+        let advertised = named(&named(&roles, "edges")["fields"], "edge_id")["data_types"].clone();
+        let mut planned = Vec::new();
+        let mut validated = Vec::new();
+        for data_type in &candidates {
+            described.relations.insert("edges".into(), format!("edges_{data_type}").to_lowercase());
+            if plan_rejection(&ctx, &described, &Map::new()).await.is_none() {
+                planned.push(data_type.to_string());
+            }
+            if validate(&ctx, &described, &Map::new()).await.0 {
+                validated.push(data_type.to_string());
+            }
+        }
+        assert_eq!((json!(planned), json!(validated)), (advertised.clone(), advertised), "{function}");
+    }
+}
+
+/// A rejected column travels as typed facts: a caller reads the relation, the
+/// field and both types without parsing the message.
+#[tokio::test]
+async fn cugraph_rejects_a_column_type_with_typed_facts() {
     let ctx = integer_vertex_context();
     register_table(&ctx, "edges_i8", &[("src", DataType::Int8), ("dst", DataType::Int64)]);
     register_table(&ctx, "edges_text", &[("src", DataType::Utf8), ("dst", DataType::Int32)]);
-    for (call, expected) in [
+    register_table(
+        &ctx,
+        "edges_all_text",
+        &[("src", DataType::Utf8), ("dst", DataType::Utf8), ("edge_id", DataType::Int64)],
+    );
+    let integers = [DataType::Int32, DataType::Int64];
+    let strings = [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View];
+    let vertices = [integers.as_slice(), &strings].concat();
+    let values = vec![DataType::Float32, DataType::Float64];
+    let (mismatch, vertex, edge_id, weight, value) = (
+        "vertex_dtype_mismatch",
+        "unsupported_vertex_dtype",
+        "unsupported_edge_id_dtype",
+        "unsupported_weight_dtype",
+        "unsupported_value_dtype",
+    );
+    let mapped = "edge_id_with_mapped_vertices";
+    for (call, role, field, actual, expected, lossy, reason) in [
         (
             "cugraph_pagerank(edges => (SELECT src, dst FROM edges_text))",
-            "requires string source and destination columns, found source=Utf8, destination=Int32",
+            "edges",
+            "dst",
+            DataType::Int32,
+            strings.to_vec(),
+            Some(false),
+            mismatch,
+        ),
+        (
+            "cugraph_bfs(edges => (SELECT src, dst FROM edges_i32), source_vertex => 'a')",
+            "edges",
+            "src",
+            DataType::Int32,
+            strings.to_vec(),
+            Some(false),
+            mismatch,
         ),
         (
             "cugraph_bfs(edges => (SELECT src, dst FROM edges_i32_i64),
              sources => (SELECT vertex FROM vertices_text))",
-            "side-input vertex column 'vertex' must have dtype Int64",
+            "sources",
+            "vertex",
+            DataType::Utf8,
+            integers.to_vec(),
+            None,
+            mismatch,
         ),
         (
-            "cugraph_bfs(edges => (SELECT src, dst FROM edges_i32), sources => (SELECT vertex FROM vertices_text))",
-            "side-input vertex column 'vertex' must have dtype Int32",
+            "cugraph_personalized_pagerank(edges => (SELECT src, dst FROM edges_i32),
+             personalization => (SELECT 'a' AS vertex, 1 AS value))",
+            "personalization",
+            "vertex",
+            DataType::Utf8,
+            integers.to_vec(),
+            None,
+            mismatch,
         ),
-        ("cugraph_pagerank(edges => (SELECT src, dst FROM edges_i8))", "source column has unsupported dtype Int8"),
+        // No call accepts this type for a vertex, also in a side relation.
         (
-            "cugraph_bfs(edges => (SELECT e.src, e.dst, w.edge_id FROM edges_i32 e CROSS JOIN edges_i64 w),
+            "cugraph_bfs(edges => (SELECT src, dst FROM edges_i32),
+             sources => (SELECT CAST(vertex AS DOUBLE) AS vertex FROM vertices_i32))",
+            "sources",
+            "vertex",
+            DataType::Float64,
+            integers.to_vec(),
+            Some(true),
+            vertex,
+        ),
+        (
+            "cugraph_personalized_pagerank(edges => (SELECT src, dst FROM edges_i32),
+             personalization => (SELECT CAST(vertex AS DECIMAL(12, 2)) AS vertex, value FROM vertices_i32))",
+            "personalization",
+            "vertex",
+            DataType::Decimal128(12, 2),
+            integers.to_vec(),
+            Some(true),
+            vertex,
+        ),
+        // The endpoint that is no integer is reported with the types the caller
+        // wrote, so the other columns are not widened first.
+        (
+            "cugraph_pagerank(edges => (SELECT src, dst FROM edges_i8))",
+            "edges",
+            "src",
+            DataType::Int8,
+            vertices,
+            Some(false),
+            vertex,
+        ),
+        (
+            "cugraph_bfs(edges => (SELECT src, dst, weight AS edge_id FROM edges_i32), source_vertex => 1)",
+            "edges",
+            "edge_id",
+            DataType::Float64,
+            integers.to_vec(),
+            Some(true),
+            edge_id,
+        ),
+        // Int64 holds every UInt32, and Int32 does not.
+        (
+            "cugraph_pagerank(edges => (SELECT src, CAST(dst AS INT UNSIGNED) AS dst FROM edges_i32))",
+            "edges",
+            "dst",
+            DataType::UInt32,
+            [integers.as_slice(), &strings].concat(),
+            Some(true),
+            vertex,
+        ),
+        // Int64 vertices of this function go through a codebook without edge
+        // IDs, so a wide edge ID cannot widen the vertices.
+        (
+            "cugraph_minimum_spanning_tree(edges => (SELECT src, dst, weight, edge_id FROM edges_wide_id))",
+            "edges",
+            "edge_id",
+            DataType::Int64,
+            vec![DataType::Int32],
+            Some(true),
+            edge_id,
+        ),
+        (
+            "cugraph_minimum_spanning_tree(edges => (SELECT src, dst, weight, edge_id FROM edges_i64))",
+            "edges",
+            "edge_id",
+            DataType::Int64,
+            vec![],
+            None,
+            mapped,
+        ),
+        (
+            "cugraph_pagerank(edges => (SELECT src, dst, edge_id FROM edges_all_text))",
+            "edges",
+            "edge_id",
+            DataType::Int64,
+            vec![],
+            None,
+            mapped,
+        ),
+        (
+            "cugraph_sssp(edges => (SELECT src, dst, COUNT(*) AS weight FROM edges_i32 GROUP BY src, dst),
              source_vertex => 1)",
-            "edge-id column 'edge_id' must have dtype Int32",
+            "edges",
+            "weight",
+            DataType::Int64,
+            values.clone(),
+            Some(true),
+            weight,
         ),
         (
-            "cugraph_sssp(edges => (SELECT src, dst, edge_id AS weight FROM edges_i32_i64), source_vertex => 1)",
-            "edge weight column 'weight' must have dtype Float32 or Float64, found Int32",
+            "cugraph_personalized_pagerank(edges => (SELECT src, dst FROM edges_i32),
+             personalization => (SELECT vertex, CAST(value AS DECIMAL(10, 2)) AS value FROM vertices_i32))",
+            "personalization",
+            "value",
+            DataType::Decimal128(10, 2),
+            values.clone(),
+            Some(true),
+            value,
+        ),
+        // DOUBLE holds every integer of ten digits. FLOAT rounds 16777217.
+        (
+            "cugraph_sssp(edges => (SELECT src, dst, CAST(16777217 AS DECIMAL(10, 0)) AS weight FROM edges_i32),
+             source_vertex => 1)",
+            "edges",
+            "weight",
+            DataType::Decimal128(10, 0),
+            values.clone(),
+            Some(true),
+            weight,
+        ),
+        // Both types hold every integer of seven digits.
+        (
+            "cugraph_personalized_pagerank(edges => (SELECT src, dst FROM edges_i32),
+             personalization => (SELECT vertex, CAST(value AS DECIMAL(7, 0)) AS value FROM vertices_i32))",
+            "personalization",
+            "value",
+            DataType::Decimal128(7, 0),
+            values.clone(),
+            Some(false),
+            value,
+        ),
+        // A cast of text can fail, which is no answer to the question.
+        (
+            "cugraph_sssp(edges => (SELECT src, dst, 'x' AS weight FROM edges_i32), source_vertex => 1)",
+            "edges",
+            "weight",
+            DataType::Utf8,
+            values,
+            None,
+            weight,
+        ),
+        (
+            "cugraph_force_atlas2(edges => (SELECT src, dst FROM edges_i32),
+             vertex_attributes => (SELECT vertex, value AS mass FROM vertices_i32))",
+            "vertex_attributes",
+            "mass",
+            DataType::Float64,
+            vec![DataType::Float32],
+            Some(true),
+            value,
         ),
     ] {
         let error = ctx.state().create_logical_plan(&format!("SELECT * FROM {call}")).await.expect_err(call);
-        let message = error.find_algeon_error().expect("typed rejection").message().to_string();
-        assert!(message.contains(expected), "{call}: {message}");
+        let failure = QueryFailure::from(error);
+        let client = failure.client_message();
+        for named in [format!("{role} column '{field}'"), format!("has Arrow type `{actual}`")] {
+            assert!(client.contains(&named), "{call}: {client}");
+        }
+        let typed = failure.algeon_error().expect("typed rejection");
+        let code =
+            if expected.is_empty() { ErrorCode::RequiredGpuOperationUnsupported } else { ErrorCode::UnsupportedType };
+        assert_eq!((typed.code(), typed.fact_value("reason")), (code, Some(reason)), "{call}");
+        let function_name = call.split('(').next().unwrap();
+        let Some(ClientDetail::RelationField {
+            function_name: rejecting_function,
+            relation_role,
+            field: rejected_field,
+            actual_type,
+            expected_types,
+            precision_loss_possible,
+        }) = typed.client_detail()
+        else {
+            panic!("{call}: {typed:?}")
+        };
+        assert_eq!((*rejecting_function, *relation_role, rejected_field.as_str()), (function_name, role, field));
+        assert_eq!(
+            (actual_type, expected_types, precision_loss_possible),
+            (&Some(actual), &expected, &lossy),
+            "{call}"
+        );
+        assert_eq!(typed.message().contains("can change its values"), lossy == Some(true), "{call}");
+    }
+}
+
+/// `gpu_validate_call` applies the conversions of SQL planning to the
+/// registered relation, and locates a rejected field.
+#[tokio::test]
+async fn cugraph_validation_applies_the_type_rules_of_sql_planning() {
+    let ctx = integer_vertex_context();
+    let columns = |weight: DataType, edge_id: DataType| {
+        [("src", DataType::Int32), ("dst", DataType::Int32), ("weight", weight), ("edge_id", edge_id)]
+    };
+    register_table(&ctx, "narrow_weight", &columns(DataType::Int16, DataType::Int32));
+    register_table(&ctx, "wide_weight", &columns(DataType::Int64, DataType::Int32));
+    register_table(&ctx, "text_weight", &columns(DataType::Utf8, DataType::Int32));
+    register_table(
+        &ctx,
+        "text_vertices",
+        &[("src", DataType::Utf8), ("dst", DataType::Utf8), ("edge_id", DataType::Int64)],
+    );
+    // No edge ID is accepted beside text vertices, so no type is listed.
+    let call = json!({"relations": {"edges": {"table": "text_vertices"}}, "options": {"source_vertex": "a"}});
+    let batch =
+        collect(&ctx, &format!("SELECT details_json FROM {GPU_VALIDATE_CALL_FUNCTION}('cugraph_bfs', '{call}')")).await;
+    let details: Value = serde_json::from_str(&text(&batch, "details_json", 0).unwrap()).unwrap();
+    assert_eq!((&details["field"], &details["actual_type"]), (&json!("edge_id"), &json!("Int64")), "{details}");
+    assert!(details.get("expected_types").is_none(), "{details}");
+    ctx.sql("CREATE VIEW literal_weight AS SELECT src, dst, 1 AS weight FROM edges_i32")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    for (table, vertex_type) in [
+        ("narrow_weight", Some("Int32")),
+        ("edges_wide_id", Some("Int64")),
+        ("wide_weight", None),
+        ("text_weight", None),
+        ("literal_weight", None),
+    ] {
+        let sql = format!("SELECT * FROM cugraph_sssp(edges => (SELECT * FROM {table}), source_vertex => 1)");
+        let planned = ctx.state().create_logical_plan(&sql).await;
+        assert_eq!(planned.is_ok(), vertex_type.is_some(), "{table}");
+        let call = json!({"relations": {"edges": {"table": table}}, "options": {"source_vertex": 1}});
+        let batch =
+            collect(&ctx, &format!("SELECT * FROM {GPU_VALIDATE_CALL_FUNCTION}('cugraph_sssp', '{call}')")).await;
+        assert_eq!(text(&batch, "error_code", 0).is_none(), vertex_type.is_some(), "{table}");
+        if let Some(vertex_type) = vertex_type {
+            let schema: Value = serde_json::from_str(&text(&batch, "output_schema_json", 0).unwrap()).unwrap();
+            assert_eq!(schema["fields"][0]["data_type"], vertex_type, "{table}");
+            let plan = planned.unwrap();
+            assert_eq!(plan.schema().field(0).data_type().to_string(), vertex_type, "{table}");
+        } else {
+            let details: Value = serde_json::from_str(&text(&batch, "details_json", 0).unwrap()).unwrap();
+            assert_eq!(details["path"], "relations.edges.fields.weight");
+            assert_eq!(details["field"], "weight");
+            assert_eq!(details["expected_types"], json!(["Float32", "Float64"]));
+            if table == "text_weight" {
+                // Whether a cast changes a value has no answer, and no cast
+                // makes text a weight in every query.
+                for unknown in ["precision_loss_possible", "remedy_code", "remedy_kind", "remedy"] {
+                    assert!(details.get(unknown).is_none(), "{details}");
+                }
+                continue;
+            }
+            assert_eq!(details["actual_type"], "Int64");
+            assert_eq!(details["precision_loss_possible"], true);
+            assert_eq!(details["remedy_code"], "cast_to_double");
+            assert_eq!(details["remedy_kind"], "user_action");
+            assert_eq!(details["remedy"], "Cast the input column to DOUBLE if precision loss is acceptable.");
+        }
     }
 }

@@ -12,7 +12,7 @@ use super::{
     Field, FilterNode, GpuDataFrame, GpuFilteredJoinBuildHandle, GpuHashJoinBuildHandle, GpuResidentInputMap,
     GpuResidentSource, JoinNode, JoinOutputColumn, JoinSide, JoinType, LimitNode, LimitSpec, LocalParquetSource,
     MemoryControlPolicy, NodeId, NullAwareAntiProbe, ProjectionNode, QueryError, QueryErrorCode, QueryOutput,
-    QueryPlan, Result, RetryFacts, SortNode, SourceChunk, SourceChunkBatch, SourceChunkPlanningPolicy,
+    QueryPlan, ResidualInput, Result, RetryFacts, SortNode, SourceChunk, SourceChunkBatch, SourceChunkPlanningPolicy,
     SourceTaskMemoryModel, VectorSearchInputs, aggregate_spec_has_avg, aggregate_spec_requires_whole_input,
     annotate_source_chunk_batching_reasons, attach_budget_token_failure_facts, bounded_invariant_violation,
     budgeted_value, cast_count_output_columns_with_budget, cudf_query_error, dataframe_cross_join_options,
@@ -31,9 +31,10 @@ use super::{
     prepare_aggregate_input_frame, prepare_datafusion_exact_host_aggregate_input_frame, probe_side,
     projected_input_columns, projected_output_columns, projection_regexp_replace_prepare, read_gpu_resident_source,
     read_literal_batch_source, record_batch_memory_size, reorder_projected_cross_join_output, residual_input_columns,
-    select_join_input, should_execute_datafusion_exact_floating_statistical_aggregate, side_metric,
-    source::record_bounded_parquet_source_metrics, topk_candidate_rows, upload_datafusion_exact_host_aggregate_output,
-    validate_aggregate_output_names, validate_executable_join_subset, validate_local_parquet_source,
+    right_divisor_columns, select_join_input, should_execute_datafusion_exact_floating_statistical_aggregate,
+    side_metric, source::record_bounded_parquet_source_metrics, topk_candidate_rows,
+    upload_datafusion_exact_host_aggregate_output, validate_aggregate_output_names, validate_executable_join_subset,
+    validate_local_parquet_source,
 };
 #[cfg(feature = "cugraph")]
 use super::{edge_null_filter, execute_graph_algorithm_sanitized};

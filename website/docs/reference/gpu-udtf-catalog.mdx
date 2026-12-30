@@ -83,7 +83,7 @@ FROM gpu_validate_call(
   'cuvs_kmeans',
   '{
     "relations":{"input":{"table":"embedding_vectors"}},
-    "options":{"n_clusters":8}
+    "options":{"n_clusters":8,"metric":"sqeuclidean"}
   }'
 );
 ```
@@ -98,7 +98,7 @@ as a temporary view first.
 | Column | Type | Meaning |
 | --- | --- | --- |
 | `valid` | `Boolean` | Whether the call is valid in this session. |
-| `error_code` | `Utf8` | Stable reason code of the first problem, null when valid. |
+| `error_code` | `Utf8` | Stable [reason code](./error-codes.mdx#call-reasons) of the first problem, null when valid. |
 | `message` | `Utf8` | `valid`, or every detected problem's message joined by `; `. |
 | `function_name` | `Utf8` | Canonical name, or the unresolved requested name. |
 | `relations_resolved` | `Boolean` | Whether every required relation resolved. |
@@ -111,10 +111,27 @@ An unknown UDTF or an invalid call returns one row with `valid=false`. An
 unavailable UDTF reports its `unavailable_reason` before anything else.
 Otherwise the row lists, from one pass, every unresolved relation, every
 option error and the relation schema errors that do not depend on a rejected
-option. `error_code` and `details_json` describe the first. A check that depends on a rejected option,
+option. `error_code` and `details_json` describe the first. When there are more,
+`details_json.other_problems` is an array with the `error_code`, the `message`
+and the locator of each. A check that depends on a rejected option,
 such as a required option that failed its own check, runs once that option is
-valid. `details_json` locates the first problem with `path` and, when present,
-`argument`, `relation_role` and `field`.
+valid. `details_json` has these fields for the first problem. One without a value
+is absent.
+
+| Field | Meaning |
+| --- | --- |
+| `path` | The place in the envelope, such as `options.metric`. |
+| `argument`, `relation_role`, `field` | The option, the relation and the column. |
+| `required_option` | The option that the call needs for its inputs. |
+| `actual_type` | The Arrow type of the column. |
+| `expected_types` | For cuGraph, the types to cast the column to. |
+| `expected_type` | For cuVS and cuML, the accepted types as text. |
+| `precision_loss_possible` | `true` if a cast to at least one of `expected_types` can change a value and `false` if none can. Absent if no type is accepted or the column is not numeric. |
+| `remedy_code`, `remedy_kind`, `remedy` | The code, the kind and the sentence of a change that is right for every call with this problem, as in the [coverage report](./gpu-coverage-report.mdx#remedies-for-rejected-calls). |
+
+`data_types` in `relation_roles_json` lists the types a column is accepted by,
+whatever its values. A field's `description` states an exception that depends on
+the value.
 
 A table function whose name starts with `cugraph_`, `cuvs_`, `cuml_` or
 `gpu_` but names no installed function fails planning with `object_not_found`.

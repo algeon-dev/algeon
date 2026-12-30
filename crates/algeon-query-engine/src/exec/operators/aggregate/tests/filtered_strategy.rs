@@ -226,6 +226,61 @@ fn filtered_global_strategy_rejects_large_median_state() {
     );
 }
 
+/// A first or last value copies its argument at one row, so its filter masks a row position. Calls
+/// with the same condition share the masked column, however wide their arguments are.
+#[test]
+fn filtered_first_and_last_values_are_charged_for_the_positions_they_share() {
+    const ROWS: u64 = 1_000_000;
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int32, false),
+        Field::new("value", DataType::Decimal128(38, 2), true),
+        Field::new("text", DataType::Utf8, true),
+        Field::new("flag", DataType::Boolean, true),
+        Field::new("number", DataType::Int32, false),
+    ]));
+    let select = |function, argument: &str, index: usize| {
+        AggregateExpr::new(function, Expr::column(argument), format!("a{index}"))
+            .with_filter(Some(Expr::column("flag")))
+    };
+    let calls = [
+        select(AggregateFunction::FirstValue, "value", 0),
+        select(AggregateFunction::LastValue, "value", 1),
+        select(AggregateFunction::FirstValue, "text", 2),
+        select(AggregateFunction::FirstValue, "text", 3).with_filter(None),
+    ];
+    let numbered = select(AggregateFunction::LastValue, "text", 4).with_row_position(Some(Expr::column("number")));
+    let shared = calls.to_vec();
+    let with_number = calls.iter().cloned().chain([numbered]).collect::<Vec<_>>();
+    // The Int32 position of every row, the masked one, and the masked Int64 that holds a number.
+    for (exprs, value_bytes, masks) in [(shared, 8 * ROWS, 1), (with_number, 16 * ROWS, 2)] {
+        // Half of this budget holds the input with the positions, but not with a masked argument
+        // for each call.
+        let budget = 128 * ROWS;
+        let global = select_filtered_global_aggregate_strategy(
+            &AggregateSpec::new(Vec::new(), exprs.clone()),
+            &schema,
+            ROWS,
+            budget,
+            AggregateExecutionStage::Single,
+        )
+        .unwrap();
+        let grouped = select_filtered_grouped_aggregate_strategy(
+            &AggregateSpec::new(vec![Expr::column("key")], exprs),
+            &schema,
+            ROWS,
+            budget,
+            AggregateExecutionStage::Single,
+        )
+        .unwrap();
+        for facts in [&global.decision.facts, &grouped.decision.facts] {
+            let fact = |name| facts.get(name).and_then(|value| value.parse::<u64>().ok()).unwrap();
+            assert_eq!(fact("filtered_input_value_bytes"), value_bytes);
+            assert_eq!(fact("filtered_input_predicate_bytes"), masks * ROWS);
+        }
+        assert!(!global.use_segmented && !grouped.use_segmented);
+    }
+}
+
 #[test]
 fn filtered_global_segmented_failure_records_error_budget_progress_and_partial_evidence() {
     let (schema, spec) = filtered_global_q09_like_spec(15);

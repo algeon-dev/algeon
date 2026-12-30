@@ -29,7 +29,9 @@ pub(in crate::exec) fn partial_global_aggregate_spec(spec: &AggregateSpec) -> Ag
                 AggregateFunction::Median
                 | AggregateFunction::Percentile
                 | AggregateFunction::ArrayAgg
-                | AggregateFunction::StringAgg => {
+                | AggregateFunction::StringAgg
+                | AggregateFunction::FirstValue
+                | AggregateFunction::LastValue => {
                     unreachable!("a whole-group aggregate does not have a native global partial/final state")
                 },
                 AggregateFunction::Count | AggregateFunction::NUnique => {
@@ -76,7 +78,9 @@ pub(in crate::exec) fn partial_global_aggregate_output_schema(
             AggregateFunction::Median
             | AggregateFunction::Percentile
             | AggregateFunction::ArrayAgg
-            | AggregateFunction::StringAgg => {
+            | AggregateFunction::StringAgg
+            | AggregateFunction::FirstValue
+            | AggregateFunction::LastValue => {
                 return Err(QueryError::new(
                     QueryErrorCode::UnsupportedOperator,
                     "query_engine.global_aggregate.state_schema",
@@ -135,7 +139,9 @@ pub(in crate::exec) fn final_global_aggregate_spec(spec: &AggregateSpec) -> Aggr
                 AggregateFunction::Median
                 | AggregateFunction::Percentile
                 | AggregateFunction::ArrayAgg
-                | AggregateFunction::StringAgg => {
+                | AggregateFunction::StringAgg
+                | AggregateFunction::FirstValue
+                | AggregateFunction::LastValue => {
                     unreachable!("a whole-group aggregate does not have a native global final-merge state")
                 },
                 AggregateFunction::StddevSamp

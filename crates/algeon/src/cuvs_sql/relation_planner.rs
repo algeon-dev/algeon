@@ -71,6 +71,10 @@ impl GpuFunctionCallSite for CuvsCallSite {
         invalid_option(self.operation, reason, Some(option), message)
     }
 
+    fn relation_role(&self, input: usize) -> Option<&'static str> {
+        dense_relation_function(self.operation).role(input)
+    }
+
     fn shapes_result(&self, option: &str) -> bool {
         dense_relation_function(self.operation).names_passthrough_columns(option)
             || self.operation.descriptor().output_fields.iter().any(|field| field.repeats == Some(option))

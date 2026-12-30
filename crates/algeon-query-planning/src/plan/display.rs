@@ -507,7 +507,8 @@ fn format_aggregate_exprs(expressions: &[AggregateExpr]) -> String {
             .map(|expr| {
                 let distinct = if expr.distinct { "DISTINCT " } else { "" };
                 let filter = expr.filter.as_ref().map(|filter| format!(" FILTER ({filter})")).unwrap_or_default();
-                format!("{:?}({distinct}{}){filter} AS {}", expr.function, expr.expr, expr.alias)
+                let position = expr.row_position.as_ref().map(|position| format!(" BY {position}")).unwrap_or_default();
+                format!("{:?}({distinct}{}){position}{filter} AS {}", expr.function, expr.expr, expr.alias)
             })
             .collect::<Vec<_>>()
             .join(",")

@@ -50,7 +50,10 @@ use super::{
 };
 use crate::{
     capability::CapabilityReason,
-    native::{lower_physical_plan_to_native, scan_predicate_exactly_matches_filter},
+    native::{
+        lower_physical_plan_to_native, reads_rows_in_reverse, scan_applies_its_own_predicate,
+        scan_predicate_exactly_matches_filter,
+    },
     native_exec::NativeExecutionConfig,
     physical_plan::DataFusionCpuBoundaryExec,
     report::{CandidateOutcome, NotSupportedDetail, PlanBlocker, PlanningReport},
@@ -279,9 +282,13 @@ fn scan_without_filter_predicate(
     filter: &FilterExec,
     child: &Arc<dyn ExecutionPlan>,
 ) -> Option<Arc<dyn ExecutionPlan>> {
-    let (file_scan, parquet_source) =
-        child.downcast_ref::<DataSourceExec>()?.downcast_to_file_source::<ParquetSource>()?;
-    if !scan_predicate_exactly_matches_filter(parquet_source, Some(filter)) {
+    let scan = child.downcast_ref::<DataSourceExec>()?;
+    let (file_scan, parquet_source) = scan.downcast_to_file_source::<ParquetSource>()?;
+    // A new source reads forward.
+    if reads_rows_in_reverse(parquet_source)
+        || scan_applies_its_own_predicate(scan, filter)
+        || !scan_predicate_exactly_matches_filter(parquet_source, Some(filter))
+    {
         return None;
     }
     let mut source = ParquetSource::new(parquet_source.table_schema().clone())

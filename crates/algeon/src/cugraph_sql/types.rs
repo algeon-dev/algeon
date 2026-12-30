@@ -8,8 +8,15 @@ use query_planning::plan::{
     GraphKCoreDegreeType as NativeGraphKCoreDegreeType, GraphSsspSource as NativeGraphSsspSource,
 };
 
-use super::{plan, registry::CugraphAlgorithm};
-use crate::error::{Error, ErrorCode, Result};
+use super::{
+    CugraphRelationRole,
+    error::{VERTEX_DTYPE_MISMATCH, unsupported_column_type},
+    plan,
+    registry::CugraphAlgorithm,
+};
+use crate::error::Result;
+#[cfg(feature = "cugraph")]
+use crate::error::{Error, ErrorCode};
 
 pub(crate) const CUGRAPH_EDGE_SOURCE_COLUMN: &str = "src";
 pub(crate) const CUGRAPH_EDGE_DESTINATION_COLUMN: &str = "dst";
@@ -130,6 +137,7 @@ impl CugraphAlgorithmSpec {
         }
     }
 
+    #[cfg(feature = "cugraph")]
     pub(crate) fn validate_logical_edge_id_capability(&self, logical_mapping: bool) -> Result<()> {
         if !logical_mapping {
             return Ok(());
@@ -817,11 +825,15 @@ impl CugraphVertexIdDomain {
         matches!(self, Self::StringLogical)
     }
 
-    pub(crate) const fn label(&self) -> &'static str {
+    /// Every domain, in the order the catalog lists their types.
+    pub(crate) const ALL: [Self; 3] = [Self::Int32, Self::Int64, Self::StringLogical];
+
+    /// Vertex dtypes that can join a call whose edges have this domain. A call
+    /// that mixes the two integer types reads both as `Int64`.
+    pub(crate) const fn compatible_dtypes(&self) -> &'static [DataType] {
         match self {
-            Self::Int32 => "Int32",
-            Self::Int64 => "Int64",
-            Self::StringLogical => "Arrow string",
+            Self::Int32 | Self::Int64 => &NUMERIC_VERTEX_DTYPES,
+            Self::StringLogical => &STRING_VERTEX_DTYPES,
         }
     }
 
@@ -860,70 +872,41 @@ pub(crate) fn vertex_id_domain_for_call(
         },
         _ => None,
     };
-    if selector_is_string == Some(true) {
-        if !is_string_vertex_dtype(src_type) {
-            return Err(unsupported_vertex_dtype_error(format!(
-                "cuGraph {} string vertex selector requires a string source column, found {src_type:?}",
-                algorithm.function_name()
-            )));
+    let (accepted, requirement) = match selector_is_string {
+        Some(true) => (STRING_VERTEX_DTYPES.to_vec(), " because the call selects vertices by string"),
+        Some(false) => (NUMERIC_VERTEX_DTYPES.to_vec(), " because the call selects vertices by integer"),
+        None => (supported_vertex_dtypes(), ""),
+    };
+    let endpoint_error = |field, actual: &DataType, accepted: &[DataType], requirement| {
+        let reason = vertex_type_rejection(actual);
+        let role = CugraphRelationRole::Edges.as_str();
+        unsupported_column_type(algorithm, role, field, actual, accepted, reason, requirement)
+    };
+    for (field, data_type) in [(CUGRAPH_EDGE_SOURCE_COLUMN, src_type), (CUGRAPH_EDGE_DESTINATION_COLUMN, dst_type)] {
+        if !accepted.contains(data_type) {
+            return Err(endpoint_error(field, data_type, &accepted, requirement));
         }
-        if !is_string_vertex_dtype(dst_type) {
-            return Err(unsupported_vertex_dtype_error(format!(
-                "cuGraph {} string vertex selector requires a string destination column, found {dst_type:?}",
-                algorithm.function_name()
-            )));
-        }
-        return Ok(CugraphVertexIdDomain::StringLogical);
     }
-
-    if selector_is_string == Some(false) && (is_string_vertex_dtype(src_type) || is_string_vertex_dtype(dst_type)) {
-        return Err(vertex_dtype_mismatch_error(format!(
-            "cuGraph {} numeric vertex selector requires Int32 or Int64 edge columns, found source={src_type:?}, destination={dst_type:?}",
-            algorithm.function_name()
-        )));
-    }
-
-    if is_string_vertex_dtype(src_type) || is_string_vertex_dtype(dst_type) {
-        if !is_string_vertex_dtype(src_type) || !is_string_vertex_dtype(dst_type) {
-            return Err(vertex_dtype_mismatch_error(format!(
-                "cuGraph {} logical string vertex mapping requires string source and destination columns, found source={src_type:?}, destination={dst_type:?}",
-                algorithm.function_name()
-            )));
-        }
-        return Ok(CugraphVertexIdDomain::StringLogical);
-    }
-
-    if selector_is_string == Some(true) {
-        return Err(vertex_dtype_mismatch_error(format!(
-            "cuGraph {} string vertex selector requires string edge columns, found source={src_type:?}, destination={dst_type:?}",
-            algorithm.function_name()
-        )));
-    }
-
-    if !is_numeric_vertex_dtype(src_type) {
-        return Err(unsupported_vertex_dtype_error(format!(
-            "cuGraph {} source column has unsupported dtype {src_type:?}; supported vertex types: {}",
-            algorithm.function_name(),
-            supported_vertex_types().join(", ")
-        )));
-    }
-    if !is_numeric_vertex_dtype(dst_type) {
-        return Err(unsupported_vertex_dtype_error(format!(
-            "cuGraph {} destination column has unsupported dtype {dst_type:?}; supported vertex types: {}",
-            algorithm.function_name(),
-            supported_vertex_types().join(", ")
-        )));
-    }
-    if src_type != dst_type {
-        return Err(vertex_dtype_mismatch_error(
-            "cuGraph source and destination columns must have the same numeric vertex dtype",
+    let domain = match src_type {
+        DataType::Int32 => CugraphVertexIdDomain::Int32,
+        DataType::Int64 => CugraphVertexIdDomain::Int64,
+        _ => CugraphVertexIdDomain::StringLogical,
+    };
+    if !domain.accepts(dst_type) {
+        return Err(endpoint_error(
+            CUGRAPH_EDGE_DESTINATION_COLUMN,
+            dst_type,
+            domain.compatible_dtypes(),
+            " to match column 'src'",
         ));
     }
-    match src_type {
-        DataType::Int32 => Ok(CugraphVertexIdDomain::Int32),
-        DataType::Int64 => Ok(CugraphVertexIdDomain::Int64),
-        _ => unreachable!("numeric vertex dtype checked above"),
-    }
+    Ok(domain)
+}
+
+/// The `reason` of a vertex column whose type the call does not accept: another
+/// call can accept the type, or none does.
+pub(crate) fn vertex_type_rejection(actual: &DataType) -> &'static str {
+    if supported_vertex_dtypes().contains(actual) { VERTEX_DTYPE_MISMATCH } else { "unsupported_vertex_dtype" }
 }
 
 /// Arrow dtypes of vertex columns that cuGraph indexes as integer vertex IDs.
@@ -937,63 +920,9 @@ pub(crate) fn is_numeric_vertex_dtype(data_type: &DataType) -> bool {
     NUMERIC_VERTEX_DTYPES.contains(data_type)
 }
 
-/// Every vertex dtype a cuGraph call accepts, numeric first, as Arrow type
-/// names.
-pub(crate) fn supported_vertex_types() -> Vec<String> {
-    NUMERIC_VERTEX_DTYPES.iter().chain(&STRING_VERTEX_DTYPES).map(|data_type| format!("{data_type:?}")).collect()
-}
-
-/// Validates the static schema contract for an explicit-pair similarity
-/// relation after the caller resolves it from the catalog.
-pub(crate) fn validate_similarity_pair_table_schema(
-    _table: &CugraphVertexPairTable,
-    schema: &SchemaRef,
-    vertex_domain: &CugraphVertexIdDomain,
-) -> Result<()> {
-    let first = schema.field_with_name(CUGRAPH_FIRST_VERTEX_COLUMN).map_err(|_| {
-        missing_column_error("cuGraph vertex-pair child is missing canonical first vertex column 'first'")
-    })?;
-    let second = schema.field_with_name(CUGRAPH_SECOND_VERTEX_COLUMN).map_err(|_| {
-        missing_column_error("cuGraph vertex-pair child is missing canonical second vertex column 'second'")
-    })?;
-
-    let both_in_logical_string_domain = vertex_domain.is_string_logical()
-        && vertex_domain.accepts(first.data_type())
-        && vertex_domain.accepts(second.data_type());
-    if first.data_type() != second.data_type() && !both_in_logical_string_domain {
-        return Err(vertex_dtype_mismatch_error(format!(
-            "cuGraph vertex-pair columns 'first' and 'second' must have the same dtype, found {:?} and {:?}",
-            first.data_type(),
-            second.data_type(),
-        )));
-    }
-    if !vertex_domain.accepts(first.data_type()) {
-        return Err(vertex_dtype_mismatch_error(format!(
-            "cuGraph vertex-pair first vertex column 'first' must have dtype {}",
-            vertex_domain.label(),
-        )));
-    }
-    if !vertex_domain.accepts(second.data_type()) {
-        return Err(vertex_dtype_mismatch_error(format!(
-            "cuGraph vertex-pair second vertex column 'second' must have dtype {}",
-            vertex_domain.label(),
-        )));
-    }
-    Ok(())
-}
-
-fn unsupported_vertex_dtype_error(message: impl Into<String>) -> Error {
-    Error::new(ErrorCode::UnsupportedType, "algeon_datafusion.cugraph_sql.vertex_id_type", message)
-        .with_fact("reason", "unsupported_vertex_dtype")
-}
-
-fn missing_column_error(message: impl Into<String>) -> Error {
-    Error::new(ErrorCode::FieldNotFound, "algeon_datafusion.cugraph_sql.vertex_pair_schema", message)
-}
-
-fn vertex_dtype_mismatch_error(message: impl Into<String>) -> Error {
-    Error::new(ErrorCode::InvalidExecutionPlan, "algeon_datafusion.cugraph_sql.vertex_id_type", message)
-        .with_fact("reason", "vertex_dtype_mismatch")
+/// Every vertex dtype a cuGraph call accepts, numeric first.
+pub(crate) fn supported_vertex_dtypes() -> Vec<DataType> {
+    NUMERIC_VERTEX_DTYPES.into_iter().chain(STRING_VERTEX_DTYPES).collect()
 }
 
 pub(crate) fn is_string_vertex_dtype(data_type: &DataType) -> bool {

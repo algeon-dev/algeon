@@ -36,18 +36,143 @@ also map `Int64` IDs. Both require at most 2,147,483,647 distinct vertices.
 
 ## Vertex id width
 
-If the vertex columns of a call mix `Int32` and `Int64`, Algeon casts the
-`Int32` columns to `Int64`, and the result has `Int64` vertices. This includes
-the columns of side inputs such as `sources` or `vertex_pairs`.
+If the vertex and `edge_id` columns of a call mix `Int32` and `Int64`, Algeon
+casts the `Int32` columns to `Int64`, and the result has `Int64` vertices. This
+includes the columns of side inputs such as `sources` or `vertex_pairs`. A call
+with only `Int32` IDs returns `Int32` vertices.
 
-`edge_id` must have the vertex type. `Int32` edge IDs are cast together with
-the vertices. `Int64` edge IDs with only `Int32` vertices fail, so cast `src`
-and `dst` to `BIGINT`.
+`edge_id` needs integer vertices. For the two functions that map `Int64`
+vertices, all of `src`, `dst` and `edge_id` must be `Int32`.
 
 Algeon can use `Int32` internally when the graph and all supplied IDs fit.
 The SQL result keeps the declared vertex type. See
 [reproducibility](../design/gpu-table-functions.mdx#reproducibility) for
 results that can vary between runs.
+
+## Weight and value types {/* #weight-types */}
+
+`weight` and the `value` of `personalization` can be `FLOAT`, `DOUBLE` or an
+integer of at most 32 bits. Algeon casts the integers to `DOUBLE`, which
+represents each of them exactly.
+
+`DOUBLE` cannot represent every `BIGINT`, so a `BIGINT` column fails, and so
+does `COUNT(*)`. If rounding above 2<sup>53</sup> is acceptable, cast it:
+
+```sql
+SELECT *
+FROM cugraph_pagerank(
+  edges => (
+    SELECT buyer AS src, seller AS dst, CAST(COUNT(*) AS DOUBLE) AS weight
+    FROM purchases
+    GROUP BY buyer, seller
+  )
+);
+```
+
+An integer literal such as `1 AS value` is a `BIGINT` too. A column needs no cast
+if every value is an integer literal that `DOUBLE` represents exactly. The
+literals can be in a select list, in `VALUES` or in each branch of a `UNION` or
+`UNION ALL`, and can pass through a subquery, a CTE, `WHERE`, `DISTINCT`,
+`ORDER BY` or `LIMIT`. Cast the column if they come from a table or a view, or
+pass through a join, `UNNEST` or `GROUP BY`. Always cast `DECIMAL` columns.
+
+`cugraph_personalized_pagerank` reads the `value` column in the type of the edge
+weights: `FLOAT` for `FLOAT` weights or no weight, otherwise `DOUBLE`. As `FLOAT`,
+integers above 2<sup>24</sup> can be rounded.
+
+The other numeric side-input columns, such as `mass` in
+[ForceAtlas2](./udtfs/layout/cugraph_force_atlas2.mdx), must be `FLOAT`.
+
+### Weight range {/* #weight-range */}
+
+Some functions reject a weight that they give no result for. The call fails with
+`graph_input_invalid`. Algeon checks the weights after it resolves duplicate
+edges.
+
+| Function | Rejected weights |
+| --- | --- |
+| PageRank, personalized PageRank | Negative, NaN or infinite, a sum too large for the type of the column, a `FLOAT` weight above 2^64 (about `1.8e19`), or a weight above zero and below the smallest normal number of the type |
+| Sorensen | Negative, NaN or infinite, a sum too large for the type of the column, or a weight above zero and below the smallest normal number of the type |
+| Jaccard, overlap | As for Sorensen, and a weight equal to the smallest normal number of the type |
+| Cosine | Negative, NaN or infinite, a sum of squares too large for the type of the column, such as `FLOAT` weights of `1e20`, or a weight above zero whose square is below the smallest normal number of the type |
+| ForceAtlas2 | Negative, NaN or infinite, or a sum too large for the type of the column |
+| SSSP | Negative or NaN, all zero, or [too far apart](#sssp-weights) |
+
+The smallest normal number is about `1.2e-38` for `FLOAT` and `2.2e-308` for
+`DOUBLE`. For cosine, the smallest weight above zero is about `1.1e-19` for
+`FLOAT` and `1.5e-154` for `DOUBLE`. With smaller weights, the sums in cuGraph
+lose digits or become zero, and the scores can be wrong. The same happens in
+PageRank if it divides a score by a very large `FLOAT` weight. Cast `FLOAT`
+weights to `DOUBLE`, or multiply or divide every weight by the same number. The
+scores stay the same.
+
+With `duplicate_edges => 'sum'`, finite weights of either sign whose sum can be
+too large for the type of the column in some row order fail the call for every
+function in the table and for `cugraph_minimum_spanning_tree`. The error names a
+change to make, such as a cast to `DOUBLE`.
+
+`cugraph_minimum_spanning_tree` accepts every weight, but with
+`duplicate_edges => 'sum'` the edges of one pair cannot have the weights
+`Infinity` and `-Infinity`, which have no sum.
+ForceAtlas2 with `edge_weight_influence => 0` and the other functions ignore the
+column.
+
+The `value` of `personalization` cannot be negative, NaN or infinite, and at
+least one value must be above zero. Only the ratios of the values matter. Algeon
+scales them before it converts them to the type of the edge weights, so very
+small and very large values keep their ratios.
+
+ForceAtlas2 computes in `FLOAT` for weights of either type. If a position it
+returns is not finite, the call fails. Very large weights, a large
+`edge_weight_influence`, or a `mass`, `mobility` or initial position that is very
+large or not finite can cause this. Divide every weight by the same number, and
+pass finite attributes of moderate size.
+
+### SSSP run time {/* #sssp-weights */}
+
+SSSP visits vertices in order of distance, in steps of 32 times the mean weight
+divided by the mean number of edges per vertex. Its run time grows with the
+largest distance divided by the length of a step, and with the number of edges on
+the longest path.
+
+A search ends after at most 524,288 steps. In a test with one RTX PRO 6000, all
+of them took about 35 seconds when most steps found no vertex. A long path takes
+extra time for each of its edges: a search along a path of 200,000 edges took 99
+seconds.
+
+The steps can be shorter than the formula says, because cuGraph rounds when it
+adds the weights. Algeon therefore counts on fewer steps of the full length:
+about 508,000 for `DOUBLE` weights and for small graphs. For `FLOAT` weights, the
+number falls as the edges increase, to about 486,000 at 100 million edges. With
+`renumber => false`, one thread can add all the weights, and the number is about
+254,000 at 16.8 million edges.
+
+These steps cover a certain distance. The call fails if a vertex that it has to
+report is at that distance or farther. If an edge has a very large weight such as
+`1e9` to mean "no road", leave the edge out, lower the weight, or set `cutoff`.
+The error message states the largest `cutoff` that the search can reach.
+
+A heavy edge that the search does not need causes no error, for example an edge
+that no path from the source reaches. If a vertex that has a path from the source
+got no distance, a `cutoff` beyond the last step or an infinite weight can also be
+the cause. Algeon cannot tell which, and the call fails.
+
+Without a `weight` column, every edge costs 1 and the same limit applies. It can
+only affect a graph with more than 16 million edges, or more than 10 million with
+`renumber => false`. Use `cugraph_bfs` for such a graph, which returns the same
+distances as integers.
+
+An edge with an infinite weight counts as no edge. The call fails if the
+distance of a reachable vertex is too large for the type of the weights. The
+largest value of the type counts as too large, because the result uses it for
+vertices without a path.
+
+The call also fails if the mean weight or the length of a step is zero or less
+than four times the [smallest normal number](#weight-range) of the type, or if a
+`FLOAT` weight is above zero but smaller than that number. The steps could then
+have no length. For `FLOAT` weights with `renumber => false` and more than 15
+million edges, the factor of four grows with the number of edges. The error
+message names a change to make.
 
 ## Construction options
 
@@ -143,16 +268,33 @@ FROM cugraph_louvain(
 );
 ```
 
+Read the fields on the `CugraphAlgoExec` line. The nodes around it print
+`edge_normalize_inserted` for their own plans.
+
 Check `construction_policy` and `duplicate_edges` first. With `raw_libcugraph`,
 `duplicate_edges=unchecked`. With `python_cugraph`,
 `edge_normalize_inserted=false` means the input already meets the rules.
 `distinct_edge_pairs=true` means each `(src, dst)` occurs at most once. The
 planner can prove this when the endpoints contain all keys of a completed
-`GROUP BY` or cover a declared non-null unique key. A fixed integer offset or
-signed integer negation preserves such a key. An aggregated weight such as
+`GROUP BY` or cover a declared non-null unique key. A fixed integer offset,
+signed integer negation or a cast from `INT` to `BIGINT` preserves such a key. An aggregated weight such as
 `MIN(weight) AS weight` leaves endpoint uniqueness intact. Weighted inputs still
-use normalization to drop rows with missing weights, and undirected inputs
-need separate evidence that reverse edges are already present.
+use normalization to drop rows with missing weights.
+
+An undirected input also needs both directions of every edge. The planner can
+prove this for a union of the edges and their swap:
+
+```sql
+SELECT src, dst FROM likes
+UNION
+SELECT dst, src FROM likes
+```
+
+Both branches must read the same Parquet or in-memory table without a `LIMIT`. In
+the execution modes `native_required` and `native_preferred`, both can have the
+same `WHERE`. In `functions_only`, a `WHERE` can prevent the proof, and the query
+then does the extra normalization. An `edge_id` column prevents the proof,
+because the two directions can have different IDs.
 
 ## Reuse algorithm results
 

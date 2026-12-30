@@ -11,7 +11,7 @@ use arrow::{
         Int32Array, Int64Array, StringArray,
     },
     compute::{cast, concat_batches},
-    datatypes::{Float32Type, Float64Type, TimeUnit},
+    datatypes::{Float32Type, Float64Type, Int32Type, TimeUnit},
 };
 use cudf::{
     testing,
@@ -643,7 +643,13 @@ async fn native_runtime_checked_failures_fail_the_query_like_cpu() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-async fn assert_native_fails_like_cpu(path: &std::path::Path, name: &str, sql: &str) {
+/// How both engines failed a query, beyond the error code [`assert_native_fails_like_cpu`] checks.
+struct QueryFailure {
+    cpu: String,
+    native_cudf_code: Option<String>,
+}
+
+async fn assert_native_fails_like_cpu(path: &std::path::Path, name: &str, sql: &str) -> QueryFailure {
     let cpu_plan = sql_plan(path, SessionConfig::new(), sql).await;
     let cpu_error = collect(cpu_plan, Arc::new(TaskContext::default())).await.expect_err(name);
 
@@ -658,6 +664,10 @@ async fn assert_native_fails_like_cpu(path: &std::path::Path, name: &str, sql: &
     );
     if matches!(name, "float-cast-nan" | "float-cast-infinity" | "float-cast-huge") {
         assert_eq!(algeon_error.fact_value("cudf_code"), Some("ValueOutOfRange"));
+    }
+    QueryFailure {
+        cpu: cpu_error.to_string(),
+        native_cudf_code: algeon_error.fact_value("cudf_code").map(str::to_string),
     }
 }
 
@@ -1061,6 +1071,18 @@ async fn native_runtime_logical_operators_skip_the_right_operand_on_rows_the_lef
             "SELECT row_id FROM bench WHERE den <> 0 AND num / den > 1 AND big / den > 0 ORDER BY row_id",
         ),
         ("decimal-guard-in-filter", "SELECT row_id FROM bench WHERE rate <> 0 AND amount / rate > 1 ORDER BY row_id"),
+        ("power-guard-in-and", "SELECT row_id FROM bench WHERE den <> 0 AND POWER(den, -1) > 0.1 ORDER BY row_id"),
+        ("power-guard-in-or", "SELECT row_id FROM bench WHERE den = 0 OR POWER(den, -1) > 0.1 ORDER BY row_id"),
+        (
+            "nested-power-guards",
+            "SELECT row_id FROM bench WHERE den <> 0 AND (num < 0 OR POWER(den, -1) > 0.1) ORDER BY row_id",
+        ),
+        (
+            "power-guards-in-projection",
+            "SELECT row_id, den <> 0 AND POWER(den, -1) > 0.1 AS and_guard, \
+             den = 0 OR CASE WHEN num > 0 THEN POWER(den, -num) ELSE 0 END > 0.1 AS or_guard \
+             FROM bench ORDER BY row_id",
+        ),
     ] {
         assert_native_matches_cpu(&path, name, sql).await;
     }
@@ -1314,6 +1336,48 @@ fn scalar_expressions_cases_4() {
                 .build()
                 .expect("case runtime")
                 .block_on(native_runtime_logical_operators_skip_the_right_operand_on_rows_the_left_operand_decides())
+        }),
+        ("native_runtime_power_matches_cpu_ieee_results", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(native_runtime_power_matches_cpu_ieee_results())
+        }),
+        ("native_runtime_power_is_exact_where_float64_represents_the_result", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(native_runtime_power_is_exact_where_float64_represents_the_result())
+        }),
+        ("native_runtime_power_with_a_negative_exponent_is_correctly_rounded", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(native_runtime_power_with_a_negative_exponent_is_correctly_rounded())
+        }),
+        ("native_runtime_rounded_power_stays_within_its_error_bound", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(native_runtime_rounded_power_stays_within_its_error_bound())
+        }),
+        ("native_runtime_power_of_zero_to_a_negative_exponent_fails_like_cpu", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(native_runtime_power_of_zero_to_a_negative_exponent_fails_like_cpu())
+        }),
+        ("native_runtime_guarded_power_matches_cpu", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(native_runtime_guarded_power_matches_cpu())
         }),
         ("native_runtime_aggregate_filters_limit_where_arguments_are_checked", || {
             TestRuntimeBuilder::new_current_thread()
@@ -2092,6 +2156,461 @@ async fn native_runtime_temporal_unit_casts_truncate_and_fail_like_cpu() {
         ("date-to-nanoseconds", "SELECT row_id, CAST(CAST(day AS TIMESTAMP(9)) AS BIGINT) AS day_ns FROM bench"),
     ] {
         assert_native_fails_like_cpu(&path, name, sql).await;
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The bases and exponents that `POWER` treats separately: both zeros, one, negative values, infinities, NaN and
+/// NULL. A zero base with a negative exponent fails the query, so the fixture leaves those pairs out.
+fn write_power_input_parquet(path: &std::path::Path) {
+    const BASES: [Option<f64>; 12] = [
+        Some(2.5),
+        Some(-2.5),
+        Some(-8.0),
+        Some(0.3),
+        Some(1.0),
+        Some(-1.0),
+        Some(0.0),
+        Some(-0.0),
+        Some(f64::INFINITY),
+        Some(f64::NEG_INFINITY),
+        Some(f64::NAN),
+        None,
+    ];
+    const EXPONENTS: [Option<f64>; 14] = [
+        Some(0.0),
+        Some(-0.0),
+        Some(1.0),
+        Some(2.0),
+        Some(3.0),
+        Some(0.5),
+        Some(1.0 / 3.0),
+        Some(-1.0),
+        Some(-2.0),
+        Some(-0.5),
+        Some(f64::INFINITY),
+        Some(f64::NEG_INFINITY),
+        Some(f64::NAN),
+        None,
+    ];
+    let pairs = BASES
+        .iter()
+        .flat_map(|base| EXPONENTS.iter().map(move |exponent| (*base, *exponent)))
+        .filter(|(base, exponent)| {
+            *base != Some(0.0) || exponent.is_none_or(|exponent| exponent >= 0.0 || exponent.is_nan())
+        })
+        .collect::<Vec<_>>();
+    let rows = 0..i32::try_from(pairs.len()).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("row_id", DataType::Int32, false),
+        Field::new("base", DataType::Float64, true),
+        Field::new("exponent", DataType::Float64, true),
+        Field::new("small", DataType::Int32, false),
+        Field::new("wide", DataType::Int64, false),
+        Field::new("narrow", DataType::Float32, false),
+        Field::new("amount", DataType::Decimal128(12, 2), false),
+    ]));
+    // `small` runs over -5..=5 and `wide` over 0..=3.
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int32Array::from_iter_values(rows.clone())),
+            Arc::new(Float64Array::from_iter(pairs.iter().map(|(base, _)| *base))),
+            Arc::new(Float64Array::from_iter(pairs.iter().map(|(_, exponent)| *exponent))),
+            Arc::new(Int32Array::from_iter_values(rows.clone().map(|row| row % 11 - 5))),
+            Arc::new(Int64Array::from_iter_values(rows.clone().map(|row| i64::from(row % 4)))),
+            Arc::new(Float32Array::from_iter_values(rows.clone().map(|row| row as f32 / 7.0))),
+            Arc::new(
+                Decimal128Array::from_iter_values(rows.map(|row| i128::from(row) * 37 - 2_000))
+                    .with_precision_and_scale(12, 2)
+                    .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+/// How far a native `POWER` may be from DataFusion's where `Float64` does not represent the result: 2 units in the
+/// last place for the CUDA `pow`, and 1 for the `pow` of the host's C library.
+const POWER_ULPS: u64 = 3;
+
+/// NULL, NaN, zeros and infinities must match exactly, and other values to `max_ulps` units in the last place.
+fn power_values_match(expected: Option<f64>, actual: Option<f64>, max_ulps: u64) -> bool {
+    match (expected, actual) {
+        (Some(expected), Some(actual)) => {
+            expected.to_bits() == actual.to_bits()
+                || (expected.is_nan() && actual.is_nan())
+                || (expected.is_finite()
+                    && actual.is_finite()
+                    && expected.is_sign_positive() == actual.is_sign_positive()
+                    && expected.to_bits().abs_diff(actual.to_bits()) <= max_ulps)
+        },
+        (expected, actual) => expected.is_none() && actual.is_none(),
+    }
+}
+
+/// Runs `sql` on both engines and compares its columns, `Float64` ones with [`power_values_match`]. Returns
+/// DataFusion's result and the native one.
+async fn assert_native_power_matches_cpu(
+    path: &std::path::Path,
+    name: &str,
+    sql: &str,
+    max_ulps: u64,
+) -> (RecordBatch, RecordBatch) {
+    let cpu_batches = cpu_sql_output(path, sql).await;
+    let optimization = optimize_with_pruning_template(sql_plan(path, SessionConfig::new(), sql).await);
+    assert_eq!(optimization.report.selected_count(), 1, "{name} outcomes={:?}", optimization.report.outcomes());
+    assert_algeon_native_exec(&optimization.plan, name);
+    let native_batches = collect(Arc::clone(&optimization.plan), Arc::new(TaskContext::default()))
+        .await
+        .unwrap_or_else(|error| panic!("{name}: native execution failed where DataFusion succeeds: {error}"));
+
+    let cpu = concat_batches(&cpu_batches[0].schema(), &cpu_batches).unwrap();
+    let native = concat_batches(&native_batches[0].schema(), &native_batches).unwrap();
+    assert!(cpu.num_rows() > 0, "{name} must exercise output rows");
+    assert_eq!(cpu.num_rows(), native.num_rows(), "{name}");
+    for (column, field) in cpu.schema().fields().iter().enumerate() {
+        let label = format!("{name} column {}", field.name());
+        assert_eq!(field.data_type(), native.schema().field(column).data_type(), "{label}");
+        if field.data_type() != &DataType::Float64 {
+            assert_eq!(cpu.column(column).as_ref(), native.column(column).as_ref(), "{label}");
+            continue;
+        }
+        let expected = float_values(cpu.column(column).as_ref());
+        let actual = float_values(native.column(column).as_ref());
+        for (row, (expected, actual)) in expected.into_iter().zip(actual).enumerate() {
+            assert!(
+                power_values_match(expected, actual, max_ulps),
+                "{label} row {row}: cpu={expected:?} native={actual:?}"
+            );
+        }
+    }
+    (cpu, native)
+}
+
+async fn native_runtime_power_matches_cpu_ieee_results() {
+    let dir = unique_temp_dir("algeon-datafusion-native-runtime-power");
+    let path = dir.join("input.parquet");
+    write_power_input_parquet(&path);
+
+    let (cpu, _) = assert_native_power_matches_cpu(
+        &path,
+        "column-operands",
+        "SELECT row_id, base, exponent, POWER(base, exponent) AS value FROM bench ORDER BY row_id",
+        POWER_ULPS,
+    )
+    .await;
+    // The edges DataFusion 56.1 defines, so a change in its results shows up here rather than on both sides.
+    let [bases, exponents, values] = [1, 2, 3].map(|column| float_values(cpu.column(column).as_ref()));
+    let cpu_value = |base: f64, exponent: f64| {
+        let same = |left: Option<f64>, right: f64| left.is_some_and(|left| left.to_bits() == right.to_bits());
+        let row = (0..values.len()).find(|row| same(bases[*row], base) && same(exponents[*row], exponent)).unwrap();
+        values[row].unwrap()
+    };
+    assert!(cpu_value(-8.0, 1.0 / 3.0).is_nan(), "a negative base with a fractional exponent");
+    assert_eq!(cpu_value(f64::NAN, 0.0), 1.0);
+    assert_eq!(cpu_value(1.0, f64::NAN), 1.0);
+    assert!(cpu_value(0.0, f64::NAN).is_nan(), "a NaN exponent is not negative");
+    assert_eq!(cpu_value(0.0, -0.0), 1.0, "a negative zero exponent is not negative");
+    assert_eq!(cpu_value(f64::NEG_INFINITY, 3.0), f64::NEG_INFINITY);
+    assert_eq!(cpu_value(f64::NEG_INFINITY, 2.0), f64::INFINITY);
+    assert_eq!(cpu_value(-1.0, f64::INFINITY), 1.0);
+    assert!(
+        bases
+            .iter()
+            .zip(&exponents)
+            .zip(&values)
+            .all(|((base, exponent), value)| { value.is_none() == (base.is_none() || exponent.is_none()) }),
+        "only a NULL operand gives NULL"
+    );
+
+    for (name, sql) in [
+        (
+            "constant-exponent",
+            "SELECT row_id, POW(base, 2) AS square, POWER(base, 0.5) AS root, POW(base, 0) AS zeroth, \
+             POWER(base, 1) AS first, POWER(base, CAST('NaN' AS DOUBLE)) AS nan FROM bench ORDER BY row_id",
+        ),
+        (
+            "constant-base",
+            "SELECT row_id, POWER(2, exponent) AS two, POW(-2.5, exponent) AS negative, POWER(1, exponent) AS one \
+             FROM bench ORDER BY row_id",
+        ),
+        (
+            "coerced-arguments",
+            "SELECT row_id, POWER(small, wide) AS ints, POWER(narrow, small + 5) AS mixed, \
+             POW(amount, 2) AS dec_square, POWER(wide, amount - amount) AS dec_exponent FROM bench ORDER BY row_id",
+        ),
+        ("filter", "SELECT row_id FROM bench WHERE POWER(small, 2) > 5 ORDER BY row_id"),
+        (
+            "aggregate",
+            "SELECT wide, SUM(POWER(small, 2)) AS s, MAX(POW(small, 3)) AS m FROM bench GROUP BY wide ORDER BY wide",
+        ),
+    ] {
+        assert_native_power_matches_cpu(&path, name, sql, POWER_ULPS).await;
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn write_power_pairs(path: &std::path::Path, pairs: &[(f64, f64)]) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("row_id", DataType::Int32, false),
+        Field::new("base", DataType::Float64, false),
+        Field::new("exponent", DataType::Float64, false),
+    ]));
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Int32Array::from_iter_values(0..i32::try_from(pairs.len()).unwrap())),
+        Arc::new(Float64Array::from_iter_values(pairs.iter().map(|(base, _)| *base))),
+        Arc::new(Float64Array::from_iter_values(pairs.iter().map(|(_, exponent)| *exponent))),
+    ];
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+    let mut writer = ArrowWriter::try_new(File::create(path).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+}
+
+/// The operands and results of powers that `Float64` represents and that are not 0, 1 or -1. A base with an exponent
+/// `steps / 2^depth` is formed as `t^(2^depth)`, and its power as `t^steps`.
+fn representable_powers() -> Vec<(f64, f64, f64)> {
+    let two_to = |exponent: i32| {
+        // `powi` would round twice among the subnormals.
+        if exponent >= -1022 {
+            f64::from_bits(u64::try_from(exponent + 1023).unwrap() << 52)
+        } else {
+            f64::from_bits(1 << (exponent + 1074))
+        }
+    };
+    let representable = -1074..=1023;
+    let mut powers = Vec::new();
+    // Every power of two as the base. 2^-1024 has the smallest exponent, 1 / 1024.
+    for depth in 0..=10 {
+        let parts = 1 << depth;
+        for binary in representable.clone().filter(|binary| *binary != 0 && binary % parts == 0) {
+            let root: i32 = binary / parts;
+            for steps in -1074 / root.abs()..=1074 / root.abs() {
+                if steps == 0 || (depth > 0 && steps % 2 == 0) || !representable.contains(&(root * steps)) {
+                    continue;
+                }
+                let (base, exponent, power) =
+                    (two_to(binary), f64::from(steps) / f64::from(parts), two_to(root * steps));
+                powers.push((base, exponent, power));
+                if depth == 0 {
+                    powers.push((-base, exponent, if steps % 2 == 0 { power } else { -power }));
+                }
+            }
+        }
+    }
+    // Every other integral `t` up to 300000 with every exponent whose base and power are below 2^128.
+    let is_float = |value: u128| value >> value.trailing_zeros() < 1 << 53;
+    for integer in (3..=300_000_u128).filter(|integer| !integer.is_power_of_two()) {
+        for depth in 0..=5 {
+            let Some(base) = integer.checked_pow(1 << depth).filter(|base| is_float(*base)) else {
+                break;
+            };
+            for steps in (1_u32..).step_by(if depth == 0 { 1 } else { 2 }) {
+                let Some(power) = integer.checked_pow(steps).filter(|power| is_float(*power)) else {
+                    break;
+                };
+                if (depth, steps) != (0, 1) {
+                    powers.push((base as f64, f64::from(steps) / f64::from(1 << depth), power as f64));
+                }
+            }
+        }
+    }
+    powers
+}
+
+/// A cast to an integer, `FLOOR`, `=` or a group key tells a result from its neighbour, so these results must have the
+/// same bits as DataFusion's, with an exponent per row and with a literal one.
+async fn native_runtime_power_is_exact_where_float64_represents_the_result() {
+    let dir = unique_temp_dir("algeon-datafusion-native-runtime-exact-power");
+    let path = dir.join("input.parquet");
+    let powers = representable_powers();
+    write_power_pairs(&path, &powers.iter().map(|(base, exponent, _)| (*base, *exponent)).collect::<Vec<_>>());
+
+    let all = "SELECT row_id, POWER(base, exponent) AS value FROM bench ORDER BY row_id";
+    let (cpu, _) = assert_native_power_matches_cpu(&path, "column-exponent", all, 0).await;
+    let expected = Float64Array::from_iter_values(powers.iter().map(|(_, _, power)| *power));
+    assert_eq!(cpu.column(1).as_ref(), &expected as &dyn Array, "DataFusion's results are exact");
+
+    for exponent in [
+        "1", "2", "3", "4", "5", "7", "11", "-1", "-2", "-3", "-8", "0.5", "1.5", "2.5", "-0.5", "-1.5", "0.25",
+        "0.75", "1.25", "-0.25", "0.125", "0.375",
+    ] {
+        let sql = format!(
+            "SELECT row_id, POWER(base, {exponent}) AS value FROM bench WHERE exponent = {exponent} ORDER BY row_id"
+        );
+        assert_native_power_matches_cpu(&path, exponent, &sql, 0).await;
+    }
+    for base in ["2", "10"] {
+        let sql =
+            format!("SELECT row_id, POWER({base}, exponent) AS value FROM bench WHERE base = {base} ORDER BY row_id");
+        assert_native_power_matches_cpu(&path, base, &sql, 0).await;
+    }
+
+    // `Float64` represents the squares and the cubes up to 208063. The larger cubes are rounded once.
+    let integers = (0..=300_000).map(|integer| (f64::from(integer), 2.0)).collect::<Vec<_>>();
+    write_power_pairs(&path, &integers);
+    let squares = "SELECT row_id, POWER(row_id, 2) AS literal, POWER(base, exponent) AS value, \
+                   CAST(POWER(row_id, 2) AS BIGINT) AS whole FROM bench ORDER BY row_id";
+    assert_native_power_matches_cpu(&path, "squares", squares, 0).await;
+    let cubes = "SELECT row_id, POWER(row_id, 3) AS literal, POWER(base, exponent + 1) AS value FROM bench";
+    let exact = format!("{cubes} WHERE row_id <= 208063 ORDER BY row_id");
+    assert_native_power_matches_cpu(&path, "cubes", &exact, 0).await;
+    let rounded = format!("{cubes} WHERE row_id > 208063 ORDER BY row_id");
+    assert_native_power_matches_cpu(&path, "rounded-cubes", &rounded, 1).await;
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Where the positive power is a `Float64`, IEEE division rounds its reciprocal correctly. DataFusion's `pow` misses
+/// some of these results by a unit in the last place, so the native values are compared with the reciprocals.
+async fn native_runtime_power_with_a_negative_exponent_is_correctly_rounded() {
+    let dir = unique_temp_dir("algeon-datafusion-native-runtime-reciprocal-power");
+    let path = dir.join("input.parquet");
+    // The parser rounds each decimal correctly without a division.
+    let decimals = (1..=22).map(|digits| (10.0, -f64::from(digits), format!("1e-{digits}").parse::<f64>().unwrap()));
+    let reciprocals = representable_powers()
+        .into_iter()
+        .filter(|(base, exponent, _)| *exponent > 0.0 && *base <= 1e12 && base.fract() == 0.0)
+        .map(|(base, exponent, power)| (base, -exponent, 1.0 / power));
+    let powers = decimals.chain(reciprocals).collect::<Vec<_>>();
+    write_power_pairs(&path, &powers.iter().map(|(base, exponent, _)| (*base, *exponent)).collect::<Vec<_>>());
+
+    let all = "SELECT row_id, POWER(base, exponent) AS value FROM bench ORDER BY row_id";
+    let (_, native) = assert_native_power_matches_cpu(&path, "column-exponent", all, 1).await;
+    let expected = Float64Array::from_iter_values(powers.iter().map(|(_, _, power)| *power));
+    assert_eq!(native.column(1).as_ref(), &expected as &dyn Array);
+
+    for exponent in ["-1", "-2", "-3", "-0.5", "-1.5", "-0.25"] {
+        let sql = format!(
+            "SELECT row_id, POWER(base, {exponent}) AS value FROM bench WHERE exponent = {exponent} ORDER BY row_id"
+        );
+        let (_, native) = assert_native_power_matches_cpu(&path, exponent, &sql, 1).await;
+        let rows = native.column(0).as_primitive::<Int32Type>().values();
+        for (row, value) in rows.iter().zip(float_values(native.column(1).as_ref())) {
+            let (base, _, expected) = powers[usize::try_from(*row).unwrap()];
+            assert_eq!(value.map(f64::to_bits), Some(expected.to_bits()), "{base}^{exponent}");
+        }
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A product of rounded factors drifts from the result by more than the bound, most of all for a base near one.
+async fn native_runtime_rounded_power_stays_within_its_error_bound() {
+    let dir = unique_temp_dir("algeon-datafusion-native-runtime-rounded-power");
+    let path = dir.join("input.parquet");
+    let pairs = (0..400_000_u64)
+        .map(|row| {
+            // SplitMix64, so that every run reads the same operands.
+            let mut bits = row.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            bits = (bits ^ (bits >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            bits ^= bits >> 31;
+            let fraction = f64::from_bits((1023 << 52) | (bits >> 12));
+            let steps = f64::from((bits & 0xFFF) as i32 - 2048);
+            match row % 4 {
+                // Within one part in 256 of one, with exponents up to 1024.
+                0 => (1.0 + (fraction - 1.5) / 128.0, steps / 2.0),
+                // Results over the whole range, zeros, subnormal values and infinities included.
+                1 => (fraction * f64::from(1 << (bits & 7)), steps / 2.0),
+                2 => (if bits & 1 == 0 { fraction } else { -fraction }, (steps / 64.0).trunc()),
+                // Exponents that are no small binary fraction.
+                _ => (fraction * 3.0, steps / 100.0),
+            }
+        })
+        .collect::<Vec<_>>();
+    write_power_pairs(&path, &pairs);
+
+    let all = "SELECT row_id, POWER(base, exponent) AS value FROM bench ORDER BY row_id";
+    let (cpu, _) = assert_native_power_matches_cpu(&path, "column-exponent", all, POWER_ULPS).await;
+    let values = float_values(cpu.column(1).as_ref());
+    for (range, holds) in [
+        ("infinite", (|value| value == f64::INFINITY) as fn(f64) -> bool),
+        ("zero", |value| value == 0.0),
+        ("subnormal", f64::is_subnormal),
+    ] {
+        assert!(values.iter().flatten().any(|value| holds(*value)), "no result is {range}");
+    }
+    for exponent in ["2", "3", "4", "5", "17", "63.5", "-1", "-2", "-3", "-33", "0.5", "-0.5", "1.5", "0.3"] {
+        let sql = format!("SELECT row_id, POWER(base, {exponent}) AS value FROM bench ORDER BY row_id");
+        assert_native_power_matches_cpu(&path, exponent, &sql, POWER_ULPS).await;
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+async fn native_runtime_power_of_zero_to_a_negative_exponent_fails_like_cpu() {
+    // `small` is zero on every eleventh row, and `base` holds both zeros.
+    let dir = unique_temp_dir("algeon-datafusion-native-runtime-power-failures");
+    let path = dir.join("input.parquet");
+    write_power_input_parquet(&path);
+
+    for (name, sql) in [
+        ("integer-base-column", "SELECT row_id, POWER(small, -1) AS v FROM bench"),
+        ("pow-alias", "SELECT row_id, POW(small, -0.5) AS v FROM bench"),
+        ("column-exponent", "SELECT row_id, POWER(small, wide - 3) AS v FROM bench"),
+        ("negative-zero-base", "SELECT row_id, POWER(base, -1) AS v FROM bench WHERE row_id >= 94"),
+        ("negative-infinite-exponent", "SELECT row_id, POWER(small, CAST('-Infinity' AS DOUBLE)) AS v FROM bench"),
+        ("constant-zero-base", "SELECT row_id, POWER(0, small) AS v FROM bench"),
+        ("decimal-base", "SELECT row_id, POWER(amount - amount, -1) AS v FROM bench"),
+        ("filter", "SELECT row_id FROM bench WHERE POWER(small, -1) > 0.1"),
+        ("aggregate", "SELECT SUM(POW(small, -1)) AS s FROM bench"),
+        ("selected-by-the-guard", "SELECT row_id, CASE WHEN small <= 0 THEN POWER(small, -1) END AS v FROM bench"),
+        ("kept-by-the-filter", "SELECT SUM(POW(small, -1)) FILTER (WHERE small <= 0) AS s FROM bench"),
+    ] {
+        let failure = assert_native_fails_like_cpu(&path, name, sql).await;
+        assert!(failure.cpu.contains("zero raised to a negative power is undefined"), "{name}: {}", failure.cpu);
+        assert_eq!(failure.native_cudf_code.as_deref(), Some("DivisionByZero"), "{name}");
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+async fn native_runtime_guarded_power_matches_cpu() {
+    let dir = unique_temp_dir("algeon-datafusion-native-runtime-guarded-power");
+    let path = dir.join("input.parquet");
+    write_power_input_parquet(&path);
+
+    for (name, sql) in [
+        ("then", "SELECT row_id, CASE WHEN small <> 0 THEN POWER(small, -1) END AS v FROM bench ORDER BY row_id"),
+        ("else", "SELECT row_id, CASE WHEN small = 0 THEN 0 ELSE POW(small, -1) END AS v FROM bench ORDER BY row_id"),
+        (
+            "column-exponent",
+            "SELECT row_id, CASE WHEN small <> 0 OR wide = 3 THEN POWER(small, wide - 3) END AS v FROM bench \
+             ORDER BY row_id",
+        ),
+        (
+            "constant-base",
+            "SELECT row_id, CASE WHEN small >= 0 THEN POWER(0, small) END AS v FROM bench ORDER BY row_id",
+        ),
+        (
+            "nested-case",
+            "SELECT row_id, CASE WHEN wide > 0 THEN CASE WHEN small <> 0 THEN POWER(small, -wide) ELSE -1 END \
+             ELSE POWER(wide + 1, -1) END AS v FROM bench ORDER BY row_id",
+        ),
+        (
+            "power-of-a-power",
+            "SELECT row_id, CASE WHEN small <> 0 THEN POWER(POWER(small, -1), -2) END AS v FROM bench ORDER BY row_id",
+        ),
+        ("both-zeros", "SELECT row_id, CASE WHEN base <> 0 THEN POWER(base, -1) END AS v FROM bench ORDER BY row_id"),
+        ("aggregate-filter", "SELECT MIN(POW(small, -1)) FILTER (WHERE small <> 0) AS s FROM bench"),
+        (
+            "grouped-aggregate-filter",
+            "SELECT wide, MIN(POW(small, -2)) FILTER (WHERE small <> 0) AS s, COUNT(*) AS n FROM bench \
+             GROUP BY wide ORDER BY wide",
+        ),
+        (
+            "case-in-an-aggregate-filter",
+            "SELECT MIN(CASE WHEN wide > 1 THEN POW(small, -2) ELSE 1 END) FILTER (WHERE small <> 0) AS s FROM bench",
+        ),
+    ] {
+        assert_native_power_matches_cpu(&path, name, sql, POWER_ULPS).await;
     }
 
     fs::remove_dir_all(dir).unwrap();

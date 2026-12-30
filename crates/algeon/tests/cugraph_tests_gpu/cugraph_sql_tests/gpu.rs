@@ -1448,6 +1448,69 @@ fn gpu_cases_1() {
                 .expect("case runtime")
                 .block_on(cugraph_sql_gpu_mixed_integer_vertex_ids_match_explicit_casts())
         }),
+        ("cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores())
+        }),
+        ("cugraph_sql_gpu_reverse_edge_proof_keeps_the_scores", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_reverse_edge_proof_keeps_the_scores())
+        }),
+        ("cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm())
+        }),
+        ("cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input())
+        }),
+        ("cugraph_sql_gpu_sssp_ends_and_misses_no_reachable_vertex", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_sssp_ends_and_misses_no_reachable_vertex())
+        }),
+        ("cugraph_sql_gpu_scores_do_not_depend_on_the_size_of_the_weights", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_scores_do_not_depend_on_the_size_of_the_weights())
+        }),
+        ("cugraph_sql_gpu_personalization_values_out_of_range_fail", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_personalization_values_out_of_range_fail())
+        }),
+        ("cugraph_sql_gpu_force_atlas2_rejects_positions_that_are_not_finite", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_force_atlas2_rejects_positions_that_are_not_finite())
+        }),
+        ("cugraph_sql_gpu_vertex_type_agrees_with_the_catalog", || {
+            TestRuntimeBuilder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("case runtime")
+                .block_on(cugraph_sql_gpu_vertex_type_agrees_with_the_catalog())
+        }),
     ]);
 }
 
@@ -1946,6 +2009,8 @@ async fn cugraph_sql_gpu_similarity_rejects_actual_null_pair_values() {
     assert_eq!(algeon.code(), ErrorCode::GraphInputInvalid);
     assert_eq!(algeon.fact_value("algorithm"), Some("jaccard"));
     assert_eq!(algeon.fact_value("input_role"), Some("vertex_pairs"));
+    let facts = ["function_name", "reason", "relation_role", "field"].map(|key| algeon.fact_value(key));
+    assert_eq!(facts, ["cugraph_jaccard", "null_value", "vertex_pairs", "first"].map(Some));
 }
 
 async fn cugraph_sql_gpu_similarity_executes_weighted_jaccard_for_nullable_int64_pairs() {
@@ -2223,10 +2288,23 @@ async fn cugraph_sql_gpu_mixed_integer_vertex_ids_match_explicit_casts() {
          vertex_pairs => (SELECT {a} AS first, b AS second FROM mixed WHERE b < 4)) ORDER BY first, second",
         "SELECT * FROM cugraph_minimum_spanning_tree(edges => (SELECT {a} AS src, b AS dst, w AS weight FROM mixed), \
          directed => false, duplicate_edges => 'sum') ORDER BY src, dst",
+        // Only the edge ID is BIGINT.
+        "SELECT * FROM cugraph_bfs(edges => (SELECT {a} AS src, {a} + CAST(1 AS INT) AS dst, b AS edge_id FROM mixed), \
+         source_vertex => 0) ORDER BY vertex",
+        // Integer weights and values, whose order still selects the last edge.
+        "SELECT * FROM cugraph_sssp(edges => (SELECT {a} AS src, b AS dst, {w} AS weight FROM mixed ORDER BY src, weight), \
+         source_vertex => 0, duplicate_edges => 'last') ORDER BY vertex",
+        "SELECT * FROM cugraph_sssp(edges => (SELECT {a} AS src, b AS dst, {w} AS weight FROM mixed ORDER BY 1, 3 DESC), \
+         source_vertex => 0, duplicate_edges => 'last') ORDER BY vertex",
+        "SELECT * FROM cugraph_personalized_pagerank(edges => (SELECT {a} AS src, b AS dst, {w} AS weight FROM mixed), \
+         personalization => (SELECT CAST(1 AS INT) AS vertex, {one} AS value), duplicate_edges => 'sum') ORDER BY vertex",
     ] {
         let mut results = Vec::new();
-        for (a, id) in [("a", "id"), ("CAST(a AS BIGINT)", "CAST(id AS BIGINT)")] {
-            let sql = template.replace("{a}", a).replace("{id}", id);
+        for (a, id, w, one) in [
+            ("a", "id", "id", "1"),
+            ("CAST(a AS BIGINT)", "CAST(id AS BIGINT)", "CAST(id AS DOUBLE)", "CAST(1 AS DOUBLE)"),
+        ] {
+            let sql = template.replace("{a}", a).replace("{id}", id).replace("{w}", w).replace("{one}", one);
             let physical = ctx.sql(&sql).await.expect(&sql).create_physical_plan().await.expect(&sql);
             let graph = find_cugraph_algo_exec(physical.as_ref()).expect("expected a cuGraph operator");
             assert!(
@@ -2240,6 +2318,1127 @@ async fn cugraph_sql_gpu_mixed_integer_vertex_ids_match_explicit_casts() {
         assert_eq!(results[0].column(0).data_type(), &DataType::Int64, "{template}");
         assert!(results[0].num_rows() > 0, "{template}");
         assert_eq!(results[0], results[1], "{template}");
+    }
+}
+
+/// Widening the endpoints of distinct or symmetric edges leaves the same
+/// normalization steps in the plan as edges of one width, and the same scores.
+async fn cugraph_sql_gpu_widened_edges_keep_the_dedupe_plan_and_scores() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("narrow.parquet");
+    let batch = RecordBatch::try_from_iter([
+        ("src", Arc::new(Int32Array::from(vec![0, 1, 1, 2, 3])) as ArrayRef),
+        ("dst", Arc::new(Int32Array::from(vec![1, 2, 2, 3, 0])) as ArrayRef),
+    ])
+    .unwrap();
+    let mut writer = ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    ctx.register_parquet("narrow", path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+
+    let distinct = "SELECT DISTINCT src, dst FROM narrow";
+    let symmetric = "SELECT src, dst FROM (SELECT src, dst FROM narrow UNION ALL \
+                     SELECT dst AS src, src AS dst FROM narrow) AS e GROUP BY src, dst";
+    for (edges, directed, normalizes, distinct_pairs) in [
+        (distinct, true, false, true),
+        (distinct, false, true, true),
+        (symmetric, false, false, true),
+        ("SELECT src, dst FROM narrow", true, true, false),
+    ] {
+        let widened = format!("SELECT CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst FROM ({edges}) AS w");
+        let mut scores = Vec::new();
+        for (edges, vertex, output) in [
+            (edges, "INT", DataType::Int32),
+            (edges, "BIGINT", DataType::Int64),
+            (widened.as_str(), "BIGINT", DataType::Int64),
+        ] {
+            let sql = format!(
+                "SELECT * FROM cugraph_personalized_pagerank(edges => ({edges}), \
+                 personalization => (SELECT CAST(1 AS {vertex}) AS vertex, 1 AS value), directed => {directed}) \
+                 ORDER BY vertex"
+            );
+            let physical = ctx.sql(&sql).await.expect(&sql).create_physical_plan().await.expect(&sql);
+            let node = cugraph_node_display(physical.as_ref());
+            let facts = format!("edge_normalize_inserted={normalizes}, distinct_edge_pairs={distinct_pairs},");
+            assert!(node.contains(&facts), "{sql}: {node}");
+            let batches = collect(physical, ctx.task_ctx()).await.expect(&sql);
+            let batch = single_batch(&batches);
+            assert_eq!(batch.column(0).data_type(), &output, "{sql}");
+            scores.push(batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap().clone());
+        }
+        assert_eq!(scores[0].len(), 4);
+        for other in &scores[1..] {
+            for (left, right) in scores[0].iter().zip(other.iter()) {
+                assert!((left.unwrap() - right.unwrap()).abs() < 1e-9, "{edges}: {scores:?}");
+            }
+        }
+    }
+}
+
+/// A union of the edges and their swap that a `GROUP BY` or `UNION` makes
+/// distinct skips normalization and gives the results that normalization gives
+/// for the same edges. A union with a branch that reads other rows does not
+/// skip it. Such a union can lack the reverse of an edge, and its scores match
+/// those of its rows in a table of their own.
+async fn cugraph_sql_gpu_reverse_edge_proof_keeps_the_scores() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let dir = tempdir().unwrap();
+    // Asymmetric edges, partly symmetric edges, and duplicates with a self-loop
+    // and null endpoints.
+    for (table, src, dst) in [
+        ("asymmetric", vec![Some(0), Some(1), Some(2), Some(0)], vec![Some(1), Some(2), Some(3), Some(4)]),
+        (
+            "partial",
+            vec![Some(0), Some(1), Some(1), Some(3), Some(4)],
+            vec![Some(1), Some(0), Some(2), Some(1), Some(3)],
+        ),
+        (
+            "duplicates",
+            vec![Some(0), Some(0), Some(1), Some(2), Some(2), None, Some(3), None],
+            vec![Some(1), Some(1), Some(0), Some(2), Some(3), Some(1), None, None],
+        ),
+    ] {
+        let batch = RecordBatch::try_from_iter([
+            ("src", Arc::new(Int32Array::from(src)) as ArrayRef),
+            ("dst", Arc::new(Int32Array::from(dst)) as ArrayRef),
+        ])
+        .unwrap();
+        let path = dir.path().join(format!("{table}.parquet"));
+        let mut writer = ArrowWriter::try_new(fs::File::create(&path).unwrap(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        ctx.register_parquet(table, path.to_str().unwrap(), ParquetReadOptions::default()).await.unwrap();
+        let memory = MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap();
+        ctx.register_table(format!("memory_{table}"), Arc::new(memory)).unwrap();
+    }
+
+    // The rows of each function as a key and a value.
+    let functions = [
+        ("vertex, value", "pagerank"),
+        ("vertex, CAST(community AS DOUBLE) AS value", "louvain"),
+        ("vertex, CAST(component AS DOUBLE) AS value", "weakly_connected_components"),
+        ("10 * first + second AS vertex, similarity AS value", "jaccard"),
+    ];
+    let pagerank = &functions[..1];
+    let scores = async |edges: &str, normalizes: bool, functions: &[(&str, &str)]| {
+        let mut scores = Vec::<PageRankRow>::new();
+        for &(columns, function) in functions {
+            // PageRank has returned every vertex.
+            let options = if function == "jaccard" {
+                let vertices = scores.iter().map(|row| row.vertex).collect::<BTreeSet<_>>();
+                let pairs = vertices
+                    .iter()
+                    .flat_map(|first| vertices.iter().map(move |second| format!("({first}, {second})")))
+                    .collect::<Vec<_>>();
+                format!(
+                    ", vertex_pairs => (SELECT CAST(a AS INT) AS first, CAST(b AS INT) AS second \
+                     FROM (VALUES {}) AS p (a, b))",
+                    pairs.join(", ")
+                )
+            } else {
+                String::new()
+            };
+            let sql = format!(
+                "SELECT CAST(vertex AS BIGINT) AS vertex, value FROM (SELECT {columns} \
+                 FROM cugraph_{function}(edges => ({edges}), directed => false{options})) AS g ORDER BY vertex"
+            );
+            let physical = ctx.sql(&sql).await.expect(&sql).create_physical_plan().await.expect(&sql);
+            let node = cugraph_node_display(physical.as_ref());
+            assert!(node.contains(&format!("edge_normalize_inserted={normalizes},")), "{sql}: {node}");
+            let mut rows = pagerank_rows(&collect(physical, ctx.task_ctx()).await.expect(&sql));
+            if ["louvain", "weakly_connected_components"].contains(&function) {
+                // The number of a group is arbitrary, so its first vertex names it.
+                let groups = rows.clone();
+                for row in &mut rows {
+                    row.value = groups.iter().find(|other| other.value == row.value).unwrap().vertex as f64;
+                }
+            }
+            scores.extend(rows);
+        }
+        scores
+    };
+    for table in ["asymmetric", "partial", "duplicates"] {
+        for (table, functions) in [(table.to_owned(), functions.as_slice()), (format!("memory_{table}"), pagerank)] {
+            for (filter, functions) in [("", functions), (" WHERE src > 0", pagerank)] {
+                let forward = format!("SELECT src, dst FROM {table}{filter}");
+                let reverse = format!("SELECT dst AS src, src AS dst FROM {table}{filter}");
+                let expected = scores(&forward, true, functions).await;
+                assert!(expected.len() > 1, "{forward}");
+                for edges in [
+                    format!("SELECT src, dst FROM ({forward} UNION ALL {reverse}) AS e GROUP BY src, dst"),
+                    format!("{reverse} UNION {forward}"),
+                    format!(
+                        "SELECT DISTINCT CAST(src AS BIGINT) AS src, CAST(dst AS BIGINT) AS dst \
+                         FROM ({forward} UNION ALL {reverse}) AS e"
+                    ),
+                ] {
+                    assert_same_scores(&scores(&edges, false, functions).await, &expected, &edges);
+                }
+            }
+
+            for edges in [
+                format!("SELECT src, dst FROM {table} UNION SELECT dst, src FROM {table} WHERE src > 1"),
+                format!("SELECT src, dst FROM {table} WHERE dst > 1 UNION SELECT dst, src FROM {table} WHERE src > 1"),
+                format!("SELECT src, dst FROM {table} UNION SELECT src, dst FROM {table}"),
+            ] {
+                ctx.sql(&format!("CREATE OR REPLACE TABLE rows_of_union AS {edges}"))
+                    .await
+                    .unwrap()
+                    .collect()
+                    .await
+                    .unwrap();
+                let expected = scores("SELECT src, dst FROM rows_of_union", true, pagerank).await;
+                assert_same_scores(&scores(&edges, true, pagerank).await, &expected, &edges);
+            }
+        }
+    }
+}
+
+fn assert_same_scores(actual: &[PageRankRow], expected: &[PageRankRow], edges: &str) {
+    assert_eq!(actual.len(), expected.len(), "{edges}");
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert_eq!(actual.vertex, expected.vertex, "{edges}");
+        assert!((actual.value - expected.value).abs() < 1e-9, "{edges}: {} {}", actual.value, expected.value);
+    }
+}
+
+/// A weight that the function gives no result for fails the call before the
+/// algorithm starts. A literal weight fails like a column, and only when the
+/// relation has a row.
+async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let double = |values: Vec<f64>| Arc::new(Float64Array::from(values)) as ArrayRef;
+    let float = |values: Vec<f32>| Arc::new(Float32Array::from(values)) as ArrayRef;
+    for (table, weights) in [
+        ("negative", double(vec![1.0, 0.25, 0.5, -1.0, 2.0])),
+        ("negative_float", float(vec![1.0, 0.25, 0.5, -1.0, 2.0])),
+        ("nan", double(vec![1.0, 0.25, 0.5, f64::NAN, 2.0])),
+        ("infinite", double(vec![1.0, 0.25, 0.5, f64::INFINITY, 2.0])),
+        ("infinite_float", float(vec![1.0, 0.25, 0.5, f32::INFINITY, 2.0])),
+        ("zero", double(vec![0.0; 5])),
+        ("large", double(vec![1e308; 5])),
+        ("large_float", float(vec![3e38; 5])),
+        ("large_square", double(vec![1e200; 5])),
+        ("large_square_float", float(vec![1e20; 5])),
+    ] {
+        let batch = RecordBatch::try_from_iter([
+            ("src", Arc::new(Int32Array::from(vec![0, 0, 1, 2, 3])) as ArrayRef),
+            ("dst", Arc::new(Int32Array::from(vec![1, 2, 2, 3, 0])) as ArrayRef),
+            ("weight", weights),
+        ])
+        .unwrap();
+        ctx.register_table(table, Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap())).unwrap();
+    }
+    let run = async |function: &str, edges: &str, options: &str| {
+        let sql = format!("SELECT * FROM cugraph_{function}(edges => ({edges}){options})");
+        match ctx.sql(&sql).await.expect(&sql).collect().await {
+            Ok(batches) => Ok(batches.iter().map(RecordBatch::num_rows).sum::<usize>()),
+            Err(error) => Err(QueryFailure::from(error)),
+        }
+    };
+
+    const OUT_OF_RANGE: &str = "weight_out_of_range";
+    const FILTER_SIGN: &str = "filter out or transform the edges whose weight is negative or NaN";
+    const FILTER_INFINITE: &str = "filter out or transform the edges whose weight is infinite";
+    const TO_DOUBLE: &str = "cast the weight column to DOUBLE";
+    const SCALE: &str = "divide every weight by the same number";
+    let pairs = ", vertex_pairs => (SELECT src AS first, dst AS second FROM zero), directed => false";
+    for (function, options) in [
+        ("sssp", ", source_vertex => 0"),
+        ("pagerank", ""),
+        ("personalized_pagerank", ", personalization => (SELECT CAST(0 AS INT) AS vertex, 1 AS value)"),
+        ("force_atlas2", ", directed => false"),
+        ("jaccard", pairs),
+        ("sorensen", pairs),
+        ("overlap", pairs),
+        ("cosine", pairs),
+    ] {
+        // ForceAtlas2 computes in FLOAT for weights of either type.
+        let float_remedy = if function == "force_atlas2" { SCALE } else { TO_DOUBLE };
+        // Cosine is the only function that squares the weights.
+        let (double_rule, float_rule) = if function == "cosine" {
+            (
+                "weights whose sum of squares is too large for DOUBLE",
+                "weights whose sum of squares is too large for FLOAT",
+            )
+        } else if function == "sssp" {
+            (
+                "weights whose sum over a path is too large for DOUBLE",
+                "weights whose sum over a path is too large for FLOAT",
+            )
+        } else {
+            ("weights whose sum is too large for DOUBLE", "weights whose sum is too large for FLOAT")
+        };
+        for (edges, reason, rule, remedy) in [
+            ("SELECT * FROM negative", OUT_OF_RANGE, "a negative or NaN weight", FILTER_SIGN),
+            ("SELECT * FROM negative_float", OUT_OF_RANGE, "a negative or NaN weight", FILTER_SIGN),
+            ("SELECT * FROM nan", OUT_OF_RANGE, "a negative or NaN weight", FILTER_SIGN),
+            ("SELECT src, dst, -1 AS weight FROM zero", OUT_OF_RANGE, "a negative or NaN weight", FILTER_SIGN),
+            ("SELECT * FROM infinite", OUT_OF_RANGE, "an infinite weight", FILTER_INFINITE),
+            ("SELECT * FROM infinite_float", OUT_OF_RANGE, "an infinite weight", FILTER_INFINITE),
+            ("SELECT * FROM large", "weight_sum_overflow", double_rule, SCALE),
+            ("SELECT * FROM large_float", "weight_sum_overflow", float_rule, float_remedy),
+        ] {
+            let outcome = run(function, edges, options).await;
+            // An infinite weight is no edge for SSSP, which adds the weights of
+            // each path.
+            if function == "sssp" && remedy == FILTER_INFINITE {
+                assert!(outcome.is_ok_and(|rows| rows > 0), "{function} on {edges}");
+                continue;
+            }
+            assert_values_rejected(outcome, function, ("edges", "weight"), reason, rule, remedy);
+        }
+        let followed = if function == "force_atlas2" { "weight / 3e38" } else { "CAST(weight AS DOUBLE)" };
+        let followed = format!("SELECT src, dst, {followed} AS weight FROM large_float");
+        // The search of SSSP does not advance if every weight is zero.
+        let zero = (function != "sssp").then_some("SELECT * FROM zero");
+        for edges in zero.into_iter().chain([followed.as_str()]) {
+            assert!(run(function, edges, options).await.is_ok_and(|rows| rows > 0), "{function} on {edges}");
+        }
+    }
+
+    // The square of a weight overflows although the sum is finite.
+    for (edges, rule, remedy) in [
+        ("SELECT * FROM large_square", "weights whose sum of squares is too large for DOUBLE", SCALE),
+        ("SELECT * FROM large_square_float", "weights whose sum of squares is too large for FLOAT", TO_DOUBLE),
+    ] {
+        let outcome = run("cosine", edges, pairs).await;
+        assert_values_rejected(outcome, "cosine", ("edges", "weight"), "weight_sum_overflow", rule, remedy);
+    }
+    for (function, edges) in [
+        ("jaccard", "SELECT * FROM large_square_float"),
+        ("sorensen", "SELECT * FROM large_square_float"),
+        ("overlap", "SELECT * FROM large_square_float"),
+        ("cosine", "SELECT src, dst, CAST(weight AS DOUBLE) AS weight FROM large_square_float"),
+        ("cosine", "SELECT src, dst, weight / 1e200 AS weight FROM large_square"),
+    ] {
+        let sql = format!(
+            "SELECT count(*) FROM cugraph_{function}(edges => ({edges}){pairs}) WHERE similarity > 0 AND similarity < 1.1"
+        );
+        let batches = ctx.sql(&sql).await.unwrap().collect().await.expect(&sql);
+        assert_eq!(identity_value(single_batch(&batches).column(0), 0), 5, "{sql}");
+    }
+
+    // Duplicate edges are resolved before the check. A minimum spanning tree
+    // orders the weights, and an influence of zero ignores them.
+    let summed = "SELECT * FROM negative UNION ALL SELECT src, dst, CAST(3 AS DOUBLE) FROM negative";
+    let ignores_weight = ", directed => false, edge_weight_influence => 0.0";
+    for (function, edges, options) in [
+        ("sssp", summed, ", source_vertex => 0, duplicate_edges => 'sum'"),
+        ("minimum_spanning_tree", "SELECT * FROM negative", ", directed => false"),
+        ("force_atlas2", "SELECT * FROM negative", ignores_weight),
+        ("force_atlas2", "SELECT * FROM nan", ignores_weight),
+        ("force_atlas2", "SELECT * FROM infinite", ignores_weight),
+    ] {
+        assert!(run(function, edges, options).await.is_ok_and(|rows| rows > 0), "{function} on {edges}");
+    }
+    for weight in ["-1", "weight"] {
+        let edges = format!("SELECT src, dst, {weight} AS weight FROM negative WHERE src > 100");
+        assert_eq!(run("pagerank", &edges, "").await.unwrap(), 0, "{edges}");
+    }
+}
+
+/// Finite weights of duplicate edges whose sum is infinite fail every function
+/// that reads weights, and the remedy gives a call that runs. An infinite weight
+/// of the input is reported as such, or accepted.
+async fn cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let run = async |function: &str, edges: &str, options: &str| {
+        let sql = format!("SELECT * FROM cugraph_{function}(edges => ({edges}), duplicate_edges => 'sum'{options})");
+        match ctx.sql(&sql).await.expect(&sql).collect().await {
+            Ok(batches) => Ok(batches.iter().map(RecordBatch::num_rows).sum::<usize>()),
+            Err(error) => Err(QueryFailure::from(error)),
+        }
+    };
+    // Two edges share a pair, and `repeated` is the direction of the second one.
+    // The others have a weight that is not too small after a division.
+    let edges = |repeated: &str, large: &str, data_type: &str, weight: &str| {
+        let other = if data_type == "FLOAT" { "1e30" } else { "1e200" };
+        format!(
+            "SELECT src, dst, {weight} AS weight \
+             FROM (SELECT CAST(s AS INT) AS src, CAST(d AS INT) AS dst, CAST(w AS {data_type}) AS weight \
+                   FROM (VALUES (0, 1, '{large}'), ({repeated}, '{large}'), (1, 2, '{other}'), (2, 0, '{other}')) AS v (s, d, w))"
+        )
+    };
+
+    const TO_DOUBLE: &str = "cast the weight column to DOUBLE";
+    const SCALE: &str = "divide every weight by the same number";
+    let rule = |data_type: &str| format!("weights whose sum over duplicate edges is too large for {data_type}");
+    let pairs = ", vertex_pairs => (SELECT CAST(0 AS INT) AS first, CAST(1 AS INT) AS second), directed => false";
+    for (function, options) in [
+        ("sssp", ", source_vertex => 0"),
+        ("pagerank", ""),
+        ("pagerank", ", directed => false"),
+        ("personalized_pagerank", ", personalization => (SELECT CAST(0 AS INT) AS vertex, 1 AS value)"),
+        ("minimum_spanning_tree", ", directed => false"),
+        ("force_atlas2", ", directed => false"),
+        ("jaccard", pairs),
+        ("sorensen", pairs),
+        ("overlap", pairs),
+        ("cosine", pairs),
+    ] {
+        let repeated = if options.contains("directed => false") { "1, 0" } else { "0, 1" };
+        for (data_type, large) in [("FLOAT", "3e38"), ("DOUBLE", "1.5e308")] {
+            let (remedy, followed) = match data_type {
+                "FLOAT" if function != "force_atlas2" => (TO_DOUBLE, "CAST(weight AS DOUBLE)".to_owned()),
+                _ => (SCALE, format!("weight / {large}")),
+            };
+            let outcome = run(function, &edges(repeated, large, data_type, "weight"), options).await;
+            let field = ("edges", "weight");
+            assert_values_rejected(outcome, function, field, "weight_sum_overflow", &rule(data_type), remedy);
+            let followed = edges(repeated, large, data_type, &followed);
+            let rows = run(function, &followed, options).await.expect(&followed);
+            assert!(rows > 0, "{function} on {followed}");
+
+            let outcome = run(function, &edges(repeated, "inf", data_type, "weight"), options).await;
+            if matches!(function, "sssp" | "minimum_spanning_tree") {
+                assert!(outcome.is_ok_and(|rows| rows > 0), "{function} on infinite {data_type}");
+                continue;
+            }
+            let remedy = "filter out or transform the edges whose weight is infinite";
+            assert_values_rejected(outcome, function, field, "weight_out_of_range", "an infinite weight", remedy);
+        }
+    }
+
+    // Negative weights overflow in the other direction, and ForceAtlas2 ignores
+    // the weights with an influence of zero.
+    let directed = ", directed => false";
+    let outcome = run("minimum_spanning_tree", &edges("1, 0", "-3e38", "FLOAT", "weight"), directed).await;
+    let field = ("edges", "weight");
+    assert_values_rejected(outcome, "minimum_spanning_tree", field, "weight_sum_overflow", &rule("FLOAT"), TO_DOUBLE);
+    let ignores_weight = ", directed => false, edge_weight_influence => 0.0";
+    let rows = run("force_atlas2", &edges("1, 0", "3e38", "FLOAT", "weight"), ignores_weight).await.unwrap();
+    assert_eq!(rows, 3);
+
+    // An infinite or NaN weight of one pair does not hide the overflow of
+    // another one. The sum of both infinities is no weight.
+    let values = |values: &str| {
+        format!(
+            "SELECT CAST(s AS INT) AS src, CAST(d AS INT) AS dst, CAST(w AS FLOAT) AS weight \
+             FROM (VALUES {values}) AS v (s, d, w)"
+        )
+    };
+    let source = ", source_vertex => 0";
+    for (function, options, weights) in [
+        ("sssp", source, "(0, 1, '3e38'), (0, 1, '3e38'), (1, 2, 'inf')"),
+        ("minimum_spanning_tree", directed, "(0, 1, '3e38'), (1, 0, '3e38'), (1, 2, 'inf')"),
+        ("minimum_spanning_tree", directed, "(0, 1, '-3e38'), (1, 0, '-3e38'), (1, 2, '-inf')"),
+        // The sum of the infinite pair is NaN.
+        ("minimum_spanning_tree", directed, "(0, 1, '3e38'), (1, 0, '3e38'), (1, 2, 'inf'), (2, 1, 'NaN')"),
+    ] {
+        let outcome = run(function, &values(weights), options).await;
+        assert_values_rejected(outcome, function, field, "weight_sum_overflow", &rule("FLOAT"), TO_DOUBLE);
+    }
+    // The finite weights of one pair can overflow in some orders of the rows only.
+    // SQL does not fix the order, so the call fails in every order, and the
+    // remedy gives a sum in every order.
+    for (data_type, large) in [("FLOAT", "3e38"), ("DOUBLE", "1.7e308")] {
+        for [first, second, third] in [
+            ["-inf", large, large],
+            [large, large, "-inf"],
+            [large, large, "-LARGE"],
+            [large, "-LARGE", large],
+            ["-LARGE", large, large],
+            ["-LARGE", "-LARGE", large],
+            ["-LARGE", large, "-LARGE"],
+            [large, "-LARGE", "-LARGE"],
+        ] {
+            let edges = format!("(0, 1, '{first}'), (1, 0, '{second}'), (0, 1, '{third}')");
+            let edges = values(&edges.replace("LARGE", large)).replace("AS FLOAT", &format!("AS {data_type}"));
+            let (remedy, followed) =
+                if data_type == "FLOAT" { (TO_DOUBLE, "CAST(weight AS DOUBLE)") } else { (SCALE, "weight / 1e10") };
+            let outcome = run("minimum_spanning_tree", &edges, directed).await;
+            let rule = rule(data_type);
+            assert_values_rejected(outcome, "minimum_spanning_tree", field, "weight_sum_overflow", &rule, remedy);
+            let followed = format!("SELECT src, dst, {followed} AS weight FROM ({edges}) AS edges");
+            assert_eq!(run("minimum_spanning_tree", &followed, directed).await.expect(&followed), 2, "{followed}");
+        }
+    }
+    let outcome = run("minimum_spanning_tree", &values("(0, 1, 'inf'), (1, 0, '-inf'), (1, 2, '1')"), directed).await;
+    assert_values_rejected(
+        outcome,
+        "minimum_spanning_tree",
+        field,
+        "weight_out_of_range",
+        "duplicate edges with the weights Infinity and -Infinity, which have no sum",
+        "filter out or transform the edges whose weight is infinite",
+    );
+    // A function that accepts no negative weight checks the sums. If the weights
+    // of one sign overflow, the sum of the pair in DOUBLE gives the reason. Every
+    // order of the rows has the same outcome.
+    let negative = ("weight_out_of_range", "a negative or NaN weight");
+    let overflow = ("weight_sum_overflow", "weights whose sum over duplicate edges is too large for ");
+    let personalized = ", personalization => (SELECT CAST(0 AS INT) AS vertex, 1 AS value)";
+    for (data_type, function, options, weights, rejection) in [
+        // The sum in DOUBLE is infinite, which is no edge for SSSP.
+        ("FLOAT", "sssp", source, ["inf", "-3e38", "-3e38"], Some(overflow)),
+        ("DOUBLE", "sssp", source, ["inf", "-3e38", "-3e38"], None),
+        ("DOUBLE", "sssp", source, ["inf", "-1.7e308", "-1.7e308"], Some(negative)),
+        ("FLOAT", "sssp", source, ["-3e38", "-3e38", "1"], Some(negative)),
+        ("DOUBLE", "sssp", source, ["-1.7e308", "-1.7e308", "1"], Some(negative)),
+        ("FLOAT", "pagerank", "", ["-3e38", "-3e38", "1"], Some(negative)),
+        ("FLOAT", "sssp", source, ["3e38", "3e38", "-3e38"], Some(overflow)),
+        ("DOUBLE", "sssp", source, ["1.7e308", "1.7e308", "-1.7e308"], Some(overflow)),
+        ("DOUBLE", "personalized_pagerank", personalized, ["1.7e308", "1.7e308", "-1.7e308"], Some(overflow)),
+        ("FLOAT", "sssp", source, ["3e38", "3e38", "NaN"], Some(negative)),
+        ("FLOAT", "sssp", source, ["3", "-1", "1"], None),
+        ("FLOAT", "sssp", source, ["1", "-1", "3"], None),
+        ("DOUBLE", "pagerank", "", ["3", "-1", "1"], None),
+        ("DOUBLE", "pagerank", "", ["1", "-1", "3"], None),
+        ("FLOAT", "cosine", pairs, ["3", "-1", "1"], None),
+        ("FLOAT", "cosine", pairs, ["1", "-1", "3"], None),
+        ("FLOAT", "sssp", source, ["1", "-3", "1"], Some(negative)),
+        ("DOUBLE", "cosine", pairs, ["1", "-3", "1"], Some(negative)),
+    ] {
+        for shift in 0..3 {
+            let [first, second, third] = [0, 1, 2].map(|row| weights[(row + shift) % 3]);
+            let edges = format!("(0, 1, '{first}'), (0, 1, '{second}'), (0, 1, '{third}'), (1, 2, '1')");
+            let edges = values(&edges).replace("AS FLOAT", &format!("AS {data_type}"));
+            let outcome = run(function, &edges, options).await;
+            let Some((reason, rule)) = rejection else {
+                assert!(outcome.expect(&edges) > 0, "{function} on {edges}");
+                continue;
+            };
+            let remedy = match (reason, data_type) {
+                ("weight_out_of_range", _) => "filter out or transform the edges whose weight is negative or NaN",
+                (_, "FLOAT") => TO_DOUBLE,
+                _ => SCALE,
+            };
+            assert_values_rejected(outcome, function, field, reason, rule, remedy);
+        }
+    }
+    for (function, options, weights, rows) in [
+        ("sssp", source, "(0, 1, 'inf'), (0, 1, '1'), (0, 2, '1e38'), (1, 2, '1')", 3),
+        ("minimum_spanning_tree", directed, "(0, 1, 'inf'), (1, 0, 'inf'), (1, 2, '-inf'), (2, 1, '1')", 4),
+        ("minimum_spanning_tree", directed, "(0, 1, 'NaN'), (1, 0, '1'), (1, 2, '1')", 4),
+        // The finite weights of each pair fit the type.
+        ("minimum_spanning_tree", directed, "(0, 1, '3e38'), (1, 0, '1e37'), (0, 1, '-inf')", 2),
+        ("minimum_spanning_tree", directed, "(0, 1, '2e38'), (1, 0, '-1e38'), (1, 2, '3e38'), (2, 1, '1')", 4),
+        // No order goes beyond the sum of either sign.
+        ("minimum_spanning_tree", directed, "(0, 1, '2e38'), (1, 0, '-2e38'), (1, 2, '1')", 4),
+        ("minimum_spanning_tree", directed, "(0, 1, '-2e38'), (1, 0, '2e38'), (1, 2, '1')", 4),
+        ("minimum_spanning_tree", directed, "(0, 1, '3e38'), (1, 0, '-3e38'), (0, 1, '-3e37')", 2),
+        ("sssp", source, "(0, 1, '3e38'), (0, 1, '-1e38'), (0, 2, '3e38')", 3),
+    ] {
+        assert_eq!(run(function, &values(weights), options).await.expect(weights), rows, "{function} on {weights}");
+    }
+}
+
+/// SSSP raises a distance threshold by a multiple of the mean weight, for a
+/// limited number of steps. A call fails if the threshold does not move, or if a
+/// vertex that the call has to report is out of reach. Every search here ends
+/// under that rule, whatever its result.
+async fn cugraph_sql_gpu_sssp_ends_and_misses_no_reachable_vertex() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    // Every pair of the vertices 0 to 999 has the weight 0.
+    for data_type in ["FLOAT", "DOUBLE"] {
+        let sql = format!(
+            "CREATE TABLE zeros_{data_type} AS \
+             SELECT CAST(a.value AS INT) AS src, CAST(b.value AS INT) AS dst, CAST(0 AS {data_type}) AS weight \
+             FROM generate_series(0, 999) AS a (value) CROSS JOIN generate_series(0, 999) AS b (value)"
+        );
+        ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+    }
+    let values = |data_type: &str, values: &str| {
+        format!(
+            "SELECT CAST(s AS INT) AS src, CAST(d AS INT) AS dst, CAST(w AS {data_type}) AS weight \
+             FROM (VALUES {values}) AS v (s, d, w)"
+        )
+    };
+    let dense = |data_type: &str, edges: &str| {
+        format!("SELECT * FROM zeros_{data_type} UNION ALL {}", values(data_type, edges))
+    };
+    // The sum of these weights is a normal FLOAT, but cuGraph adds them in
+    // blocks whose sums are subnormal.
+    let star = |data_type: &str| {
+        format!(
+            "SELECT CAST(0 AS INT) AS src, CAST(value AS INT) AS dst, CAST('1e-42' AS {data_type}) AS weight \
+             FROM generate_series(1, 300001) AS s (value)"
+        )
+    };
+    let cycle = |weight: &str, data_type: &str| {
+        values(data_type, &format!("(0, 1, '0'), (1, 2, '0'), (2, 3, '{weight}'), (3, 0, '0')"))
+    };
+    // The distances above zero by vertex, with `None` for an unreached vertex,
+    // and the number of vertices at distance zero.
+    let run = async |edges: &str, source: i32, options: &str| {
+        let sql = format!(
+            "SELECT CAST(vertex AS BIGINT) AS vertex, CAST(distance AS DOUBLE) AS distance \
+             FROM cugraph_sssp(edges => ({edges}), source_vertex => {source}{options})"
+        );
+        let batches = match ctx.sql(&sql).await.expect(&sql).collect().await {
+            Ok(batches) => batches,
+            Err(error) => return Err(QueryFailure::from(error)),
+        };
+        let mut at_zero = 0;
+        let mut others = Vec::new();
+        for batch in &batches {
+            let distances = batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+            for (row, distance) in distances.values().iter().enumerate() {
+                if *distance == 0.0 {
+                    at_zero += 1;
+                } else {
+                    let unreached = [f64::from(f32::MAX), f64::MAX].contains(distance);
+                    others.push((identity_value(batch.column(0), row), (!unreached).then_some(*distance)));
+                }
+            }
+        }
+        others.sort_by_key(|(vertex, _)| *vertex);
+        Ok((at_zero, others))
+    };
+
+    let bfs = "use cugraph_bfs, which ignores weights, to find the reachable vertices";
+    let multiply = "multiply every weight by the same large number";
+    let to_double = "cast the weight column to DOUBLE";
+    let too_far = "set a cutoff of at most ";
+    let subnormal = "a weight between zero and 1.1754944e-38, the smallest normal FLOAT";
+    for (edges, rule, remedy) in [
+        (cycle("0", "FLOAT"), "a mean weight of zero, ", bfs),
+        (cycle("0", "DOUBLE"), "a mean weight of zero, ", bfs),
+        (cycle("1.4e-45", "FLOAT"), subnormal, to_double),
+        (cycle("1.1754944e-38", "FLOAT"), "a mean weight of 2.938736e-39, ", to_double),
+        (cycle("1.1e-38", "FLOAT"), subnormal, to_double),
+        (star("FLOAT"), subnormal, to_double),
+        (cycle("5e-324", "DOUBLE"), "a mean weight of 0, which makes the search advance by 0, ", multiply),
+    ] {
+        let outcome = run(&edges, 0, "").await.map(|(at_zero, _)| at_zero);
+        assert_values_rejected(outcome, "sssp", ("edges", "weight"), "distance_step_too_small", rule, remedy);
+    }
+
+    let steps = "weights too far apart: a search of at most 524288 steps is certain to find only distances below ";
+    // No single edge is as long as the path.
+    let path = "(0, 1000, '0.75'), (1000, 1001, '0.75')";
+    for data_type in ["FLOAT", "DOUBLE"] {
+        for (edges, options, found) in [
+            (path, "", ["2.44", "a reachable vertex is at that distance or more"]),
+            // Vertex 1000 is nearer than the cutoff, and the search cannot
+            // tell whether vertex 1001 is.
+            (path, ", cutoff => 1.0", ["2.44", "a reachable vertex may be at that distance or more"]),
+            (
+                "(0, 1000, '1.05'), (0, 1001, '1.01')",
+                ", cutoff => 1.02",
+                ["", "a reachable vertex may be at that distance or more"],
+            ),
+        ] {
+            let failure = run(&dense(data_type, edges), 0, options).await.expect_err(edges);
+            let client = failure.client_message();
+            assert!(found.iter().all(|part| client.contains(part)), "{client}");
+            let remedy = failure.algeon_error().and_then(|error| error.fact_value("remedy")).unwrap().to_owned();
+            assert!(remedy.starts_with(too_far), "{remedy}");
+            let reason = "distance_step_too_small";
+            assert_values_rejected(Err(failure), "sssp", ("edges", "weight"), reason, steps, &remedy);
+        }
+        for (edges, source, options, at_zero, others) in [
+            (path, 0, ", cutoff => 0.0244", 1000, vec![(1000, None), (1001, None)]),
+            (
+                "(0, 1000, '0.75'), (1000, 1001, '0.75'), (0, 1002, '0.0001')",
+                0,
+                ", cutoff => 0.0244",
+                1000,
+                vec![(1000, None), (1001, None), (1002, Some(0.0001))],
+            ),
+            // The search does not need the heaviest edge: it is in another
+            // component, a path of weight 0 avoids it, no edge leaves the
+            // source, or the cutoff drops it.
+            ("(1000, 1001, '1')", 0, "", 1000, vec![(1000, None), (1001, None)]),
+            ("(0, 1000, '1'), (1, 1000, '0')", 0, "", 1001, vec![]),
+            ("(0, 1000, '1')", 1000, "", 1, (0..1000).map(|vertex| (vertex, None)).collect()),
+            ("(0, 1000, '5')", 0, ", cutoff => 4.5", 1000, vec![(1000, None)]),
+            ("(0, 1000, '1')", 0, ", cutoff => 1", 1000, vec![(1000, None)]),
+            // A cutoff beyond the last step fails no call that succeeds
+            // without one.
+            ("(1000, 1001, '1')", 0, ", cutoff => 2", 1000, vec![(1000, None), (1001, None)]),
+            ("(0, 1000, '1'), (1, 1000, '0')", 0, ", cutoff => 2", 1001, vec![]),
+        ] {
+            let context = format!("{data_type} {edges} from {source}{options}");
+            let found = run(&dense(data_type, edges), source, options).await.expect(&context);
+            assert_eq!((found.0, found.1.len()), (at_zero, others.len()), "{context}");
+            for (found, expected) in found.1.iter().zip(&others) {
+                assert_eq!((found.0, found.1.is_some()), (expected.0, expected.1.is_some()), "{context}");
+                let difference = found.1.unwrap_or(0.0) - expected.1.unwrap_or(0.0);
+                assert!(difference.abs() < 1e-9, "{context}: {found:?} {expected:?}");
+            }
+        }
+    }
+
+    // Neither a cast nor a common factor brings these distances within reach.
+    // The change that the message names is sufficient.
+    let short_paths = (0..20)
+        .map(|path| 1000 + 2 * path)
+        .map(|vertex| format!("(0, {vertex}, '1'), ({vertex}, {}, '1')", vertex + 1))
+        .chain(["(1, 2000, '1e-40')".to_owned()])
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sum_overflow = "weight_sum_overflow";
+    let small_step = "distance_step_too_small";
+    let three = "(0, 1000, '3e38'), (1000, 1001, '3e38'), (1001, 1002, '3e38')";
+    for (data_type, edges, reason, change, factor, reached) in [
+        ("FLOAT", "(0, 1000, '3e38'), (1000, 1001, '3e38')", small_step, too_far, "", 1000),
+        ("DOUBLE", "(0, 1000, '1.5e308'), (1000, 1001, '1.5e308')", small_step, too_far, "", 1000),
+        ("FLOAT", three, sum_overflow, "set a cutoff of at most 3.40282346e38", "", 1001),
+        ("FLOAT", &short_paths, small_step, "cast the weight column to DOUBLE, and set a cutoff of at most ", "", 1001),
+        (
+            "DOUBLE",
+            "(0, 1000, '5e-324'), (1000, 1001, '5e-324')",
+            small_step,
+            "multiply every weight by 1e100, and set a cutoff of at most ",
+            " * 1e100",
+            1000,
+        ),
+    ] {
+        let edges = dense(data_type, edges);
+        let failure = run(&edges, 0, "").await.expect_err(&edges);
+        let typed = failure.algeon_error().expect("typed rejection");
+        assert_eq!((typed.fact_value("reason"), typed.fact_value("remedy_code")), (Some(reason), None), "{edges}");
+        assert_message_fits_the_status(typed);
+        let remedy = typed.fact_value("remedy").unwrap();
+        assert!(remedy.starts_with(change), "{remedy}");
+        assert!(failure.client_message().contains(remedy), "{}", failure.client_message());
+        let cutoff = remedy.split_once("a cutoff of at most ").unwrap().1;
+        let followed_type = if change.starts_with("cast") { "DOUBLE" } else { data_type };
+        let followed =
+            format!("SELECT src, dst, CAST(weight AS {followed_type}){factor} AS weight FROM ({edges}) AS edges");
+        let (at_zero, others) = run(&followed, 0, &format!(", cutoff => {cutoff}")).await.expect(&followed);
+        let found = at_zero + others.iter().filter(|(_, distance)| distance.is_some()).count();
+        assert_eq!(found, reached, "{followed} {cutoff}");
+    }
+
+    // cuGraph returns the largest value of the type for an unreached vertex.
+    let is = |data_type: &str| format!("weights whose sum over a path is too large for {data_type}");
+    let divide = "divide every weight by the same number";
+    let float_max = "(0, 1, '3.4028235e38'), (1, 2, '0')";
+    for (edges, options, rule, remedy) in [
+        (values("FLOAT", float_max), "", is("FLOAT"), to_double),
+        (values("FLOAT", "(0, 1, '3e38'), (1, 2, '3e38')"), "", is("FLOAT"), to_double),
+        (values("DOUBLE", "(0, 1, '1.7976931348623157e308'), (1, 2, '0')"), "", is("DOUBLE"), divide),
+        (values("DOUBLE", "(0, 1, '1.5e308'), (1, 2, '1.5e308')"), "", is("DOUBLE"), divide),
+        // The infinite weight is no edge for SSSP, and is one for a search that
+        // ignores the weights.
+        (
+            values("FLOAT", &format!("{float_max}, (1, 3, 'inf')")),
+            "",
+            is("FLOAT").replace(" is ", " may be "),
+            to_double,
+        ),
+        (values("FLOAT", float_max), ", cutoff => 1e39", is("FLOAT").replace(" is ", " may be "), to_double),
+    ] {
+        let outcome = run(&edges, 0, options).await.map(|(at_zero, _)| at_zero);
+        assert_values_rejected(outcome, "sssp", ("edges", "weight"), "weight_sum_overflow", &rule, remedy);
+    }
+    let float = |value: f32| Some(f64::from(value));
+    for (edges, options, expected) in [
+        (cycle("1e-36", "FLOAT"), "", (3, vec![(3, float(1e-36))])),
+        (cycle("1.1754944e-38", "DOUBLE"), "", (3, vec![(3, Some(1.1754944e-38))])),
+        (cycle("1.4e-45", "DOUBLE"), "", (3, vec![(3, Some(1.4e-45))])),
+        (values("FLOAT", "(0, 1, '1'), (1, 2, 'inf')"), "", (1, vec![(1, Some(1.0)), (2, None)])),
+        (
+            values("FLOAT", "(0, 1, '3e38'), (1, 2, '3e38')"),
+            ", cutoff => 3.2e38",
+            (1, vec![(1, float(3e38)), (2, None)]),
+        ),
+        // A cutoff between two FLOAT numbers does not drop the lower one.
+        (
+            values("FLOAT", "(0, 1, '16777184'), (0, 2, '0.1')"),
+            ", cutoff => 16777184.4",
+            (1, vec![(1, Some(16_777_184.0)), (2, float(0.1))]),
+        ),
+        (
+            values("FLOAT", "(0, 1, '16777184'), (0, 2, '0.1')"),
+            ", cutoff => 16777184",
+            (1, vec![(1, None), (2, float(0.1))]),
+        ),
+        // The heaviest edge could take a path past the largest FLOAT, but every
+        // vertex that has a path has a distance.
+        (
+            values("FLOAT", "(0, 1, '3e38'), (1, 2, '0'), (0, 2, 'inf')"),
+            "",
+            (1, vec![(1, float(3e38)), (2, float(3e38))]),
+        ),
+        (
+            values("FLOAT", "(0, 1, '3e38'), (1, 2, '0')"),
+            ", cutoff => 1e39",
+            (1, vec![(1, float(3e38)), (2, float(3e38))]),
+        ),
+        // The remedies of the rejections above.
+        (values("DOUBLE", "(0, 1, '3e38'), (1, 2, '3e38')"), "", (1, vec![(1, Some(3e38)), (2, Some(6e38))])),
+        (values("DOUBLE", "(0, 1, '1.5'), (1, 2, '1.5')"), "", (1, vec![(1, Some(1.5)), (2, Some(3.0))])),
+    ] {
+        assert_eq!(run(&edges, 0, options).await.expect(&edges), expected, "{edges}{options}");
+    }
+    let (at_zero, others) = run(&star("DOUBLE"), 0, "").await.unwrap();
+    assert_eq!((at_zero, others.len()), (1, 300_001));
+}
+
+/// A common factor of the weights changes no score. A weight that is so small
+/// that cuGraph loses digits of a sum fails the call, and a cast or a common
+/// factor gives the scores back. A weight of zero is no small weight.
+async fn cugraph_sql_gpu_scores_do_not_depend_on_the_size_of_the_weights() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let scores = async |function: &str, data_type: &str, unit: &str, factor: &str| {
+        // Every weight is a small multiple of `unit`, and one of them is zero.
+        let edges = format!(
+            "SELECT CAST(s AS INT) AS src, CAST(d AS INT) AS dst, \
+                    CAST('{unit}' AS {data_type}) * CAST(w AS {data_type}){factor} AS weight \
+             FROM (VALUES (0, 1, 1), (0, 2, 3), (1, 2, 2), (2, 3, 1), (3, 0, 2), (1, 3, 0)) AS v (s, d, w)"
+        );
+        let (columns, options) = match function {
+            "pagerank" => ("vertex, value", ""),
+            "personalized_pagerank" => {
+                ("vertex, value", ", personalization => (SELECT CAST(0 AS INT) AS vertex, 1 AS value)")
+            },
+            _ => (
+                "10 * first + second AS vertex, similarity AS value",
+                ", directed => false, vertex_pairs => (SELECT CAST(f AS INT) AS first, CAST(s AS INT) AS second \
+                 FROM (VALUES (0, 1), (0, 2), (1, 3)) AS p (f, s))",
+            ),
+        };
+        let sql = format!("SELECT {columns} FROM cugraph_{function}(edges => ({edges}){options}) ORDER BY vertex");
+        match ctx.sql(&sql).await.expect(&sql).collect().await {
+            Ok(batches) => Ok(pagerank_values(&batches)),
+            Err(error) => Err(QueryFailure::from(error)),
+        }
+    };
+    let to_double = "cast the weight column to DOUBLE";
+    let multiply = "multiply every weight by the same large number";
+    for function in ["pagerank", "personalized_pagerank", "jaccard", "sorensen", "overlap", "cosine"] {
+        let expected = scores(function, "DOUBLE", "1", "").await.unwrap();
+        assert!(expected.iter().any(|score| *score > 0.0), "{function}: {expected:?}");
+        let same = |scores: Vec<f64>, call: &str| {
+            assert_eq!(scores.len(), expected.len(), "{function} {call}");
+            for (score, expected) in scores.iter().zip(&expected) {
+                assert!((score - expected).abs() < 1e-5, "{function} {call}: {scores:?} {expected}");
+            }
+        };
+        // The powers 2^-40 and 2^40, and the smallest weight of each rule.
+        let (float_limit, double_limit) = match function {
+            "cosine" => ("1.0842022e-19", "1.5e-154"),
+            "jaccard" | "overlap" => ("1.1754945e-38", "2.3e-308"),
+            _ => ("1.1754944e-38", "2.3e-308"),
+        };
+        for (data_type, unit) in [
+            ("FLOAT", "1"),
+            ("FLOAT", "9.094947017729282e-13"),
+            ("FLOAT", "1099511627776"),
+            ("FLOAT", float_limit),
+            ("DOUBLE", "1e-100"),
+            ("DOUBLE", "1e100"),
+            ("DOUBLE", double_limit),
+        ] {
+            same(scores(function, data_type, unit, "").await.expect(function), &format!("{data_type} {unit}"));
+        }
+
+        let mut too_small = vec![("FLOAT", "1e-40", "1.1754944e-38"), ("DOUBLE", "1e-310", "2.2250738585072014e-308")];
+        if function == "cosine" {
+            let (float_bound, double_bound) = ("1.0842022e-19", "1.4916681462400413e-154");
+            too_small = vec![
+                ("FLOAT", "1e-25", float_bound),
+                ("FLOAT", "1e-40", float_bound),
+                ("DOUBLE", "1e-170", double_bound),
+                ("DOUBLE", "1e-310", double_bound),
+            ];
+        }
+        for (data_type, unit, bound) in too_small {
+            let outcome = scores(function, data_type, unit, "").await.map(|scores| scores.len());
+            let remedy = if data_type == "FLOAT" { to_double } else { multiply };
+            let rule = format!("a weight above zero and below {bound}, ");
+            let field = ("edges", "weight");
+            assert_values_rejected(outcome, function, field, "weight_out_of_range", &rule, remedy);
+            let (data_type, factor) = if data_type == "FLOAT" { ("DOUBLE", "") } else { (data_type, " * 1e200") };
+            let followed = scores(function, data_type, unit, factor).await.expect(function);
+            // The factor 1e200 does not restore the digits that 1e-310 lost.
+            same(followed, &format!("{data_type} {unit}{factor}"));
+        }
+    }
+
+    // Two vertices whose only weight is `weight`, for their common neighbor.
+    let similarity = async |function: &str, weight: &str| {
+        let sql = format!(
+            "SELECT 1 AS vertex, similarity AS value FROM cugraph_{function}(\
+             edges => (SELECT CAST(s AS INT) AS src, CAST(2 AS INT) AS dst, {weight} AS weight \
+                       FROM (VALUES (0), (1)) AS v (s)), \
+             vertex_pairs => (SELECT CAST(0 AS INT) AS first, CAST(1 AS INT) AS second), directed => false)"
+        );
+        match ctx.sql(&sql).await.expect(&sql).collect().await {
+            Ok(batches) => Ok(pagerank_values(&batches)),
+            Err(error) => Err(QueryFailure::from(error)),
+        }
+    };
+    for (function, data_type, limit, above) in [
+        ("jaccard", "FLOAT", "1.1754944e-38", "1.1754945e-38"),
+        ("jaccard", "DOUBLE", "2.2250738585072014e-308", "2.225073858507202e-308"),
+        ("overlap", "FLOAT", "1.1754944e-38", "1.1754945e-38"),
+        ("overlap", "DOUBLE", "2.2250738585072014e-308", "2.225073858507202e-308"),
+        ("sorensen", "FLOAT", "", "1.1754944e-38"),
+        ("sorensen", "DOUBLE", "", "2.2250738585072014e-308"),
+        ("cosine", "FLOAT", "", "1.0842022e-19"),
+        ("cosine", "DOUBLE", "", "1.4916681462400413e-154"),
+    ] {
+        let cast = |weight: &str, data_type: &str| format!("CAST('{weight}' AS {data_type})");
+        let mut accepted = vec![cast(above, data_type)];
+        if !limit.is_empty() {
+            let outcome = similarity(function, &cast(limit, data_type)).await.map(|scores| scores.len());
+            let rule = format!("a weight above zero and equal to {limit}, ");
+            let (remedy, followed) = match data_type {
+                "FLOAT" => (to_double, cast(limit, "DOUBLE")),
+                _ => (multiply, format!("{} * 1e100", cast(limit, data_type))),
+            };
+            assert_values_rejected(outcome, function, ("edges", "weight"), "weight_out_of_range", &rule, remedy);
+            accepted.push(followed);
+        }
+        for weight in accepted {
+            let scores = similarity(function, &weight).await.expect(&weight);
+            assert!(scores.len() == 1 && (scores[0] - 1.0).abs() < 1e-5, "{function} {weight}: {scores:?}");
+        }
+    }
+
+    // A chain whose first edge is heavy. The score of its first vertex divided
+    // by the weight is a subnormal FLOAT.
+    let chain = async |function: &str, data_type: &str, first: &str| {
+        let personalization = match function {
+            "pagerank" => "",
+            _ => {
+                ", personalization => (SELECT CAST(value AS INT) AS vertex, 1 AS value FROM generate_series(0, 20000) AS p (value))"
+            },
+        };
+        let sql = format!(
+            "SELECT vertex, value FROM cugraph_{function}(\
+             edges => (SELECT CAST(value AS INT) AS src, CAST(value + 1 AS INT) AS dst, \
+                              CAST(CASE WHEN value = 0 THEN '{first}' ELSE '1' END AS {data_type}) AS weight \
+                       FROM generate_series(0, 19999) AS s (value)){personalization}) ORDER BY vertex"
+        );
+        match ctx.sql(&sql).await.expect(&sql).collect().await {
+            Ok(batches) => Ok(pagerank_values(&batches)),
+            Err(error) => Err(QueryFailure::from(error)),
+        }
+    };
+    for function in ["pagerank", "personalized_pagerank"] {
+        let expected = chain(function, "DOUBLE", "1").await.unwrap();
+        for (data_type, first) in [("FLOAT", "18446744073709551616"), ("DOUBLE", "3e38"), ("DOUBLE", "1.7e308")] {
+            let scores = chain(function, data_type, first).await.expect(first);
+            assert_eq!(scores.len(), expected.len());
+            for (vertex, (score, expected)) in scores.iter().zip(&expected).enumerate() {
+                assert!((score / expected - 1.0).abs() < 1e-4, "{function} {first} {vertex}: {score:e} {expected:e}");
+            }
+        }
+        let outcome = chain(function, "FLOAT", "18446746272732807168").await.map(|scores| scores.len());
+        let rule = "a weight above 1.8446744e19, too large for full precision in FLOAT";
+        assert_values_rejected(outcome, function, ("edges", "weight"), "weight_out_of_range", rule, to_double);
+    }
+}
+
+/// Personalization values are finite and zero or greater in the type that the
+/// caller supplied, and scores do not depend on a common factor of the values,
+/// also if the type of the graph weights cannot represent them.
+async fn cugraph_sql_gpu_personalization_values_out_of_range_fail() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let run = async |weight_type: &str, first: &str, second: &str| {
+        let sql = format!(
+            "SELECT vertex, value FROM cugraph_personalized_pagerank(\
+                 edges => (SELECT CAST(s AS INT) AS src, CAST(d AS INT) AS dst, CAST(1 AS {weight_type}) AS weight \
+                           FROM (VALUES (1, 2), (2, 3), (1, 3), (3, 1)) AS v (s, d)), \
+                 personalization => (SELECT CAST(v AS INT) AS vertex, {first} AS value FROM (VALUES (1)) AS a (v) \
+                                     UNION ALL SELECT CAST(v AS INT), {second} FROM (VALUES (2)) AS b (v))) \
+             ORDER BY vertex"
+        );
+        match ctx.sql(&sql).await.expect(&sql).collect().await {
+            Ok(batches) => Ok(pagerank_values(&batches)),
+            Err(error) => Err(QueryFailure::from(error)),
+        }
+    };
+    let equal = run("DOUBLE", "CAST(1 AS DOUBLE)", "CAST(1 AS DOUBLE)").await.unwrap();
+    let double = run("DOUBLE", "CAST(1 AS DOUBLE)", "CAST(2 AS DOUBLE)").await.unwrap();
+    assert_eq!((equal.len(), double.len()), (3, 3));
+    assert!((equal[0] - double[0]).abs() > 0.01, "{equal:?} {double:?}");
+
+    const FILTER_SIGN: &str = "filter out or transform the rows whose value is negative or NaN";
+    const FILTER_INFINITE: &str = "filter out or transform the rows whose value is infinite";
+    const POSITIVE: &str = "give at least one row a value above zero";
+    for weight_type in ["FLOAT", "DOUBLE"] {
+        for (value_type, first, second, rule, remedy) in [
+            ("FLOAT", "NaN", "1", "a negative or NaN value", FILTER_SIGN),
+            ("DOUBLE", "NaN", "1", "a negative or NaN value", FILTER_SIGN),
+            ("FLOAT", "-1", "3", "a negative or NaN value", FILTER_SIGN),
+            // As FLOAT, this value is -0.0.
+            ("DOUBLE", "-1e-50", "1", "a negative or NaN value", FILTER_SIGN),
+            ("FLOAT", "inf", "1", "an infinite value", FILTER_INFINITE),
+            ("DOUBLE", "inf", "1", "an infinite value", FILTER_INFINITE),
+            ("FLOAT", "0", "0", "no value above zero", POSITIVE),
+            ("DOUBLE", "0", "-0.0", "no value above zero", POSITIVE),
+        ] {
+            let [first, second] = [first, second].map(|value| format!("CAST('{value}' AS {value_type})"));
+            let outcome = run(weight_type, &first, &second).await.map(|scores| scores.len());
+            let field = ("personalization", "value");
+            assert_values_rejected(outcome, "personalized_pagerank", field, "weight_out_of_range", rule, remedy);
+        }
+        for (value_type, first, second, expected) in [
+            ("FLOAT", "3e38", "3e38", &equal),
+            ("DOUBLE", "3e38", "3e38", &equal),
+            ("DOUBLE", "1.5e308", "1.5e308", &equal),
+            ("DOUBLE", "1e-50", "2e-50", &double),
+            ("FLOAT", "1.4e-45", "2.8e-45", &double),
+            ("DOUBLE", "5e-324", "1e-323", &double),
+        ] {
+            let [first, second] = [first, second].map(|value| format!("CAST('{value}' AS {value_type})"));
+            let scores = run(weight_type, &first, &second).await.expect(&first);
+            for (score, expected) in scores.iter().zip(expected) {
+                assert!((score - expected).abs() < 1e-5, "{weight_type} {first}: {scores:?} {expected:?}");
+            }
+        }
+    }
+}
+
+/// ForceAtlas2 returns finite positions or fails, whichever input makes a force
+/// overflow `FLOAT`, and a call that follows the remedy succeeds.
+async fn cugraph_sql_gpu_force_atlas2_rejects_positions_that_are_not_finite() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    let run = async |weight: &str, options: &str| {
+        let sql = format!(
+            "SELECT count(*) FROM cugraph_force_atlas2(\
+                 edges => (SELECT CAST(s AS INT) AS src, CAST(d AS INT) AS dst, {weight} AS weight \
+                           FROM (VALUES (1, 2), (2, 3), (1, 3)) AS v (s, d)), \
+                 directed => false{options}) \
+             WHERE abs(x) < 1e30 AND abs(y) < 1e30"
+        );
+        match ctx.sql(&sql).await.expect(&sql).collect().await {
+            Ok(batches) => Ok(identity_value(single_batch(&batches).column(0), 0)),
+            Err(error) => Err(QueryFailure::from(error)),
+        }
+    };
+    let attribute = |name: &str, value: &str| {
+        format!(
+            ", vertex_attributes => (SELECT CAST(v AS INT) AS vertex, CAST('{value}' AS FLOAT) AS {name} \
+             FROM (VALUES (1), (2), (3)) AS a (v))"
+        )
+    };
+    let position = |value: &str| {
+        format!(
+            ", initial_positions => (SELECT CAST(v AS INT) AS vertex, CAST(x AS FLOAT) AS x, CAST(v AS FLOAT) AS y \
+             FROM (VALUES (1, '{value}'), (2, '1'), (3, '2')) AS a (v, x))"
+        )
+    };
+    let one = "CAST(1 AS FLOAT)";
+    let influence = ", edge_weight_influence => 9.0".to_owned();
+    for (weight, options, followed_weight, followed_options) in [
+        ("CAST(1e20 AS FLOAT)", String::new(), "CAST(1e20 AS FLOAT) / CAST(1e20 AS FLOAT)", String::new()),
+        // The cast of weights whose FLOAT sum overflows.
+        ("CAST(3e38 AS DOUBLE)", String::new(), "CAST(3e38 AS DOUBLE) / 3e38", String::new()),
+        ("CAST(1e5 AS FLOAT)", influence.clone(), "CAST(1e5 AS FLOAT) / CAST(1e5 AS FLOAT)", influence),
+        (one, attribute("mass", "NaN"), one, attribute("mass", "2")),
+        (one, attribute("mass", "-1"), one, attribute("mass", "1")),
+        (one, attribute("mobility", "inf"), one, attribute("mobility", "1")),
+        (one, position("NaN"), one, position("0")),
+        (one, position("1e38"), one, position("100")),
+        (one, ", gravity => 1e30".to_owned(), one, ", gravity => 10.0".to_owned()),
+    ] {
+        let failure = run(weight, &options).await.expect_err(&options);
+        let typed = failure.algeon_error().expect("typed rejection");
+        assert_eq!(typed.code(), ErrorCode::GraphInputInvalid, "{weight}{options}: {typed:?}");
+        for (key, value) in [("reason", "positions_not_finite"), ("function_name", "cugraph_force_atlas2")] {
+            assert_eq!(typed.fact_value(key), Some(value), "{weight}{options}");
+        }
+        assert_message_fits_the_status(typed);
+        let client = failure.client_message();
+        for part in ["cugraph_force_atlas2: the layout has positions", "divide every weight by the same number"] {
+            assert!(client.contains(part), "{client}");
+        }
+        let finite = run(followed_weight, &followed_options).await.expect(&followed_options);
+        assert_eq!(finite, 3, "{followed_weight}{followed_options}");
+    }
+}
+
+/// The Flight SQL status cuts a longer `x-algeon-native-message`. The caller
+/// cannot make these messages shorter, because they name no value of the call.
+fn assert_message_fits_the_status(error: &Error) {
+    const LONGEST_METADATA_VALUE: usize = 256;
+    let message = error.fact_value("native_message").expect("native message");
+    assert!(message.len() <= LONGEST_METADATA_VALUE, "{} bytes: {message}", message.len());
+}
+
+/// A rejection of the values of a relation field has the facts of a planning
+/// rejection of the field, and the remedy code when the catalog has the change.
+fn assert_values_rejected(
+    outcome: Result<usize, QueryFailure>,
+    function: &str,
+    (relation_role, field): (&str, &str),
+    reason: &str,
+    rule: &str,
+    remedy: &str,
+) {
+    let failure = outcome.expect_err(function);
+    let typed = failure.algeon_error().expect("typed rejection");
+    assert_eq!(typed.code(), ErrorCode::GraphInputInvalid, "{function}: {typed:?}");
+    let function_name = format!("cugraph_{function}");
+    let remedy_code = match remedy {
+        "cast the weight column to DOUBLE" => Some("cast_to_double"),
+        "divide every weight by the same number" => Some("scale_down_values"),
+        "multiply every weight by the same large number" => Some("scale_up_values"),
+        "give at least one row a value above zero" => Some("provide_positive_value"),
+        _ => None,
+    };
+    for (key, value) in [
+        ("cugraph_operation", Some(function_name.as_str())),
+        ("function_name", Some(&function_name)),
+        ("relation_role", Some(relation_role)),
+        ("field", Some(field)),
+        ("reason", Some(reason)),
+        ("remedy", Some(remedy)),
+        ("remedy_code", remedy_code),
+    ] {
+        assert_eq!(typed.fact_value(key), value, "{function} {key}: {typed:?}");
+    }
+    assert_message_fits_the_status(typed);
+    let client = failure.client_message();
+    let problem = format!("{function_name}: the {relation_role} relation has {rule}");
+    for part in [problem, format!("(field '{field}')")] {
+        assert!(client.contains(&part), "{client}");
+    }
+}
+
+/// The vertex type of the catalog, of `gpu_validate_call`, of the planned SQL
+/// and of the Arrow result agree for all-`Int32` edges and for edges whose edge
+/// ID alone is `Int64`.
+async fn cugraph_sql_gpu_vertex_type_agrees_with_the_catalog() {
+    let (_backend, ctx) = default_backend_cugraph_sql_context();
+    for (table, wide_id, expected) in [("narrow", false, DataType::Int32), ("wide_id", true, DataType::Int64)] {
+        let ids: ArrayRef = if wide_id {
+            Arc::new(Int64Array::from(vec![10, 11, 5_000_000_000]))
+        } else {
+            Arc::new(Int32Array::from(vec![10, 11, 12]))
+        };
+        let batch = RecordBatch::try_from_iter([
+            ("src", Arc::new(Int32Array::from(vec![0, 1, 2])) as ArrayRef),
+            ("dst", Arc::new(Int32Array::from(vec![1, 2, 0])) as ArrayRef),
+            ("edge_id", ids),
+        ])
+        .unwrap();
+        ctx.register_table(table, Arc::new(MemTable::try_new(batch.schema(), vec![vec![batch]]).unwrap())).unwrap();
+
+        for (function, options) in [
+            ("cugraph_pagerank", serde_json::json!({})),
+            ("cugraph_bfs", serde_json::json!({"source_vertex": 0})),
+            ("cugraph_sssp", serde_json::json!({"source_vertex": 0})),
+        ] {
+            let described = format!("SELECT result_schemas_json FROM gpu_describe_function('{function}')");
+            let batches = ctx.sql(&described).await.unwrap().collect().await.unwrap();
+            let schemas = json_value(string_value(single_batch(&batches), 0, 0));
+            let default_schema = schemas["default_schema"].as_str().unwrap();
+            let advertised = schemas["schemas"][default_schema]["fields"][0]["data_type"].as_str().unwrap();
+            assert!(advertised.split('|').any(|name| name == expected.to_string()), "{function}: {advertised}");
+
+            let validated = validate(&ctx, function, table, options.clone()).await;
+            assert!(bool_value(&validated, 0, 0), "{function}: {}", string_value(&validated, 2, 0));
+            let output = json_value(string_value(&validated, 6, 0));
+            assert_eq!(output["fields"][0]["data_type"], expected.to_string(), "{function} on {table}");
+
+            let source = if options.get("source_vertex").is_some() { ", source_vertex => 0" } else { "" };
+            let sql = format!("SELECT * FROM {function}(edges => (SELECT * FROM {table}){source})");
+            let call = ctx.sql(&sql).await.unwrap();
+            assert_eq!(call.schema().field(0).data_type(), &expected, "{sql}");
+            let batches = call.collect().await.expect(&sql);
+            assert_eq!(single_batch(&batches).column(0).data_type(), &expected, "{sql}");
+            assert_eq!(single_batch(&batches).num_rows(), 3, "{sql}");
+        }
     }
 }
 
@@ -4083,4 +5282,115 @@ async fn cugraph_sql_gpu_bfs_include_edges_empty_after_drop_is_explicit_error() 
     assert_eq!(algeon.fact_value("predicate_role"), Some("include_edges"));
     assert_eq!(algeon.fact_value("input_rows"), Some("2"));
     assert_eq!(algeon.fact_value("null_rows_dropped"), Some("2"));
+}
+
+mod gpu_exclusive {
+    use super::{ErrorCode, Float64Array, Int64Array, QueryFailure, default_backend_cugraph_sql_context};
+
+    /// Every edge of a call without weights costs 1, and the number of steps has
+    /// the same limit. The farthest vertex is nearer than the number of vertices, so
+    /// a search can need too many steps only with more than 32 edges for each step,
+    /// and it takes all of them before the call fails. Beside other GPU tests that
+    /// takes several times as long as alone on the device.
+    #[tokio::test]
+    async fn cugraph_sql_gpu_sssp_without_weights_ends_after_the_same_steps() {
+        let (_backend, ctx) = default_backend_cugraph_sql_context();
+        // A clique of 6,000 vertices, and a path from it to vertex 12,199. A cross
+        // join on the GPU is faster than an import of its rows.
+        for sql in [
+            "CREATE TABLE clique AS SELECT CAST(value AS INT) AS v FROM generate_series(0, 5999) AS s (value)",
+            "CREATE TABLE path AS SELECT CAST(value AS INT) AS src, CAST(value + 1 AS INT) AS dst \
+             FROM generate_series(5999, 12198) AS s (value)",
+        ] {
+            ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        }
+        let run = async |options: &str| {
+            let sql = format!(
+                "SELECT count(*) AS reached, CAST(max(distance) AS DOUBLE) AS farthest \
+                 FROM cugraph_sssp(edges => (SELECT a.v AS src, b.v AS dst FROM clique AS a CROSS JOIN clique AS b \
+                                             UNION ALL SELECT src, dst FROM path), source_vertex => 0{options}) \
+                 WHERE distance < 1e30"
+            );
+            ctx.sql(&sql).await.expect(&sql).collect().await.map_err(QueryFailure::from)
+        };
+
+        // Vertex 5,999 is at a distance of 1.
+        let batches = run(", cutoff => 100").await.unwrap();
+        let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+        let reached = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        let farthest = batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap().value(0);
+        assert_eq!((reached, farthest), (6_098, 99.0));
+
+        let failure = run("").await.expect_err("the last vertex is out of reach");
+        let typed = failure.algeon_error().expect("typed rejection");
+        assert_eq!(typed.code(), ErrorCode::GraphInputInvalid, "{typed:?}");
+        for (key, value) in [
+            ("reason", Some("distance_step_too_small")),
+            ("relation_role", Some("edges")),
+            // The call has no weight column to name.
+            ("field", None),
+            ("remedy_code", None),
+        ] {
+            assert_eq!(typed.fact_value(key), value, "{key}: {typed:?}");
+        }
+        let client = failure.client_message();
+        for part in ["certain to find only distances below 5.421", "is at that distance or more", "use cugraph_bfs"] {
+            assert!(client.contains(part), "{client}");
+        }
+    }
+
+    /// The reach of a search is a number of the weight type, also if the number
+    /// of steps is no power of two, which needs millions of edges without
+    /// renumbering. A vertex at the reach is no vertex without a path, and the
+    /// cutoff that the message names is sufficient.
+    #[tokio::test]
+    async fn cugraph_sql_gpu_sssp_reports_a_vertex_at_its_reach() {
+        let (_backend, ctx) = default_backend_cugraph_sql_context();
+        for (table, last) in [("hubs", 2101), ("spokes", 8191)] {
+            let sql = format!(
+                "CREATE TABLE {table} AS SELECT CAST(value AS INT) AS v FROM generate_series(0, {last}) AS s (value)"
+            );
+            ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        }
+        let run = async |options: &str| {
+            // Vertex 17,219,585 is at a distance of 15,041,629, and the unrounded
+            // reach is 15,041,629.28.
+            let sql = format!(
+                "SELECT count(*) AS reached, CAST(max(distance) AS DOUBLE) AS farthest \
+                 FROM cugraph_sssp(edges => (SELECT CAST(0 AS INT) AS src, h.v * 8192 + s.v + 1 AS dst, CAST(1 AS FLOAT) AS weight \
+                                             FROM hubs AS h CROSS JOIN spokes AS s \
+                                             UNION ALL SELECT 2, 17219585, CAST(15041628 AS FLOAT)), \
+                                   source_vertex => 0, renumber => false{options}) \
+                 WHERE distance < 1e30"
+            );
+            ctx.sql(&sql).await.expect(&sql).collect().await.map_err(QueryFailure::from)
+        };
+        let failure = run("").await.expect_err("the last vertex is at the reach");
+        let typed = failure.algeon_error().expect("typed rejection");
+        assert_eq!(typed.fact_value("reason"), Some("distance_step_too_small"), "{typed:?}");
+        assert_eq!(typed.fact_value("remedy"), Some("set a cutoff of at most 1.5041629e7"), "{typed:?}");
+        let batches = run(", cutoff => 1.5041629e7").await.unwrap();
+        let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+        let reached = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        let farthest = batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap().value(0);
+        assert_eq!((reached, farthest), (17_219_585, 1.0));
+    }
+
+    /// A vertex at 99% of the reach gets its distance after almost 2^19 steps.
+    #[tokio::test]
+    async fn cugraph_sql_gpu_sssp_finds_a_vertex_near_its_last_step() {
+        let (_backend, ctx) = default_backend_cugraph_sql_context();
+        let sql = "SELECT count(*) AS reached, CAST(max(distance) AS DOUBLE) AS farthest \
+                   FROM cugraph_sssp(edges => (\
+                        SELECT CAST(a.value AS INT) AS src, CAST(b.value AS INT) AS dst, CAST(0 AS FLOAT) AS weight \
+                        FROM generate_series(0, 999) AS a (value) CROSS JOIN generate_series(0, 999) AS b (value) \
+                        UNION ALL SELECT 0, 1000, CAST('0.0123' AS FLOAT) \
+                        UNION ALL SELECT 1001, 1002, CAST('0.75' AS FLOAT)), source_vertex => 0) \
+                   WHERE distance < 1e30";
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        let batch = batches.iter().find(|batch| batch.num_rows() == 1).unwrap();
+        let reached = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+        let farthest = batch.column(1).as_any().downcast_ref::<Float64Array>().unwrap().value(0);
+        assert_eq!((reached, farthest), (1_001, f64::from(0.0123_f32)));
+    }
 }

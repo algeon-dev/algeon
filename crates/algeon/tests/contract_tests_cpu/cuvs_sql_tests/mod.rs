@@ -1116,7 +1116,7 @@ async fn unified_gpu_validation_details_locate_the_failing_argument_or_field() {
         ),
         (
             r#"{"relations":{"input":{"table":"canonical_vectors"}},"options":{}}"#,
-            "missing_or_invalid_option",
+            "missing_argument",
             serde_json::json!({"path": "options.n_clusters", "argument": "n_clusters"}),
         ),
         (
@@ -1141,6 +1141,7 @@ async fn unified_gpu_validation_details_locate_the_failing_argument_or_field() {
         let details: serde_json::Value =
             serde_json::from_str(batch.column(1).as_any().downcast_ref::<StringArray>().unwrap().value(0)).unwrap();
         assert_eq!(error_code, code, "{call}: {details}");
+        assert_eq!(details["provider"], "cuvs", "{call}: {details}");
         for (key, value) in expected.as_object().unwrap() {
             assert_eq!(&details[key], value, "{call}: {details}");
         }
@@ -1158,15 +1159,19 @@ async fn unsupported_vector_elements_report_the_operation_support_subset() {
     let table = MemTable::try_new(schema, vec![vec![batch]]).expect("list fixture");
     ctx.register_table("float64_list_vectors", Arc::new(table)).expect("register list fixture");
     let cases = [
-        "SELECT item_id AS id, CAST(d0 AS DOUBLE) AS d0, CAST(d1 AS DOUBLE) AS d1 FROM dataset_vectors",
-        "SELECT id, vector FROM float64_list_vectors",
+        ("SELECT item_id AS id, CAST(d0 AS DOUBLE) AS d0, CAST(d1 AS DOUBLE) AS d1 FROM dataset_vectors", "Float32"),
+        (
+            "SELECT item_id AS id, CAST(d0 AS DOUBLE) AS d0 FROM dataset_vectors",
+            "Float32; FixedSizeList, List, or LargeList with Float32 elements",
+        ),
+        ("SELECT id, vector FROM float64_list_vectors", "FixedSizeList, List, or LargeList with Float32 elements"),
     ];
-    for input in cases {
+    for (input, expected) in cases {
         let sql = format!("SELECT * FROM {CUVS_TOP_K_FUNCTION}(input => ({input}), k => 1, select => 'min')");
         let error = ctx.state().create_logical_plan(&sql).await.expect_err(&sql);
         let typed = error.find_algeon_error().expect("structured unsupported vector element error");
         assert_eq!(typed.code(), ErrorCode::UnsupportedType, "{sql}: {typed:?}");
-        assert_eq!(typed.facts().get("expected_type"), Some("Float32"), "{sql}");
+        assert_eq!(typed.facts().get("expected_type"), Some(expected), "{sql}");
         assert!(typed.message().contains("Float32"), "{sql}: {typed}");
     }
 }
@@ -1257,7 +1262,7 @@ async fn local_validation_rejects_schema_dimension_option_and_empty_input_contra
                      n_clusters => 1, metric => 'sqeuclidean', unknown => true)"
             ),
             ErrorCode::InvalidRequest,
-            Some("unknown_argument"),
+            Some("unknown_option"),
         ),
         (
             format!(
@@ -1291,6 +1296,19 @@ async fn local_validation_rejects_schema_dimension_option_and_empty_input_contra
     for (sql, expected_code, expected_reason) in cases {
         let error = ctx.state().create_logical_plan(&sql).await.expect_err(&sql);
         let typed = error.find_algeon_error().unwrap_or_else(|| panic!("missing typed error for {sql}: {error:?}"));
+        if let Some("vector_element_type_mismatch" | "vector_dimension_mismatch") = expected_reason {
+            let named =
+                (typed.fact_value("relation_role"), typed.client_detail().and_then(|detail| detail.value("field")));
+            // One column differs from the other column of its relation, or the
+            // second relation differs from the first one.
+            let expected = match () {
+                () if sql.contains("AS d0, d1 FROM dataset_vectors") => (Some("x"), Some("d1")),
+                () if sql.contains("queries => ") => (Some("queries"), Some("d0")),
+                () if sql.contains("one_dim_queries") => (Some("y"), Some("d0")),
+                () => (Some("y"), None),
+            };
+            assert_eq!((named.0, named.1.as_deref()), expected, "{sql}");
+        }
         assert_eq!(typed.code(), expected_code, "{sql}");
         if let Some(reason) = expected_reason {
             assert_eq!(typed.facts().get("reason"), Some(reason), "{sql}");
@@ -1367,7 +1385,16 @@ async fn passthrough_columns_follow_the_function_columns_and_are_no_features() {
             "missing_vector_features",
             "feature",
         ),
-        (knn("", "", ", dataset_columns => ['title']"), ErrorCode::FieldNotFound, "", "dataset"),
+        (knn("", "", ", dataset_columns => ['title']"), ErrorCode::FieldNotFound, "column_not_found", "dataset"),
+        (
+            format!(
+                "SELECT * FROM {CUVS_KMEANS_FUNCTION}(input => (SELECT a.id, b.id, a.vector FROM products AS a
+                 JOIN products AS b ON true), n_clusters => 1, metric => 'sqeuclidean')"
+            ),
+            ErrorCode::DataFusionPlanning,
+            "ambiguous_column",
+            "more than one field",
+        ),
         (knn(", place", "", ", dataset_columns => ['place']"), ErrorCode::UnsupportedType, "", "lists of Booleans"),
         (
             knn(", title", "", ", dataset_columns => ['title', 'title']"),
@@ -1401,7 +1428,7 @@ async fn passthrough_columns_follow_the_function_columns_and_are_no_features() {
             } else {
                 ("title of dataset", "title of queries")
             };
-            assert_eq!(columns, (Some(expected.0), Some(expected.1)));
+            assert_eq!((columns.0.as_deref(), columns.1.as_deref()), (Some(expected.0), Some(expected.1)));
         }
     }
 
@@ -1987,7 +2014,7 @@ async fn list_vector_fields_bind_by_type_under_any_name() {
         typed.message(),
         "cuVS input relation has a list field beside other feature fields; project either the list field alone or only scalar feature fields, or name the other fields in input_columns to add them to the result"
     );
-    assert_eq!(typed.client_detail().and_then(|detail| detail.value("field")), Some("embedding"));
+    assert_eq!(typed.client_detail().and_then(|detail| detail.value("field")).as_deref(), Some("embedding"));
 }
 
 fn register_table(ctx: &SessionContext, name: &str, schema: Arc<Schema>) {

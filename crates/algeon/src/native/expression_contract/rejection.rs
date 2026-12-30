@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, SchemaRef};
 use datafusion::{logical_expr::Operator, physical_expr::PhysicalExpr};
 
-use super::rendered_sql::RenderedSql;
+use super::{capability::has_native_cast, rendered_sql::RenderedSql, validation::physical_expr_data_type};
 
 /// Longest SQL rendering a rejection keeps. Reports and client messages carry
 /// the text, so a very large expression is cut at a character boundary.
@@ -39,6 +39,7 @@ pub(crate) enum ExpressionCapability {
     JoinResidualSideSchema,
     JoinResidualCastTarget,
     JoinResidualScalarFunction,
+    JoinResidualCaseSize,
     CaseActivationSize,
 }
 
@@ -88,6 +89,12 @@ pub(crate) struct ExpressionRejection {
     subject: ExpressionRejectionSubject,
     /// The innermost rejected expression in SQL form, without column indexes.
     sql: Option<RenderedSql>,
+    /// Whether the expression is part of a condition that a join evaluates
+    /// while it matches rows.
+    in_join_condition: bool,
+    /// Whether native lowering can cast every operand of the rejected
+    /// expression to another type.
+    operands_have_casts: bool,
 }
 
 impl ExpressionRejection {
@@ -97,6 +104,8 @@ impl ExpressionRejection {
             capability,
             subject: ExpressionRejectionSubject::Unnamed,
             sql: None,
+            in_join_condition: false,
+            operands_have_casts: false,
         }
     }
 
@@ -106,14 +115,18 @@ impl ExpressionRejection {
             capability,
             subject: ExpressionRejectionSubject::Unnamed,
             sql: None,
+            in_join_condition: false,
+            operands_have_casts: false,
         }
     }
 
     /// Rejects `expr`, whose `data_type` the operator it feeds cannot accept.
     pub(in crate::native) fn unsupported_value_type(expr: &Arc<dyn PhysicalExpr>, data_type: DataType) -> Self {
-        Self::unsupported_type(ExpressionCapability::PhysicalExpression)
+        let has_cast = has_native_cast(&data_type);
+        let rejection = Self::unsupported_type(ExpressionCapability::PhysicalExpression)
             .with_subject(ExpressionRejectionSubject::ValueType(data_type))
-            .at_expression(expr)
+            .at_expression(expr);
+        Self { operands_have_casts: has_cast, ..rejection }
     }
 
     pub(super) fn with_subject(mut self, subject: ExpressionRejectionSubject) -> Self {
@@ -142,6 +155,19 @@ impl ExpressionRejection {
         self
     }
 
+    /// [`Self::at_expression`] over the columns of `input_schema`.
+    pub(super) fn at_expression_over(self, expr: &Arc<dyn PhysicalExpr>, input_schema: &SchemaRef) -> Self {
+        if self.sql.is_some() {
+            return self;
+        }
+        let has_cast = |operand: &Arc<dyn PhysicalExpr>| {
+            physical_expr_data_type(operand, input_schema).is_ok_and(|data_type| has_native_cast(&data_type))
+        };
+        let operands = expr.children();
+        let operands_have_casts = if operands.is_empty() { has_cast(expr) } else { operands.into_iter().all(has_cast) };
+        Self { operands_have_casts, ..self.at_expression(expr) }
+    }
+
     /// Names the enclosing scalar function on an argument-contract rejection
     /// that does not already carry a subject.
     pub(super) fn for_scalar_function(self, name: &str) -> Self {
@@ -152,6 +178,21 @@ impl ExpressionRejection {
         } else {
             self
         }
+    }
+
+    pub(super) fn of_join_condition(mut self) -> Self {
+        self.in_join_condition = true;
+        self
+    }
+
+    pub(crate) const fn is_in_join_condition(&self) -> bool {
+        self.in_join_condition
+    }
+
+    /// Whether a cast of the operands can give the expression types that native
+    /// lowering supports. No other cast replaces a rejected cast.
+    pub(crate) const fn a_cast_can_help(&self) -> bool {
+        self.operands_have_casts && !matches!(self.subject, ExpressionRejectionSubject::Cast { .. })
     }
 
     pub(crate) const fn kind(&self) -> ExpressionRejectionKind {

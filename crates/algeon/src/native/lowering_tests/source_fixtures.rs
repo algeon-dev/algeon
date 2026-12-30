@@ -453,32 +453,6 @@ pub(super) fn with_rewritten_distributed_partial_aggregate(
     rebuild_default_distributed_sql_plan(&parts, final_aggregate)
 }
 
-pub(super) fn with_rewritten_distributed_partial_and_final_aggregate(
-    plan: Arc<dyn ExecutionPlan>,
-    rewrite_partial: impl FnOnce(&AggregateExec) -> Arc<dyn ExecutionPlan>,
-    rewrite_final: impl FnOnce(&AggregateExec) -> Arc<AggregateFunctionExpr>,
-) -> Arc<dyn ExecutionPlan> {
-    let parts = default_distributed_sql_plan_parts(plan);
-    let partial_aggregate = parts
-        .partial_aggregate
-        .downcast_ref::<AggregateExec>()
-        .expect("default SQL partial aggregate should be AggregateExec");
-    let final_aggregate = parts
-        .final_aggregate
-        .downcast_ref::<AggregateExec>()
-        .expect("default SQL final aggregate should be AggregateExec");
-    let rewritten_partial = rewrite_partial(partial_aggregate);
-    let repartition = Arc::clone(&parts.between_aggregate_repartition)
-        .replace_children(vec![rewritten_partial], ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))
-        .unwrap();
-    let rewritten_final: Arc<dyn ExecutionPlan> =
-        Arc::new(final_aggregate.with_new_aggr_exprs(vec![rewrite_final(final_aggregate)]));
-    let rewritten_final = rewritten_final
-        .replace_children(vec![repartition], ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute))
-        .unwrap();
-    rebuild_default_distributed_sql_plan(&parts, rewritten_final)
-}
-
 pub(super) fn with_distributed_final_input_replaced_by_scan(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
     let parts = default_distributed_sql_plan_parts(plan);
     let final_aggregate = Arc::clone(&parts.final_aggregate)

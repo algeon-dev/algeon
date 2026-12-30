@@ -1,11 +1,11 @@
 use cudf::{
-    DataFrameJoinOptions, NullEquality, Series, TypeId, core::DeviceSlice,
+    DataFrameJoinOptions, NullEquality, ScalarValue, Series, TypeId, core::DeviceSlice,
     frame::dataframe::DataFrameFilteredJoinOptions,
 };
 use cugraph::{
     DeviceArray, ErrorKind,
     cudf_interop::device_array_view_from_slice,
-    traversal::{BfsPredicateParams, BfsResult, BfsTargetInfo},
+    traversal::{BfsParams, BfsPredicateParams, BfsResult, BfsTargetInfo, SsspParams},
     types::CugraphElement,
 };
 use query_planning::{
@@ -21,6 +21,7 @@ use super::{
     QueryError, QueryErrorCode, Result, bfs_params, col, cudf_query_error, empty_graph_result_frame, map_cugraph_error,
     normalize_graph_result_schema, project_edge_list, run_with_accounted_resident_cugraph_graph,
     run_with_cugraph_graph, sssp_params, table_graph_options,
+    validation::{SsspSearch, SsspWeights},
 };
 
 pub(super) fn execute_bfs(
@@ -1393,7 +1394,7 @@ pub(super) fn execute_sssp(
     let (edges, vertex_type) = project_edge_list(input, spec)?;
     let source_vertex = sssp_source_vertex(&params.source_vertex, &inputs.side_inputs, vertex_type)?;
     let options = table_graph_options(spec);
-    let sssp_p = sssp_params(params)?;
+    let weights = SsspWeights::read(context, spec, &edges, params.cutoff)?;
 
     run_with_cugraph_graph::<cugraph::Forward, _>(
         context,
@@ -1401,6 +1402,12 @@ pub(super) fn execute_sssp(
         options,
         "algeon_datafusion_cugraph_sssp",
         |runtime, entered, graph| {
+            let vertices = graph.vertex_count().map_err(map_cugraph_error(
+                "query_engine.graph_algorithm.sssp",
+                "failed to count the cuGraph SSSP vertices",
+            ))?;
+            let search = weights.search(spec, vertices)?;
+            let sssp_p = sssp_params(search.cutoff())?;
             let frame = match vertex_type {
                 TypeId::Int32 => {
                     let source = i32::try_from(source_vertex).map_err(|_| {
@@ -1412,23 +1419,9 @@ pub(super) fn execute_sssp(
                         .with_fact("source_vertex", source_vertex)
                         .with_fact("vertex_dtype", "Int32")
                     })?;
-                    let result = graph
-                        .sssp(entered, source, &sssp_p)
-                        .map_err(map_cugraph_error("query_engine.graph_algorithm.sssp", "cuGraph SSSP failed"))?;
-                    result.to_dataframe(runtime).map_err(map_cugraph_error(
-                        "query_engine.graph_algorithm.sssp_result",
-                        "failed to convert cuGraph SSSP result to cudf DataFrame",
-                    ))?
+                    sssp_typed(runtime, entered, graph, spec, &sssp_p, search, source, i32::MAX)?
                 },
-                TypeId::Int64 => {
-                    let result = graph
-                        .sssp(entered, source_vertex, &sssp_p)
-                        .map_err(map_cugraph_error("query_engine.graph_algorithm.sssp", "cuGraph SSSP failed"))?;
-                    result.to_dataframe(runtime).map_err(map_cugraph_error(
-                        "query_engine.graph_algorithm.sssp_result",
-                        "failed to convert cuGraph SSSP result to cudf DataFrame",
-                    ))?
-                },
+                TypeId::Int64 => sssp_typed(runtime, entered, graph, spec, &sssp_p, search, source_vertex, i64::MAX)?,
                 _ => {
                     return Err(QueryError::new(
                         QueryErrorCode::UnsupportedType,
@@ -1450,6 +1443,54 @@ pub(super) fn execute_sssp(
             })
         },
     )
+}
+
+/// Runs SSSP and checks that the bounded `search` found every distance that the
+/// call asked for. `unreached` is the BFS distance of a vertex without a path.
+#[expect(clippy::too_many_arguments, reason = "the graph, the call and the vertex type stay explicit")]
+fn sssp_typed<V>(
+    runtime: &cudf::Runtime,
+    entered: &cugraph::EnteredContext<'_>,
+    graph: &mut cugraph::Graph<cugraph::Forward>,
+    spec: &GraphAlgorithmSpec,
+    params: &SsspParams,
+    search: SsspSearch,
+    source: V,
+    unreached: V,
+) -> Result<DataFrame>
+where
+    V: CugraphElement + TryInto<usize> + Copy + Into<ScalarValue>,
+{
+    let result = graph
+        .sssp(entered, source, params)
+        .map_err(map_cugraph_error("query_engine.graph_algorithm.sssp", "cuGraph SSSP failed"))?;
+    let frame = result.to_dataframe(runtime).map_err(map_cugraph_error(
+        "query_engine.graph_algorithm.sssp_result",
+        "failed to convert cuGraph SSSP result to cudf DataFrame",
+    ))?;
+    let read_error = |error| {
+        cudf_query_error("query_engine.graph_algorithm.sssp_result", "failed to read the cuGraph distances", error)
+    };
+    let distances = frame.series("distance").map_err(read_error)?;
+    search.ensure_complete(runtime, spec, &distances, || {
+        let sources = [source];
+        let result = graph.bfs(entered, sources.as_slice(), &BfsParams::default()).map_err(map_cugraph_error(
+            "query_engine.graph_algorithm.sssp",
+            "failed to find the vertices that have a path from the SSSP source",
+        ))?;
+        let distances = result.to_dataframe(runtime).map_err(map_cugraph_error(
+            "query_engine.graph_algorithm.sssp_result",
+            "failed to convert the cuGraph BFS result to cudf DataFrame",
+        ))?;
+        let reached = distances
+            .series("distance")
+            .and_then(|distances| distances.on(runtime.exec()).lt_scalar(unreached))
+            .and_then(|reached| reached.on(runtime.exec()).sum_value::<i64>())
+            .map_err(read_error)?;
+        // A count of rows is never negative.
+        Ok(reached.unsigned_abs() as usize)
+    })?;
+    Ok(frame)
 }
 
 fn sssp_source_vertex(
@@ -1484,6 +1525,16 @@ fn sssp_source_vertex(
             QueryErrorCode::GraphInputInvalid,
             "query_engine.graph_algorithm.sssp_source",
             "SSSP source side input must contain exactly one non-null row",
+        )
+        .with_fact(
+            "reason",
+            if series.is_empty() {
+                "required_side_input_empty"
+            } else if series.null_count() != 0 {
+                "null_value"
+            } else {
+                "multiple_source_vertices"
+            },
         )
         .with_fact("side_input_rows", series.len())
         .with_fact("side_input_null_rows", series.null_count()));

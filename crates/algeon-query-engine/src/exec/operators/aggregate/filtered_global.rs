@@ -17,7 +17,7 @@
 //! `UnsupportedOperator` before any input is materialized.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -32,12 +32,12 @@ use super::{
     AggregateExecutionStage, AggregateExpr, AggregateFunction, AggregateSpec, AggregateStrategyCapabilityDecision,
     ArrowDataType, AvgStateAliases, CaseWhen, DataFrame, ExecutionBudgetToken, ExecutionContext, ExecutionMetrics,
     Expr, Field, GpuDataFrame, LiteralValue, NodeId, PartialAggregateInputEvidence, QueryError, QueryErrorCode, Result,
-    STRING_OFFSET_BYTES_CONSERVATIVE, Schema, aggregate_strategy_capability_decision,
-    attach_budget_token_failure_facts, budgeted_value, cudf_query_error, execute_global_aggregate_with_budget,
+    Schema, aggregate_strategy_capability_decision, attach_budget_token_failure_facts, budgeted_value,
+    cudf_query_error, execute_global_aggregate_with_budget,
     filter_inputs::{aggregate_expr_input_type, filtered_aggregate_input_type, filtered_aggregate_value_expr},
     filtered_common::{
-        add_segmented_budgeted_execution_stats, estimate_column_bytes, filtered_fixed_width_dtype_size,
-        filtered_inputs_per_segment_for_budget, null_mask_bytes, unsupported_stateful_filtered_merge,
+        FilteredInputFootprint, add_segmented_budgeted_execution_stats, estimate_column_bytes,
+        filtered_inputs_per_segment_for_budget, unsupported_stateful_filtered_merge,
     },
     filtered_segment_policy::{FilteredAggregateScope, FilteredAggregateSegmentationPolicy},
     final_global_aggregate_spec, final_global_aggregate_state_output_schema, finalize_avg_output_columns_with_budget,
@@ -83,9 +83,8 @@ struct FilteredGlobalPreparedChunk {
 /// Chooses between the single-pass and the row-chunked form for a filtered global aggregate.
 ///
 /// The estimate (`estimate_filtered_global_materialization_footprint`) adds the retained input
-/// frame to one masked value column, one validity mask and one predicate byte per row for each
-/// filtered aggregate. The row-chunked form is chosen when it exceeds the single-pass
-/// threshold. `rows_per_chunk` then follows from the segment's temporary-byte target (the policy
+/// frame to the columns the filtered aggregates mask. The row-chunked form is chosen when the sum
+/// exceeds the single-pass threshold. `rows_per_chunk` then follows from the segment's temporary-byte target (the policy
 /// caps it at an eighth of `budget_bytes`) and the widest masked argument, and
 /// `filtered_inputs_per_segment` bounds how many masked arguments exist at once. Fails with
 /// `UnsupportedOperator` when the row-chunked form is needed but an aggregate state cannot be
@@ -805,7 +804,9 @@ fn indexed_partial_global_aggregate_spec(indexed_exprs: &[(usize, AggregateExpr)
                 AggregateFunction::Median
                 | AggregateFunction::Percentile
                 | AggregateFunction::ArrayAgg
-                | AggregateFunction::StringAgg => {
+                | AggregateFunction::StringAgg
+                | AggregateFunction::FirstValue
+                | AggregateFunction::LastValue => {
                     unreachable!("a whole-group aggregate does not have a native filtered global partial/final state")
                 },
                 AggregateFunction::Count | AggregateFunction::NUnique => vec![expr.clone()],
@@ -869,7 +870,9 @@ fn indexed_partial_global_aggregate_output_schema(
             AggregateFunction::Median
             | AggregateFunction::Percentile
             | AggregateFunction::ArrayAgg
-            | AggregateFunction::StringAgg => {
+            | AggregateFunction::StringAgg
+            | AggregateFunction::FirstValue
+            | AggregateFunction::LastValue => {
                 return Err(QueryError::new(
                     QueryErrorCode::UnsupportedOperator,
                     "query_engine.filtered_global_aggregate.state_schema",
@@ -1045,10 +1048,8 @@ fn unsupported_large_filtered_global_stateful_merge_error(
 ///
 /// Counts the retained input frame (fixed-width columns at element width, plus validity and
 /// alignment padding; types without a fixed width at `STRING_OFFSET_BYTES_CONSERVATIVE` per row,
-/// which covers offsets and leaves character data out) and, for each filtered aggregate, a value
-/// column, a validity mask and one predicate byte per row. `max_segment_input_bytes_per_row` is
-/// the widest masked argument plus two bytes for the validity and predicate allowance, and it
-/// sizes the row chunks.
+/// which covers offsets and leaves character data out) and the columns of
+/// `FilteredInputFootprint`.
 fn estimate_filtered_global_materialization_footprint(
     spec: &AggregateSpec,
     input_schema: &ArrowSchemaRef,
@@ -1059,39 +1060,17 @@ fn estimate_filtered_global_materialization_footprint(
         .iter()
         .map(|field| estimate_column_bytes(field.data_type(), field.is_nullable(), input_rows))
         .try_fold(0u64, |acc, bytes| bytes.map(|bytes| acc.saturating_add(bytes)))?;
-    let mut filtered_count = 0usize;
-    let mut value_bytes = 0u64;
-    let mut validity_bytes = 0u64;
-    let mut predicate_bytes = 0u64;
-    let mut max_segment_input_bytes_per_row = 1u64;
-    let mut unique_filter_predicates = BTreeSet::new();
-    for aggregate_expr in spec.aggr_exprs.iter().filter(|expr| expr.filter.is_some()) {
-        filtered_count += 1;
-        if let Some(filter) = &aggregate_expr.filter {
-            unique_filter_predicates.insert(filter.to_string());
-        }
-        let input_type = filtered_aggregate_input_type(aggregate_expr, input_schema)?;
-        let element_width = filtered_fixed_width_dtype_size(&input_type).unwrap_or(STRING_OFFSET_BYTES_CONSERVATIVE);
-        let column_value_bytes = input_rows.saturating_mul(element_width);
-        let column_validity_bytes = null_mask_bytes(input_rows);
-        let column_predicate_bytes = input_rows;
-        value_bytes = value_bytes.saturating_add(column_value_bytes);
-        validity_bytes = validity_bytes.saturating_add(column_validity_bytes);
-        predicate_bytes = predicate_bytes.saturating_add(column_predicate_bytes);
-        max_segment_input_bytes_per_row = max_segment_input_bytes_per_row.max(element_width.saturating_add(2));
-    }
-    let estimated_materialization_bytes = original_frame_retained_bytes
-        .saturating_add(value_bytes)
-        .saturating_add(validity_bytes)
-        .saturating_add(predicate_bytes);
+    let added =
+        FilteredInputFootprint::estimate(spec, input_rows, |expr| filtered_aggregate_input_type(expr, input_schema))?;
+    let estimated_materialization_bytes = original_frame_retained_bytes.saturating_add(added.total_bytes());
     Ok(FilteredGlobalMaterializationFootprint {
-        filtered_count,
-        unique_filter_predicate_count: unique_filter_predicates.len(),
+        filtered_count: added.filtered_count,
+        unique_filter_predicate_count: added.unique_filter_predicate_count,
         estimated_materialization_bytes,
         original_frame_retained_bytes,
-        value_bytes,
-        validity_bytes,
-        predicate_bytes,
-        max_segment_input_bytes_per_row,
+        value_bytes: added.value_bytes,
+        validity_bytes: added.validity_bytes,
+        predicate_bytes: added.predicate_bytes,
+        max_segment_input_bytes_per_row: added.max_segment_input_bytes_per_row,
     })
 }

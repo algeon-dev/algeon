@@ -152,8 +152,8 @@ impl ContractGraph<'_> {
     /// sorting the whole input or by fusing the downstream limit into a
     /// global top-k. Filters, limits, and windows preserve their input ordering,
     /// and so does an unnest whose list column is not a key; a projection
-    /// preserves it only when every key column passes through, possibly
-    /// renamed. Every other producer makes no ordering promise.
+    /// preserves the leading keys whose columns pass through, possibly renamed.
+    /// Every other producer makes no ordering promise.
     fn resource_ordering(&self, resource: &ResidentResource) -> Option<ResourceOrdering> {
         let producer = self.task(resource.producer())?;
         match producer.kind() {
@@ -846,15 +846,16 @@ fn task_consumes_input_exclusively(task: &PipelineTask) -> bool {
     task.kind() == PipelineTaskKind::EdgeNormalize
 }
 
-/// The ordering above a projection that carries every ordering key column
-/// through unchanged. A renamed key keeps its values, so the key is restated
-/// under the output name; a key column passed through under its own name
-/// keeps its original key.
+/// The ordering above a projection: the leading keys whose columns it carries
+/// through unchanged, or `None` when it drops the first. Rows ordered by
+/// `a, b, c` are also ordered by `a, b`. A renamed key keeps its values, so the
+/// key is restated under the output name; a key column passed through under its
+/// own name keeps its original key.
 fn projected_ordering(projection: &ProjectionNode, ordering: &ResourceOrdering) -> Option<ResourceOrdering> {
     let keys = ordering
         .keys()
         .iter()
-        .map(|key| {
+        .map_while(|key| {
             let Expr::Column(column) = &key.expr else {
                 return None;
             };
@@ -866,8 +867,8 @@ fn projected_ordering(projection: &ProjectionNode, ordering: &ResourceOrdering) 
             let output = passthroughs.next()?;
             Some(SortExpr { expr: Expr::column(output.field.name()), ..key.clone() })
         })
-        .collect::<Option<Vec<_>>>()?;
-    Some(ordering.with_keys(keys))
+        .collect::<Vec<_>>();
+    (!keys.is_empty()).then(|| ordering.with_keys(keys))
 }
 
 fn passthrough_column_name(expr: &Expr) -> Option<&str> {

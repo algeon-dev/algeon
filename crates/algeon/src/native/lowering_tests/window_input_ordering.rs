@@ -9,7 +9,7 @@ use parquet::arrow::ArrowWriter;
 use query_planning::plan::{WindowFrame, WindowFunction, WindowNode};
 
 use super::*;
-use crate::native::{NativeOutputOrdering, ParquetReadStrategyConfig, reestablish_declared_output_ordering_if_needed};
+use crate::native::{ParquetReadStrategyConfig, check_native_row_orders};
 
 const FACT_ROWS: i64 = 5_000;
 const DIMENSION_ROWS: i64 = 997;
@@ -281,11 +281,8 @@ async fn lowered_windows_satisfy_the_input_ordering_audit_over_order_breaking_in
         let lowering = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
 
         assert_eq!(lowering.selected_count(), 1, "{sql}\noutcomes={:?}", lowering.report.outcomes());
-        reestablish_declared_output_ordering_if_needed(
-            lowering.selected_plan().clone(),
-            NativeOutputOrdering::Unordered,
-        )
-        .unwrap_or_else(|_| panic!("the audit rejects the lowered window:\n{sql}\n{}", lowering.selected_plan()));
+        check_native_row_orders(lowering.selected_plan(), None)
+            .unwrap_or_else(|_| panic!("the audit rejects the lowered window:\n{sql}\n{}", lowering.selected_plan()));
     }
 
     fs::remove_dir_all(dir).unwrap();

@@ -14,7 +14,7 @@
 
 use arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
 
-use super::{BinaryOp, QueryError, QueryErrorCode, Result};
+use super::{BinaryOp, Expr, QueryError, QueryErrorCode, Result};
 use crate::{
     backend::AnalysisContext,
     datatypes::{
@@ -137,6 +137,16 @@ pub(crate) fn require_remainder_type(data_type: &ArrowDataType, context: &'stati
     }
 }
 
+/// `POWER` runs on `Float64` operands only. DataFusion casts the arguments, so
+/// another type means a frontend dropped that cast.
+pub(crate) fn require_power_type(data_type: &ArrowDataType, context: &'static str) -> Result<()> {
+    if matches!(data_type, ArrowDataType::Float64) {
+        Ok(())
+    } else {
+        unsupported_type(context, data_type, "expected Float64")
+    }
+}
+
 pub(crate) fn require_arithmetic_type(data_type: &ArrowDataType, context: &'static str) -> Result<()> {
     if is_numeric_type(data_type) || is_decimal_type(data_type) {
         Ok(())
@@ -221,6 +231,27 @@ pub(crate) fn require_comparable_types(left: &ArrowDataType, right: &ArrowDataTy
         .with_fact("left_type", format!("{left:?}"))
         .with_fact("right_type", format!("{right:?}")))
     }
+}
+
+/// Interval arithmetic keeps the type of its datetime operand, so the interval
+/// must not be finer than that type.
+pub(crate) fn require_interval_resolution(
+    datetime_type: &ArrowDataType,
+    interval: &Expr,
+    context: &'static str,
+) -> Result<()> {
+    require_date_or_timestamp(datetime_type, context)?;
+    if matches!(interval, Expr::Literal(value) if value.interval_fits_datetime_resolution(datetime_type)) {
+        return Ok(());
+    }
+    Err(QueryError::new(
+        QueryErrorCode::UnsupportedExpression,
+        "query_engine.plan.validate_expr",
+        "native interval arithmetic takes no interval finer than the datetime operand",
+    )
+    .with_fact("context", context)
+    .with_fact("datetime_type", format!("{datetime_type:?}"))
+    .with_fact("interval", interval))
 }
 
 fn carry_only_operand(data_type: &ArrowDataType) -> bool {

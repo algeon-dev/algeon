@@ -1,16 +1,16 @@
 ---
 sidebar_position: 2
 title: Native Lowering
-description: Follow a grouped sum from SQL to GPU tasks and check which parts of the plan will run on the GPU.
+description: Follow a grouped sum from SQL to GPU tasks and check whether a plan runs on the GPU.
 ---
 
 import {PlanTranslation, PlanSelection} from '@site/src/components/design/GuideDiagrams';
 
 # Native Lowering <span className="heading-subtitle">From SQL to a GPU plan</span>
 
-DataFusion decides how to compute a SQL result. Algeon then checks which
-parts of that physical plan it can translate into GPU operations. This
-translation is called **lowering**.
+DataFusion decides how to compute a SQL result. Algeon then translates
+that physical plan into GPU operations. This translation is called
+**lowering**.
 
 ## Walk through a grouped aggregate {/* #translate-the-work */}
 
@@ -24,33 +24,69 @@ WHERE status = 'paid'
 GROUP BY customer_id;
 ```
 
-With several input partitions, DataFusion can sum each partition separately,
-then combine the totals for each customer. Algeon translates both stages into
-one grouped sum. The GPU can still process the input in chunks.
+Under the default `native_required` mode, Algeon sets
+`target_partitions = 1`, so DataFusion plans a single `AggregateExec` over
+the filtered scan. The GPU still processes the input in chunks, summing each
+chunk and merging the partial sums for each customer.
+
+When DataFusion still emits partial and final stages (for example over a
+`UNION ALL`), Algeon collapses both stages into one grouped aggregate. A
+`first_value` or `last_value` also collapses to one aggregate, which reads
+all rows of a group at once. Both stages must have the same argument, order,
+null treatment and filter. DataFusion can reverse the order of the first stage
+to read a sorted file. Lowering reads the reversed function and order back
+together before it compares the stages.
+
+DataFusion does not sort the input for the `ORDER BY` of a `first_value` or
+`last_value`, but lowering does. Calls without an `ORDER BY` must not see that
+sort. When there are any, lowering numbers the rows first, and those calls
+select by that number instead of the sorted position.
+
+DataFusion can also report that the input already has the order of a clause,
+for example because it sorted the probe side of a join. The native join,
+aggregate and union do not keep that order. Above one of them, lowering sorts
+the aggregate's input again.
+
+The same applies to `LIMIT`, `row_number() OVER ()` and the result of a query
+with an `ORDER BY`. DataFusion knows the order of a table declared
+`WITH ORDER (id)`, or of Parquet files that record it as `sorting_columns`. It
+plans no sort for this query:
+
+```sql
+SELECT DISTINCT id, k FROM t ORDER BY id LIMIT 20;
+```
+
+Lowering adds a sort by `id` below the limit, which keeps 20 rows. When the
+query does not select `id`, DataFusion can remove it from a join's output or
+from the scan. Lowering then reads the key again and drops it after the sort.
+
+A SQL statement with no `ORDER BY` gets no such sort. DataFusion still reports
+the order of the table, but the limit can return any 20 rows. Lowering keeps
+the order below a limit when the statement reads a view or a custom table
+provider, which can have an `ORDER BY` of its own, and when the application
+passes a `DataFrame` instead of SQL text.
 
 <PlanTranslation />
 
-## Select an execution path {/* #selection-fallback-and-mixed-execution */}
+## Plan selection and rejection {/* #selection-fallback-and-mixed-execution */}
 
-Algeon first tries to translate the whole query. If an operator is
-unsupported, it can try smaller parts of the plan, called **fragments**.
-The [execution mode](../integration/execution-modes.mdx) determines which
-plans the client can run.
-
-| Mode | Where the work runs |
-| --- | --- |
-| `native_required` (default) | Reject the plan if any DataFusion CPU operators remain. |
-| `native_preferred` | Allow GPU, mixed or CPU plans. Each CPU boundary uses host Arrow batches. |
-| `functions_only` | Run relational SQL on the CPU and explicit GPU functions on the GPU. |
+Algeon lowers the whole physical plan to native IR, runs the native
+optimizer and validates GPU capability. Under the default `native_required`
+mode, Algeon sets `target_partitions = 1` and requires the completed plan to
+contain no DataFusion CPU operators. If any operator, expression, type or
+contract cannot run on the GPU, planning fails before execution instead of
+leaving work on the CPU. See [execution modes](../integration/execution-modes.mdx)
+for other modes.
 
 <PlanSelection />
 
-### Require GPU execution {/* #baseline-preservation-and-final-plan-requirements */}
+### Check GPU coverage {/* #baseline-preservation-and-final-plan-requirements */}
 
-Use `EXPLAIN GPU` to check the **completed plan**. A selected fragment alone
-tells you only that part of the query can run on the GPU. The
-[coverage report](../reference/gpu-coverage-report.mdx) shows what blocked
-other candidates and which operators remain on the CPU.
+Use `EXPLAIN GPU` to inspect the **completed plan** without running the
+query. When a query is rejected, the
+[coverage report](../reference/gpu-coverage-report.mdx) returns
+`gpu_path=rejected` and names the blocking operator, expression, type or
+source condition.
 
 Even a fully native plan uses the CPU for planning, I/O and coordination.
 The optional [DataFusion-exact statistics mode](../reference/server-configuration.mdx#native-settings)
@@ -125,10 +161,10 @@ the shared result without changing which expressions can fail.
 
 ## What must stay the same? {/* #partitions-and-result-semantics */}
 
-A GPU fragment returns one bounded partition to DataFusion. The
+A native plan returns one bounded partition to DataFusion. The
 [planner](https://github.com/algeon-dev/algeon/blob/main/crates/algeon/src/planner/native.rs)
-checks the parent operator's schema, ordering and distribution requirements.
-CPU partition counts don't determine how many CUDA streams run.
+checks that the lowered plan preserves the required output schema and
+ordering. CPU partition counts don't determine how many CUDA streams run.
 
 For example, `SELECT id FROM t ORDER BY b OFFSET 10` must still sort by
 `b` even though the output contains only `id`. A join must also preserve
@@ -154,10 +190,9 @@ limits, even on a cache hit. Metadata-only counts subtract deleted rows too.
 ### Scalar subqueries {/* #uncorrelated-scalar-subqueries */}
 
 For `amount > (SELECT AVG(amount) FROM orders)`, the inner query produces
-one value. In both native relational modes, Algeon disables DataFusion's
-physical uncorrelated scalar subquery operator so DataFusion can rewrite
-the query as a join with that one-row result. `functions_only` keeps
-DataFusion's default.
+one value. Algeon disables DataFusion's physical uncorrelated scalar
+subquery operator so DataFusion can rewrite the query as a join with that
+one-row result.
 
 ## Connect the plan to an execution
 

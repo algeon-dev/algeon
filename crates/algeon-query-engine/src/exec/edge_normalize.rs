@@ -1,8 +1,10 @@
 use std::time::Instant;
 
-use cudf::{DataType, Expr, Series, TypeId, ops::binary::BinaryOperator};
-use query_planning::plan::{EdgeNormalizeNode, EdgeNormalizeSpec, GraphDuplicateEdges};
+use cudf::{DataType, Expr, Runtime, Series, TypeId, ops::binary::BinaryOperator};
+use query_planning::plan::{EdgeNormalizeNode, EdgeNormalizeSpec, GraphAlgorithmSpec, GraphDuplicateEdges};
 
+#[cfg(feature = "cugraph")]
+use super::graph_algorithm::validate_summed_duplicate_weights;
 use super::{
     CudfAggSpec, CudfSortOptions, DataFrame, DropDuplicatesOptions, DuplicateKeepOption, Exec, ExecutionContext,
     ExecutionMetrics, GpuDataFrame, GroupByAgg, NodeId, QueryError, QueryErrorCode, Result, col, cudf_query_error, lit,
@@ -50,10 +52,14 @@ use super::{
 /// most `n` kept rows, their reversed copies and the concatenated output, 64
 /// bytes per kept row. An undirected graph outputs up to `2n` rows, so these
 /// counts are at most 32 bytes per output row.
+///
+/// `weight_reader` is the graph algorithm that reads the weights of the output,
+/// if one does. A sum of its weights that overflows their type fails the call.
 pub(super) fn execute_edge_normalize(
     context: &ExecutionContext,
     node_id: NodeId,
     node: &EdgeNormalizeNode,
+    weight_reader: Option<&GraphAlgorithmSpec>,
     mut input: GpuDataFrame,
     metrics: &ExecutionMetrics,
 ) -> Result<GpuDataFrame> {
@@ -83,11 +89,11 @@ pub(super) fn execute_edge_normalize(
     match EdgeNormalization::choose(spec, || endpoint_ranges(input.frame(), spec, node_id, overrides))? {
         EdgeNormalization::AppendReverse => append_reverse_edges(&mut input, spec, false, node_id, overrides)?,
         EdgeNormalization::ResolvePairs(packing) => {
-            resolve_duplicate_edges(&mut input, spec, packing.as_ref(), false, node_id, overrides)?;
+            resolve_duplicate_edges(&mut input, spec, packing.as_ref(), false, weight_reader, node_id, &exec_runtime)?;
             append_reverse_edges(&mut input, spec, false, node_id, overrides)?;
         },
         EdgeNormalization::ResolveUnorderedPairs(packing) => {
-            resolve_duplicate_edges(&mut input, spec, packing.as_ref(), true, node_id, overrides)?;
+            resolve_duplicate_edges(&mut input, spec, packing.as_ref(), true, weight_reader, node_id, &exec_runtime)?;
             append_reverse_edges(&mut input, spec, true, node_id, overrides)?;
         },
     }
@@ -181,21 +187,30 @@ fn resolve_duplicate_edges(
     spec: &EdgeNormalizeSpec,
     packing: Option<&EdgeKeyPacking>,
     unordered: bool,
+    weight_reader: Option<&GraphAlgorithmSpec>,
     node_id: NodeId,
-    overrides: Exec<'_>,
+    runtime: &Runtime,
 ) -> Result<()> {
+    let overrides = runtime.exec();
     let Some(packing) = packing else {
         if unordered {
             let ordered = ordered_endpoints(input.frame(), spec, node_id, overrides)?;
             advance(input, ordered)?;
         }
         let endpoints = [spec.edge_columns.source.as_str(), spec.edge_columns.destination.as_str()];
-        let resolved = apply_duplicate_rule(input.frame(), spec, &endpoints, node_id, overrides)?;
+        let resolved = apply_duplicate_rule(input.frame(), spec, &endpoints, weight_reader, node_id, runtime)?;
         return advance(input, resolved);
     };
     let keyed = packed_edge_rows(input.frame(), spec, packing, unordered, node_id, overrides)?;
     advance(input, keyed)?;
-    let resolved = apply_duplicate_rule(input.frame(), spec, &[spec.edge_columns.source.as_str()], node_id, overrides)?;
+    let resolved = apply_duplicate_rule(
+        input.frame(),
+        spec,
+        &[spec.edge_columns.source.as_str()],
+        weight_reader,
+        node_id,
+        runtime,
+    )?;
     advance(input, resolved)?;
     let unpacked = unpacked_edge_rows(input.frame(), spec, packing, node_id, overrides)?;
     advance(input, unpacked)
@@ -440,15 +455,27 @@ fn apply_duplicate_rule(
     frame: &DataFrame,
     spec: &EdgeNormalizeSpec,
     keys: &[&str],
+    weight_reader: Option<&GraphAlgorithmSpec>,
     node_id: NodeId,
-    overrides: Exec<'_>,
+    runtime: &Runtime,
 ) -> Result<DataFrame> {
+    let overrides = runtime.exec();
     match spec.duplicate_edges {
         GraphDuplicateEdges::Error => {
             reject_duplicate_edges(frame, spec, keys, node_id, overrides)?;
             Ok(frame.clone())
         },
-        GraphDuplicateEdges::Sum => sum_duplicate_edges(frame, spec, keys, node_id, overrides),
+        GraphDuplicateEdges::Sum => {
+            let summed = sum_duplicate_edges(frame, spec, keys, node_id, overrides)?;
+            #[cfg(feature = "cugraph")]
+            if let Some(reader) = weight_reader {
+                validate_summed_duplicate_weights(runtime, reader, keys, frame, &summed)?;
+            }
+            // Without cuGraph, the graph task after this one fails.
+            #[cfg(not(feature = "cugraph"))]
+            let _ = weight_reader;
+            Ok(summed)
+        },
         GraphDuplicateEdges::Last => keep_last_duplicate_edges(frame, keys, node_id, overrides),
     }
 }
@@ -499,6 +526,8 @@ fn reject_duplicate_edges(
         format!("{duplicates} of {edges} graph edges repeat the {pair}"),
     )
     .with_fact("node_id", node_id)
+    .with_fact("reason", "duplicate_edges")
+    .with_fact("relation_role", "edges")
     .with_fact("duplicate_edge_rows", duplicates)
     .with_fact("edge_rows", edges)
     .with_fact("remedy", remedy))

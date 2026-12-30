@@ -289,13 +289,26 @@ pub(crate) fn check_node(
                 let data_type = validate_expr(&expr.expr, input.output_schema(), input_available, ctx)?;
                 if aggregate_argument_use(&aggregate.spec, expr).reads_only_top_level_validity() {
                     require_validity_count_input(&data_type, "aggregate input")?;
-                } else {
+                } else if !expr.function.selects_row() {
+                    // The value of a selected row is copied, so carry types pass.
                     require_scalar_operator_key(&data_type, "aggregate input")?;
                 }
                 if let Some(filter) = &expr.filter {
                     let filter_type = validate_expr(filter, input.output_schema(), input_available, ctx)?;
                     require_boolean(&filter_type, "aggregate filter predicate")?;
                     ctx.backend().check_expression(filter, ExpressionUse::Value)?;
+                }
+                if let Some(row_position) = &expr.row_position {
+                    let position_type = validate_expr(row_position, input.output_schema(), input_available, ctx)?;
+                    if position_type != ArrowDataType::Int32 {
+                        return Err(QueryError::new(
+                            QueryErrorCode::InvalidPlan,
+                            "query_engine.plan.validate_aggregate",
+                            "the row position of a first or last value is not an Int32 column",
+                        )
+                        .with_fact("alias", expr.alias.as_str())
+                        .with_fact("data_type", format!("{position_type:?}")));
+                    }
                 }
                 if expr.function == AggregateFunction::Avg {
                     avg_input_types.push((expr.alias.as_str(), data_type));
@@ -470,8 +483,7 @@ fn validate_node_references(
         PlanNode::Aggregate(aggregate) => {
             aggregate.spec.group_exprs.iter().for_each(|expr| read(0, expr));
             for expr in &aggregate.spec.aggr_exprs {
-                read(0, &expr.expr);
-                expr.filter.iter().for_each(|filter| read(0, filter));
+                expr.input_exprs().for_each(|expr| read(0, expr));
             }
         },
         PlanNode::Window(window) => {

@@ -11,7 +11,7 @@
 
 ---
 
-Algeon (pronounced “AL-jee-on”) is an experimental GPU SQL engine built on
+Algeon (pronounced “AL-jee-on”) is a GPU query engine built on
 [Apache DataFusion](https://datafusion.apache.org/) for NVIDIA GPUs.
 Run algorithms on [Parquet files or Iceberg tables](#parquet-and-iceberg-support)
 and use the results in the same SQL query.
@@ -284,7 +284,7 @@ to check its plan without running it.
 ## Project status
 
 > [!WARNING]
-> Algeon is experimental. Changes to APIs and query behavior may break
+> Algeon is under active development. Changes to APIs and query behavior may break
 > existing applications. Stability and correctness checks are incomplete.
 > Compare results with a trusted reference. See the
 > [roadmap](https://algeon.dev/reference/roadmap) for planned changes.

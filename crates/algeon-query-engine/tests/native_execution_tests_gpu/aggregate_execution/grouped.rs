@@ -20,6 +20,10 @@ fn grouped_cases_policy_1_1() {
             bounded_native_query_aggregates_chunks_of_distinct_keys_once,
         ),
         (
+            "aggregate_execution::grouped::bounded_first_and_last_values_select_rows_across_chunks",
+            bounded_first_and_last_values_select_rows_across_chunks,
+        ),
+        (
             "aggregate_execution::grouped::bounded_native_query_batches_source_adjacent_grouped_aggregate_files",
             bounded_native_query_batches_source_adjacent_grouped_aggregate_files,
         ),
@@ -174,6 +178,70 @@ fn bounded_medium_single_string_avg_uses_libcudf_groupby() {
     expected.sort_by(|left, right| left.0.cmp(&right.0));
     assert_eq!(actual, expected);
     admitted.finish();
+}
+
+/// Each source chunk is one frame of the aggregate input. Every key has one row in each of two
+/// chunks, so its first and last rows never come from one frame.
+fn bounded_first_and_last_values_select_rows_across_chunks() {
+    let dir = unique_temp_dir("query-engine-bounded-first-last-chunks");
+    let path = dir.join("input.parquet");
+    let context = backend_context_with_grant(8 * 1024 * 1024 * 1024);
+    let input_schema = write_row_grouped_input_parquet(&path);
+    let source = LocalParquetSource::from_files(
+        vec![
+            LocalParquetFile::new(&path)
+                .with_file_size_bytes(fs::metadata(&path).unwrap().len())
+                .with_row_group_bytes(vec![2 * 1024 * 1024; 3])
+                .with_projected_row_group_bytes(vec![2 * 1024 * 1024; 3], vec![2 * 1024 * 1024; 3])
+                .with_row_group_decoded_bytes(vec![2 * 1024 * 1024; 3])
+                .with_row_group_rows(vec![2, 2, 2]),
+        ],
+        input_schema,
+        vec!["key".to_string(), "m00".to_string(), "m01".to_string()],
+    );
+    // `m01` counts the rows from 1 to 6, so `number` counts them backwards.
+    let number = Expr::binary(Expr::literal(LiteralValue::Int64(6)), BinaryOp::Subtract, Expr::column("m01"));
+    let projection =
+        vec![Expr::column("key"), Expr::column("m00"), Expr::cast(number, DataType::Int32).alias("number")];
+    let projected_schema = Arc::new(Schema::new(vec![
+        Field::new("key", DataType::Int32, false),
+        Field::new("m00", DataType::Int64, false),
+        Field::new("number", DataType::Int32, true),
+    ]));
+    let select = |function, alias| AggregateExpr::new(function, Expr::column("m00"), alias);
+    let by_number = |call: AggregateExpr| call.with_row_position(Some(Expr::column("number")));
+    let aliases = ["first", "last", "first_by_number", "last_by_number"];
+    let aggregate = AggregateSpec::new(
+        vec![Expr::column("key")],
+        vec![
+            select(AggregateFunction::FirstValue, aliases[0]),
+            select(AggregateFunction::LastValue, aliases[1]),
+            by_number(select(AggregateFunction::FirstValue, aliases[2])),
+            by_number(select(AggregateFunction::LastValue, aliases[3])),
+        ],
+    );
+    let mut fields = vec![Field::new("key", DataType::Int32, false)];
+    fields.extend(aliases.map(|alias| Field::new(alias, DataType::Int64, true)));
+
+    let mut builder = QueryPlanBuilder::new();
+    let source = builder.add_source(SourceNode::LocalParquet(source));
+    let projection = builder.add_projection(source, projection_outputs(projection, projected_schema)).unwrap();
+    let aggregate = builder.add_aggregate(projection, aggregate, Arc::new(Schema::new(fields))).unwrap();
+    let sort =
+        builder.add_sort(aggregate, SortSpec::new(vec![SortExpr::new(Expr::column("key"), false, false)])).unwrap();
+    let plan = builder.finish_with_host_sink(sort).unwrap();
+
+    let result = execute_query_plan(&context, &plan).unwrap();
+    assert_eq!(result.metrics().source_chunks_committed, 3);
+    assert_eq!(result.metrics().partial_aggregate_count, 0);
+    let QueryOutput::HostArrow(batch) = result.output() else {
+        panic!("host sink should materialize one RecordBatch");
+    };
+    let rows = |column| batch.column(column).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec();
+    assert_eq!([rows(1), rows(2)], [[100, 200, 400], [300, 500, 600]]);
+    assert_eq!([rows(3), rows(4)], [rows(2), rows(1)]);
+
+    fs::remove_dir_all(dir).unwrap();
 }
 
 fn bounded_native_query_aggregates_chunks_of_distinct_keys_once() {

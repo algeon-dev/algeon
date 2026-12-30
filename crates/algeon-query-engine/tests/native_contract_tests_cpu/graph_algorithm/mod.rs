@@ -12,9 +12,9 @@ use query_planning::{
         GraphDuplicateEdges, GraphEdgeColumnBindings, GraphEdgePredicateInput, GraphPageRankParams,
         GraphPredicateInput, GraphResidencyDescriptor, GraphResidencyOrientation, GraphResidencyPlanAnalysis,
         GraphSimilarityParams, GraphSourceFingerprintBypassReason, GraphVertexPairInput, GraphWeightPolicy, PlanNode,
-        ProjectionOutput, QueryPlan, QueryPlanBuilder, edge_plan_has_simple_directed_edge_topology,
-        graph_residency_descriptor_for_edge_plan, graph_result_schema_for_vertex_type, planned_resident_graph_key,
-        stable_graph_result_schema,
+        ProjectionOutput, QueryPlan, QueryPlanBuilder, edge_plan_has_reverse_edges,
+        edge_plan_has_simple_directed_edge_topology, graph_residency_descriptor_for_edge_plan,
+        graph_result_schema_for_vertex_type, planned_resident_graph_key, stable_graph_result_schema,
     },
     policy::PlanningPolicy,
     source::{

@@ -7,15 +7,17 @@
 //! (`website/docs/design/native-lowering.mdx#partitions-and-result-semantics`). State is shaped so
 //! that a merge is again a cuDF aggregate over the state columns: COUNT states are summed, SUM, MIN
 //! and MAX merge with themselves, and AVG travels as a (sum, count) pair (`AvgStateAliases`) that is
-//! divided only after the last merge. Percentiles, `array_agg` and `string_agg` have no mergeable
-//! state and exist only in single-stage execution (`whole_group.rs`). Distinct aggregates are not
-//! merged from partial state; the bounded coordinator concatenates their raw input and runs them
-//! single-stage.
+//! divided only after the last merge. Percentiles, `array_agg`, `string_agg`, `first_value` and
+//! `last_value` have no mergeable state and exist only in single-stage execution
+//! (`whole_group.rs`). Distinct aggregates are not merged from partial state; the bounded
+//! coordinator concatenates their raw input and runs them single-stage.
 //!
 //! A FILTER clause never reaches lowering. `prepare_aggregate_input_frame` first materializes
 //! each filtered argument as a column that is NULL where the predicate is not true, and the
-//! rewritten spec carries no filter. `array_agg` keeps NULL elements, so it is the exception: its
-//! filter becomes a column that is collected beside the values.
+//! rewritten spec carries no filter. A NULL argument is part of the result of `array_agg`,
+//! `first_value` and `last_value`, so these are the exceptions. The filter of an `array_agg`
+//! becomes a column that is collected beside the values, and the filter of a first or last value
+//! masks the row positions (`row_selection.rs`).
 //!
 //! Variance and standard deviation take a separate path chosen by the context's statistical
 //! mode. `statistical.rs` computes them on the GPU from summable moments. `host_exact.rs`
@@ -64,6 +66,7 @@ mod groupby;
 mod grouping_sets;
 mod host_exact;
 mod partial_strategy;
+mod row_selection;
 mod statistical;
 #[cfg(test)]
 mod tests;
@@ -90,6 +93,7 @@ pub(in crate::exec) use host_exact::{
     prepare_datafusion_exact_host_aggregate_input_frame, upload_datafusion_exact_host_aggregate_output,
 };
 pub(in crate::exec) use partial_strategy::record_grouped_aggregate_strategy_decision;
+use row_selection::number_selectable_rows;
 use statistical::{
     execute_gpu_native_statistical_aggregate, execute_gpu_native_statistical_aggregate_with_budget,
     should_execute_gpu_native_statistical_aggregate,
@@ -212,6 +216,7 @@ pub(in crate::exec) fn execute_aggregate(
     // to a `Decimal128(11, 6)` output truncates `34.65 / 2` to `17.32`; the
     // exact quotient is `17.325`. Route AVG through explicit `sum + count + finalize`
     // state even in single-stage grouped execution.
+    let (frame, spec, rows) = number_selectable_rows(context, frame, spec, None)?;
     let aggregate = lower_single_stage_grouped_aggregate_spec(&spec)?;
     if aggregate_spec_has_avg(&spec) {
         validate_avg_output_fields(&spec, output_schema)?;
@@ -224,7 +229,7 @@ pub(in crate::exec) fn execute_aggregate(
     let timer = Instant::now();
     let mut output = execute_groupby_aggregate(overrides, frame, &aggregate, "query_engine.aggregate.execute")?;
     output = finalize_avg_output_columns(context, output, &spec, output_schema)?;
-    output = finalize_whole_group_output_columns(context, output, &spec, output_schema, None)?;
+    output = finalize_whole_group_output_columns(context, output, &spec, rows, output_schema, None)?;
     output = cast_reduction_output_columns(output, &spec, output_schema)?;
     output = cast_count_output_columns(output, &spec, output_schema)?;
     output = output.select(expected_output_names.iter().map(String::as_str).collect::<Vec<_>>()).map_err(|error| {
@@ -449,8 +454,13 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
 
     // See `execute_aggregate` for why AVG must not lower to libcudf groupby
     // `MEAN`; the same finalize-at-output-scale contract applies here.
-    let aggregate = match lower_single_stage_grouped_aggregate_spec(&spec) {
-        Ok(aggregate) => aggregate,
+    let lowered =
+        number_selectable_rows(context, frame, spec, Some((token, metrics))).and_then(|(frame, spec, rows)| {
+            let aggregate = lower_single_stage_grouped_aggregate_spec(&spec)?;
+            Ok((frame, spec, rows, aggregate))
+        });
+    let (frame, spec, rows, aggregate) = match lowered {
+        Ok(lowered) => lowered,
         Err(error) => {
             if let Some(decision) = filtered_grouped_strategy {
                 record_filtered_grouped_single_pass(
@@ -509,7 +519,7 @@ pub(in crate::exec) fn execute_aggregate_with_budget_for_node(
         },
     };
     output = finalize_avg_output_columns_with_budget(context, output, &spec, output_schema, token, metrics)?;
-    output = finalize_whole_group_output_columns(context, output, &spec, output_schema, Some((token, metrics)))?;
+    output = finalize_whole_group_output_columns(context, output, &spec, rows, output_schema, Some((token, metrics)))?;
     output = cast_reduction_output_columns_with_budget(output, &spec, output_schema, token, metrics)?;
     output = cast_count_output_columns_with_budget(output, &spec, output_schema, token, metrics)?;
     output = output.select(expected_output_names.iter().map(String::as_str).collect::<Vec<_>>()).map_err(|error| {

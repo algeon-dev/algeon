@@ -63,8 +63,16 @@ fn bounded_native_multi_join_rejects_unsupported_mixed_residual_before_source_re
         .add_join(
             first_join,
             regions,
-            JoinSpec::new(JoinType::Inner, vec![join_order_id_key()])
-                .with_residual_predicate(Expr::like(Expr::input_column(0, "category", "category"), "t%"))
+            JoinSpec::new(JoinType::Left, vec![join_order_id_key()])
+                .with_residual_predicate(Expr::binary(
+                    Expr::like(Expr::input_column(0, "category", "category"), "t%"),
+                    BinaryOp::And,
+                    Expr::binary(
+                        Expr::input_column(0, "qty", "qty"),
+                        BinaryOp::Gt,
+                        Expr::input_column(1, "order_id", "right_order_id"),
+                    ),
+                ))
                 .with_output_projection(vec![
                     JoinOutputColumn::left(ColumnRef::input(0, "order_id", "order_id"), "order_id"),
                     JoinOutputColumn::left(ColumnRef::input(0, "qty", "qty"), "qty"),

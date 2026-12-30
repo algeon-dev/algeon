@@ -644,18 +644,14 @@ fn forest_model_option_is_bounded_text_and_format_is_required() {
     // 1024 two-byte characters: the bound counts characters, as JSON Schema maxLength does.
     let canonical = options(&"é".repeat(1024), Some("lightgbm")).unwrap();
     assert_eq!(canonical["output"], "scores");
-    for (model, format, argument) in [
-        ("é".repeat(1025).as_str(), Some("lightgbm"), "model"),
-        ("", Some("lightgbm"), "model"),
-        ("m.json", None, "model_format"),
-        ("m.json", Some("onnx"), "model_format"),
+    for (model, format, code, argument) in [
+        ("é".repeat(1025).as_str(), Some("lightgbm"), "missing_or_invalid_option", "model"),
+        ("", Some("lightgbm"), "missing_or_invalid_option", "model"),
+        ("m.json", None, "missing_argument", "model_format"),
+        ("m.json", Some("onnx"), "missing_or_invalid_option", "model_format"),
     ] {
         let error = options(model, format).unwrap_err();
-        assert_eq!(
-            (error.code(), error.argument()),
-            ("missing_or_invalid_option", Some(argument)),
-            "{model} {format:?}"
-        );
+        assert_eq!((error.code(), error.argument()), (code, Some(argument)), "{model} {format:?}");
     }
 }
 

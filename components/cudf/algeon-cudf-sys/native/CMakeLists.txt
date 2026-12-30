@@ -274,6 +274,7 @@ add_library(
   src/unary.cpp
   src/binary.cpp
   src/decimal_arithmetic.cu
+  src/float64_power.cu
   src/reduction.cpp
   src/concatenate.cpp
   src/reshape.cpp

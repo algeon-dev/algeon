@@ -301,6 +301,63 @@ fn hash_join_fetch_lowers_to_native_limit_above_join() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// DataFusion's join returns the probe rows in their order, here `key`, which
+/// the join output lacks. The native join does not keep that order, so a sort
+/// by the key runs above it, below the fetch.
+#[test]
+fn hash_join_over_an_ordered_probe_sorts_by_a_key_its_output_lacks() {
+    let dir = unique_temp_dir("algeon-datafusion-native-lowering-hash-join-hidden-order");
+    let left_path = dir.join("left.parquet");
+    let right_path = dir.join("right.parquet");
+    write_join_left_parquet_file(&left_path);
+    write_sorted_numeric_parquet_file(&right_path);
+    for fetch in [Some(1), None] {
+        let left = parquet_scan(&left_path);
+        let right = parquet_scan_with_declared_output_ordering(&right_path);
+        let on = vec![(col("key", &left.schema()).unwrap(), col("payload", &right.schema()).unwrap())];
+        let values = right.schema().index_of("m00").unwrap();
+        let join = HashJoinExec::try_new(
+            left,
+            right,
+            on,
+            None,
+            &JoinType::RightSemi,
+            Some(vec![values]),
+            PartitionMode::CollectLeft,
+            NullEquality::NullEqualsNothing,
+            false,
+        )
+        .unwrap();
+        assert!(join.properties().output_ordering().is_none());
+        let join: Arc<dyn ExecutionPlan> = Arc::new(join);
+        let plan = if fetch.is_some() { join.with_fetch(fetch).unwrap() } else { join };
+
+        let result = lower_physical_plan_to_native(plan, &ParquetReadStrategyConfig::default()).unwrap();
+
+        assert_eq!(result.selected_count(), 1, "outcomes={:?}", result.report.outcomes());
+        let native_plan = result.selected_plan();
+        assert_eq!(native_plan.output_schema().fields().iter().map(|field| field.name()).collect::<Vec<_>>(), ["m00"]);
+        let mut input = native_plan.root_id();
+        while let PlanNode::Projection(projection) = &native_plan.node(input).unwrap().kind {
+            input = projection.input;
+        }
+        if let PlanNode::Limit(limit) = &native_plan.node(input).unwrap().kind {
+            assert_eq!((limit.spec.skip, limit.spec.fetch), (0, fetch));
+            input = limit.input;
+        } else {
+            assert_eq!(fetch, None, "{native_plan}");
+        }
+        let PlanNode::Sort(sort) = &native_plan.node(input).unwrap().kind else {
+            panic!("a sort restores the order:\n{native_plan}");
+        };
+        assert_eq!(sort.spec.expressions, [SortExpr::new(Expr::column("key"), false, false)]);
+        let sorted = native_plan.node(sort.input).unwrap();
+        assert!(matches!(sorted.kind, PlanNode::Join(_)), "{native_plan}");
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn predicate_free_left_nested_loop_join_with_scalar_right_lowers_to_native_cross_join() {
     let dir = unique_temp_dir("algeon-datafusion-native-lowering-left-nlj-scalar-right");

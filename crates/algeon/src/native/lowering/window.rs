@@ -6,6 +6,7 @@ use datafusion::{
     common::ScalarValue,
     functions_window::{
         lead_lag::{WindowShift, WindowShiftKind},
+        nth_value::{NthValue, NthValueKind},
         rank::Rank,
         row_number::RowNumber,
     },
@@ -13,7 +14,9 @@ use datafusion::{
     physical_expr::{
         PhysicalExpr,
         aggregate::AggregateFunctionExpr,
+        equivalence::EquivalenceGroup,
         expressions::{CaseExpr, Column, Literal},
+        projection::update_expr,
         window::{
             AggregateWindowExpr, PlainAggregateWindowExpr, SlidingAggregateWindowExpr, StandardWindowExpr, WindowExpr,
         },
@@ -83,8 +86,13 @@ fn lower_unprojected_sort_input(
     child_required.extend(required_output_fields.requested_indices(sort.sort.output_schema().fields().len())?);
     let input =
         lower_native_input(&sort.input, builder, &Demand::fields(RequiredFields::only(child_required)), source_reads)?;
-    let sorted =
-        lower_sort_ordering_unprojected_with_input(builder, sort.sort.ordering(), sort.sort.input_schema(), input)?;
+    let sorted = lower_sort_ordering_unprojected_with_input(
+        builder,
+        sort.sort.ordering(),
+        sort.sort.input_schema(),
+        input,
+        &[],
+    )?;
     Ok(SortedNativeInput {
         input: apply_sort_fetch_limit(builder, sorted.input, sort.fetch)?,
         key_columns: sorted.key_columns,
@@ -140,10 +148,12 @@ pub(super) fn lower_window_input(
         &window_input_schema,
         input,
         &sorted_keys,
+        &EqualSortKeys {
+            sort_keys: keys_of_sort_below(&window.input),
+            equal: window.window.input().properties().equivalence_properties().eq_group(),
+        },
     )?;
-    if window_needs_ordered_input(window.window.window_expr(), &prepared.keys)
-        && !input_keeps_row_order(window.input.as_ref())
-    {
+    if window_needs_ordered_input(window.window.window_expr(), &prepared.keys) && !window.input.keeps_row_order() {
         prepared = sort_window_input(builder, prepared)?;
     }
     let (output_schema, output_bindings) = native_window_output_schema_and_bindings(&prepared.input, &window_schema)?;
@@ -172,35 +182,6 @@ fn window_needs_ordered_input(window_exprs: &[Arc<dyn WindowExpr>], keys: &[Prep
         })
     });
     !keys.order_by.is_empty() || (numbers_rows && !keys.partition_by.is_empty())
-}
-
-/// Whether the native plan lowered from `input` returns the rows in the order
-/// DataFusion reports for it. A sort, or a source read in its declared order,
-/// establishes the order; filters, projections, unnests and windows keep it; joins,
-/// aggregates, unions and GPU-resident inputs do not, and a limit keeps it
-/// only over an input that establishes or keeps it without a limit of its
-/// own. `native_plan_reproduces_declared_output_ordering` applies the same
-/// rule to the optimized native plan.
-fn input_keeps_row_order(input: &NormalizedNativeInput<'_>) -> bool {
-    match input {
-        NormalizedNativeInput::Source(_) | NormalizedNativeInput::LiteralSource(_) | NormalizedNativeInput::Sort(_) => {
-            true
-        },
-        NormalizedNativeInput::Filter(filter) => input_keeps_row_order(&filter.input),
-        NormalizedNativeInput::Projection(projection) => input_keeps_row_order(&projection.input),
-        NormalizedNativeInput::Unnest(unnest) => input_keeps_row_order(&unnest.input),
-        NormalizedNativeInput::Window(window) => input_keeps_row_order(&window.input),
-        NormalizedNativeInput::Limit(limit) => match limit.input.as_ref() {
-            NormalizedNativeInput::Limit(_) => false,
-            input => input_keeps_row_order(input),
-        },
-        NormalizedNativeInput::GpuResidentSource(_)
-        | NormalizedNativeInput::Aggregate(_)
-        | NormalizedNativeInput::HashJoin(_)
-        | NormalizedNativeInput::CrossJoin(_)
-        | NormalizedNativeInput::NestedLoopJoin(_)
-        | NormalizedNativeInput::Union(_) => false,
-    }
 }
 
 /// Orders the window input by the partition keys, then the order keys, which
@@ -356,10 +337,22 @@ fn lower_window_frame(
     }
 }
 
-/// The SQL function name of a standard window function, such as `rank`.
+/// The SQL function that the query wrote, such as `rank`. DataFusion computes a
+/// first value over reversed rows as a last value, and the other way round.
 fn standard_function_name(standard: &StandardWindowExpr) -> &str {
     let function = standard.get_standard_func_expr();
-    function.as_any().downcast_ref::<WindowUDFExpr>().map_or_else(|| function.name(), |expr| expr.fun().name())
+    let Some(udf) = function.as_any().downcast_ref::<WindowUDFExpr>() else {
+        return function.name();
+    };
+    let reversed_end = (udf.fun().inner().as_ref() as &dyn Any)
+        .downcast_ref::<NthValue>()
+        .filter(|_| udf.is_reversed())
+        .map(NthValue::kind);
+    match reversed_end {
+        Some(NthValueKind::First) => "last_value",
+        Some(NthValueKind::Last) => "first_value",
+        Some(NthValueKind::Nth) | None => udf.fun().name(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,14 +399,24 @@ fn validate_standard_window(standard: &StandardWindowExpr, input_schema: &Schema
     }
 }
 
+/// The native function that computes `standard` over the row order the window
+/// reports.
+///
+/// DataFusion can compute a window over rows sorted the other way. It then
+/// reverses the `ORDER BY` and the frame, and marks the function as reversed.
+/// `lag` and `lead` keep their function under that mark, so each becomes the
+/// other one here. DataFusion never reverses an operator with a ranking
+/// function.
 fn standard_window_kind(standard: &StandardWindowExpr) -> Result<StandardWindowKind, LoweringFailure> {
-    let unsupported_function =
-        |name: &str| window_blocked(CapabilityReason::UnsupportedOperator, name, WindowDefect::UnsupportedFunction);
-    let udf = standard
-        .get_standard_func_expr()
-        .as_any()
-        .downcast_ref::<WindowUDFExpr>()
-        .ok_or_else(|| unsupported_function(standard_function_name(standard)))?;
+    let unsupported_function = || {
+        window_blocked(
+            CapabilityReason::UnsupportedOperator,
+            standard_function_name(standard),
+            WindowDefect::UnsupportedFunction,
+        )
+    };
+    let udf =
+        standard.get_standard_func_expr().as_any().downcast_ref::<WindowUDFExpr>().ok_or_else(unsupported_function)?;
     let implementation = udf.fun().inner().as_ref() as &dyn Any;
     // `rank()`, `dense_rank()` and `percent_rank()` are one type with a
     // private rank kind.
@@ -423,17 +426,17 @@ fn standard_window_kind(standard: &StandardWindowExpr) -> Result<StandardWindowK
         } else if *rank == Rank::dense_rank() {
             Ok(StandardWindowKind::DenseRank)
         } else {
-            Err(unsupported_function(udf.fun().name()))
+            Err(unsupported_function())
         }
     } else if implementation.is::<RowNumber>() {
         Ok(StandardWindowKind::RowNumber)
     } else if let Some(shift) = implementation.downcast_ref::<WindowShift>() {
-        match shift.kind() {
-            WindowShiftKind::Lag => Ok(StandardWindowKind::Lag),
-            WindowShiftKind::Lead => Ok(StandardWindowKind::Lead),
+        match (shift.kind(), udf.is_reversed()) {
+            (WindowShiftKind::Lag, false) | (WindowShiftKind::Lead, true) => Ok(StandardWindowKind::Lag),
+            (WindowShiftKind::Lead, false) | (WindowShiftKind::Lag, true) => Ok(StandardWindowKind::Lead),
         }
     } else {
-        Err(unsupported_function(udf.fun().name()))
+        Err(unsupported_function())
     }
 }
 
@@ -701,6 +704,7 @@ fn materialize_window_key_expressions(
     input_schema: &SchemaRef,
     input: LoweredNativeInput,
     sorted_keys: &SortedWindowKeys<'_>,
+    equal_keys: &EqualSortKeys<'_>,
 ) -> Result<PreparedWindowInput, LoweringFailure> {
     let mut used_names = input.schema.fields().iter().map(|field| field.name().clone()).collect::<BTreeSet<_>>();
     let mut materialized_keys = Vec::<MaterializedWindowKey>::new();
@@ -711,7 +715,14 @@ fn materialize_window_key_expressions(
             .partition_by()
             .iter()
             .map(|expr| {
-                window_key_expr(expr, input_schema, &input, sorted_keys, &mut used_names, &mut materialized_keys)
+                window_key_expr(
+                    equal_keys.key_for(expr),
+                    input_schema,
+                    &input,
+                    sorted_keys,
+                    &mut used_names,
+                    &mut materialized_keys,
+                )
             })
             .collect::<Result<Vec<_>, _>>()?;
         let order_by = window_expr
@@ -720,7 +731,7 @@ fn materialize_window_key_expressions(
             .map(|sort_expr| {
                 Ok(NativeSortExpr::new(
                     window_key_expr(
-                        &sort_expr.expr,
+                        equal_keys.key_for(&sort_expr.expr),
                         input_schema,
                         &input,
                         sorted_keys,
@@ -790,6 +801,43 @@ struct MaterializedWindowKey {
     name: String,
     field: Field,
     expr: NativeExpr,
+}
+
+/// The keys of the sort below a window, and the columns that are equal in every
+/// row of its input. After a join on `d.did = q.id`, a window over `q.id` can
+/// read rows sorted by `d.did`. The compiled window contract knows no equal
+/// columns, so the native window then reads `d.did` too.
+struct EqualSortKeys<'a> {
+    sort_keys: Vec<Arc<dyn PhysicalExpr>>,
+    equal: &'a EquivalenceGroup,
+}
+
+impl EqualSortKeys<'_> {
+    /// The sort key that equals `key`, or `key` itself when there is none.
+    fn key_for<'a>(&'a self, key: &'a Arc<dyn PhysicalExpr>) -> &'a Arc<dyn PhysicalExpr> {
+        let canonical = self.equal.normalize_expr(Arc::clone(key));
+        let mut sort_keys = self.sort_keys.iter();
+        sort_keys.find(|sort_key| self.equal.normalize_expr(Arc::clone(sort_key)).eq(&canonical)).unwrap_or(key)
+    }
+}
+
+/// The keys of the sort that orders `input`, over the columns of `input`. Above
+/// a window or a projection, only a key that is still a column has one.
+fn keys_of_sort_below(input: &NormalizedNativeInput<'_>) -> Vec<Arc<dyn PhysicalExpr>> {
+    let mut keys = match input {
+        NormalizedNativeInput::Sort(sort) => {
+            return sort.sort.ordering().iter().map(|key| Arc::clone(&key.expr)).collect();
+        },
+        // A window appends its outputs, so a column stays where it is.
+        NormalizedNativeInput::Window(window) => keys_of_sort_below(&window.input),
+        NormalizedNativeInput::Projection(projection) => keys_of_sort_below(&projection.input)
+            .iter()
+            .filter_map(|key| update_expr(key, projection.projection.expr(), false).ok().flatten())
+            .collect(),
+        _ => Vec::new(),
+    };
+    keys.retain(|key| key.is::<Column>());
+    keys
 }
 
 fn window_key_expr(
@@ -945,8 +993,14 @@ mod tests {
     use arrow::datatypes::FieldRef;
     use datafusion::{
         common::Result as DataFusionResult,
+        functions_window::{
+            cume_dist::cume_dist_udwf,
+            ntile::ntile_udwf,
+            rank::{dense_rank_udwf, percent_rank_udwf, rank_udwf},
+            row_number::row_number_udwf,
+        },
         logical_expr::{
-            PartitionEvaluator, Signature, WindowUDF, WindowUDFImpl,
+            PartitionEvaluator, ReversedUDWF, Signature, WindowUDF, WindowUDFImpl,
             function::{PartitionEvaluatorArgs, WindowUDFFieldArgs},
         },
         physical_expr::window::StandardWindowExpr,
@@ -985,5 +1039,16 @@ mod tests {
         let func_expr = create_udwf_window_expr(&shadowing, &[], schema.as_ref(), "rank".to_string(), false).unwrap();
         let standard = StandardWindowExpr::new(func_expr, &[], &[], Arc::new(WindowFrame::new(None)));
         assert!(standard_window_kind(&standard).is_err());
+    }
+
+    /// `standard_window_kind` reads the mark of a reversed function only for
+    /// the functions that DataFusion reverses.
+    #[test]
+    fn datafusion_reverses_no_ranking_function() {
+        for function in
+            [rank_udwf(), dense_rank_udwf(), percent_rank_udwf(), row_number_udwf(), ntile_udwf(), cume_dist_udwf()]
+        {
+            assert!(matches!(function.reverse_expr(), ReversedUDWF::NotSupported), "{}", function.name());
+        }
     }
 }

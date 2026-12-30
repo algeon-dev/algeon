@@ -8,12 +8,13 @@
 use std::{collections::VecDeque, sync::Arc};
 
 use arrow::{
-    array::{Array, ArrayRef, Int64Array},
+    array::{Array, ArrayRef, AsArray, Int64Array, ListBuilder, StringBuilder},
+    datatypes::Int64Type,
     record_batch::RecordBatch,
 };
 use cudf::testing::run_named_cases;
 use query_planning::{
-    capability::{JoinForm, JoinStrategy},
+    capability::JoinStrategy,
     error::{QueryError, QueryErrorCode},
     expr::ColumnRef,
     plan::{JoinKey, JoinOutputColumn, JoinSpec, JoinType},
@@ -80,7 +81,7 @@ fn pulled_join(
         execution,
         node_id,
         node,
-        JoinForm::KeyedEqui,
+        None,
         JoinStrategy::ReusableHashEqui,
         PlanningPolicy::default().keyed_hash_join,
         build_input,
@@ -279,6 +280,75 @@ fn a_consumer_that_stops_or_is_cancelled_after_a_frame_releases_the_chunk() {
         }
         outputs.release_all(&mut execution);
         assert_eq!(fixture.held_bytes(), held_before);
+    }
+}
+
+/// The list of strings in one build row: three or four short tags, one of them NULL in some rows,
+/// and in every 50th row no list or an empty one.
+fn tags(row: usize) -> Option<Vec<Option<String>>> {
+    match row % 100 {
+        0 => None,
+        50 => Some(Vec::new()),
+        _ => Some(
+            (0..3 + row % 2)
+                .map(|tag| (tag != 1 || !row.is_multiple_of(9)).then(|| format!("tag-{:06}", row * 7 + tag)))
+                .collect(),
+        ),
+    }
+}
+
+/// A join that carries a list of strings gives each probe row the list of its build row, under a cap
+/// of which the output takes more than a quarter. The slices of short lists hold close to the
+/// target bytes: a bound that grows with the rows of the build cuts this output into hundreds of
+/// slices.
+fn a_join_with_short_string_lists_is_cut_by_its_bytes() {
+    const BUILD_ROWS: usize = 2_000;
+    const PROBE_ROWS: usize = 300_000;
+    let mut lists = ListBuilder::new(StringBuilder::new());
+    for row in 0..BUILD_ROWS {
+        lists.append_option(tags(row));
+    }
+    let build_keys = Arc::new(Int64Array::from_iter_values(0..BUILD_ROWS as i64)) as ArrayRef;
+    let build = RecordBatch::try_from_iter([("k", build_keys), ("val", Arc::new(lists.finish()) as ArrayRef)])
+        .expect("build batch");
+    // Every 11th probe row has a key without a build row.
+    let build_row = |id: usize| (!id.is_multiple_of(11)).then_some(id * 7 % BUILD_ROWS);
+    let probe_keys = (0..PROBE_ROWS).map(|id| Some(build_row(id).map_or(-1, |row| row as i64))).collect::<Vec<_>>();
+    let probe = keyed_rows(&probe_keys, "id", false);
+    for left in [false, true] {
+        let fixture = CapFixture::new(CAP_BYTES, "hash_join_probe_chunk_tests");
+        let mut execution = fixture.attempt();
+        let target_bytes = reusable_hash_join_stream_target_output_bytes(&execution);
+        let mut outputs = pulled_join(&fixture, &mut execution, &join(left), &build, &probe);
+
+        let mut seen = vec![false; PROBE_ROWS];
+        let (mut slices, mut delivered_bytes) = (0, 0);
+        while let Some(frame) = outputs.next_frame(&mut execution) {
+            let frame = frame.expect("join output");
+            slices += 1;
+            delivered_bytes += frame.device_bytes();
+            let batch = frame.frame.frame().to_record_batch().expect("output download");
+            let ids = batch.column_by_name("id").expect("id").as_primitive::<Int64Type>();
+            let lists = batch.column_by_name("val").expect("val").as_list::<i32>();
+            for row in 0..batch.num_rows() {
+                let id = ids.value(row) as usize;
+                assert!(!std::mem::replace(&mut seen[id], true), "left={left}: probe row {id} arrives twice");
+                let list = lists.is_valid(row).then(|| {
+                    let list = lists.value(row);
+                    list.as_string::<i32>().iter().map(|tag| tag.map(str::to_owned)).collect::<Vec<_>>()
+                });
+                assert_eq!(list, build_row(id).and_then(tags), "left={left}: the list of probe row {id}");
+            }
+        }
+        outputs.release_all(&mut execution);
+
+        for (id, seen) in seen.iter().enumerate() {
+            assert_eq!(*seen, left || build_row(id).is_some(), "left={left}: probe row {id}");
+        }
+        assert_eq!(fixture.rejections_and_cuts(), (0, 0));
+        assert!(delivered_bytes > CAP_BYTES / 4, "{delivered_bytes} bytes");
+        let fewest = delivered_bytes.div_ceil(target_bytes);
+        assert!((fewest..=2 * fewest).contains(&slices), "left={left}: {slices} slices, {fewest} full ones");
     }
 }
 
@@ -491,6 +561,10 @@ fn hash_join_probe_chunk_cases() {
         (
             "exec::bounded::join::hash::probe_chunk::tests::a_consumer_that_stops_or_is_cancelled_after_a_frame_releases_the_chunk",
             a_consumer_that_stops_or_is_cancelled_after_a_frame_releases_the_chunk,
+        ),
+        (
+            "exec::bounded::join::hash::probe_chunk::tests::a_join_with_short_string_lists_is_cut_by_its_bytes",
+            a_join_with_short_string_lists_is_cut_by_its_bytes,
         ),
         (
             "exec::bounded::join::hash::probe_chunk::tests::a_rejected_range_is_cut_and_ends_at_one_row_or_the_retry_limit",

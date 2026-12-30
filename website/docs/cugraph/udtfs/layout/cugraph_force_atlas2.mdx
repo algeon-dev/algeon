@@ -34,7 +34,7 @@ Select these columns in `edges`. See [vertex ID limits](../../graph-inputs.mdx#v
 | --- | --- | --- | --- |
 | `src` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | source vertex identifier |
 | `dst` | yes | `Int32`, `Int64`, `Utf8`, `LargeUtf8`, `Utf8View` | destination vertex identifier |
-| `weight` | no | `Float32`, `Float64` | optional edge weight |
+| `weight` | no | `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `Float32`, `Float64` | optional edge weight; an Int64 or UInt64 column is accepted only when every value is an integer literal that Float64 represents exactly, written in a select list, in VALUES or in each branch of a UNION; the literals may pass through a subquery, a CTE, WHERE, DISTINCT, ORDER BY or LIMIT, but not through a view, a join, UNNEST or GROUP BY |
 | `edge_id` | no | `Int32`, `Int64` | optional edge identifier |
 
 | Input | Required | Columns | Description |
@@ -74,7 +74,7 @@ Requires an undirected graph (`directed=false`). [Graph Inputs](../../graph-inpu
 
 | Column | Type | Nullable | Description |
 | --- | --- | --- | --- |
-| `vertex` | `Int64\|Utf8` | no | Vertex receiving ForceAtlas2 layout coordinates. |
+| `vertex` | `Int32\|Int64\|Utf8` | no | Vertex receiving ForceAtlas2 layout coordinates. |
 | `x` | `Float32` | no | X coordinate assigned by ForceAtlas2. |
 | `y` | `Float32` | no | Y coordinate assigned by ForceAtlas2. |
 
@@ -90,4 +90,7 @@ import Examples from '../../_examples/cugraph_force_atlas2.mdx';
 - duplicate, missing, and extra ForceAtlas2 side-input vertices are rejected at execution
 - radius, mobility, mass, x, and y side-input columns must be Float32
 - prevent_overlapping=true requires a radius binding
+- edge_weight_influence=0 ignores edges.weight, so the call accepts every weight
+- a call fails when a returned position is not finite, which very large weights, vertex attributes, initial positions or options can cause
+- edges.weight must be zero or greater with a finite sum; a negative, NaN or infinite weight fails the call
 - seed sets only the initial positions; coordinates differ between runs because force accumulation uses floating-point atomics

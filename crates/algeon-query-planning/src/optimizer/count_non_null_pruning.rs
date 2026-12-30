@@ -243,10 +243,7 @@ impl<'a> CountNonNullColumnPruningRewriter<'a> {
             collect_expr_columns(expr, &mut input_columns);
         }
         for expr in &spec.aggr_exprs {
-            collect_expr_columns(&expr.expr, &mut input_columns);
-            if let Some(filter) = &expr.filter {
-                collect_expr_columns(filter, &mut input_columns);
-            }
+            expr.input_exprs().for_each(|expr| collect_expr_columns(expr, &mut input_columns));
         }
         let input = self.rewrite_subtree(aggregate.input, RequiredColumns::Only(input_columns));
         (PlanNode::Aggregate(AggregateNode { input, spec }), facts)

@@ -6,7 +6,7 @@ use crate::{
     core::{
         column::Column,
         error::{Error, ErrorCode, FACT_KEYS_COUNT, FACT_LEFT_TYPE_ID, FACT_RIGHT_TYPE_ID, Result},
-        table::TableView,
+        table::{Table, TableView},
     },
     frame::{
         dataframe::{
@@ -203,7 +203,9 @@ fn merge_validation_error(
         .with_detail("remedy", remedy)
 }
 
-fn validate_hash_join_key_names(keys: &[String], operation: &'static str) -> Result<()> {
+/// Requires at least one key. Two keys may read one column: `a = x AND b = x`
+/// is an equality of two pairs.
+fn validate_hash_join_keys(keys: &[String], operation: &'static str) -> Result<()> {
     if keys.is_empty() {
         return Err(merge_validation_error(
             operation,
@@ -212,7 +214,16 @@ fn validate_hash_join_key_names(keys: &[String], operation: &'static str) -> Res
             "set at least one hash join key column",
         ));
     }
-    validate_no_duplicate_names(keys, operation)
+    Ok(())
+}
+
+/// A copy of the key columns of `build`, one column per key, that a reusable
+/// join retains.
+fn copy_build_key_table(build: &DataFrame, keys: &[String], operation: &'static str) -> Result<Table> {
+    // A frame needs distinct names, so each key is named by its position.
+    let positioned = keys.iter().enumerate().map(|(position, key)| (key.as_str(), position.to_string()));
+    let keys = build.select_as(positioned).map_err(|error| error.reanchor(operation))?;
+    keys.on(Exec::RETAINED).to_table_copy().map_err(|error| error.reanchor(operation))
 }
 
 fn resolve_probe_key_table<'a, I, S>(
@@ -226,7 +237,7 @@ where
     S: AsRef<str>,
 {
     let probe_keys = probe_on.into_iter().map(|key| key.as_ref().to_string()).collect::<Vec<_>>();
-    validate_hash_join_key_names(&probe_keys, operation)?;
+    validate_hash_join_keys(&probe_keys, operation)?;
     if probe_keys.len() != build_key_count {
         return Err(merge_key_count_mismatch_error(operation, probe_keys.len(), build_key_count));
     }

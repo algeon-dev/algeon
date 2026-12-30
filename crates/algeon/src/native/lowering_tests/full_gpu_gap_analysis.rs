@@ -524,6 +524,13 @@ const JOIN_RESIDUAL_CASES: &[GpuGapCase] = &[
         expected: ExpectedGpuCoverageOutcome::Selected,
     },
     GpuGapCase {
+        id: "join_residual_null_aware_float_comparison_left",
+
+        sql: "SELECT b.id, s.id AS sid FROM bench b LEFT JOIN bench s ON b.key = s.key \
+              AND CAST(b.payload AS DOUBLE) IS DISTINCT FROM CAST(s.payload AS DOUBLE)",
+        expected: ExpectedGpuCoverageOutcome::Selected,
+    },
+    GpuGapCase {
         id: "join_residual_concatenation",
 
         sql: "SELECT b.id, s.id AS sid FROM bench b JOIN bench s ON b.key = s.key \

@@ -21,7 +21,7 @@ The table uses two levels of support.
 
 A candidate that uses a Carry column as an expression value, a key, a sort or
 partition value, a literal, or an aggregate or window input keeps the
-DataFusion baseline, with two exceptions:
+DataFusion baseline, with three exceptions:
 
 - A [list function](./native-sql-support.mdx#scalar-functions) and
   [`unnest`](./native-sql-support.mdx#unnest) read a `List` or `LargeList` and
@@ -29,6 +29,8 @@ DataFusion baseline, with two exceptions:
 - A global `COUNT(column)` without `DISTINCT`, `FILTER` or `GROUP BY` over a
   `List`, `LargeList` or `FixedSizeList` column reads only the top-level
   validity of the column.
+- `first_value`, `last_value` and `SELECT DISTINCT ON` return the column of the
+  selected row unchanged.
 
 ## Relational columns
 
@@ -105,9 +107,13 @@ path. `gpu_describe_function('<udtf>')` returns the contract and
   or both are strings (`Utf8`, `LargeUtf8`, `Utf8View`) when the UDTF lists
   logical string support. String endpoints share one codebook even when their
   physical types differ, and vertex identity outputs are returned as `Utf8`.
-- Edge weights, when supplied, are `Float32` or `Float64`.
-- `edge_id` uses the same numeric domain as the endpoints. String vertex
-  mapping does not support `edge_id` or the `include_edge_id*` options.
+- Edge weights and personalization values are `Float32`, `Float64` or an
+  integer of at most 32 bits, which is cast to `Float64`. An `Int64` or
+  `UInt64` column fails unless it is a literal in the query that `Float64`
+  represents exactly. See [weight types](../cugraph/graph-inputs.mdx#weight-types).
+- `edge_id` is `Int32` or `Int64`. If the IDs of a call mix the two, all of them
+  are [read as `Int64`](../cugraph/graph-inputs.mdx#vertex-id-width). String
+  vertex mapping does not support `edge_id` or the `include_edge_id*` options.
 
 ### cuVS vector elements
 
