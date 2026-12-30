@@ -2,7 +2,9 @@ use std::{borrow::Cow, fmt::Display};
 
 use cudf::{
     AggSpec as CudfAggSpec, DataType as CudfDataType, DuplicateKeepOption, Expr, GroupByAgg, Runtime, Series,
-    SeriesOps, TypeId, frame::dataframe::DropDuplicatesOptions, ops::lit,
+    SeriesOps, TypeId,
+    frame::dataframe::DropDuplicatesOptions,
+    ops::{lit, when},
 };
 use query_planning::plan::{GraphAlgorithm, GraphAlgorithmSpec, GraphWeightDomain};
 
@@ -335,15 +337,19 @@ impl<'a> SummedColumn<'a> {
                 return Ok(min);
             }
         }
+        Err(self.negative_or_nan())
+    }
+
+    fn negative_or_nan(&self) -> QueryError {
         let Self { relation_role, noun, .. } = self;
-        Err(self.rejected(
+        self.rejected(
             WEIGHT_OUT_OF_RANGE,
             format_args!("a negative or NaN {noun}, and the function accepts only {noun}s of zero or greater"),
             match *relation_role {
                 PERSONALIZATION => Remedy::sentence("filter out or transform the rows whose value is negative or NaN"),
                 _ => Remedy::sentence("filter out or transform the edges whose weight is negative or NaN"),
             },
-        ))
+        )
     }
 
     /// The change after which a sum of these weights fits their type.
@@ -434,21 +440,23 @@ impl<'a> SummedColumn<'a> {
     const LARGEST_PAGERANK_FLOAT: f64 = 18_446_744_073_709_551_616.0;
 }
 
-/// Rejects duplicate edges whose weights have no sum that the function of `spec`,
-/// which reads the weights, accepts. `summed` holds one row with the sum for
-/// each distinct `keys` value of `edges`.
+/// Rejects duplicate edges whose finite weights can have an infinite sum, for
+/// the function of `spec`, which reads the weights. `summed` holds one row with
+/// the sum for each distinct `keys` value of `edges`.
 ///
-/// SQL does not fix the order of the rows, so nothing here depends on it. Every
-/// function except the minimum spanning tree rejects a negative or NaN weight.
-/// This looks at the weights of the caller, because a sum can hide a negative
-/// weight in some orders.
+/// The check of the graph input sees only the sums. It would report an infinite
+/// weight that the caller did not supply, and SQL does not fix the order of the
+/// rows, so a sum can overflow in one order and not in another. Two reductions
+/// pass weights that are too small to overflow. Otherwise the finite weights of
+/// each pair are added in `f64`, those above zero and those below zero
+/// separately. Every order of additions stays between these two sums. If one of
+/// them is beyond the largest value of the type, the call fails in every order.
+/// If not, the check of the graph input decides on the sums.
 ///
-/// The check of the graph input sees only the sums, and would report an
-/// infinite weight that the caller did not supply. Two reductions pass weights
-/// that are too small to overflow. Otherwise the finite weights of each pair are
-/// added in `f64`, those above zero and those below zero separately. Every order
-/// of additions stays between these two sums. If one of them is beyond the
-/// largest value of the type, an order can overflow, and the call fails.
+/// The reason of a failure is the overflow, unless the function accepts no
+/// negative weight and an overflowing pair has a negative or NaN sum in `f64`
+/// too. That sum is the difference of two sums of one sign, so it does not
+/// depend on the order either.
 ///
 /// A minimum spanning tree accepts every weight, but not both infinities for one
 /// pair, whose sum is NaN.
@@ -467,9 +475,6 @@ pub(in crate::exec) fn validate_summed_duplicate_weights(
     }
     let weights = SummedColumn::weights(runtime, spec, edges, weight)?;
     let any_weight = spec.algorithm == GraphAlgorithm::MinimumSpanningTree;
-    if !any_weight {
-        weights.ensure_not_negative(weights.sum()?)?;
-    }
     if weights.never_overflows()? {
         return Ok(());
     }
@@ -521,19 +526,50 @@ pub(in crate::exec) fn validate_summed_duplicate_weights(
             .map_err(read_error)
     };
     let in_double = || col(weight).cast(TypeId::Float64);
-    let mut largest = largest_sum(in_double())?;
-    if any_weight {
-        largest = largest.max(largest_sum(-in_double())?);
-    }
+    let largest = largest_sum(in_double())?.max(largest_sum(-in_double())?);
     // The additions in the type of the weights can round a sum up to infinity
     // although the sum in `f64` is just below the largest value.
     let not_finite = || if any_weight { !col(weight).abs().lt(lit(f64::INFINITY)) } else { positive() };
     if largest <= weights.value_type.max() && pairs(summed, not_finite())? <= pairs(edges, not_finite())? {
         return Ok(());
     }
+    if !any_weight && overflowing_pair_is_negative(&weights, keys, edges).map_err(read_error)? {
+        return Err(weights.negative_or_nan());
+    }
     let problem =
         format_args!("weights whose sum over duplicate edges is too large for {}", weights.value_type.sql_name());
     Err(weights.rejected(WEIGHT_SUM_OVERFLOW, problem, weights.overflow_remedy()))
+}
+
+/// Whether a pair of `edges` whose finite `weights` of one sign have a sum beyond
+/// the largest value of the type has a negative or NaN sum in `f64`.
+fn overflowing_pair_is_negative(weights: &SummedColumn<'_>, keys: &[&str], edges: &DataFrame) -> cudf::Result<bool> {
+    const ABOVE: &str = "__above_zero";
+    const BELOW: &str = "__below_zero";
+    const NOT_FINITE: &str = "__not_finite";
+    let exec = || weights.runtime.exec();
+    let weight = || col(weights.field).cast(TypeId::Float64);
+    let finite = || weight().abs().lt(lit(f64::INFINITY));
+    let zero = || lit(0.0_f64);
+    let parts = [
+        when(finite() & weight().gt(zero())).then(weight()).otherwise(zero()).alias(ABOVE),
+        when(finite() & weight().lt(zero())).then(-weight()).otherwise(zero()).alias(BELOW),
+        when(finite()).then(zero()).otherwise(weight()).alias(NOT_FINITE),
+    ];
+    let sums = [ABOVE, BELOW, NOT_FINITE].map(|part| CudfAggSpec::new(part, GroupByAgg::Sum).with_alias(part));
+    let largest = || lit(weights.value_type.max());
+    let overflows = col(ABOVE).gt(largest()) | col(BELOW).gt(largest());
+    // A comparison with NaN is false.
+    let is_negative = !(col(ABOVE) + col(NOT_FINITE) - col(BELOW)).ge(zero());
+    let pairs = edges
+        .on(exec())
+        .with_columns(parts)?
+        .groupby(keys)
+        .on(exec())
+        .agg(&sums)?
+        .on(exec())
+        .filter_expr(overflows & is_negative)?;
+    Ok(pairs.num_rows() != 0)
 }
 
 fn max_value(values: &SeriesOps<'_>, value_type: WeightType) -> cudf::Result<Option<f64>> {

@@ -87,8 +87,7 @@ The other numeric side-input columns, such as `mass` in
 
 Some functions reject a weight that they give no result for. The call fails with
 `graph_input_invalid`. Algeon checks the weights after it resolves duplicate
-edges. With `duplicate_edges => 'sum'`, it also rejects a negative or NaN weight
-before it adds the weights, even if the sum is positive.
+edges.
 
 | Function | Rejected weights |
 | --- | --- |
@@ -107,10 +106,9 @@ PageRank if it divides a score by a very large `FLOAT` weight. Cast `FLOAT`
 weights to `DOUBLE`, or multiply or divide every weight by the same number. The
 scores stay the same.
 
-With `duplicate_edges => 'sum'`, finite weights whose sum is too large for the
-type of the column also fail the call. For `cugraph_minimum_spanning_tree`, the
-weights above zero and those below zero are added separately, and neither sum can
-be too large. The order of the rows then does not matter. The error names a
+With `duplicate_edges => 'sum'`, finite weights of either sign whose sum can be
+too large for the type of the column in some row order fail the call for every
+function in the table and for `cugraph_minimum_spanning_tree`. The error names a
 change to make, such as a cast to `DOUBLE`.
 
 `cugraph_minimum_spanning_tree` accepts every weight, but with

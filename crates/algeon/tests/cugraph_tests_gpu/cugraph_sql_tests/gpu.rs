@@ -2620,12 +2620,12 @@ async fn cugraph_sql_gpu_weights_out_of_range_fail_before_the_algorithm() {
         assert_eq!(identity_value(single_batch(&batches).column(0), 0), 5, "{sql}");
     }
 
-    // A row that the rule for duplicate edges drops is not checked. A minimum
-    // spanning tree orders the weights, and an influence of zero ignores them.
-    let replaced = "SELECT * FROM negative UNION ALL SELECT src, dst, CAST(3 AS DOUBLE) FROM negative ORDER BY weight";
+    // Duplicate edges are resolved before the check. A minimum spanning tree
+    // orders the weights, and an influence of zero ignores them.
+    let summed = "SELECT * FROM negative UNION ALL SELECT src, dst, CAST(3 AS DOUBLE) FROM negative";
     let ignores_weight = ", directed => false, edge_weight_influence => 0.0";
     for (function, edges, options) in [
-        ("sssp", replaced, ", source_vertex => 0, duplicate_edges => 'last'"),
+        ("sssp", summed, ", source_vertex => 0, duplicate_edges => 'sum'"),
         ("minimum_spanning_tree", "SELECT * FROM negative", ", directed => false"),
         ("force_atlas2", "SELECT * FROM negative", ignores_weight),
         ("force_atlas2", "SELECT * FROM nan", ignores_weight),
@@ -2764,25 +2764,48 @@ async fn cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input(
         "duplicate edges with the weights Infinity and -Infinity, which have no sum",
         "filter out or transform the edges whose weight is infinite",
     );
-    // A function that accepts no negative weight rejects one in every order of
-    // the rows, also if the sum is infinite, is finite, or overflows.
-    let negative = "filter out or transform the edges whose weight is negative or NaN";
-    for (data_type, large) in [("FLOAT", "3e38"), ("DOUBLE", "1.7e308")] {
-        for (function, options, [first, second, third]) in [
-            ("sssp", source, ["inf", "-LARGE", "-LARGE"]),
-            ("sssp", source, ["-LARGE", "inf", "-LARGE"]),
-            ("sssp", source, ["-LARGE", "-LARGE", "inf"]),
-            ("sssp", source, ["-LARGE", "-LARGE", "1"]),
-            ("sssp", source, ["LARGE", "LARGE", "-LARGE"]),
-            ("sssp", source, ["3", "-1", "1"]),
-            ("pagerank", "", ["3", "-1", "1"]),
-            ("cosine", pairs, ["1", "3", "-1"]),
-        ] {
+    // A function that accepts no negative weight checks the sums. If the weights
+    // of one sign overflow, the sum of the pair in DOUBLE gives the reason. Every
+    // order of the rows has the same outcome.
+    let negative = ("weight_out_of_range", "a negative or NaN weight");
+    let overflow = ("weight_sum_overflow", "weights whose sum over duplicate edges is too large for ");
+    let personalized = ", personalization => (SELECT CAST(0 AS INT) AS vertex, 1 AS value)";
+    for (data_type, function, options, weights, rejection) in [
+        // The sum in DOUBLE is infinite, which is no edge for SSSP.
+        ("FLOAT", "sssp", source, ["inf", "-3e38", "-3e38"], Some(overflow)),
+        ("DOUBLE", "sssp", source, ["inf", "-3e38", "-3e38"], None),
+        ("DOUBLE", "sssp", source, ["inf", "-1.7e308", "-1.7e308"], Some(negative)),
+        ("FLOAT", "sssp", source, ["-3e38", "-3e38", "1"], Some(negative)),
+        ("DOUBLE", "sssp", source, ["-1.7e308", "-1.7e308", "1"], Some(negative)),
+        ("FLOAT", "pagerank", "", ["-3e38", "-3e38", "1"], Some(negative)),
+        ("FLOAT", "sssp", source, ["3e38", "3e38", "-3e38"], Some(overflow)),
+        ("DOUBLE", "sssp", source, ["1.7e308", "1.7e308", "-1.7e308"], Some(overflow)),
+        ("DOUBLE", "personalized_pagerank", personalized, ["1.7e308", "1.7e308", "-1.7e308"], Some(overflow)),
+        ("FLOAT", "sssp", source, ["3e38", "3e38", "NaN"], Some(negative)),
+        ("FLOAT", "sssp", source, ["3", "-1", "1"], None),
+        ("FLOAT", "sssp", source, ["1", "-1", "3"], None),
+        ("DOUBLE", "pagerank", "", ["3", "-1", "1"], None),
+        ("DOUBLE", "pagerank", "", ["1", "-1", "3"], None),
+        ("FLOAT", "cosine", pairs, ["3", "-1", "1"], None),
+        ("FLOAT", "cosine", pairs, ["1", "-1", "3"], None),
+        ("FLOAT", "sssp", source, ["1", "-3", "1"], Some(negative)),
+        ("DOUBLE", "cosine", pairs, ["1", "-3", "1"], Some(negative)),
+    ] {
+        for shift in 0..3 {
+            let [first, second, third] = [0, 1, 2].map(|row| weights[(row + shift) % 3]);
             let edges = format!("(0, 1, '{first}'), (0, 1, '{second}'), (0, 1, '{third}'), (1, 2, '1')");
-            let edges = values(&edges.replace("LARGE", large)).replace("AS FLOAT", &format!("AS {data_type}"));
+            let edges = values(&edges).replace("AS FLOAT", &format!("AS {data_type}"));
             let outcome = run(function, &edges, options).await;
-            let rule = "a negative or NaN weight";
-            assert_values_rejected(outcome, function, field, "weight_out_of_range", rule, negative);
+            let Some((reason, rule)) = rejection else {
+                assert!(outcome.expect(&edges) > 0, "{function} on {edges}");
+                continue;
+            };
+            let remedy = match (reason, data_type) {
+                ("weight_out_of_range", _) => "filter out or transform the edges whose weight is negative or NaN",
+                (_, "FLOAT") => TO_DOUBLE,
+                _ => SCALE,
+            };
+            assert_values_rejected(outcome, function, field, reason, rule, remedy);
         }
     }
     for (function, options, weights, rows) in [
@@ -2796,7 +2819,7 @@ async fn cugraph_sql_gpu_duplicate_weights_that_overflow_are_not_infinite_input(
         ("minimum_spanning_tree", directed, "(0, 1, '2e38'), (1, 0, '-2e38'), (1, 2, '1')", 4),
         ("minimum_spanning_tree", directed, "(0, 1, '-2e38'), (1, 0, '2e38'), (1, 2, '1')", 4),
         ("minimum_spanning_tree", directed, "(0, 1, '3e38'), (1, 0, '-3e38'), (0, 1, '-3e37')", 2),
-        ("sssp", source, "(0, 1, '2e38'), (0, 1, '1e38'), (0, 2, '3e38')", 3),
+        ("sssp", source, "(0, 1, '3e38'), (0, 1, '-1e38'), (0, 2, '3e38')", 3),
     ] {
         assert_eq!(run(function, &values(weights), options).await.expect(weights), rows, "{function} on {weights}");
     }
