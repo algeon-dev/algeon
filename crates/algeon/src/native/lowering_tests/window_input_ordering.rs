@@ -6,7 +6,12 @@ use arrow::{
 };
 use datafusion::physical_plan::displayable;
 use parquet::arrow::ArrowWriter;
-use query_planning::plan::{WindowFrame, WindowFunction, WindowNode};
+use query_engine::rapids_backend::rapids_analysis_context;
+use query_planning::{
+    pipeline::{SortStrategy, compile_pipeline},
+    plan::{WindowFrame, WindowFunction, WindowNode},
+    policy::PlanningPolicy,
+};
 
 use super::*;
 use crate::native::{ParquetReadStrategyConfig, check_native_row_orders};
@@ -126,6 +131,52 @@ async fn window_over_a_hash_join_reads_one_sort_of_its_keys_above_the_join() {
             })
             .collect::<Vec<_>>();
         assert_eq!(keys, expected_keys, "{sql}");
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// The rank filter of TPC-DS Q67, and one over the whole input, give the sort
+/// below the window a rank bound after DataFusion's rewrites.
+#[tokio::test]
+async fn rank_bound_from_sql_reaches_the_window_sort() {
+    let dir = unique_temp_dir("algeon-datafusion-native-lowering-rank-bound");
+    write_window_join_tables(&dir);
+
+    for (label, sql, bounds) in [
+        (
+            "Q67",
+            "SELECT * FROM (SELECT a, b, sales, RANK() OVER (PARTITION BY a ORDER BY sales DESC) AS rk \
+             FROM (SELECT t.a, t.b, SUM(COALESCE(t.v * u.w, 0)) AS sales FROM t JOIN u ON t.k = u.k \
+             GROUP BY ROLLUP(t.a, t.b)) s) r WHERE rk <= 100 ORDER BY a, b, sales, rk LIMIT 100",
+            vec![100],
+        ),
+        (
+            "whole input, <",
+            "SELECT k, rnk FROM (SELECT k, RANK() OVER (ORDER BY AVG(v) ASC) AS rnk FROM t GROUP BY k) x \
+             WHERE rnk < 11 ORDER BY rnk, k",
+            vec![10],
+        ),
+    ] {
+        let plan = window_join_sql_plan(&dir, sql).await;
+        let (report, native_plan) = optimize_with_native_rule(plan);
+        assert!(
+            matches!(report.outcomes(), [CandidateOutcome::Selected { .. }]),
+            "{label}: outcomes={:?}",
+            report.outcomes()
+        );
+        let native_plan = native_plan.expect("the rule keeps the native plan");
+        let analysis = native_plan.capability_analysis(rapids_analysis_context(PlanningPolicy::default()));
+        let pipeline = compile_pipeline(&native_plan, &analysis).expect("the lowered plan compiles");
+        let selected = pipeline
+            .tasks()
+            .iter()
+            .filter_map(|task| match task.sort_strategy()? {
+                SortStrategy::PartitionRankBound { max_rank, .. } => Some(max_rank),
+                SortStrategy::FullSort | SortStrategy::FusedTopK { .. } => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(selected, bounds, "{label}\n{native_plan}\n{pipeline}");
     }
 
     fs::remove_dir_all(dir).unwrap();

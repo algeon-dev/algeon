@@ -14,7 +14,7 @@ use crate::{
         classify_join, join_input_schemas, join_probe_streams_chunks, keyed_hash_join_strategy_input_facts_for_plan,
     },
     dynamic_filter::{DynamicFilterConsumer, DynamicFilterProducer},
-    expr::{Expr, SortExpr},
+    expr::{BinaryOp, Expr, LiteralValue, SortExpr, input_column_type},
     pipeline::{
         model::{
             AcceptedInputForm, PipelineEdge, PipelineEdgeKind, PipelineTask, PipelineTaskId, PipelineTaskKind,
@@ -24,7 +24,7 @@ use crate::{
             AggregateInputHints, AggregatePlan, JoinPlan, SourceOutput, SourceReadPlan, TaskPhysical, TopKFusion,
         },
     },
-    plan::{AggregateNode, JoinNode, NodeId, PlanNode, ProjectionNode, QueryPlan},
+    plan::{AggregateNode, JoinNode, NodeId, PlanNode, ProjectionNode, QueryPlan, WindowFunction},
     source::SourceNode,
 };
 
@@ -82,8 +82,9 @@ impl ContractGraph<'_> {
     /// Accepted input form by task kind. Unary, unnest and aggregate tasks
     /// pull a source or frame stream; join build and probe accept every
     /// produced form because the join executor stages whatever arrives; a fused
-    /// top-k sort consumes a stream while a full sort needs the whole frame; a
-    /// window and everything else take one complete frame.
+    /// top-k sort and a rank-bounded sort consume a stream while a full sort
+    /// needs the whole frame; a window and everything else take one complete
+    /// frame.
     fn with_task_contracts(mut self) -> Self {
         for index in 0..self.tasks.len() {
             let contract = match self.tasks[index].kind() {
@@ -99,7 +100,9 @@ impl ContractGraph<'_> {
                 PipelineTaskKind::FinalSort => {
                     let strategy = self.sort_strategy(index);
                     let accepted = match strategy {
-                        SortStrategy::FusedTopK { .. } => AcceptedInputForm::FrameOrStream,
+                        SortStrategy::FusedTopK { .. } | SortStrategy::PartitionRankBound { .. } => {
+                            AcceptedInputForm::FrameOrStream
+                        },
                         SortStrategy::FullSort => AcceptedInputForm::Frame,
                     };
                     self.tasks[index]
@@ -327,11 +330,7 @@ impl ContractGraph<'_> {
         let mut current = task;
         let mut post_aggregate_projections = Vec::new();
         loop {
-            let resource = self.resource(self.single_output(current)?)?;
-            let [consumer] = resource.consumers() else {
-                return None;
-            };
-            current = self.task(*consumer)?;
+            current = self.only_consumer(current)?;
             let current_node = current.plan_node()?;
             match &self.plan.node(current_node)?.kind {
                 PlanNode::Projection(_) => post_aggregate_projections.push(current_node),
@@ -774,7 +773,7 @@ impl ContractGraph<'_> {
             return SortStrategy::FullSort;
         };
         if consumer.kind() != PipelineTaskKind::Limit {
-            return SortStrategy::FullSort;
+            return self.partition_rank_bound(task).unwrap_or(SortStrategy::FullSort);
         }
         let (Some(sort_node_id), Some(limit_node_id)) = (task.plan_node(), consumer.plan_node()) else {
             return SortStrategy::FullSort;
@@ -795,6 +794,97 @@ impl ContractGraph<'_> {
             return SortStrategy::FullSort;
         }
         SortStrategy::FusedTopK { limit_task: consumer.id(), limit_node: limit_node_id }
+    }
+
+    /// The rank bound a filter above the sort's window puts on the sorted rows.
+    ///
+    /// The bound holds only when nothing but the filter can see a row the sort
+    /// drops: every resource from the sort to the filter has one consumer, the
+    /// window has ranking functions only, and projections between the window
+    /// and the filter carry the rank column through unchanged. A window
+    /// aggregate or LAG/LEAD would read the dropped rows. An expression that
+    /// can fail would no longer fail on them, so none may run up to and
+    /// including the filter.
+    fn partition_rank_bound(&self, sort: &PipelineTask) -> Option<SortStrategy> {
+        let sort_node = sort.plan_node()?;
+        let window_task = self.only_consumer(sort)?;
+        let window_node = window_task.plan_node()?;
+        let PlanNode::Window(window) = &self.plan.node(window_node)?.kind else {
+            return None;
+        };
+        let ranks_only = window.spec.functions.iter().all(|function| {
+            matches!(
+                function,
+                WindowFunction::Rank { .. } | WindowFunction::DenseRank { .. } | WindowFunction::RowNumber { .. }
+            )
+        });
+        if window.input != sort_node || window.spec.order_by.is_empty() || !ranks_only {
+            return None;
+        }
+        // Names the rank columns have at the current task's output, each with
+        // the index of the window function that computes it.
+        let mut rank_columns = window
+            .spec
+            .functions
+            .iter()
+            .enumerate()
+            .map(|(index, function)| (function.alias(), index))
+            .collect::<Vec<_>>();
+        let mut current = window_task;
+        loop {
+            current = self.only_consumer(current)?;
+            let node = &self.plan.node(current.plan_node()?)?.kind;
+            let can_fail = |input: NodeId, expr: &Expr| {
+                self.plan.node(input).is_none_or(|input| {
+                    expr.can_fail(&|column| input_column_type(&[input.output_schema().as_ref()], column))
+                })
+            };
+            match node {
+                PlanNode::Projection(projection) => {
+                    if projection.expressions().any(|expr| can_fail(projection.input, expr)) {
+                        return None;
+                    }
+                    rank_columns = projection
+                        .outputs
+                        .iter()
+                        .filter_map(|output| {
+                            let input = passthrough_column_name(&output.expr)?;
+                            let (_, function) = rank_columns.iter().find(|(name, _)| *name == input)?;
+                            Some((output.field.name().as_str(), *function))
+                        })
+                        .collect();
+                },
+                PlanNode::Filter(filter) => {
+                    if can_fail(filter.input, &filter.predicate) {
+                        return None;
+                    }
+                    let (function, max_rank) = filter
+                        .predicate
+                        .conjuncts()
+                        .into_iter()
+                        .filter_map(|conjunct| {
+                            let (column, max_rank) = column_upper_bound(conjunct)?;
+                            let (_, function) = rank_columns.iter().find(|(name, _)| *name == column)?;
+                            Some((*function, max_rank))
+                        })
+                        .min_by_key(|(_, max_rank)| *max_rank)?;
+                    return (max_rank > 0).then_some(SortStrategy::PartitionRankBound {
+                        window_node,
+                        function,
+                        max_rank,
+                    });
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    /// The task that alone reads the output of `task`.
+    fn only_consumer(&self, task: &PipelineTask) -> Option<&PipelineTask> {
+        match self.resource(self.single_output(task)?)?.consumers() {
+            [consumer] => self.task(*consumer),
+            _ => None,
+        }
     }
 
     /// A unary stage re-stages whatever its input carries, so its output can
@@ -875,6 +965,40 @@ fn passthrough_column_name(expr: &Expr) -> Option<&str> {
     match expr {
         Expr::Column(column) => Some(column.name()),
         Expr::Alias { expr, .. } => passthrough_column_name(expr),
+        _ => None,
+    }
+}
+
+/// The column and the largest integer it can hold when `predicate` compares it
+/// with an integer literal by `<=`, `<` or `=`, with the literal on either
+/// side. `None` for every other predicate and for a bound below zero.
+fn column_upper_bound(predicate: &Expr) -> Option<(&str, u64)> {
+    let Expr::Binary { left, op, right, .. } = predicate else {
+        return None;
+    };
+    let (column, literal, exclusive) = match (left.as_ref(), op, right.as_ref()) {
+        (column, BinaryOp::LtEq | BinaryOp::Eq, Expr::Literal(literal))
+        | (Expr::Literal(literal), BinaryOp::GtEq | BinaryOp::Eq, column) => (column, literal, false),
+        (column, BinaryOp::Lt, Expr::Literal(literal)) | (Expr::Literal(literal), BinaryOp::Gt, column) => {
+            (column, literal, true)
+        },
+        _ => return None,
+    };
+    let literal = non_negative_integer(literal)?;
+    let bound = if exclusive { literal.checked_sub(1)? } else { literal };
+    Some((passthrough_column_name(column)?, bound))
+}
+
+fn non_negative_integer(literal: &LiteralValue) -> Option<u64> {
+    match literal {
+        LiteralValue::Int8(value) => u64::try_from(*value).ok(),
+        LiteralValue::Int16(value) => u64::try_from(*value).ok(),
+        LiteralValue::Int32(value) => u64::try_from(*value).ok(),
+        LiteralValue::Int64(value) => u64::try_from(*value).ok(),
+        LiteralValue::UInt8(value) => Some(u64::from(*value)),
+        LiteralValue::UInt16(value) => Some(u64::from(*value)),
+        LiteralValue::UInt32(value) => Some(u64::from(*value)),
+        LiteralValue::UInt64(value) => Some(*value),
         _ => None,
     }
 }

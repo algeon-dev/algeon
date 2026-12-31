@@ -169,6 +169,9 @@ its segments:
 - joining one partition, or one output slice
 - concatenating the build input or the chunk outputs
 
+A [sort with a rank bound](./gpu-execution.mdx#rank-bounded-sorts) checks before
+each input frame and each merge.
+
 A segment that has started runs to its end. It can contain several libcudf
 calls, and a single libcudf call cannot be interrupted. A join that spends its
 time in one call therefore stops only when that call returns, and the query

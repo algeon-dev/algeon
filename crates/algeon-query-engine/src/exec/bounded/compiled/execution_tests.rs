@@ -116,6 +116,7 @@ mod fixtures_plans;
 mod gpu_execution;
 mod join_cancellation;
 mod lane_execution;
+mod rank_bound_sort;
 #[path = "../../../../tests/support/remaining_topologies.rs"]
 // Shared with the CPU contract target; these cases call three constructors.
 #[expect(dead_code, reason = "compiled scheduler cases use three constructors from the shared topology fixtures")]

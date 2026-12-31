@@ -72,8 +72,9 @@ use compiled::execute_compiled_pipeline;
 pub(in crate::exec) use facts::RuntimeResourceFacts;
 use facts::attach_source_batch_resource_facts;
 use final_sort::{
-    execute_final_sort_node_from_committed_with_retry, execute_final_sort_node_from_frame_with_retry,
+    RankBound, execute_final_sort_node_from_committed_with_retry, execute_final_sort_node_from_frame_with_retry,
     execute_final_sort_node_from_stream_with_retry, execute_final_sort_node_with_retry,
+    execute_rank_bound_sort_from_stream_with_retry,
 };
 pub(in crate::exec::bounded) use join::{
     BoundedCompiledJoinBuildState, BoundedCompiledJoinMaterializeOutput, BoundedCompiledJoinProbeState,

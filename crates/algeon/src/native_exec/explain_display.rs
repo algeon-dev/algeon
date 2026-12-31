@@ -24,6 +24,7 @@ use datafusion::{
 use query_planning::{
     dynamic_filter::DynamicFilterRoute,
     expr::{AggregateExpr, Expr, GroupingSetsSpec, SortExpr},
+    pipeline::{CompiledPipeline, SortStrategy},
     plan::{JoinOutputColumn, NodeId, PlanNode, QueryNode, QueryPlan, ResultSink, ShiftDirection, WindowFunction},
     source::{LocalParquetSource, SourceNode},
 };
@@ -76,8 +77,15 @@ fn project_native_exec(native_exec: &AlgeonNativeExec) -> Arc<dyn ExecutionPlan>
 
     let mut visited_nodes = HashSet::new();
     let mut expanded_gpu_inputs = HashSet::new();
-    let root_node =
-        build_ir_display_node(plan, plan.root_id(), &mut visited_nodes, &gpu_inputs_by_name, &mut expanded_gpu_inputs);
+    let rank_bounds = sort_rank_bounds(plan, native_exec.native_pipeline());
+    let root_node = build_ir_display_node(
+        plan,
+        plan.root_id(),
+        &rank_bounds,
+        &mut visited_nodes,
+        &gpu_inputs_by_name,
+        &mut expanded_gpu_inputs,
+    );
 
     let sink_node: Arc<dyn ExecutionPlan> = Arc::new(NativeSinkDisplayNode::new(plan, root_node));
     let mut wrapper_children = vec![sink_node];
@@ -105,9 +113,46 @@ fn project_native_exec(native_exec: &AlgeonNativeExec) -> Arc<dyn ExecutionPlan>
     })
 }
 
+/// The rank bound the compiled pipeline gives a sort, resolved against its window.
+struct SortRankBound {
+    window_node: NodeId,
+    function: &'static str,
+    max_rank: u64,
+}
+
+impl fmt::Display for SortRankBound {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {} <= {}", self.window_node, self.function, self.max_rank)
+    }
+}
+
+/// The bounded sorts of `pipeline` by plan node. Every other sort is absent.
+fn sort_rank_bounds(plan: &QueryPlan, pipeline: &CompiledPipeline) -> HashMap<NodeId, SortRankBound> {
+    pipeline
+        .tasks()
+        .iter()
+        .filter_map(|task| {
+            let SortStrategy::PartitionRankBound { window_node, function, max_rank } = task.sort_strategy()? else {
+                return None;
+            };
+            let PlanNode::Window(window) = &plan.node(window_node)?.kind else {
+                return None;
+            };
+            let function = match window.spec.functions.get(function)? {
+                WindowFunction::Rank { .. } => "rank",
+                WindowFunction::DenseRank { .. } => "dense_rank",
+                WindowFunction::RowNumber { .. } => "row_number",
+                WindowFunction::Aggregate { .. } | WindowFunction::LagLead { .. } => return None,
+            };
+            Some((task.plan_node()?, SortRankBound { window_node, function, max_rank }))
+        })
+        .collect()
+}
+
 fn build_ir_display_node(
     plan: &QueryPlan,
     node_id: NodeId,
+    rank_bounds: &HashMap<NodeId, SortRankBound>,
     visited: &mut HashSet<NodeId>,
     gpu_inputs_by_name: &HashMap<String, Arc<dyn ExecutionPlan>>,
     expanded_gpu_inputs: &mut HashSet<String>,
@@ -138,11 +183,18 @@ fn build_ir_display_node(
         }
     } else {
         for &input_id in node.input_ids() {
-            children.push(build_ir_display_node(plan, input_id, visited, gpu_inputs_by_name, expanded_gpu_inputs));
+            children.push(build_ir_display_node(
+                plan,
+                input_id,
+                rank_bounds,
+                visited,
+                gpu_inputs_by_name,
+                expanded_gpu_inputs,
+            ));
         }
     }
 
-    Arc::new(NativeIrDisplayNode::new(node, children))
+    Arc::new(NativeIrDisplayNode::new(node, rank_bounds.get(&node_id), children))
 }
 
 /// Renders a compact, ordered summary of `plan` for DataFusion's single-box
@@ -153,10 +205,15 @@ fn build_ir_display_node(
 /// renders keys in alphabetical order. Emitting one key with a multiline value
 /// preserves node order and avoids splitting `key=value` attributes across
 /// unrelated keys.
-pub(super) fn write_compact_native_plan_tree(f: &mut fmt::Formatter<'_>, plan: &QueryPlan) -> fmt::Result {
+pub(super) fn write_compact_native_plan_tree(
+    f: &mut fmt::Formatter<'_>,
+    plan: &QueryPlan,
+    pipeline: &CompiledPipeline,
+) -> fmt::Result {
     let mut visited = HashSet::new();
     let mut lines = Vec::new();
-    collect_compact_tree_lines(plan, plan.root_id(), 0, &mut visited, &mut lines);
+    let rank_bounds = sort_rank_bounds(plan, pipeline);
+    collect_compact_tree_lines(plan, plan.root_id(), 0, &rank_bounds, &mut visited, &mut lines);
     writeln!(f, "ir={}", lines.join("\n"))
 }
 
@@ -164,6 +221,7 @@ fn collect_compact_tree_lines(
     plan: &QueryPlan,
     node_id: NodeId,
     depth: usize,
+    rank_bounds: &HashMap<NodeId, SortRankBound>,
     visited: &mut HashSet<NodeId>,
     lines: &mut Vec<String>,
 ) {
@@ -175,9 +233,14 @@ fn collect_compact_tree_lines(
         lines.push(format!("{indent}{} {} (ref)", node.id, operator_kind_name(&node.kind)));
         return;
     }
-    lines.push(format!("{indent}{} {}", node.id, operator_kind_name(&node.kind)));
+    let mut line = format!("{indent}{} {}", node.id, operator_kind_name(&node.kind));
+    if let Some(SortRankBound { window_node, function, max_rank }) = rank_bounds.get(&node_id) {
+        // DataFusion splits every line of the value at `=`, so the bound is spelled without one.
+        line.push_str(&format!(" rank_bound [{window_node} {function} up to {max_rank}]"));
+    }
+    lines.push(line);
     for &input_id in node.input_ids() {
-        collect_compact_tree_lines(plan, input_id, depth + 1, visited, lines);
+        collect_compact_tree_lines(plan, input_id, depth + 1, rank_bounds, visited, lines);
     }
 }
 
@@ -451,12 +514,19 @@ struct NativeIrDisplayNode {
 }
 
 impl NativeIrDisplayNode {
-    fn new(node: &QueryNode, children: Vec<Arc<dyn ExecutionPlan>>) -> Self {
+    fn new(node: &QueryNode, rank_bound: Option<&SortRankBound>, children: Vec<Arc<dyn ExecutionPlan>>) -> Self {
         let name = format!("{} {}", node.id, operator_kind_name(&node.kind));
-        let default_detail = sanitize_single_line(&format_node_default(node));
-        let verbose_detail = sanitize_single_line(&format_node_verbose(node));
-        let tree_fields =
-            format_node_tree_fields(node).into_iter().map(|(key, value)| (key, sanitize_single_line(&value))).collect();
+        let mut default_detail = sanitize_single_line(&format_node_default(node));
+        let mut verbose_detail = sanitize_single_line(&format_node_verbose(node));
+        let mut tree_fields = format_node_tree_fields(node)
+            .into_iter()
+            .map(|(key, value)| (key, sanitize_single_line(&value)))
+            .collect::<Vec<_>>();
+        if let Some(rank_bound) = rank_bound {
+            default_detail.push_str(&format!(", rank_bound=[{rank_bound}]"));
+            verbose_detail.push_str(&format!(", rank_bound=[{rank_bound}]"));
+            tree_fields.push(("rank_bound", rank_bound.to_string()));
+        }
         let properties = conservative_properties(Arc::clone(node.output_schema()));
         Self { name, default_detail, verbose_detail, tree_fields, properties, children }
     }
@@ -1210,8 +1280,14 @@ mod tests {
     };
     use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
     use query_planning::{
-        expr::{AggregateExpr, AggregateFunction, AggregateSpec, BinaryOp, ColumnRef, Expr, LiteralValue},
-        plan::{JoinKey, JoinOutputColumn, JoinSpec, JoinType, ProjectionOutput, QueryPlanBuilder},
+        expr::{
+            AggregateExpr, AggregateFunction, AggregateSpec, BinaryOp, ColumnRef, Expr, LiteralValue, SortExpr,
+            SortSpec,
+        },
+        plan::{
+            JoinKey, JoinOutputColumn, JoinSpec, JoinType, ProjectionOutput, QueryPlanBuilder, WindowFunction,
+            WindowSpec,
+        },
         source::{GpuResidentSource, LocalParquetSource, SourceNode},
     };
 
@@ -1376,6 +1452,58 @@ mod tests {
             Ok(_) => panic!("display-only projection must reject execute()"),
         };
         assert!(execute_err.to_string().contains("display-only"), "{execute_err}");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `<` is shown as the `<=` bound the sort applies. A sort without a bound has no field.
+    #[test]
+    fn projected_display_shows_the_rank_bound_of_a_sort() {
+        let dir = unique_temp_dir("algeon-explain-display-rank-bound");
+        let path = dir.join("orders.parquet");
+        write_orders_parquet(&path);
+
+        let native = |op| {
+            let schema = orders_schema();
+            let columns = schema.fields().iter().map(|field| field.name().clone()).collect();
+            let mut builder = QueryPlanBuilder::new();
+            let scan =
+                builder.add_source(SourceNode::LocalParquet(LocalParquetSource::new(path.clone(), schema, columns)));
+            let order_by = vec![SortExpr::new(Expr::column("amount"), true, false)];
+            let sort = builder.add_sort(scan, SortSpec::new(order_by.clone())).unwrap();
+            let window = builder
+                .add_window(sort, WindowSpec::new(Vec::new(), order_by, vec![WindowFunction::rank("rk")]))
+                .unwrap();
+            let bound = Expr::binary(Expr::column("rk"), op, Expr::literal(LiteralValue::UInt64(3)));
+            let filter = builder.add_filter(window, bound).unwrap();
+            let plan = builder.finish_with_host_sink(filter).unwrap().clone_with_deferred_host_materialization_sink();
+            let native: Arc<dyn ExecutionPlan> =
+                Arc::new(super::AlgeonNativeExec::try_new_host_for_test(plan, test_execution_config()).unwrap());
+            native
+        };
+        let bounded = native(BinaryOp::Lt);
+        let projected = project_plan_for_display(&bounded);
+        for text in [
+            displayable(projected.as_ref()).indent(false).to_string(),
+            displayable(projected.as_ref()).indent(true).to_string(),
+        ] {
+            let sort = text.lines().find(|line| line.contains("n1 Sort:")).unwrap_or_else(|| panic!("{text}"));
+            assert!(sort.contains(", rank_bound=[n2 rank <= 2]"), "{text}");
+        }
+        let tree = displayable(projected.as_ref()).tree_render().to_string();
+        assert!(tree.contains("rank_bound") && tree.contains("n2 rank <= 2"), "{tree}");
+        let compact = displayable(bounded.as_ref()).tree_render().to_string();
+        assert!(compact.contains("rank_bound") && compact.contains("up to 2]"), "{compact}");
+
+        let unbounded = native(BinaryOp::Gt);
+        let projected = project_plan_for_display(&unbounded);
+        for text in [
+            displayable(projected.as_ref()).indent(true).to_string(),
+            displayable(projected.as_ref()).tree_render().to_string(),
+            displayable(unbounded.as_ref()).tree_render().to_string(),
+        ] {
+            assert!(!text.contains("rank_bound"), "{text}");
+        }
 
         fs::remove_dir_all(dir).unwrap();
     }

@@ -807,3 +807,273 @@ fn bounded_compositional_compile_rejects_shared_exclusive_consumer() {
     .expect("bounded decision should not fail");
     assert!(decision.admission().is_none(), "shared edge-normalize input must not be admitted");
 }
+
+/// `rollup aggregate -> projection -> sort -> window -> filter`, the shape of TPC-DS Q67.
+struct RankBoundShape {
+    partition_by: Vec<Expr>,
+    order_by: Vec<SortExpr>,
+    functions: Vec<WindowFunction>,
+    /// Outputs of a projection between the window and the filter.
+    renamed: Option<Vec<ProjectionOutput>>,
+    predicate: Expr,
+    /// Adds a second reader of the window output.
+    window_has_two_consumers: bool,
+}
+
+impl RankBoundShape {
+    fn new(functions: Vec<WindowFunction>, predicate: Expr) -> Self {
+        Self {
+            partition_by: vec![Expr::column("category")],
+            order_by: vec![SortExpr::new(Expr::column("sales"), true, false)],
+            functions,
+            renamed: None,
+            predicate,
+            window_has_two_consumers: false,
+        }
+    }
+
+    /// The plan with its sort and window nodes.
+    fn plan(self) -> (QueryPlan, NodeId, NodeId) {
+        let mut builder = QueryPlanBuilder::new();
+        let source = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::new(
+            "/tmp/rank-bound.parquet",
+            Arc::new(Schema::new(vec![
+                Field::new("category", DataType::Int32, true),
+                Field::new("store", DataType::Int32, true),
+                Field::new("amount", DataType::Int64, true),
+            ])),
+            vec!["category".into(), "store".into(), "amount".into()],
+        )));
+        let aggregate = builder
+            .add_aggregate(
+                source,
+                AggregateSpec::new(
+                    vec![Expr::column("category"), Expr::column("store")],
+                    vec![AggregateExpr::new(AggregateFunction::Sum, Expr::column("amount"), "sum_amount")],
+                )
+                .with_grouping_sets(GroupingSetsSpec::new(
+                    vec![vec![false, false], vec![false, true], vec![true, true]],
+                    "__grouping_id",
+                )),
+                Arc::new(Schema::new(vec![
+                    Field::new("category", DataType::Int32, true),
+                    Field::new("store", DataType::Int32, true),
+                    Field::new("__grouping_id", DataType::UInt32, false),
+                    Field::new("sum_amount", DataType::Int64, true),
+                ])),
+            )
+            .unwrap();
+        let projection = builder
+            .add_projection(
+                aggregate,
+                vec![
+                    ProjectionOutput::new(Expr::column("category"), Field::new("category", DataType::Int32, true)),
+                    ProjectionOutput::new(Expr::column("store"), Field::new("store", DataType::Int32, true)),
+                    ProjectionOutput::new(Expr::column("sum_amount"), Field::new("sales", DataType::Int64, true)),
+                ],
+            )
+            .unwrap();
+        let sort_keys = self
+            .partition_by
+            .iter()
+            .map(|key| SortExpr::new(key.clone(), false, false))
+            .chain(self.order_by.iter().cloned())
+            .collect();
+        let sort = builder.add_sort(projection, SortSpec::new(sort_keys)).unwrap();
+        let window =
+            builder.add_window(sort, WindowSpec::new(self.partition_by, self.order_by, self.functions)).unwrap();
+        let filter_input = match self.renamed {
+            Some(outputs) => builder.add_projection(window, outputs).unwrap(),
+            None => window,
+        };
+        let mut root = builder.add_filter(filter_input, self.predicate).unwrap();
+        if self.window_has_two_consumers {
+            let schema = Schema::new(vec![
+                Field::new("category", DataType::Int32, true),
+                Field::new("store", DataType::Int32, true),
+                Field::new("sales", DataType::Int64, true),
+                Field::new("rk", DataType::UInt64, false),
+            ]);
+            root = builder.add_union(vec![root, window], Arc::new(schema)).unwrap();
+        }
+        (builder.finish_with_host_sink(root).unwrap(), sort, window)
+    }
+}
+
+fn compile_for_test(plan: &QueryPlan) -> CompiledPipeline {
+    let analysis = plan.capability_analysis(rapids_analysis_context(PlanningPolicy::default()));
+    compile_pipeline(plan, &analysis).expect("the rank filter plan compiles")
+}
+
+fn final_sort_task(pipeline: &CompiledPipeline, sort: NodeId) -> &PipelineTask {
+    pipeline
+        .tasks()
+        .iter()
+        .find(|task| task.kind() == PipelineTaskKind::FinalSort && task.plan_node() == Some(sort))
+        .expect("the sort compiles to a final sort task")
+}
+
+/// The strategy of the sort and the form of its input.
+fn rank_sort_contract(plan: &QueryPlan, sort: NodeId) -> (SortStrategy, ResidentDataForm) {
+    let pipeline = compile_for_test(plan);
+    let task = final_sort_task(&pipeline, sort);
+    let [input] = task.input_resources() else {
+        panic!("a sort reads one resource");
+    };
+    let form = pipeline.resources().iter().find(|resource| resource.id() == *input).expect("sort input").data_form();
+    (task.sort_strategy().expect("a final sort has a strategy"), form)
+}
+
+fn uint64(value: u64) -> Expr {
+    Expr::literal(LiteralValue::UInt64(value))
+}
+
+fn rank_at_most(value: u64) -> Expr {
+    Expr::binary(Expr::column("rk"), BinaryOp::LtEq, uint64(value))
+}
+
+#[test]
+fn rank_bound_reaches_the_sort_below_the_window() {
+    let rank = || vec![WindowFunction::rank("rk")];
+    let compare = |left, op, right| Expr::binary(left, op, right);
+    let rk = || Expr::column("rk");
+    let store_above = |value| compare(Expr::column("store"), BinaryOp::Gt, Expr::literal(LiteralValue::Int32(value)));
+    let three = || vec![WindowFunction::row_number("rn"), WindowFunction::rank("rk"), WindowFunction::dense_rank("dr")];
+    let renamed = RankBoundShape {
+        renamed: Some(vec![
+            ProjectionOutput::new(Expr::column("store"), Field::new("rk", DataType::Int32, true)),
+            ProjectionOutput::new(Expr::column("rk"), Field::new("position", DataType::UInt64, false)),
+        ]),
+        ..RankBoundShape::new(rank(), compare(Expr::column("position"), BinaryOp::LtEq, uint64(9)))
+    };
+    let whole_input = RankBoundShape { partition_by: Vec::new(), ..RankBoundShape::new(rank(), rank_at_most(10)) };
+    let cases = [
+        ("<=", RankBoundShape::new(rank(), rank_at_most(100)), 0, 100),
+        ("<", RankBoundShape::new(rank(), compare(rk(), BinaryOp::Lt, uint64(11))), 0, 10),
+        ("=", RankBoundShape::new(rank(), compare(rk(), BinaryOp::Eq, uint64(3))), 0, 3),
+        ("literal >=", RankBoundShape::new(rank(), compare(uint64(7), BinaryOp::GtEq, rk())), 0, 7),
+        ("literal >", RankBoundShape::new(rank(), compare(uint64(7), BinaryOp::Gt, rk())), 0, 6),
+        ("literal =", RankBoundShape::new(rank(), compare(uint64(7), BinaryOp::Eq, rk())), 0, 7),
+        ("dense_rank", RankBoundShape::new(vec![WindowFunction::dense_rank("rk")], rank_at_most(5)), 0, 5),
+        ("row_number", RankBoundShape::new(vec![WindowFunction::row_number("rk")], rank_at_most(5)), 0, 5),
+        (
+            "Int64 row_number",
+            RankBoundShape::new(
+                vec![WindowFunction::row_number_i64("rk")],
+                compare(rk(), BinaryOp::LtEq, Expr::literal(LiteralValue::Int64(5))),
+            ),
+            0,
+            5,
+        ),
+        ("other conjuncts", RankBoundShape::new(rank(), compare(store_above(4), BinaryOp::And, rank_at_most(8))), 0, 8),
+        (
+            "the smallest of two bounds",
+            RankBoundShape::new(
+                three(),
+                compare(rank_at_most(20), BinaryOp::And, compare(Expr::column("dr"), BinaryOp::LtEq, uint64(6))),
+            ),
+            2,
+            6,
+        ),
+        ("renamed by a projection", renamed, 0, 9),
+        ("no PARTITION BY", whole_input, 0, 10),
+    ];
+    for (label, shape, function, max_rank) in cases {
+        let (plan, sort, window_node) = shape.plan();
+        assert_eq!(
+            rank_sort_contract(&plan, sort),
+            (SortStrategy::PartitionRankBound { window_node, function, max_rank }, ResidentDataForm::FrameStream),
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn rank_bound_is_refused_where_a_dropped_row_can_be_seen() {
+    let rank = || vec![WindowFunction::rank("rk")];
+    let rk = || Expr::column("rk");
+    let store_above_4 = || Expr::binary(Expr::column("store"), BinaryOp::Gt, Expr::literal(LiteralValue::Int32(4)));
+    let quotient = || Expr::binary(Expr::column("sales"), BinaryOp::Divide, Expr::column("sales"));
+    let with_function = |function| RankBoundShape::new(vec![WindowFunction::rank("rk"), function], rank_at_most(5));
+    let sales = || Expr::column("sales");
+    let output = |name: &str| Field::new(name, DataType::Int64, true);
+    let cases = [
+        ("lag beside rank", with_function(WindowFunction::lag(sales(), 1, None, output("previous")))),
+        ("sum beside rank", with_function(WindowFunction::aggregate(AggregateFunction::Sum, sales(), output("total")))),
+        ("OR", RankBoundShape::new(rank(), Expr::binary(rank_at_most(5), BinaryOp::Or, store_above_4()))),
+        ("lower bound", RankBoundShape::new(rank(), Expr::binary(rk(), BinaryOp::Gt, uint64(5)))),
+        (
+            "rank in arithmetic",
+            RankBoundShape::new(
+                rank(),
+                Expr::binary(Expr::binary(rk(), BinaryOp::Add, uint64(1)), BinaryOp::LtEq, uint64(5)),
+            ),
+        ),
+        ("bound 0", RankBoundShape::new(rank(), rank_at_most(0))),
+        ("below rank 1", RankBoundShape::new(rank(), Expr::binary(rk(), BinaryOp::Lt, uint64(1)))),
+        (
+            "two consumers of the window",
+            RankBoundShape { window_has_two_consumers: true, ..RankBoundShape::new(rank(), rank_at_most(5)) },
+        ),
+        (
+            "filter that can fail",
+            RankBoundShape::new(
+                rank(),
+                Expr::binary(
+                    rank_at_most(5),
+                    BinaryOp::And,
+                    Expr::binary(quotient(), BinaryOp::Eq, Expr::literal(LiteralValue::Int64(1))),
+                ),
+            ),
+        ),
+        (
+            "projection that can fail",
+            RankBoundShape {
+                renamed: Some(vec![
+                    ProjectionOutput::new(rk(), Field::new("rk", DataType::UInt64, false)),
+                    ProjectionOutput::new(quotient(), output("quotient")),
+                ]),
+                ..RankBoundShape::new(rank(), rank_at_most(5))
+            },
+        ),
+    ];
+    for (label, shape) in cases {
+        let (plan, sort, _) = shape.plan();
+        assert_eq!(rank_sort_contract(&plan, sort), (SortStrategy::FullSort, ResidentDataForm::Frame), "{label}");
+    }
+}
+
+#[test]
+fn rank_bound_must_name_the_window_that_reads_the_sort() {
+    let (plan, sort, window_node) = RankBoundShape::new(vec![WindowFunction::rank("rk")], rank_at_most(5)).plan();
+    let pipeline = compile_for_test(&plan);
+    let sort_task = final_sort_task(&pipeline, sort);
+    for (label, strategy) in [
+        ("another node", SortStrategy::PartitionRankBound { window_node: sort, function: 0, max_rank: 5 }),
+        ("bound 0", SortStrategy::PartitionRankBound { window_node, function: 0, max_rank: 0 }),
+    ] {
+        let tasks = pipeline
+            .tasks()
+            .iter()
+            .map(|task| {
+                if task.id() != sort_task.id() {
+                    return task.clone();
+                }
+                PipelineTask::new(task.id(), TaskPhysical::FinalSort(strategy))
+                    .with_input_resources(task.input_resources().to_vec())
+                    .with_output_resources(task.output_resources().to_vec())
+            })
+            .collect();
+        let error = CompiledPipeline::from_parts_unvalidated(
+            tasks,
+            pipeline.edges().to_vec(),
+            pipeline.barriers().to_vec(),
+            pipeline.resources().to_vec(),
+            pipeline.sink().clone(),
+        )
+        .validate()
+        .expect_err(label);
+        assert_eq!(error.code(), QueryErrorCode::InvalidPlan, "{label}");
+        assert_eq!(error.fact_value("sort_task"), Some(sort_task.id().to_string()).as_deref(), "{label}");
+    }
+}

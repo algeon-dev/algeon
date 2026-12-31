@@ -1,4 +1,8 @@
-//! Sorting one top-k candidate before its truncation to `keep_rows`.
+//! Sorting one candidate before its truncation to `keep_rows` or its rank bound.
+//!
+//! A candidate under a rank bound sorts whole: the bound holds per partition, and the first
+//! sort key is a partition key, so a global selection on it would drop rows of other
+//! partitions. The rest of this comment is about row bounds.
 //!
 //! A candidate first drops the rows that cannot be among its first `keep_rows`: it keeps the
 //! rows whose first sort key sorts no later than the `keep_rows`-th value of that key, ties
@@ -37,16 +41,16 @@ use super::{
 /// filter pass buys little over sorting the candidate whole.
 const PREFILTER_MIN_ROWS_PER_KEPT_ROW: usize = 4;
 
-/// Sorts the rows of one candidate frame that can be among its first `keep_rows`, by the
-/// node's sort keys under `work_token`; the caller truncates the result to `keep_rows`.
-/// Consumes `input`.
+/// Sorts the rows of one candidate frame that can be among its first `keep_rows`, or every
+/// row when that is `None`, by the node's sort keys under `work_token`; the caller truncates
+/// the result. Consumes `input`.
 ///
 /// The output's first `keep_rows` rows are those of a complete sort of `input`; rows after
 /// them may be missing. `boundary` labels failures.
 pub(super) fn sort_topk_candidate_with_budget(
     sort: &SortNode,
     input: GpuDataFrame,
-    keep_rows: usize,
+    keep_rows: Option<usize>,
     work_token: &cudf::ExecutionBudgetToken,
     boundary: &'static str,
     metrics: &ExecutionMetrics,
@@ -54,17 +58,21 @@ pub(super) fn sort_topk_candidate_with_budget(
     let sort = lower_sort_spec(&sort.spec)?;
     let options = CudfSortOptions::new().with_descending(sort.descending).with_nulls_first(sort.nulls_first);
     let timer = Instant::now();
-    let (frame, reduce_report) =
-        retain_first_key_top_k_with_ties(input.into_frame(), &sort.columns[0], &options, keep_rows, work_token)
-            .map_err(|error| {
-                cudf_query_error(
-                    "query_engine.final_sort.topk_prefilter",
-                    "failed to reduce bounded native final sort top-k candidate",
-                    error,
-                )
-                .with_fact_if_absent("memory_boundary", boundary)
-                .with_fact_if_absent("stage", "final_sort")
-            })?;
+    let (frame, reduce_report) = match keep_rows {
+        Some(keep_rows) => {
+            retain_first_key_top_k_with_ties(input.into_frame(), &sort.columns[0], &options, keep_rows, work_token)
+                .map_err(|error| {
+                    cudf_query_error(
+                        "query_engine.final_sort.topk_prefilter",
+                        "failed to reduce bounded native final sort top-k candidate",
+                        error,
+                    )
+                    .with_fact_if_absent("memory_boundary", boundary)
+                    .with_fact_if_absent("stage", "final_sort")
+                })?
+        },
+        None => (input.into_frame(), None),
+    };
     if let Some(report) = reduce_report {
         metrics.record_budgeted_execution("query_engine.final_sort.topk_prefilter", &report);
     }

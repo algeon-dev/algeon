@@ -12,7 +12,8 @@
 //! on itself; resource flow checks give every payload transfer an edge the
 //! executor moves or shares the frame through; barrier checks keep blocking
 //! operators from being read before they finish; the fused top-k check keeps
-//! a limit from being applied twice or never.
+//! a limit from being applied twice or never, and the rank bound check keeps a
+//! sort from dropping rows that some other consumer still needs.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -79,6 +80,7 @@ pub(super) fn validate_schedule(pipeline: &CompiledPipeline) -> std::result::Res
     named(Reason::CompiledPipelineStageBoundaryIncomplete, validate_stage_boundary_coverage(pipeline))?;
     named(Reason::CompiledPipelineJoinBuildBeforeProbeMissing, validate_join_build_before_probe(pipeline))?;
     named(Reason::CompiledPipelineFusedTopkLimitBindingInvalid, validate_fused_topk_limit_binding(pipeline))?;
+    named(Reason::CompiledPipelinePartitionRankBoundBindingInvalid, validate_partition_rank_bound_binding(pipeline))?;
 
     if !task_ids.contains(&pipeline.sink().input()) {
         return Err(ScheduleRejection {
@@ -659,6 +661,36 @@ fn validate_fused_topk_limit_binding(pipeline: &CompiledPipeline) -> Result<()> 
                 .with_fact("sort_task", task.id())
                 .with_fact("limit_task", limit_task)
                 .with_fact("limit_node", limit_node));
+        }
+    }
+    Ok(())
+}
+
+/// A rank-bounded sort drops rows, so the window named by the bound must be the
+/// only reader of its output. The pipeline carries no plan, so the executor
+/// checks that the bounded function is a ranking function when it resolves it.
+fn validate_partition_rank_bound_binding(pipeline: &CompiledPipeline) -> Result<()> {
+    for task in pipeline.tasks() {
+        let Some(SortStrategy::PartitionRankBound { window_node, max_rank, .. }) = task.sort_strategy() else {
+            continue;
+        };
+        if max_rank == 0 {
+            return Err(invalid("rank-bounded sort keeps no rank")
+                .with_fact("sort_task", task.id())
+                .with_fact("window_node", window_node));
+        }
+        let consumers = direct_data_consumers(pipeline, task.id());
+        let window_is_only_consumer = consumers.len() == 1
+            && pipeline.tasks().iter().any(|candidate| {
+                candidate.kind() == PipelineTaskKind::Window
+                    && candidate.plan_node() == Some(window_node)
+                    && consumers.contains(&candidate.id())
+            });
+        if !window_is_only_consumer {
+            return Err(invalid("rank-bounded sort output is not read by its window alone")
+                .with_fact("sort_task", task.id())
+                .with_fact("window_node", window_node)
+                .with_fact("downstream_consumer_count", consumers.len()));
         }
     }
     Ok(())

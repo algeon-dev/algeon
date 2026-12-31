@@ -10,6 +10,9 @@
 //! candidate equals the global top rows; only the closing limit applies the offset. Neither
 //! path asks for a stable sort; rows tied on the sort key have no defined order.
 //!
+//! A sort below a ranking window whose filter bounds the rank reduces a stream the same way,
+//! with a bound on each row's rank in its partition in place of a row count (`rank_bound`).
+//!
 //! Retry shrinks the working set. A full sort with a limit that hits a query-cap rejection
 //! reruns as a hierarchical top-k at attempt 2. Inside a top-k, a failed lane fan-out reruns
 //! its candidates serially, and a failed merge level halves its fan-in and redoes that level
@@ -34,12 +37,14 @@ use super::{
 mod full_sort;
 mod hierarchical_topk;
 mod limit;
+mod rank_bound;
 mod retry;
 mod sizing;
 mod sort_lane;
 mod topk_candidate;
 mod topk_level;
 
+use hierarchical_topk::CandidateBound;
 use limit::{
     concat_committed_frames_with_token, execute_limit_on_frame_with_token, execute_limit_spec_with_token,
     execute_limit_with_token,
@@ -47,6 +52,8 @@ use limit::{
 use query_runtime::observability::{
     RuntimeOperatorStageGuard, RuntimeOperatorStageIdentity, RuntimeOperatorStageKind, stage_context_from_execution,
 };
+use rank_bound::RANK_BOUND_OPERATION;
+pub(in crate::exec::bounded) use rank_bound::RankBound;
 use retry::{final_sort_retry_facts, final_sort_topk_retry_facts};
 use sizing::{estimate_rows_bytes, estimated_bytes_per_row, final_sort_retained_bytes, final_sort_rows_per_chunk};
 use sort_lane::{
@@ -237,6 +244,47 @@ pub(in crate::exec::bounded) fn execute_final_sort_node_from_stream_with_retry(
     input_stream.release_producer(final_sort.execution);
     final_sort.execution.metrics().add_final_sort_time(timer.elapsed());
     result
+}
+
+/// Sort of a stream of frames that keeps only the rows whose window rank can be within
+/// `bound`, without materializing the whole input.
+///
+/// Runs serially on the coordinator and checks cancellation before each frame and each merge
+/// group. The producer is released on every exit. See `rank_bound` for why the window and
+/// filter above give the same rows, and `rank_bound_stream` for the retry behavior.
+pub(in crate::exec::bounded) fn execute_rank_bound_sort_from_stream_with_retry(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
+    sort: &SortNode,
+    bound: &RankBound,
+    mut input_stream: ResidentFrameStreamPayload,
+) -> Result<ResidentGpuFrame> {
+    let RetryLimits { max_attempts, .. } = RetryLimits::of(execution.context());
+    let timer = Instant::now();
+    let (observation, plan_execution_id, parent_span_id) = stage_context_from_execution(execution.context());
+    let stage_guard = RuntimeOperatorStageGuard::start(
+        observation,
+        plan_execution_id,
+        parent_span_id,
+        RuntimeOperatorStageKind::FinalSort,
+        RuntimeOperatorStageIdentity::new()
+            .with_node_id(node_id.to_string())
+            .with_strategy_label("partition_rank_bound"),
+    );
+    let mut final_sort = FinalSortExecutor { execution, dispatch: None, node_id, sort, max_attempts };
+    let result = final_sort.rank_bound_stream(bound, &mut input_stream);
+    input_stream.release_all(final_sort.execution);
+    final_sort.execution.metrics().add_final_sort_time(timer.elapsed());
+    match result {
+        Ok((output, input_rows)) => {
+            stage_guard.finish_with_input_rows(input_rows, Some(output.frame.num_rows() as u64), None);
+            Ok(output)
+        },
+        Err(error) => {
+            stage_guard.fail(&error);
+            Err(error)
+        },
+    }
 }
 
 /// State shared by the final sort strategies for one node.

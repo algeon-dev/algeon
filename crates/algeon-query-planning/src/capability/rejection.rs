@@ -180,6 +180,8 @@ pub enum Reason {
     CompiledPipelineJoinBuildBeforeProbeMissing,
     /// The fused top-k stage is not bound to the required limit node.
     CompiledPipelineFusedTopkLimitBindingInvalid,
+    /// The rank-bounded sort is not bound to the window that reads it.
+    CompiledPipelinePartitionRankBoundBindingInvalid,
     /// The result sink has no corresponding input task in the schedule.
     CompiledPipelineSinkInputTaskMissing,
     /// The window input lacks the ordering required by its window expressions.
@@ -274,6 +276,9 @@ impl Reason {
             Self::CompiledPipelineStageBoundaryIncomplete => "compiled_pipeline_stage_boundary_incomplete",
             Self::CompiledPipelineJoinBuildBeforeProbeMissing => "compiled_pipeline_join_build_before_probe_missing",
             Self::CompiledPipelineFusedTopkLimitBindingInvalid => "compiled_pipeline_fused_topk_limit_binding_invalid",
+            Self::CompiledPipelinePartitionRankBoundBindingInvalid => {
+                "compiled_pipeline_partition_rank_bound_binding_invalid"
+            },
             Self::CompiledPipelineSinkInputTaskMissing => "compiled_pipeline_sink_input_task_missing",
             Self::WindowInputOrderingNotEstablished => "window_input_ordering_not_established",
             Self::PlanValidation(_) => "native_plan_validation_unsupported",
@@ -408,6 +413,9 @@ impl Reason {
             Self::CompiledPipelineFusedTopkLimitBindingInvalid => {
                 CapabilityRejectionCategory::UnsupportedCompiledPipelineEnvelope
             },
+            Self::CompiledPipelinePartitionRankBoundBindingInvalid => {
+                CapabilityRejectionCategory::UnsupportedCompiledPipelineEnvelope
+            },
             Self::CompiledPipelineSinkInputTaskMissing => {
                 CapabilityRejectionCategory::UnsupportedCompiledPipelineEnvelope
             },
@@ -446,6 +454,7 @@ impl Reason {
             | Self::CompiledPipelineStageBoundaryIncomplete
             | Self::CompiledPipelineJoinBuildBeforeProbeMissing
             | Self::CompiledPipelineFusedTopkLimitBindingInvalid
+            | Self::CompiledPipelinePartitionRankBoundBindingInvalid
             | Self::CompiledPipelineSinkInputTaskMissing
             | Self::WindowInputOrderingNotEstablished => Some("compiled_pipeline"),
             Self::PlanValidation(_) => Some("plan_validation"),

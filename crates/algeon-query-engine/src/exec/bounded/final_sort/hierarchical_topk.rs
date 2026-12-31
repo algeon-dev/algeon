@@ -1,13 +1,23 @@
 use super::{
     AggregateLaneDispatch, CommittedPartial, ExecutionBudgetToken, FinalSortExecutor, GpuDataFrame, LimitNode,
-    LimitSpec, QueryError, QueryErrorCode, ResidentFrameStreamPayload, ResidentGpuFrame, Result, SortLaneCandidate,
-    TopKLevelItem, commit_topk_merge_level, concat_committed_frames_with_token, cudf_query_error,
-    estimated_bytes_per_row, execute_limit_on_frame_with_token, execute_limit_spec_with_token,
-    execute_limit_with_token, execute_sort_lane_candidate, final_sort_retry_facts, final_sort_rows_per_chunk,
-    final_sort_runtime_facts, final_sort_topk_retry_facts, reduce_merge_fan_in, sort_lane_fan_out, sort_lane_params,
-    sort_topk_candidate_with_budget, split_sort_candidate_ranges, stream_candidate_chunk_hint, topk_candidate_rows,
+    LimitSpec, QueryError, QueryErrorCode, RANK_BOUND_OPERATION, RankBound, ResidentFrameStreamPayload,
+    ResidentGpuFrame, Result, SortLaneCandidate, TopKLevelItem, commit_topk_merge_level,
+    concat_committed_frames_with_token, cudf_query_error, estimated_bytes_per_row, execute_limit_on_frame_with_token,
+    execute_limit_spec_with_token, execute_limit_with_token, execute_sort_lane_candidate, final_sort_retry_facts,
+    final_sort_rows_per_chunk, final_sort_runtime_facts, final_sort_topk_retry_facts, reduce_merge_fan_in,
+    sort_lane_fan_out, sort_lane_params, sort_topk_candidate_with_budget, split_sort_candidate_ranges,
+    stream_candidate_chunk_hint, topk_candidate_rows,
 };
 use crate::exec::{operators::attach_budget_token_failure_facts, retry::RetryWork};
+
+/// What a sorted candidate keeps.
+#[derive(Clone, Copy)]
+pub(super) enum CandidateBound<'a> {
+    /// The first rows, up to this count.
+    Rows(usize),
+    /// Every row whose rank in its window partition is within the bound.
+    Rank(&'a RankBound),
+}
 
 /// Candidate row range sizing for the serial first pass.
 #[derive(Clone, Copy)]
@@ -25,8 +35,8 @@ struct TopKSliceAttempt {
 }
 
 #[derive(Clone, Copy)]
-struct TopKMergeAttempt {
-    keep_rows: usize,
+struct TopKMergeAttempt<'a> {
+    bound: CandidateBound<'a>,
     merge_fan_in: usize,
     attempt: usize,
 }
@@ -173,7 +183,7 @@ impl FinalSortExecutor<'_, '_, '_> {
 
         let mut candidates = self.merge_topk_candidates(
             candidates,
-            keep_rows,
+            CandidateBound::Rows(keep_rows),
             initial_attempt,
             "query_engine.exec.bounded.hierarchical_topk_merge_retry",
         )?;
@@ -350,59 +360,67 @@ impl FinalSortExecutor<'_, '_, '_> {
             let dispatch = self.dispatch.expect("sort lane fan-out requires a lane dispatcher");
             self.lane_stream_candidates(dispatch, inputs, keep_rows, initial_attempt)
         } else {
-            let mut candidates = Vec::with_capacity(inputs.len());
-            while let Some(input) = inputs.next_frame(self.execution) {
-                let input = match input {
-                    Ok(input) => input,
-                    Err(error) => {
-                        inputs.release_remaining_frames();
-                        return Err(error);
-                    },
-                };
-                match self.topk_stream_frame_candidate_attempt(input, keep_rows, initial_attempt) {
-                    Ok(candidate) => candidates.push(candidate),
-                    Err(error) => {
-                        inputs.release_remaining_frames();
-                        return Err(error);
-                    },
-                }
-            }
-            Ok(candidates)
+            self.serial_stream_candidates(inputs, CandidateBound::Rows(keep_rows), initial_attempt)
+                .map(|(candidates, _)| candidates)
         };
-        let candidates = match initial {
-            Ok(candidates) => candidates,
-            Err(error) => {
-                inputs.release_remaining_frames();
-                return Err(final_sort_retry_facts(
-                    "hierarchical_topk_stream_initial_failed",
-                    self.execution.metrics(),
-                )
-                .attach_to_error(error));
-            },
-        };
-
-        if candidates.is_empty() {
-            return Err(QueryError::new(
+        let candidate = self.merge_stream_candidates(
+            initial,
+            inputs,
+            CandidateBound::Rows(keep_rows),
+            initial_attempt,
+            "query_engine.exec.bounded.hierarchical_topk_stream_merge_retry",
+        )?;
+        let candidate = candidate.ok_or_else(|| {
+            QueryError::new(
                 QueryErrorCode::InvalidPlan,
                 "query_engine.final_sort.topk_stream",
                 "compiled final sort stream produced no input frames",
             )
-            .with_fact("node_id", self.node_id));
-        }
-
-        let mut candidates = self.merge_topk_candidates(
-            candidates,
-            keep_rows,
-            initial_attempt,
-            "query_engine.exec.bounded.hierarchical_topk_stream_merge_retry",
-        )?;
-
-        let candidate = candidates.pop().expect("stream hierarchical top-k leaves exactly one candidate");
+            .with_fact("node_id", self.node_id)
+        })?;
         if limit.spec.skip == 0 && limit.spec.fetch.is_some_and(|fetch| candidate.frame.num_rows() <= fetch) {
             return Ok(candidate);
         }
 
         self.apply_final_limit(candidate, limit, self.max_attempts)
+    }
+
+    /// Serial first pass over a stream: turns each pulled frame into one candidate on the
+    /// coordinator, holding one sorted frame at a time besides the finished candidates. Also
+    /// returns the number of rows pulled.
+    pub(super) fn serial_stream_candidates(
+        &mut self,
+        inputs: &mut ResidentFrameStreamPayload,
+        bound: CandidateBound<'_>,
+        attempt: usize,
+    ) -> Result<(Vec<CommittedPartial>, u64)> {
+        let mut candidates = Vec::with_capacity(inputs.len());
+        let mut input_rows = 0;
+        while let Some(input) = inputs.next_frame(self.execution) {
+            let input = input?;
+            input_rows += input.frame.num_rows() as u64;
+            candidates.push(self.topk_stream_frame_candidate_attempt(input, bound, attempt)?);
+        }
+        Ok((candidates, input_rows))
+    }
+
+    /// Merges the first pass of a stream into one candidate, or returns `None` when the
+    /// stream yielded no frame. A failed first pass drops the buffered frames and returns with
+    /// `hierarchical_topk_stream_initial_failed` facts.
+    pub(super) fn merge_stream_candidates(
+        &mut self,
+        initial: Result<Vec<CommittedPartial>>,
+        inputs: &mut ResidentFrameStreamPayload,
+        bound: CandidateBound<'_>,
+        initial_attempt: usize,
+        stage: &'static str,
+    ) -> Result<Option<CommittedPartial>> {
+        let candidates = initial.map_err(|error| {
+            inputs.release_remaining_frames();
+            final_sort_retry_facts("hierarchical_topk_stream_initial_failed", self.execution.metrics())
+                .attach_to_error(error)
+        })?;
+        Ok(self.merge_topk_candidates(candidates, bound, initial_attempt, stage)?.pop())
     }
 
     /// Merges `candidates` level by level until one remains.
@@ -414,14 +432,14 @@ impl FinalSortExecutor<'_, '_, '_> {
     fn merge_topk_candidates(
         &mut self,
         mut candidates: Vec<CommittedPartial>,
-        keep_rows: usize,
+        bound: CandidateBound<'_>,
         initial_attempt: usize,
         stage: &'static str,
     ) -> Result<Vec<CommittedPartial>> {
         let max_attempts = self.max_attempts;
         let mut merge_level = 1;
         while candidates.len() > 1 {
-            let merge = TopKMergeAttempt { keep_rows, merge_fan_in: candidates.len(), attempt: initial_attempt };
+            let merge = TopKMergeAttempt { bound, merge_fan_in: candidates.len(), attempt: initial_attempt };
             let level_output = self
                 .next_retry_unit(
                     &mut RetryWork::new(stage, [merge]),
@@ -502,7 +520,7 @@ impl FinalSortExecutor<'_, '_, '_> {
         self.sort_and_limit_topk_candidate(
             BOUNDARY,
             slice.attempt,
-            slice.keep_rows,
+            CandidateBound::Rows(slice.keep_rows),
             TopKWorkTokenFailureMode::Direct,
             |work_token| {
                 if slice.offset == 0 && slice.length == input.frame.num_rows() {
@@ -532,7 +550,7 @@ impl FinalSortExecutor<'_, '_, '_> {
     fn topk_stream_frame_candidate_attempt(
         &mut self,
         input: ResidentGpuFrame,
-        keep_rows: usize,
+        bound: CandidateBound<'_>,
         attempt: usize,
     ) -> Result<CommittedPartial> {
         let input_rows = input.frame.num_rows();
@@ -545,28 +563,36 @@ impl FinalSortExecutor<'_, '_, '_> {
         self.sort_and_limit_topk_candidate(
             BOUNDARY,
             attempt,
-            keep_rows,
+            bound,
             TopKWorkTokenFailureMode::Direct,
             move |_work_token| Ok(frame),
         )
     }
 
-    /// Sorts the frame produced by `frame_for_sort` and truncates it to `keep_rows`; the sort
-    /// first drops the rows whose first key cannot reach the first `keep_rows`
-    /// (`topk_candidate`).
+    /// Sorts the frame produced by `frame_for_sort` and keeps the rows within `bound`. Under a
+    /// row bound the sort first drops the rows whose first key cannot reach the first rows
+    /// kept (`topk_candidate`). Under a rank bound it checks cancellation first.
     ///
     /// `frame_for_sort` runs under the sort's budget token; a slice or concatenation is
-    /// attributed to that stage. The truncation uses a second token. A sort failure gains the
+    /// attributed to that stage. The reduction uses a second token. A sort failure gains the
     /// final sort runtime facts for `memory_boundary`; `work_token_failure_mode` decides the
-    /// same for a failure to create the sort token. A limit-token failure returns as is.
+    /// same for a failure to create the sort token. A failure to create the second token
+    /// returns as is.
     fn sort_and_limit_topk_candidate(
         &mut self,
         memory_boundary: &'static str,
         attempt: usize,
-        keep_rows: usize,
+        bound: CandidateBound<'_>,
         work_token_failure_mode: TopKWorkTokenFailureMode,
         frame_for_sort: impl FnOnce(&ExecutionBudgetToken) -> Result<GpuDataFrame>,
     ) -> Result<CommittedPartial> {
+        let keep_rows = match bound {
+            CandidateBound::Rows(keep_rows) => Some(keep_rows),
+            CandidateBound::Rank(_) => {
+                self.execution.context().check_cancellation(RANK_BOUND_OPERATION)?;
+                None
+            },
+        };
         let sorted = {
             let work_token = match self.final_sort_budget_token(memory_boundary, attempt) {
                 Ok(token) => token,
@@ -616,13 +642,19 @@ impl FinalSortExecutor<'_, '_, '_> {
                 return Err(error);
             },
         };
-        let frame = match execute_limit_spec_with_token(
-            LimitSpec::fetch(keep_rows),
-            sorted,
-            &limit_token,
-            "query_engine.final_sort.topk_limit",
-            self.execution.metrics(),
-        ) {
+        let reduced = match bound {
+            CandidateBound::Rows(keep_rows) => execute_limit_spec_with_token(
+                LimitSpec::fetch(keep_rows),
+                sorted,
+                &limit_token,
+                "query_engine.final_sort.topk_limit",
+                self.execution.metrics(),
+            ),
+            CandidateBound::Rank(bound) => {
+                bound.retain(self.execution.context(), sorted, &limit_token, self.execution.metrics())
+            },
+        };
+        let frame = match reduced {
             Ok(frame) => frame,
             Err(error) => {
                 return Err(final_sort_runtime_facts(
@@ -646,7 +678,7 @@ impl FinalSortExecutor<'_, '_, '_> {
     fn topk_merge_level_attempt(
         &mut self,
         candidates: &[CommittedPartial],
-        merge: TopKMergeAttempt,
+        merge: TopKMergeAttempt<'_>,
     ) -> Result<Vec<TopKLevelItem>> {
         let mut output = Vec::with_capacity(candidates.len().div_ceil(merge.merge_fan_in));
 
@@ -656,10 +688,7 @@ impl FinalSortExecutor<'_, '_, '_> {
                 continue;
             }
 
-            match self.topk_merge_group_attempt(
-                group,
-                TopKMergeAttempt { keep_rows: merge.keep_rows, merge_fan_in: group.len(), attempt: merge.attempt },
-            ) {
+            match self.topk_merge_group_attempt(group, TopKMergeAttempt { merge_fan_in: group.len(), ..merge }) {
                 Ok(candidate) => output.push(TopKLevelItem::Merged(Box::new(candidate))),
                 Err(error) => {
                     return Err(error);
@@ -676,14 +705,14 @@ impl FinalSortExecutor<'_, '_, '_> {
     fn topk_merge_group_attempt(
         &mut self,
         candidates: &[CommittedPartial],
-        merge: TopKMergeAttempt,
+        merge: TopKMergeAttempt<'_>,
     ) -> Result<CommittedPartial> {
         debug_assert!(candidates.len() > 1);
         const BOUNDARY: &str = "final_sort_topk_merge";
         self.sort_and_limit_topk_candidate(
             BOUNDARY,
             merge.attempt,
-            merge.keep_rows,
+            merge.bound,
             TopKWorkTokenFailureMode::RuntimeFacts,
             |work_token| {
                 concat_committed_frames_with_token(candidates, work_token, "query_engine.final_sort.topk_concat")

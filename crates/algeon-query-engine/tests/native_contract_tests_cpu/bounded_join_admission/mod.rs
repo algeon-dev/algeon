@@ -13,7 +13,7 @@ use query_planning::{
     backend::AnalysisContext,
     capability::{CapabilityDecision, EdgeConsumer, JoinForm, JoinStrategy},
     error::{QueryError, QueryErrorCode, Result},
-    expr::Expr,
+    expr::{Expr, GroupingSetsSpec},
     mode::StatisticalAggregateExecutionMode,
     optimizer::{NativeOptimizerOptions, optimize_query_plan},
     pipeline::{
