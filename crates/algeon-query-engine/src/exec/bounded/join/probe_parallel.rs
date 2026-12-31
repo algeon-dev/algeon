@@ -48,8 +48,7 @@ pub(in crate::exec::bounded) fn hash_parallel_probe_supported(node: &JoinNode) -
 ///
 /// Build-preserved outer joins need a global matched-bitmap complement that
 /// per-chunk `full_probe_in` would duplicate; residual predicates need owner
-/// merge; mixed/keyless/cross keep exclusive access until their owners prove
-/// safe overlap.
+/// merge.
 pub(in crate::exec::bounded) fn serial_probe_reason(node: &JoinNode) -> &'static str {
     if node.spec.build_side == JoinSide::Left && matches!(node.spec.join_type, JoinType::Left | JoinType::Full) {
         "build_preserved_outer_needs_global_matched_complement"

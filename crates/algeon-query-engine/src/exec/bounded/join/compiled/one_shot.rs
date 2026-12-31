@@ -376,7 +376,7 @@ pub(super) fn materialize_compiled_one_shot_equi_join_probe_chunk(
     let probe_rows = probe.rows;
     let probe_bytes = probe.bytes;
     if node.spec.residual_predicate.is_some() {
-        let build_alias = alias_compiled_one_shot_build_chunk(build);
+        let build_alias = alias_prepared_build(build);
         let probe_side = probe_side(build_side);
         let (left, right) = orient_prepared_inputs(build_side, build_alias, probe_side, probe)?;
         let (output, chunk_metrics) = materialize_compiled_one_shot_residual_output(
@@ -444,6 +444,6 @@ pub(super) fn materialize_compiled_one_shot_equi_join_probe_chunk(
 
 /// Shares the build frame's columns so one chunk can own and release a `BoundedJoinSideFrame`
 /// without freeing the build that later chunks still read.
-fn alias_compiled_one_shot_build_chunk(build: &BoundedJoinSideFrame) -> BoundedJoinSideFrame {
+pub(super) fn alias_prepared_build(build: &BoundedJoinSideFrame) -> BoundedJoinSideFrame {
     BoundedJoinSideFrame { frame: build.frame.clone(), rows: build.rows, bytes: build.bytes }
 }

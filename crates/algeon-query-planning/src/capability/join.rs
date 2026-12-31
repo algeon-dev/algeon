@@ -751,7 +751,9 @@ pub(crate) fn join_probe_streams_chunks(join: &JoinNode, form: JoinForm, strateg
         // Each right chunk only marks left rows; the output is selected once
         // after the last chunk.
         JoinForm::KeyedLeftMatch => true,
-        JoinForm::KeylessConditional(_) | JoinForm::ProjectedCross => false,
+        // Each probe row is paired with the whole build, whichever side builds.
+        JoinForm::ProjectedCross => true,
+        JoinForm::KeylessConditional(_) => false,
     }
 }
 
@@ -1134,6 +1136,21 @@ mod tests {
 
         assert_eq!(form(&join), Some(JoinForm::KeyedEquiPostFilter));
         assert_eq!(selected_strategy(decision), JoinStrategy::OneShotEqui);
+    }
+
+    #[test]
+    fn a_cross_join_streams_its_probe_with_either_build_side() {
+        for build_side in [JoinSide::Left, JoinSide::Right] {
+            let mut cross = single_use_join(JoinType::Cross);
+            cross.spec.keys.clear();
+            cross.spec.build_side = build_side;
+            assert_eq!(form(&cross), Some(JoinForm::ProjectedCross));
+            assert!(join_probe_streams_chunks(&cross, JoinForm::ProjectedCross, JoinStrategy::ProjectedCross));
+        }
+        let mut full = single_use_join(JoinType::Full);
+        full.spec.keys.clear();
+        let full_form = form(&full).expect("a keyless full join is admitted");
+        assert!(!join_probe_streams_chunks(&full, full_form, JoinStrategy::KeylessOuterCross));
     }
 
     #[test]

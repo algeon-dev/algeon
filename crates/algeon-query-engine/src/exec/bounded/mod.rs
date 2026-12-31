@@ -55,6 +55,7 @@ mod operator;
 mod partition_row_policy;
 mod partition_target_policy;
 mod resident;
+mod row_ranges;
 mod source_batching_policy;
 
 pub(in crate::exec::bounded) use aggregate::apply_source_adjacent_aggregate_chunk_caps;

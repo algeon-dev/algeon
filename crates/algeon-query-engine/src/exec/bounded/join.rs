@@ -55,6 +55,7 @@ use hash::{
     execute_bounded_root_hash_join_probe_chunk_stream_from_resident_frame,
     execute_bounded_root_hash_join_probe_from_resident_frame, release_bounded_root_hash_join_build_state,
     release_bounded_root_hash_join_probe_state, reusable_hash_join_single_pass_inner_probe_supported,
+    reusable_hash_join_stream_target_output_bytes,
 };
 pub(super) use leaf::{
     BoundedJoinLeafLocalParquetSourcePrefetch, BoundedJoinLeafLocalParquetSourceStream,

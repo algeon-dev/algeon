@@ -62,6 +62,12 @@ projection over streamed frames can deliver a frame in row ranges, and a
 partitioned join that streams its output can deliver the output of one probe
 chunk in several frames.
 
+A cross join keeps its smaller known input on the GPU and joins the other one
+frame by frame. It splits a frame into row ranges when the output would pass
+the [GPU column row limit](../reference/data-type-support.md#list-column-limits)
+or the target size of a join output slice. A left join without a condition does
+the same and always keeps its right input.
+
 When a reusable hash join streams its output with a two-pass probe, the
 first pass counts matches before allocating row indices. If the two index
 arrays would use more than a quarter of the grant or each would exceed the
@@ -163,7 +169,7 @@ removed.
 Each GPU task checks before it starts. A join task also checks before each of
 its segments:
 
-- a probe chunk, and each row range of a hash join probe chunk
+- a probe chunk, and each row range of a hash join or cross join probe chunk
 - hash-partitioning one input chunk, and copying or concatenating one partition
 - a hash table over one build partition
 - joining one partition, or one output slice

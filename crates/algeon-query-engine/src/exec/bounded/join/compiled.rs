@@ -43,7 +43,8 @@ use super::{
     RootHashJoinProbeChunk, RootHashJoinProbeChunkOutputHints, attach_budget_token_failure_facts,
     bounded_invariant_violation, bounded_join_leaf_local_parquet_source_frame_stream,
     common::{
-        BoundedJoinSideFrame, prepare_bounded_join_side_input_from_resident_frame, release_bounded_join_side_frame,
+        BoundedJoinSideFrame, JoinSideOutputBound, prepare_bounded_join_side_input_from_resident_frame,
+        projected_output_columns_for_retained_sizing, release_bounded_join_side_frame,
         reported_join_output_upper_bound_bytes, sum_bounds,
     },
     cudf_query_error, dataframe_cross_join_options, dataframe_mixed_join_options, dataframe_predicate_join_options,
@@ -57,9 +58,9 @@ use super::{
     null_aware_anti_probe_input, observe_device_memory_bytes, parallel_hash_probe_frame_stream, probe_side,
     projected_input_columns, projected_output_columns, release_bounded_root_hash_join_build_state,
     release_bounded_root_hash_join_probe_state, reorder_projected_cross_join_output, residual_input_columns,
-    reusable_hash_join_single_pass_inner_probe_supported, right_divisor_columns, serial_probe_reason, side_metric,
-    stream_bounded_join_leaf_local_parquet_source, stream_bounded_join_leaf_local_parquet_source_serial,
-    validate_executable_join_subset,
+    reusable_hash_join_single_pass_inner_probe_supported, reusable_hash_join_stream_target_output_bytes,
+    right_divisor_columns, serial_probe_reason, side_metric, stream_bounded_join_leaf_local_parquet_source,
+    stream_bounded_join_leaf_local_parquet_source_serial, validate_executable_join_subset,
 };
 use crate::exec::bounded::compiled::{
     ResidentFrameStreamPayload, ResidentFrameStreamSource, lanes::AggregateLaneDispatch,
@@ -76,7 +77,10 @@ mod prepared;
 mod residual;
 mod streamed;
 pub(in crate::exec) mod transaction;
-use cross::{execute_compiled_keyless_outer_cross_join_materialize, execute_compiled_projected_cross_join_materialize};
+use cross::{
+    CrossJoinFrameStreamProbeState, cross_join_frame_stream_probe_to_payload, cross_probe_streams,
+    execute_compiled_cross_join_probe_from_frame_stream, execute_compiled_keyless_full_cross_join_materialize,
+};
 use filtered::{
     FilteredJoinBuildAccumulator, FilteredJoinFrameStreamProbeState,
     execute_compiled_filtered_join_build_from_resident_frame, execute_compiled_filtered_join_materialize,
@@ -92,7 +96,7 @@ use left_match::{
 };
 use mixed::{execute_compiled_mixed_join_materialize, execute_compiled_mixed_join_probe_from_stream};
 use one_shot::{
-    OneShotEquiJoinFrameStreamProbeState, execute_compiled_one_shot_equi_join_materialize,
+    OneShotEquiJoinFrameStreamProbeState, alias_prepared_build, execute_compiled_one_shot_equi_join_materialize,
     execute_compiled_one_shot_equi_join_probe_from_frame_stream, execute_compiled_one_shot_equi_join_probe_from_stream,
     one_shot_equi_join_frame_stream_probe_to_payload,
 };
@@ -194,6 +198,7 @@ pub(in crate::exec::bounded) enum BoundedCompiledJoinProbeState {
         summary: StreamedOneShotJoinSummary,
     },
     OneShotLazyStream(OneShotEquiJoinFrameStreamProbeState),
+    CrossLazyStream(CrossJoinFrameStreamProbeState),
     /// The split build was already released by the probe; only the output
     /// frames and the metrics summary remain.
     PartitionedStreamed {
@@ -714,9 +719,9 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_build_from_residen
 /// `output` says how the join output is consumed. A reusable hash build whose
 /// probe is pulled (`pulled_hash_probe`) only counts the frame's matches here;
 /// its gather maps are allocated on the consumer's pulls, one probe row range
-/// at a time. Partitioned builds and left-match semi/anti builds are forwarded
-/// to the frame stream path wrapped as a one-frame stream, so each of those
-/// strategies has one probe implementation. On `Err` the build state has been
+/// at a time. Partitioned builds, left-match semi/anti builds and streamed cross
+/// joins are forwarded to the frame stream path wrapped as a one-frame stream,
+/// so each of those strategies has one probe implementation. On `Err` the build state has been
 /// released.
 pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_resident_frame(
     execution: &mut BoundedExecutionAttempt<'_>,
@@ -757,6 +762,10 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_residen
                     &right,
                     ResidentFrameStreamPayload::new(vec![input]),
                 );
+            }
+            if cross_probe_streams(node, build.strategy) {
+                let inputs = ResidentFrameStreamPayload::new(vec![input]);
+                return execute_compiled_cross_join_probe_from_frame_stream(execution, node_id, node, build, inputs);
             }
             let side = probe_side(build.side);
             let columns = compiled_join_input_columns(node, build.strategy, side)?;
@@ -809,6 +818,7 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_stream(
         BoundedCompiledJoinBuildState::Hash(_) => output.is_stream() && stateless_streaming_probe_supported(node),
         BoundedCompiledJoinBuildState::Prepared(build) => {
             build.left_match().is_some()
+                || (output.is_stream() && cross_probe_streams(node, build.strategy))
                 || (output.is_stream()
                     && stateless_streaming_probe_supported(node)
                     && matches!(build.strategy, JoinStrategy::OneShotEqui | JoinStrategy::PartitionedHashEqui)
@@ -1010,6 +1020,9 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_frame_s
         {
             execute_compiled_partitioned_hash_equi_join_probe_from_frame_stream(execution, node_id, node, build, inputs)
         },
+        BoundedCompiledJoinBuildState::Prepared(build) if cross_probe_streams(node, build.strategy) => {
+            execute_compiled_cross_join_probe_from_frame_stream(execution, node_id, node, build, inputs)
+        },
         BoundedCompiledJoinBuildState::Partitioned(build) => {
             execute_compiled_partitioned_hash_equi_join_probe_from_split_build_frame_stream(
                 execution, node_id, node, build, inputs,
@@ -1018,7 +1031,7 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_probe_from_frame_s
         other => {
             // Serial probe path for strategies that require exclusive access
             // or a global complement (build-preserved outer, full, residual,
-            // mixed/keyless/cross). The reason is recorded beside the
+            // mixed/keyless conditional). The reason is recorded beside the
             // parallel-probe decisions so the fallback stays visible in the
             // same observation stream.
             let serial_reason = serial_probe_reason(node);
@@ -1097,6 +1110,11 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_materialize(
         },
         BoundedCompiledJoinProbeState::OneShotLazyStream(probe) => {
             let stream = one_shot_equi_join_frame_stream_probe_to_payload(node_id, node, probe);
+            let outputs = stream.into_remaining_frames_owned(execution)?;
+            concatenate_streamed_hash_join_outputs(execution, node_id, outputs)
+        },
+        BoundedCompiledJoinProbeState::CrossLazyStream(probe) => {
+            let stream = cross_join_frame_stream_probe_to_payload(node_id, node, probe, None);
             let outputs = stream.into_remaining_frames_owned(execution)?;
             concatenate_streamed_hash_join_outputs(execution, node_id, outputs)
         },
@@ -1192,6 +1210,15 @@ pub(in crate::exec::bounded) fn execute_bounded_compiled_join_materialize_preser
         BoundedCompiledJoinProbeState::OneShotLazyStream(probe) => {
             Ok(BoundedCompiledJoinMaterializeOutput::LazyStream(one_shot_equi_join_frame_stream_probe_to_payload(
                 node_id, node, probe,
+            )))
+        },
+        BoundedCompiledJoinProbeState::CrossLazyStream(probe) => {
+            let target_bytes = reusable_hash_join_stream_target_output_bytes(execution);
+            Ok(BoundedCompiledJoinMaterializeOutput::LazyStream(cross_join_frame_stream_probe_to_payload(
+                node_id,
+                node,
+                probe,
+                Some(target_bytes),
             )))
         },
         BoundedCompiledJoinProbeState::PartitionedStreamed {
@@ -1311,6 +1338,7 @@ pub(in crate::exec::bounded) fn release_bounded_compiled_join_probe_state(
             probe.inputs.release_all(execution);
             release_bounded_join_side_frame(probe.build.input);
         },
+        BoundedCompiledJoinProbeState::CrossLazyStream(probe) => probe.release(execution),
         BoundedCompiledJoinProbeState::PartitionedStreamed { .. } => {},
         BoundedCompiledJoinProbeState::PartitionedLazyStream(probe) => {
             release_partitioned_hash_equi_join_frame_stream_probe_state(execution, probe);

@@ -684,6 +684,78 @@ fn join_build_side_selection_prefers_small_other_side_over_grouped_aggregate_key
     assert_eq!(join.spec.build_side, JoinSide::Right);
 }
 
+/// A cross join of a keyed join output of unknown size with a small keyset builds the keyset. The
+/// other way around the small build side stays.
+#[test]
+fn join_build_side_selection_builds_the_small_side_of_a_cross_join() {
+    for small_side in [JoinSide::Right, JoinSide::Left] {
+        let mut builder = QueryPlanBuilder::new();
+        let sales = builder.add_source(estimated_local_source("cross_sales", "sale_customer", 1 << 30, 100_000_000));
+        let customers = builder.add_source(estimated_local_source("cross_customers", "customer", 1 << 26, 10_000_000));
+        let keyed = builder
+            .add_join(
+                sales,
+                customers,
+                JoinSpec::new(
+                    JoinType::Inner,
+                    vec![JoinKey::new(
+                        ColumnRef::input(0, "sale_customer", "sale_customer"),
+                        ColumnRef::input(1, "customer", "customer"),
+                    )],
+                )
+                .with_output_projection(vec![JoinOutputColumn::left(
+                    ColumnRef::input(0, "sale_customer", "sale_customer"),
+                    "sale_customer",
+                )])
+                .with_build_side(JoinSide::Right),
+                schema(&["sale_customer"]),
+            )
+            .unwrap();
+        let limit = builder.add_source(estimated_local_source("cross_limit", "limit_value", 1024, 7));
+        let (left, right, left_name, right_name) = match small_side {
+            JoinSide::Right => (keyed, limit, "sale_customer", "limit_value"),
+            JoinSide::Left => (limit, keyed, "limit_value", "sale_customer"),
+        };
+        let cross = builder
+            .add_join(
+                left,
+                right,
+                JoinSpec::new(JoinType::Cross, vec![])
+                    .with_output_projection(vec![
+                        JoinOutputColumn::left(ColumnRef::input(0, left_name, left_name), left_name),
+                        JoinOutputColumn::right(ColumnRef::input(1, right_name, right_name), right_name),
+                    ])
+                    .with_build_side(JoinSide::Left),
+                schema(&[left_name, right_name]),
+            )
+            .unwrap();
+        let plan = builder.finish_gpu_resident(cross).unwrap();
+        let options = NativeOptimizerOptions {
+            join_build_side_selection: JoinBuildSideSelectionOptions::default(),
+            ..NativeOptimizerOptions::disabled()
+        };
+
+        let result = optimize_query_plan(
+            plan,
+            &options,
+            rapids_analysis_context(PlanningPolicy::default()),
+            local_dimension_pruning_resolver(),
+        )
+        .unwrap();
+
+        let candidates = &result.diagnostics.join_build_side_selection.candidates;
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.candidate_node_id == cross)
+            .expect("the cross join is a candidate");
+        assert_eq!(candidate.applied, small_side == JoinSide::Right);
+        let PlanNode::Join(join) = &result.plan.root_node().kind else {
+            panic!("the root stays the cross join");
+        };
+        assert_eq!(join.spec.build_side, small_side);
+    }
+}
+
 #[test]
 fn join_build_side_selection_prefers_bounded_left_semi_other_side_over_grouped_aggregate_keyset() {
     let mut builder = QueryPlanBuilder::new();
