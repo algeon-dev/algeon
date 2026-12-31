@@ -792,6 +792,43 @@ fn a_cross_join_with_a_one_row_aggregate_streams_the_keyed_join_below_it() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// A grouped aggregate over a many-to-many join on a large build runs under a cap below the join's
+/// output. The build is partitioned, and each partition is joined in probe row ranges that the
+/// aggregate reads one at a time, so the cap rejects nothing.
+#[test]
+fn a_grouped_aggregate_reads_an_expanding_partitioned_join_in_ranges() {
+    const CAP: u64 = 256 << 20;
+    const ROWS: usize = 20_000;
+    const BUILD_ROWS_PER_KEY: usize = 2000;
+    let dir = unique_temp_dir("query-engine-bounded-expanding-partitioned-join-aggregate");
+    let dimension_keys = (0..4 * BUILD_ROWS_PER_KEY).map(|row| (row % 4) as i64).collect::<Vec<_>>();
+    let plan = grouped_sums_over_dimension_join_plan(
+        &dir,
+        ROWS,
+        ROWS,
+        |row| (row % 8) as i64,
+        |row| (row % 4) as i64,
+        &dimension_keys,
+        1,
+    );
+    assert!((16 * ROWS * BUILD_ROWS_PER_KEY) as u64 > CAP);
+    let context = backend_context_with_grant_and_planning_policy(CAP, planning_policy_with_large_build_rows(3));
+
+    let result = execute_query_plan(&context, &plan).unwrap();
+    let metrics = result.metrics();
+    let join = metrics.operators.iter().find_map(|operator| operator.join.as_ref()).expect("join metrics");
+    assert_eq!(join.execution_strategy, "bounded_partitioned_hash_equi_join");
+    assert_eq!(join.output_rows, (ROWS * BUILD_ROWS_PER_KEY) as u64);
+    assert_eq!(metrics.retry_count, 0);
+    let QueryOutput::HostArrow(batch) = result.output() else {
+        panic!("host sink should materialize one RecordBatch");
+    };
+    assert_eq!(int64_array(batch, 0).values().as_ref(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(int64_array(batch, 1).values().as_ref(), &[(ROWS / 8 * BUILD_ROWS_PER_KEY) as i64; 8]);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn final_merge_fact<'a>(metrics: &'a QueryMetrics, fact: &str) -> Option<&'a str> {
     metrics
         .aggregate_strategy_decisions

@@ -33,7 +33,7 @@ use query_runtime::metrics::{JoinOperatorMetrics, OperatorMetrics};
 use super::{
     BoundedExecutionAttempt, BoundedJoinSideFrame, BoundedPartitionTargetPolicy, BoundedRootHashJoinBuildState,
     DataFrame, JoinNode, JoinSide, NodeId, ResidentGpuFrame, Result, RetryFacts, attach_budget_token_failure_facts,
-    cudf_query_error, execution_budget_token_for_boundary,
+    cudf_query_error, equal_row_ranges, execution_budget_token_for_boundary, gather_map_fitting_pairs,
     materialize::{RootHashJoinGatherMaps, RootHashJoinStreamChunkOutput},
     prepare_bounded_join_side_input_from_resident_frame,
     probe::{
@@ -41,7 +41,7 @@ use super::{
         reusable_hash_join_single_pass_inner_probe_supported, root_hash_join_multi_pass_probe_size,
         root_hash_join_probe_indices, root_hash_join_sides,
     },
-    reusable_hash_join_stream_target_output_bytes,
+    replacement_range_count, reusable_hash_join_stream_target_output_bytes,
     state::{root_hash_join_slice_admission_bytes, validate_root_hash_join},
     sum_bounds,
 };
@@ -49,11 +49,6 @@ use crate::exec::retry::{RetryLimits, RetryWork, run_step};
 
 const PROBE_ROWS_RETRY_STAGE: &str = "query_engine.exec.bounded.hash_join_probe_rows_retry";
 const OUTPUT_BOUND_STAGE: &str = "query_engine.bounded.join.hash_probe_output_bound";
-
-/// Most ranges that replace one range whose maps do not fit. A range that still does not fit is
-/// replaced again when its turn comes, so the ranges listed at once stay few whatever the chunk's
-/// matches.
-const MAX_REPLACEMENT_RANGES: u64 = 1024;
 
 /// One range of the chunk's probe rows that has no gather maps yet.
 #[derive(Clone)]
@@ -433,31 +428,11 @@ fn probe_rows(
 
 /// The ranges that replace `unit` when the two gather maps of its `pairs` matches do not fit:
 /// they would take more than `target_bytes`, or hold more matches than libcudf allows one map.
-/// The ranges have equal rows, and are as many as bring an average range to half the matches that
-/// fit, so a range with twice the average matches per row still fits. `None` when the maps fit,
-/// or the unit is one row and cannot be cut.
-///
-/// The count comes from the matches. Two or more ranges replace a unit, so its rows always get
-/// fewer, down to one-row ranges, whatever the target.
+/// `None` when the maps fit, or the unit is one row and cannot be cut.
 fn ranges_within_map_target(unit: &ProbeRows, pairs: usize, target_bytes: u64) -> Option<Vec<ProbeRows>> {
-    // The bytes of the largest pair of maps libcudf can hold, and of the pair for one match.
-    let largest_bytes = cudf::DataFrameHashJoinPairIndices::reservation_upper_bound_bytes_for_row_bound(usize::MAX);
-    let match_bytes = cudf::DataFrameHashJoinPairIndices::reservation_upper_bound_bytes_for_row_bound(1);
-    let fitting_pairs = target_bytes.min(largest_bytes as u64) / match_bytes as u64;
-    let (pairs, rows) = (pairs as u64, unit.rows.len() as u64);
-    if pairs <= fitting_pairs || rows <= 1 {
-        return None;
-    }
-    let count = pairs.div_ceil((fitting_pairs / 2).max(1)).max(2).min(rows).min(MAX_REPLACEMENT_RANGES);
-    let (base, longer) = (rows / count, rows % count);
-    let mut start = unit.rows.start;
-    let ranges = (0..count).map(|index| {
-        let end = start + (base + u64::from(index < longer)) as usize;
-        let rows = start..end;
-        start = end;
-        ProbeRows { rows, attempt: unit.attempt, pairs: None }
-    });
-    Some(ranges.collect())
+    let count = replacement_range_count(pairs as u64, gather_map_fitting_pairs(target_bytes), unit.rows.len())?;
+    let ranges = equal_row_ranges(unit.rows.clone(), count);
+    Some(ranges.map(|rows| ProbeRows { rows, attempt: unit.attempt, pairs: None }).collect())
 }
 
 /// Copies rows `rows` of the chunk's probe frame, for the maps of that range to index.

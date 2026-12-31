@@ -83,6 +83,12 @@ column, so one very long value leaves fewer rows per slice. A join that
 tracks unmatched build rows across the probe input, such as a full outer
 join, probes its whole input in one call, and its indices have to fit.
 
+A partitioned join counts the matches of each partition pair the same way. If
+the row indices of a pair would pass those limits, or its output would pass a
+sixteenth of the grant (at most 8 GiB), it joins independent probe rows in
+ranges. When it streams its output, it joins the next range when its consumer
+pulls.
+
 **The final result still has to fit.** A scan can run out of space on its
 last chunk because the GPU holds the full result before sending the first
 Arrow batch to the client.

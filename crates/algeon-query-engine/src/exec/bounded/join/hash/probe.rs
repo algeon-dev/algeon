@@ -116,7 +116,7 @@ pub(in crate::exec::bounded::join::hash) fn reusable_hash_join_execution_strateg
 /// What bounds the bytes of a join's gathered output, read once from the two input frames and
 /// applied to any output row count. Slices and probe row ranges of the same inputs share it, so
 /// none of them repeats the read.
-pub(in crate::exec::bounded::join::hash) struct RootHashJoinOutputBound {
+pub(in crate::exec::bounded::join) struct RootHashJoinOutputBound {
     left: JoinSideOutputBound,
     right: JoinSideOutputBound,
 }
@@ -125,7 +125,7 @@ impl RootHashJoinOutputBound {
     /// Reads the bound inputs of the columns `node` projects from `left` and `right`, the plan's
     /// left and right inputs. A string column costs a device reduction over that column (see
     /// `JoinSideOutputBound::new`), whose allocation does not depend on any output row count.
-    pub(in crate::exec::bounded::join::hash) fn new(
+    pub(in crate::exec::bounded::join) fn new(
         execution: &mut BoundedExecutionAttempt<'_>,
         node_id: NodeId,
         node: &JoinNode,
@@ -144,7 +144,7 @@ impl RootHashJoinOutputBound {
 
     /// Upper bound on the bytes of `output_rows` gathered rows, or `None` when a projected column
     /// has no closed-form bound.
-    pub(in crate::exec::bounded::join::hash) fn bytes(&self, output_rows: u64) -> Result<Option<u64>> {
+    pub(in crate::exec::bounded::join) fn bytes(&self, output_rows: u64) -> Result<Option<u64>> {
         Ok(sum_bounds(self.left.bytes(output_rows)?, self.right.bytes(output_rows)?))
     }
 }

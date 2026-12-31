@@ -43,9 +43,9 @@ use super::{
     RootHashJoinProbeChunk, RootHashJoinProbeChunkOutputHints, attach_budget_token_failure_facts,
     bounded_invariant_violation, bounded_join_leaf_local_parquet_source_frame_stream,
     common::{
-        BoundedJoinSideFrame, JoinSideOutputBound, prepare_bounded_join_side_input_from_resident_frame,
-        projected_output_columns_for_retained_sizing, release_bounded_join_side_frame,
-        reported_join_output_upper_bound_bytes, sum_bounds,
+        BoundedJoinSideFrame, JoinSideOutputBound, equal_row_ranges, gather_map_fitting_pairs,
+        prepare_bounded_join_side_input_from_resident_frame, projected_output_columns_for_retained_sizing,
+        release_bounded_join_side_frame, replacement_range_count, reported_join_output_upper_bound_bytes, sum_bounds,
     },
     cudf_query_error, dataframe_cross_join_options, dataframe_mixed_join_options, dataframe_predicate_join_options,
     datafusion_order_columns, execute_bounded_root_hash_join_build_from_resident_frame,
@@ -1690,12 +1690,14 @@ fn materialize_compiled_keyed_equality_join_indices_with_preflight(
         overrides,
         false,
     )?;
+    let output_size = compiled_hash_join_probe_size(node, hash_join.hash_join(), &probe.frame, probe_keys, overrides)?;
     probe_compiled_keyed_equality_join_indices(
         node,
         hash_join.hash_join(),
         build_side,
         &probe.frame,
         probe_keys,
+        output_size,
         overrides,
     )
 }
@@ -1709,18 +1711,19 @@ fn compiled_keyed_equality_hash_join_options(node: &JoinNode) -> cudf::DataFrame
 /// Probes a hash table built over the `build_side` input and returns the
 /// gather maps in plan orientation.
 ///
-/// cuDF's size pass runs first and the probe then allocates the gather maps at
-/// their exact length and does not grow them. The table is only read, so one
-/// table can serve probes from several lanes at once.
+/// `output_size` is the count that `compiled_hash_join_probe_size` returned for
+/// the same table and probe rows. The probe allocates the gather maps at that
+/// length and does not grow them. The table is only read, so one table can
+/// serve probes from several lanes at once.
 fn probe_compiled_keyed_equality_join_indices(
     node: &JoinNode,
     hash_join: &cudf::DataFrameHashJoin,
     build_side: JoinSide,
     probe: &DataFrame,
     probe_keys: &[String],
+    output_size: usize,
     overrides: Exec<'_>,
 ) -> Result<CompiledEqualityJoinPreflightIndices> {
-    let output_size = compiled_hash_join_probe_size(node, hash_join, probe, probe_keys, overrides)?;
     let hash_indices =
         compiled_hash_join_probe_with_output_size(node, hash_join, probe, probe_keys, output_size, overrides)?;
 
@@ -1747,6 +1750,7 @@ fn probe_compiled_keyed_equality_join_indices(
     Ok(CompiledEqualityJoinPreflightIndices { indices, index_bytes, output_rows: output_size as u64 })
 }
 
+/// Counts the output rows of a probe before any gather map is allocated.
 fn compiled_hash_join_probe_size(
     node: &JoinNode,
     hash_join: &cudf::DataFrameHashJoin,

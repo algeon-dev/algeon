@@ -17,15 +17,15 @@ use super::{
     BoundedCompiledJoinMaterializeOutput, BoundedExecutionAttempt, BoundedJoinSideFrame, CompiledMixedJoinCall,
     GpuDataFrame, Instant, JoinMaterializationTxn, JoinNode, JoinSide, KeyedHashJoinStrategyOptions, NodeId,
     PARTITIONED_MIXED_KEYED_RESIDUAL_STRATEGY, PartitionedJoinDriverPlan, PartitionedJoinInputStats,
-    PartitionedJoinOutputSummary, PartitionedJoinPartitionOutput, PartitionedJoinSide, PartitionedJoinSides,
-    ResidentFrameStreamPayload, ResidentFrameStreamSource, ResidentGpuFrame, Result, VecDeque,
+    PartitionedJoinOutputSummary, PartitionedJoinPairResult, PartitionedJoinPartitionOutput, PartitionedJoinSide,
+    PartitionedJoinSides, ResidentFrameStreamPayload, ResidentFrameStreamSource, ResidentGpuFrame, Result, VecDeque,
     concatenate_streamed_hash_join_outputs, materialize_partitioned_join_partition_with_retry,
-    observe_device_memory_bytes, partition_join_sides, partitioned_join_target_bytes_for_context,
-    partitioned_mixed_join_partition_count, record_partitioned_join_operator_metrics,
-    record_partitioned_join_selection, record_partitioned_join_sides, release_partitioned_join_side,
-    reported_join_output_upper_bound_bytes, run_partitioned_join_driver,
-    validate_partitioned_mixed_keyed_residual_join,
+    observe_device_memory_bytes, partition_join_sides, partitioned_join_replacement_ranges,
+    partitioned_join_target_bytes_for_context, partitioned_mixed_join_partition_count,
+    record_partitioned_join_operator_metrics, record_partitioned_join_selection, record_partitioned_join_sides,
+    release_partitioned_join_side, run_partitioned_join_driver, validate_partitioned_mixed_keyed_residual_join,
 };
+use crate::exec::bounded::join::hash::RootHashJoinOutputBound;
 
 pub(in crate::exec::bounded::join::compiled) fn execute_compiled_partitioned_mixed_keyed_residual_join_materialize(
     execution: &mut BoundedExecutionAttempt<'_>,
@@ -151,8 +151,10 @@ fn execute_compiled_partitioned_mixed_keyed_residual_join_materialize_output(
 /// The pair is owned by a `JoinMaterializationTxn`, and every failure path rolls it back before the
 /// error returns. The size data is consumed by the gather-map step, and its device size is reported
 /// as `mixed_size_data_bytes` for this partition. The driver may call this again for a smaller
-/// range of the same partition after a retryable resource error. The mixed join keeps no table
-/// across calls, so the driver's whole-partition argument is unused.
+/// range of the same partition after a retryable resource error. When the gather maps or the output
+/// of the counted matches would not fit, nothing is joined and the result is the number of probe
+/// row ranges that replace the pair (`partitioned_join_replacement_ranges`). The mixed join keeps
+/// no table across calls, so the driver's whole-partition argument is unused.
 fn materialize_partitioned_mixed_keyed_residual_join_partition(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
@@ -160,7 +162,7 @@ fn materialize_partitioned_mixed_keyed_residual_join_partition(
     left: BoundedJoinSideFrame,
     right: BoundedJoinSideFrame,
     _whole_build_partition: Option<usize>,
-) -> Result<PartitionedJoinPartitionOutput> {
+) -> Result<PartitionedJoinPairResult> {
     let exec_runtime = execution.context().runtime()?;
     let overrides = exec_runtime.exec();
     let call = CompiledMixedJoinCall::lower(execution.context(), node, &left.frame, &right.frame)?;
@@ -175,7 +177,28 @@ fn materialize_partitioned_mixed_keyed_residual_join_partition(
             return Err(error);
         },
     };
-    let output_rows = size_data.output_size() as u64;
+    let output_rows = size_data.output_size();
+    let probe_rows = match node.spec.build_side {
+        JoinSide::Left => right.rows,
+        JoinSide::Right => left.rows,
+    } as usize;
+    let output_bound = RootHashJoinOutputBound::new(execution, node_id, node, &left.frame, &right.frame);
+    let sized = output_bound.and_then(|bound| {
+        let ranges = partitioned_join_replacement_ranges(execution, node, &bound, probe_rows, output_rows)?;
+        Ok((ranges, bound.bytes(output_rows as u64)?))
+    });
+    let output_reservation_bytes = match sized {
+        Ok((None, bytes)) => bytes,
+        Ok((Some(count), _)) => {
+            txn.rollback();
+            execution.metrics().add_operator_time(timer.elapsed());
+            return Ok(PartitionedJoinPairResult::Ranges(count));
+        },
+        Err(error) => {
+            txn.rollback();
+            return Err(error);
+        },
+    };
     let mixed_size_data_bytes = match size_data.device_allocated_size_bytes(node) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -200,16 +223,6 @@ fn materialize_partitioned_mixed_keyed_residual_join_partition(
         },
     };
     let (left, right) = txn.sides();
-    let forecast_output_reservation_bytes =
-        match partitioned_mixed_join_output_upper_bound_bytes(execution, node_id, node, left, right, output_rows) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                txn.rollback();
-                return Err(error);
-            },
-        };
-    let output_reservation_bytes = forecast_output_reservation_bytes;
-    let (left, right) = txn.sides();
     let output = match txn.indices().materialize_output(
         &left.frame,
         &right.frame,
@@ -232,34 +245,14 @@ fn materialize_partitioned_mixed_keyed_residual_join_partition(
             return Err(error);
         },
     };
-    Ok(PartitionedJoinPartitionOutput {
+    Ok(PartitionedJoinPairResult::Output(Box::new(PartitionedJoinPartitionOutput {
         frame: txn.commit_frame(GpuDataFrame::new(output), output_bytes),
         index_bytes,
         mixed_size_data_bytes,
         output_reservation_bytes,
         output_bytes,
-        output_rows,
-    })
-}
-
-/// Upper bound on a partition's gathered output: each side's projected columns sized for
-/// `expected_output_rows` rows, summed. The result is `None` when either side has no bound. It is
-/// recorded as `output_reservation_bytes` for observation and reserves nothing.
-fn partitioned_mixed_join_output_upper_bound_bytes(
-    execution: &mut BoundedExecutionAttempt<'_>,
-    node_id: NodeId,
-    node: &JoinNode,
-    left: &BoundedJoinSideFrame,
-    right: &BoundedJoinSideFrame,
-    expected_output_rows: u64,
-) -> Result<Option<u64>> {
-    reported_join_output_upper_bound_bytes(
-        execution,
-        node_id,
-        &[(&left.frame, JoinSide::Left), (&right.frame, JoinSide::Right)],
-        expected_output_rows,
-        &node.spec.output_projection,
-    )
+        output_rows: output_rows as u64,
+    })))
 }
 
 /// Producer behind the preserving mode. Each pull joins the next partition under the driver's retry

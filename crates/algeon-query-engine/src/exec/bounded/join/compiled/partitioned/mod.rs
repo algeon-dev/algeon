@@ -10,8 +10,11 @@
 //!
 //! `partitioned_join_partition_count` decides the first split from the sizing policies
 //! (`BoundedPartitionTargetPolicy`, `BoundedPartitionRowPolicy`); those own the bounds. The count
-//! only sets the first split. When a pair still fails with a retryable resource error, the driver
-//! retries it with a smaller probe range or with a two-way repartition of that pair.
+//! only sets the first split. The kernels count a pair's matches before they allocate its gather
+//! maps, and a pair whose maps or output would not fit is joined in ranges of its probe rows
+//! (`partitioned_join_replacement_ranges`). When a pair still fails with a retryable resource
+//! error, the driver retries it with a smaller probe range or with a two-way repartition of that
+//! pair.
 //!
 //! A streamed probe holds the partitioned build side for its whole length, plus one probe piece in
 //! partitioned form until its last partition is joined, plus the probe slices it defers for the
@@ -32,13 +35,14 @@ use super::{
     JoinNode, JoinSide, JoinStrategy, JoinType, KeyedHashJoinStrategyOptions, MemoryControlPolicy, NodeId,
     PartitionedHashEquiJoinFrameStreamProbeState, PartitionedJoinPartitionOutput, PartitionedJoinSide, QueryError,
     QueryErrorCode, ResidentFrameStreamPayload, ResidentGpuFrame, Result, RetryFacts, StreamedPartitionedJoinSummary,
-    VecDeque, bounded_invariant_violation, compiled_join_input_columns, compiled_keyed_equality_hash_join_options,
-    concatenate_streamed_hash_join_output_copies, concatenate_streamed_hash_join_outputs, cudf_query_error,
+    VecDeque, bounded_invariant_violation, compiled_hash_join_probe_size, compiled_join_input_columns,
+    compiled_keyed_equality_hash_join_options, concatenate_streamed_hash_join_output_copies,
+    concatenate_streamed_hash_join_outputs, cudf_query_error, equal_row_ranges, gather_map_fitting_pairs,
     materialize_bounded_join_leaf_local_parquet_source_stream, observe_device_memory_bytes,
     prepare_bounded_join_side_input_from_resident_frame, probe_compiled_keyed_equality_join_indices, probe_side,
-    record_streamed_partitioned_hash_join_metrics, release_bounded_join_side_frame,
-    reported_join_output_upper_bound_bytes, side_metric, stream_bounded_join_leaf_local_parquet_source,
-    stream_bounded_join_leaf_local_parquet_source_serial, sum_bounds, validate_executable_join_subset,
+    record_streamed_partitioned_hash_join_metrics, release_bounded_join_side_frame, replacement_range_count,
+    side_metric, stream_bounded_join_leaf_local_parquet_source, stream_bounded_join_leaf_local_parquet_source_serial,
+    sum_bounds, validate_executable_join_subset,
 };
 use crate::exec::{
     bounded::compiled::ResidentFrameStreamSource,
@@ -59,8 +63,9 @@ pub(in crate::exec::bounded) use build::{
 };
 use driver::{
     PARTITIONED_HASH_EQUI_STRATEGY, PARTITIONED_MIXED_KEYED_RESIDUAL_STRATEGY, PartitionedJoinDriverPlan,
-    PartitionedJoinInputStats, PartitionedJoinOutputSummary, PartitionedJoinProbeChunk, PartitionedJoinSides,
-    materialize_partitioned_join_partition_with_retry, partition_join_sides, record_partitioned_join_operator_metrics,
+    PartitionedJoinInputStats, PartitionedJoinOutputSummary, PartitionedJoinPairResult, PartitionedJoinPartitionCursor,
+    PartitionedJoinProbeChunk, PartitionedJoinSides, materialize_partitioned_join_partition_with_retry,
+    partition_join_sides, partitioned_join_replacement_ranges, record_partitioned_join_operator_metrics,
     record_partitioned_join_selection, record_partitioned_join_sides, run_partitioned_join_driver,
 };
 pub(super) use hash_equi::{
@@ -73,7 +78,10 @@ pub(super) use hash_equi::{
     release_partitioned_hash_equi_join_frame_stream_probe_state,
 };
 pub(super) use hash_tables::PartitionedJoinHashTables;
-use hash_tables::{DeferredProbePartitions, DeferredProbeSlices, RetainedPartitionHashTables};
+use hash_tables::{
+    DeferredProbeAdmission, DeferredProbeBatch, DeferredProbePartitions, DeferredProbeSlices, PairHashTable,
+    RetainedPartitionHashTables,
+};
 pub(super) use mixed_keyed::{
     execute_compiled_partitioned_mixed_keyed_residual_join_materialize,
     execute_compiled_partitioned_mixed_keyed_residual_join_materialize_preserving_stream,

@@ -7,7 +7,7 @@
 //! metrics. The grant itself is enforced by the query allocator. The joins that gather their
 //! output whole only report a bound.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Range};
 
 use arrow::datatypes::DataType as ArrowDataType;
 use cudf::{TypeId, interop::arrow_host::arrow_type_from_cudf_dtype, ops::col};
@@ -83,6 +83,48 @@ fn join_side_label(side: JoinSide) -> &'static str {
 /// The sum of two byte bounds, or `None` when either is unknown.
 pub(super) fn sum_bounds(left: Option<u64>, right: Option<u64>) -> Option<u64> {
     left.zip(right).map(|(left, right)| left.saturating_add(right))
+}
+
+/// Most ranges that replace one probe row range whose join does not fit. A range that still does
+/// not fit is replaced again when its turn comes, so the ranges listed at once stay few whatever
+/// the matches.
+const MAX_REPLACEMENT_RANGES: u64 = 1024;
+
+/// Matches whose two gather maps take at most `target_bytes`, and at most the matches libcudf
+/// allows one pair of maps.
+pub(super) fn gather_map_fitting_pairs(target_bytes: u64) -> u64 {
+    // The bytes of the largest pair of maps libcudf can hold, and of the pair for one match.
+    let largest_bytes = cudf::DataFrameHashJoinPairIndices::reservation_upper_bound_bytes_for_row_bound(usize::MAX);
+    let match_bytes = cudf::DataFrameHashJoinPairIndices::reservation_upper_bound_bytes_for_row_bound(1);
+    target_bytes.min(largest_bytes as u64) / match_bytes as u64
+}
+
+/// How many ranges replace `rows` probe rows with `pairs` matches when `fitting_pairs` matches fit
+/// one join. The count brings an average range to half the matches that fit, so a range with twice
+/// the average matches per row still fits. `None` when the matches fit, or there is one row, which
+/// cannot be cut.
+///
+/// The count comes from the matches. Two or more ranges replace the rows, so a range always has
+/// fewer, down to one row, whatever `fitting_pairs`.
+pub(super) fn replacement_range_count(pairs: u64, fitting_pairs: u64, rows: usize) -> Option<usize> {
+    let rows = rows as u64;
+    if pairs <= fitting_pairs || rows <= 1 {
+        return None;
+    }
+    Some(pairs.div_ceil((fitting_pairs / 2).max(1)).max(2).min(rows).min(MAX_REPLACEMENT_RANGES) as usize)
+}
+
+/// Cuts `rows` into `count` consecutive ranges that cover each row once and differ by at most one
+/// row in length.
+pub(super) fn equal_row_ranges(rows: Range<usize>, count: usize) -> impl Iterator<Item = Range<usize>> {
+    let (base, longer) = (rows.len() / count, rows.len() % count);
+    let mut start = rows.start;
+    (0..count).map(move |index| {
+        let end = start + base + usize::from(index < longer);
+        let range = start..end;
+        start = end;
+        range
+    })
 }
 
 /// Upper bound on the bytes a gather of `expected_output_rows` rows retains, summed over the

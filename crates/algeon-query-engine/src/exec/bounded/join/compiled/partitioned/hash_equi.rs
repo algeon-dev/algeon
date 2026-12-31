@@ -11,53 +11,56 @@
 //!   are collected into a `PartitionedStreamed` state.
 //! - A frame-stream probe, or a build side that was partitioned while it streamed in
 //!   (`..._probe_from_frame_stream`, `..._probe_from_split_build_frame_stream`): a lazy
-//!   `PartitionedLazyStream` state. A pull joins one probe piece against every build partition
-//!   (`PartitionedHashEquiJoinProbeStreamSource`). Several eager chunks can instead be probed in
-//!   parallel lanes against one shared build (`parallel_partitioned_lazy_drain`).
+//!   `PartitionedLazyStream` state. A pull joins partitions of one probe piece until their outputs
+//!   reach an output target (`PartitionedHashEquiJoinProbeStreamSource`). Several eager chunks can
+//!   instead be probed in parallel lanes against one shared build
+//!   (`parallel_partitioned_lazy_drain`).
 //!
 //! Only inner joins and left joins that preserve the probe side stream, because their output for
 //! one probe chunk does not depend on the other chunks (`partitioned_streaming_probe_supported`).
 //!
 //! Every partition pair runs the one-shot sequence of `one_shot.rs`: hash table over the build
-//! partition, probe-size call, probe with that size, gather. A resident join probes each partition
-//! once, so its table is built for the pair and dropped before the gather. A streamed probe keeps
-//! the table of each build partition from the first probe piece on and joins every later piece
-//! against it (`hash_tables.rs`). A partition whose table is not kept defers its probe rows and
-//! builds a table for each batch of them (`join_deferred_probe_batch`); a probe of one piece joins
-//! it with a table built for the pair. A retry below a whole build partition builds its own table
-//! for each child.
+//! partition, probe-size call, probe with that size, gather. A pair whose gather maps or output
+//! would not fit stops after the probe-size call and is joined in ranges of its probe rows, against
+//! the same table when the retained share takes it (`PairHashTable`). A resident join probes each
+//! partition once, so its table is built for the pair and dropped before the gather. A streamed
+//! probe keeps the table of each build partition from the first probe piece on and joins every
+//! later piece against it (`hash_tables.rs`). A partition whose table is not kept defers its probe
+//! rows and builds a table for each batch of them (`DeferredBatchCursor`); a probe of one piece
+//! joins it with a table built for the pair. A retry below a whole build partition builds its own
+//! table for each child.
 //!
 //! The partition count follows `partitioned_join_partition_count` for two resident sides and
 //! `streamed_probe_join_partition_count` for a streamed probe (see `partitioned/mod.rs`). A
 //! streamed probe counts its largest piece, never its total.
 //!
 //! A streamed probe holds its build side as one frame per partition, with the kept tables and the
-//! deferred probe slices, until the probe finishes, and the current probe piece in partitioned
-//! form until its last partition is joined or deferred. The partition outputs of one piece,
-//! together with the deferred batches it caused to be joined, are concatenated into one frame. A
-//! downstream consumer therefore sees at most as many frames as this join sees probe pieces, plus
-//! one for the batches joined at the end of the input. The lazy source is the exception when the
-//! query cap rejects that concatenation: its outputs are already joined, so it delivers them in
-//! smaller groups (`piece_outputs.rs`).
+//! deferred probe slices, until the probe finishes, and the current probe piece in partitioned form
+//! until its last partition is joined or deferred. A probe from a deferred leaf concatenates the
+//! partition outputs of one piece, together with the deferred batches it caused to be joined, into
+//! one frame. The lazy source yields a larger output in several frames, each joined when it is pulled,
+//! and holds at most an output target and one leaf.
 
-use std::sync::Arc;
+use std::{sync::Arc, vec};
 
-use query_runtime::runtime::resident::GpuHashJoinBuildHandle;
+use query_runtime::runtime::{HoldCharge, resident::GpuHashJoinBuildHandle};
 
 use super::{
     BTreeMap, BoundedCompiledJoinMaterializeOutput, BoundedCompiledJoinProbeState,
     BoundedCompiledPartitionedJoinBuildState, BoundedCompiledPreparedJoinBuildState, BoundedExecutionAttempt,
-    BoundedJoinLeafLocalParquetSourceStream, BoundedJoinSideFrame, CompiledEqualityJoinPreflightIndices,
-    DeferredProbePartitions, DeferredProbeSlices, GpuDataFrame, Instant, JOIN_PARTITION_HASH_SEED,
-    JoinMaterializationTxn, JoinNode, JoinSide, JoinStrategy, KeyedHashJoinStrategyOptions, NodeId,
-    PARTITIONED_HASH_EQUI_STRATEGY, PartitionedHashEquiJoinFrameStreamProbeState, PartitionedJoinDriverPlan,
-    PartitionedJoinHashTables, PartitionedJoinPartitionOutput, PartitionedJoinProbeChunk, PartitionedJoinSide,
-    ProbePieceOutputs, ResidentFrameStreamPayload, ResidentFrameStreamSource, ResidentGpuFrame, Result,
-    RetainedPartitionHashTables, StreamedPartitionedJoinSummary, VecDeque, bounded_invariant_violation,
-    compiled_join_input_columns, compiled_keyed_equality_hash_join_options, concatenate_streamed_hash_join_outputs,
-    cudf_query_error, hash_join_build_bytes, hash_partition_join_side, join_keys_for_side,
-    materialize_partitioned_join_partition_with_retry, observe_device_memory_bytes, partition_row_range,
-    partitioned_join_partition_count, partitioned_join_target_bytes_for_context, partitioned_streaming_probe_supported,
+    BoundedJoinLeafLocalParquetSourceStream, BoundedJoinSideFrame, BoundedPartitionTargetPolicy,
+    CompiledEqualityJoinPreflightIndices, DeferredProbeAdmission, DeferredProbeBatch, DeferredProbePartitions,
+    DeferredProbeSlices, GpuDataFrame, Instant, JOIN_PARTITION_HASH_SEED, JoinMaterializationTxn, JoinNode, JoinSide,
+    JoinStrategy, KeyedHashJoinStrategyOptions, NodeId, PARTITIONED_HASH_EQUI_STRATEGY, PairHashTable,
+    PartitionedHashEquiJoinFrameStreamProbeState, PartitionedJoinDriverPlan, PartitionedJoinHashTables,
+    PartitionedJoinPairResult, PartitionedJoinPartitionCursor, PartitionedJoinPartitionOutput,
+    PartitionedJoinProbeChunk, PartitionedJoinSide, ProbePieceOutputs, ResidentFrameStreamPayload,
+    ResidentFrameStreamSource, ResidentGpuFrame, Result, RetainedPartitionHashTables, StreamedPartitionedJoinSummary,
+    VecDeque, bounded_invariant_violation, compiled_hash_join_probe_size, compiled_join_input_columns,
+    compiled_keyed_equality_hash_join_options, concatenate_streamed_hash_join_outputs, cudf_query_error,
+    hash_join_build_bytes, hash_partition_join_side, join_keys_for_side, observe_device_memory_bytes,
+    partition_row_range, partitioned_join_partition_count, partitioned_join_replacement_ranges,
+    partitioned_join_target_bytes_for_context, partitioned_streaming_probe_supported,
     prepare_bounded_join_side_input_from_resident_frame, probe_compiled_keyed_equality_join_indices, probe_side,
     record_partitioned_join_operator_metrics, record_streamed_partitioned_hash_join_metrics,
     release_partitioned_join_side, run_partitioned_join_driver, single_partition_join_side,
@@ -66,7 +69,7 @@ use super::{
 };
 use crate::exec::bounded::{
     compiled::lanes::{AggregateLaneDispatch, LaneHandoff, LaneOutput},
-    join::hash::build_bounded_hash_join,
+    join::hash::{RootHashJoinOutputBound, build_bounded_hash_join},
 };
 
 /// Joins two resident sides partition by partition and concatenates the partition outputs into one
@@ -152,18 +155,29 @@ fn execute_compiled_partitioned_hash_equi_join_materialize_output(
         partition_target_bytes: partitioned_join_target_bytes_for_context(execution.context()),
     };
     let mut hash_table_builds = 0;
-    let mut result =
-        run_partitioned_join_driver(execution, plan, left, right, |execution, node_id, node, left, right, _| {
+    let mut pair_table = PairHashTable::default();
+    let result = run_partitioned_join_driver(
+        execution,
+        plan,
+        left,
+        right,
+        |execution, node_id, node, left, right, whole_build_partition| {
             materialize_partitioned_hash_equi_join_partition(
                 execution,
                 node_id,
                 node,
                 left,
                 right,
+                whole_build_partition,
                 None,
+                &mut pair_table,
                 &mut hash_table_builds,
             )
-        })?;
+        },
+    );
+    // The last pair's table goes before the outputs are concatenated.
+    drop(pair_table);
+    let mut result = result?;
     result.summary.hash_table_build_count = hash_table_builds;
     let mut stream_outputs = Some(result.outputs);
     let output = if preserve_stream {
@@ -193,66 +207,52 @@ fn execute_compiled_partitioned_hash_equi_join_materialize_output(
 /// error returns. `output_reservation_bytes` is an upper bound recorded for observation; nothing is
 /// reserved.
 ///
-/// `kept_table` is the table kept over the whole build partition that the build slice is. Without
-/// one, a table is built over the build slice for this pair, counted in `hash_table_builds` and
-/// the query's hash-join build count, and dropped on return.
+/// The pair's matches are counted before any gather map is allocated. When its maps or its output
+/// would not fit, nothing is joined and the result is the number of probe row ranges that replace
+/// the pair (`partitioned_join_replacement_ranges`).
+///
+/// `whole_build_partition` names the build partition when the build slice is all of it, and
+/// `kept_table` is the table kept over that partition. Without one, the table `pair_table` holds
+/// for the partition is used. Otherwise a table is built over the build slice, counted in
+/// `hash_table_builds` and the query's hash-join build count, and dropped before the gather;
+/// `pair_table` may hold it instead when ranges replace the pair.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bounded execution passes operator-occurrence inputs explicitly beside the attempt state"
+)]
 fn materialize_partitioned_hash_equi_join_partition(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
     node: &JoinNode,
     left: BoundedJoinSideFrame,
     right: BoundedJoinSideFrame,
+    whole_build_partition: Option<usize>,
     kept_table: Option<&GpuHashJoinBuildHandle>,
+    pair_table: &mut PairHashTable,
     hash_table_builds: &mut u64,
-) -> Result<PartitionedJoinPartitionOutput> {
-    let left_keys = node.spec.keys.iter().map(|key| key.left.name().to_string()).collect::<Vec<_>>();
-    let right_keys = node.spec.keys.iter().map(|key| key.right.name().to_string()).collect::<Vec<_>>();
-    let build_side = node.spec.build_side;
-    let exec_runtime = execution.context().runtime()?;
-    let overrides = exec_runtime.exec();
+) -> Result<PartitionedJoinPairResult> {
     let timer = Instant::now();
+    let table = kept_table.cloned().or_else(|| pair_table.for_pair(whole_build_partition));
     let mut txn = JoinMaterializationTxn::with_sides(left, right);
     let (left, right) = txn.sides();
-    let (build, build_keys, probe, probe_keys) = match build_side {
-        JoinSide::Left => (left, &left_keys, right, &right_keys),
-        JoinSide::Right => (right, &right_keys, left, &left_keys),
-    };
-    let preflight_indices = match kept_table {
-        Some(hash_join) => probe_compiled_keyed_equality_join_indices(
-            node,
-            hash_join.hash_join(),
-            build_side,
-            &probe.frame,
-            probe_keys,
-            overrides,
-        ),
-        None => match build_bounded_hash_join(
-            execution,
-            node,
-            &build.frame,
-            build_keys,
-            compiled_keyed_equality_hash_join_options(node),
-            build_side,
-            overrides,
-            false,
-        ) {
-            Ok((hash_join, _)) => {
-                *hash_table_builds += 1;
-                execution.metrics().record_hash_join_build();
-                probe_compiled_keyed_equality_join_indices(
-                    node,
-                    hash_join.hash_join(),
-                    build_side,
-                    &probe.frame,
-                    probe_keys,
-                    overrides,
-                )
-            },
-            Err(error) => Err(error),
+    let probed = probe_partition_pair(
+        execution,
+        node_id,
+        node,
+        left,
+        right,
+        whole_build_partition,
+        table,
+        pair_table,
+        hash_table_builds,
+    );
+    let (preflight_indices, output_reservation_bytes) = match probed {
+        Ok(ProbedPartitionPair::Indices { indices, output_reservation_bytes }) => (indices, output_reservation_bytes),
+        Ok(ProbedPartitionPair::Ranges(count)) => {
+            txn.rollback();
+            execution.metrics().add_operator_time(timer.elapsed());
+            return Ok(PartitionedJoinPairResult::Ranges(count));
         },
-    };
-    let preflight_indices = match preflight_indices {
-        Ok(indices) => indices,
         Err(error) => {
             txn.rollback();
             return Err(error);
@@ -261,25 +261,11 @@ fn materialize_partitioned_hash_equi_join_partition(
     let CompiledEqualityJoinPreflightIndices { indices, index_bytes, output_rows } = preflight_indices;
     txn.set_indices(indices);
     let (left, right) = txn.sides();
-    let output_reservation_bytes = match txn.indices().output_upper_bound_size_bytes(
-        execution,
-        node_id,
-        &left.frame,
-        &right.frame,
-        output_rows,
-        &node.spec.output_projection,
-    ) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            txn.rollback();
-            return Err(error);
-        },
-    };
-    let (left, right) = txn.sides();
+    let exec_runtime = execution.context().runtime()?;
     let output = match txn.indices().materialize_output(
         &left.frame,
         &right.frame,
-        overrides,
+        exec_runtime.exec(),
         &node.spec.output_projection,
         node.spec.join_type.clone(),
         node.spec.datafusion_order_preserved_side,
@@ -298,193 +284,377 @@ fn materialize_partitioned_hash_equi_join_partition(
             return Err(error);
         },
     };
-    Ok(PartitionedJoinPartitionOutput {
+    Ok(PartitionedJoinPairResult::Output(Box::new(PartitionedJoinPartitionOutput {
         frame: txn.commit_frame(GpuDataFrame::new(output), output_bytes),
         index_bytes,
         mixed_size_data_bytes: 0,
         output_reservation_bytes,
         output_bytes,
         output_rows,
-    })
+    })))
 }
 
-/// Where a probe piece's rows of a partition without a kept table go.
-enum ProbeDeferral<'a> {
-    /// Joined with the piece, against a table built for the pair. A probe of one piece uses this.
-    Off,
-    /// Held by the probe owner and joined in batches (`DeferredProbePartitions`).
-    Held(&'a mut DeferredProbePartitions),
-    /// Returned by an execution lane to the coordinator, which holds them.
-    Export(&'a mut DeferredProbeSlices),
+/// What probing a partition pair gave: its gather maps with the bound of its output bytes, or the
+/// number of probe row ranges that replace it.
+enum ProbedPartitionPair {
+    Indices { indices: CompiledEqualityJoinPreflightIndices, output_reservation_bytes: Option<u64> },
+    Ranges(usize),
 }
 
-/// Joins one hash-partitioned probe piece against the build partitions and passes the piece's
-/// partition outputs, in partition order, to `deliver`, whose result it returns. The list is empty
-/// when all of the piece's rows were deferred.
-///
-/// Each partition with a kept table, and every partition when `deferral` is `Off`, runs under the
-/// driver's retry. A partition without a kept table otherwise has its rows copied out and deferred;
-/// with `Held`, the batches the arriving slices push past the deferred share are joined here and
-/// their outputs belong to this piece. Table builds are added to `summary` whatever the outcome;
-/// the output counters and the deferred slices only once `deliver` returned the piece's output,
-/// because a leaf chunk whose consumer fails is read again in smaller pieces.
+/// Counts the matches of one partition pair and allocates its gather maps when the pair fits.
+/// `table` is a table over the build slice, or `None` to build one here. A table built here drops
+/// on return unless `pair_table` holds it for the ranges that replace the pair.
 #[expect(
     clippy::too_many_arguments,
     reason = "bounded execution passes operator-occurrence inputs explicitly beside the attempt state"
 )]
-fn join_partitioned_probe_piece<T>(
+fn probe_partition_pair(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
+    node: &JoinNode,
+    left: &BoundedJoinSideFrame,
+    right: &BoundedJoinSideFrame,
+    whole_build_partition: Option<usize>,
+    table: Option<GpuHashJoinBuildHandle>,
+    pair_table: &mut PairHashTable,
+    hash_table_builds: &mut u64,
+) -> Result<ProbedPartitionPair> {
+    let build_side = node.spec.build_side;
+    let (build, probe) = match build_side {
+        JoinSide::Left => (left, right),
+        JoinSide::Right => (right, left),
+    };
+    let probe_keys = join_keys_for_side(node, probe_side(build_side));
+    let exec_runtime = execution.context().runtime()?;
+    let overrides = exec_runtime.exec();
+    let (hash_join, built_here) = match table {
+        Some(table) => (table, false),
+        None => {
+            let (table, _) = build_bounded_hash_join(
+                execution,
+                node,
+                &build.frame,
+                &join_keys_for_side(node, build_side),
+                compiled_keyed_equality_hash_join_options(node),
+                build_side,
+                overrides,
+                false,
+            )?;
+            *hash_table_builds += 1;
+            execution.metrics().record_hash_join_build();
+            (table, true)
+        },
+    };
+    let pairs = compiled_hash_join_probe_size(node, hash_join.hash_join(), &probe.frame, &probe_keys, overrides)?;
+    let output_bound = RootHashJoinOutputBound::new(execution, node_id, node, &left.frame, &right.frame)?;
+    let probe_rows = probe.frame.num_rows();
+    if let Some(count) = partitioned_join_replacement_ranges(execution, node, &output_bound, probe_rows, pairs)? {
+        if built_here && let Some(partition) = whole_build_partition {
+            pair_table.hold(execution, node, partition, &build.frame, hash_join)?;
+        }
+        return Ok(ProbedPartitionPair::Ranges(count));
+    }
+    let output_reservation_bytes = output_bound.bytes(pairs as u64)?;
+    let indices = probe_compiled_keyed_equality_join_indices(
+        node,
+        hash_join.hash_join(),
+        build_side,
+        &probe.frame,
+        &probe_keys,
+        pairs,
+        overrides,
+    )?;
+    Ok(ProbedPartitionPair::Indices { indices, output_reservation_bytes })
+}
+
+/// One joined leaf of a partition pair.
+struct JoinedPartitionLeaf {
+    output: PartitionedJoinPartitionOutput,
+    /// Whether the pair is joined in probe row ranges because it did not fit one call.
+    of_ranges: bool,
+}
+
+/// The join of one build partition with one probe side, one leaf per call, and the table held for
+/// it. The caller passes the same sides to every call.
+struct PartitionPairCursor {
+    leaves: PartitionedJoinPartitionCursor,
+    table: PairHashTable,
+}
+
+impl PartitionPairCursor {
+    fn new(
+        plan: PartitionedJoinDriverPlan<'_>,
+        build_partitioned: &PartitionedJoinSide,
+        probe_partitioned: &PartitionedJoinSide,
+        partition: usize,
+    ) -> Result<Self> {
+        let (left, right) = join_sides(plan.node, build_partitioned, probe_partitioned);
+        let leaves = PartitionedJoinPartitionCursor::new(plan, left, right, partition)?;
+        Ok(Self { leaves, table: PairHashTable::default() })
+    }
+
+    /// Joins the next leaf, against `kept_table` where the leaf has the whole build partition.
+    fn next(
+        &mut self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        plan: PartitionedJoinDriverPlan<'_>,
+        build_partitioned: &PartitionedJoinSide,
+        probe_partitioned: &PartitionedJoinSide,
+        kept_table: Option<&GpuHashJoinBuildHandle>,
+        hash_table_builds: &mut u64,
+    ) -> Option<Result<JoinedPartitionLeaf>> {
+        let (left, right) = join_sides(plan.node, build_partitioned, probe_partitioned);
+        let Self { leaves, table } = self;
+        let output = leaves.next(
+            execution,
+            plan,
+            left,
+            right,
+            &mut |execution: &mut BoundedExecutionAttempt<'_>,
+                  node_id: NodeId,
+                  node: &JoinNode,
+                  left: BoundedJoinSideFrame,
+                  right: BoundedJoinSideFrame,
+                  whole_build_partition: Option<usize>| {
+                materialize_partitioned_hash_equi_join_partition(
+                    execution,
+                    node_id,
+                    node,
+                    left,
+                    right,
+                    whole_build_partition,
+                    whole_build_partition.and(kept_table),
+                    table,
+                    hash_table_builds,
+                )
+            },
+        )?;
+        Some(output.map(|output| JoinedPartitionLeaf { output, of_ranges: leaves.joins_ranges() }))
+    }
+}
+
+/// The plan's left and right partitioned sides, from the build and the probe side.
+fn join_sides<'a>(
+    node: &JoinNode,
+    build_partitioned: &'a PartitionedJoinSide,
+    probe_partitioned: &'a PartitionedJoinSide,
+) -> (&'a PartitionedJoinSide, &'a PartitionedJoinSide) {
+    match node.spec.build_side {
+        JoinSide::Left => (build_partitioned, probe_partitioned),
+        JoinSide::Right => (probe_partitioned, build_partitioned),
+    }
+}
+
+/// The join of one hash-partitioned probe piece against the build partitions, one leaf per call, in
+/// partition order.
+///
+/// Each partition with a kept table, and every partition when rows are not deferred, runs under the
+/// driver's retry. A partition without a kept table otherwise has its rows copied out into the
+/// arriving slices, which the caller takes with `into_arriving` once the piece is joined. The
+/// caller passes the same sides to every call.
+struct ProbePieceCursor {
+    tables: RetainedPartitionHashTables,
+    next_partition: usize,
+    /// The partition being joined.
+    pair: Option<(usize, PartitionPairCursor)>,
+    arriving: Option<DeferredProbeSlices>,
+}
+
+impl ProbePieceCursor {
+    fn new(partition_count: usize, tables: RetainedPartitionHashTables, defers_rows: bool) -> Self {
+        let arriving = defers_rows.then(|| DeferredProbeSlices::new(partition_count));
+        Self { tables, next_partition: 0, pair: None, arriving }
+    }
+
+    /// Joins the next leaf. `None` once every partition is joined or deferred. Table builds are
+    /// added to `hash_table_builds` whatever the outcome.
+    fn next(
+        &mut self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        plan: PartitionedJoinDriverPlan<'_>,
+        build_partitioned: &PartitionedJoinSide,
+        probe_partitioned: &PartitionedJoinSide,
+        hash_table_builds: &mut u64,
+    ) -> Option<Result<JoinedPartitionLeaf>> {
+        loop {
+            if let Some((partition, pair)) = &mut self.pair {
+                let kept_table = self.tables.table(*partition);
+                let leaf =
+                    pair.next(execution, plan, build_partitioned, probe_partitioned, kept_table, hash_table_builds);
+                if leaf.is_some() {
+                    return leaf;
+                }
+                self.pair = None;
+            }
+            if self.next_partition == plan.partition_count {
+                return None;
+            }
+            let partition = self.next_partition;
+            self.next_partition += 1;
+            if let Some(arriving) = &mut self.arriving
+                && self.tables.table(partition).is_none()
+            {
+                match copy_probe_partition(execution, plan, probe_partitioned, partition) {
+                    Ok(slice) => arriving.push(partition, slice),
+                    Err(error) => return Some(Err(error)),
+                }
+                continue;
+            }
+            match PartitionPairCursor::new(plan, build_partitioned, probe_partitioned, partition) {
+                Ok(pair) => self.pair = Some((partition, pair)),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    }
+
+    fn into_arriving(self) -> Option<DeferredProbeSlices> {
+        self.arriving
+    }
+}
+
+/// Copies one partition's rows out of a probe piece, so that the piece can be released.
+fn copy_probe_partition(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    plan: PartitionedJoinDriverPlan<'_>,
+    probe_partitioned: &PartitionedJoinSide,
+    partition: usize,
+) -> Result<BoundedJoinSideFrame> {
+    let range = partition_row_range(probe_partitioned, partition)?;
+    execution.check_cancellation("query_engine.bounded.join.deferred_probe_slice")?;
+    slice_partition_join_side_range(
+        execution,
+        probe_side(plan.node.spec.build_side),
+        probe_partitioned,
+        partition,
+        range,
+    )
+}
+
+/// The join of deferred batches, one leaf per call, in the order of the batches.
+///
+/// Each batch is concatenated into one probe frame, unless it has one slice, when its turn comes.
+/// The slices and the concatenation are both resident until the concatenation returns, and the
+/// probe frame until the batch is joined.
+struct DeferredBatchCursor {
+    batches: vec::IntoIter<DeferredProbeBatch>,
+    /// The batch being joined, as a probe side of its one partition.
+    current: Option<(PartitionedJoinSide, PartitionPairCursor)>,
+    /// The charge of a set that ended with these batches, returned once they are joined. `None`
+    /// for batches a live set gave out, whose admission settles the charge.
+    _charge: Option<HoldCharge>,
+}
+
+impl DeferredBatchCursor {
+    fn new(batches: Vec<DeferredProbeBatch>, charge: Option<HoldCharge>) -> Self {
+        Self { batches: batches.into_iter(), current: None, _charge: charge }
+    }
+
+    /// Joins the next leaf. `None` once every batch is joined.
+    fn next(
+        &mut self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        plan: PartitionedJoinDriverPlan<'_>,
+        build_partitioned: &PartitionedJoinSide,
+        hash_table_builds: &mut u64,
+    ) -> Option<Result<JoinedPartitionLeaf>> {
+        loop {
+            if let Some((probe_partitioned, pair)) = &mut self.current {
+                let leaf = pair.next(execution, plan, build_partitioned, probe_partitioned, None, hash_table_builds);
+                if leaf.is_some() {
+                    return leaf;
+                }
+                self.current = None;
+            }
+            let DeferredProbeBatch { partition, slices } = self.batches.next()?;
+            let started = concatenate_deferred_probe_slices(execution, plan, partition, slices).and_then(|probe| {
+                let probe_partitioned = single_partition_join_side(probe, partition, plan.partition_count);
+                let pair = PartitionPairCursor::new(plan, build_partitioned, &probe_partitioned, partition)?;
+                Ok((probe_partitioned, pair))
+            });
+            match started {
+                Ok(current) => self.current = Some(current),
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    }
+
+    /// Joins every batch and returns the outputs, for a caller that collects them.
+    fn join_all(
+        mut self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        plan: PartitionedJoinDriverPlan<'_>,
+        build_partitioned: &PartitionedJoinSide,
+        hash_table_builds: &mut u64,
+    ) -> Result<Vec<PartitionedJoinPartitionOutput>> {
+        let mut outputs = Vec::new();
+        while let Some(leaf) = self.next(execution, plan, build_partitioned, hash_table_builds) {
+            outputs.push(leaf?.output);
+        }
+        Ok(outputs)
+    }
+}
+
+/// Joins one hash-partitioned probe piece to the end, with the deferred batches that its rows push
+/// past the deferred share, and returns the outputs as one frame. `None` when all of the piece's
+/// rows were deferred.
+///
+/// Without `deferred` every partition is joined with the piece. Table builds are added to `summary`
+/// whatever the outcome; the output counters and the deferred slices only once the piece's frame
+/// exists, because a leaf chunk whose consumer fails is read again in smaller pieces.
+fn join_partitioned_probe_piece(
     execution: &mut BoundedExecutionAttempt<'_>,
     plan: PartitionedJoinDriverPlan<'_>,
     build_partitioned: &PartitionedJoinSide,
     tables: &RetainedPartitionHashTables,
     probe_partitioned: &PartitionedJoinSide,
-    mut deferral: ProbeDeferral<'_>,
+    deferred: Option<&mut DeferredProbePartitions>,
     summary: &mut StreamedPartitionedJoinSummary,
-    deliver: impl FnOnce(&mut BoundedExecutionAttempt<'_>, Vec<ResidentGpuFrame>) -> Result<T>,
-) -> Result<T> {
-    let (left_partitioned, right_partitioned) = match plan.node.spec.build_side {
-        JoinSide::Left => (build_partitioned, probe_partitioned),
-        JoinSide::Right => (probe_partitioned, build_partitioned),
-    };
-    let mut arriving =
-        (!matches!(deferral, ProbeDeferral::Off)).then(|| DeferredProbeSlices::new(plan.partition_count));
+) -> Result<Option<ResidentGpuFrame>> {
     let mut hash_table_builds = 0;
-    let mut outputs = Vec::new();
-    let mut joined = Ok(());
-    for partition in 0..plan.partition_count {
-        if let Some(arriving) = arriving.as_mut()
-            && tables.table(partition).is_none()
-        {
-            match partition_row_range(probe_partitioned, partition).and_then(|range| {
-                execution.check_cancellation("query_engine.bounded.join.deferred_probe_slice")?;
-                slice_partition_join_side_range(
-                    execution,
-                    probe_side(plan.node.spec.build_side),
-                    probe_partitioned,
-                    partition,
-                    range,
-                )
-            }) {
-                Ok(slice) => arriving.push(partition, slice),
-                Err(error) => {
-                    joined = Err(error);
-                    break;
-                },
-            }
-            continue;
-        }
-        let mut materialize = |execution: &mut BoundedExecutionAttempt<'_>,
-                               node_id: NodeId,
-                               node: &JoinNode,
-                               left: BoundedJoinSideFrame,
-                               right: BoundedJoinSideFrame,
-                               whole_build_partition: Option<usize>| {
-            materialize_partitioned_hash_equi_join_partition(
-                execution,
-                node_id,
-                node,
-                left,
-                right,
-                whole_build_partition.and_then(|partition| tables.table(partition)),
-                &mut hash_table_builds,
-            )
-        };
-        match materialize_partitioned_join_partition_with_retry(
-            execution,
-            plan,
-            left_partitioned,
-            right_partitioned,
-            partition,
-            &mut materialize,
-        ) {
-            Ok(partition_outputs) => outputs.extend(partition_outputs),
-            Err(error) => {
-                joined = Err(error);
-                break;
-            },
-        }
-    }
-    let mut admission = None;
-    if joined.is_ok()
-        && let ProbeDeferral::Held(deferred) = &deferral
-        && let Some(arriving) = arriving.take()
-    {
-        match deferred.admit(arriving, |partition, slices| {
-            join_deferred_probe_batch(execution, plan, build_partitioned, partition, slices, &mut hash_table_builds)
-        }) {
-            Ok((batch_outputs, pending)) => {
-                outputs.extend(batch_outputs);
-                admission = Some(pending);
-            },
-            Err(error) => joined = Err(error),
-        }
-    }
+    let joined = join_partitioned_probe_piece_outputs(
+        execution,
+        plan,
+        build_partitioned,
+        tables,
+        probe_partitioned,
+        deferred.as_deref(),
+        &mut hash_table_builds,
+    );
     summary.record_hash_table_builds(hash_table_builds);
-    joined?;
+    let (outputs, admission) = joined?;
     let mut committed = summary.clone();
-    let delivered = deliver(execution, record_partition_outputs(outputs, &mut committed))?;
+    let outputs = record_partition_outputs(outputs, &mut committed);
+    let delivered = concatenate_piece_outputs(execution, plan.node_id, outputs)?;
     *summary = committed;
-    match &mut deferral {
-        ProbeDeferral::Held(deferred) => {
-            if let Some(admission) = admission {
-                deferred.commit(admission)?;
-            }
-        },
-        ProbeDeferral::Export(exported) => {
-            if let Some(arriving) = arriving {
-                exported.append(arriving);
-            }
-        },
-        ProbeDeferral::Off => {},
+    if let (Some(deferred), Some(admission)) = (deferred, admission) {
+        deferred.commit(admission)?;
     }
     Ok(delivered)
 }
 
-/// Joins one batch of deferred probe slices of `partition` against that build partition, with a
-/// table built for the batch, under the driver's retry.
-///
-/// The slices are concatenated into one probe frame unless there is only one. The slices and the
-/// concatenation are both resident until the concatenation returns, and the probe frame until the
-/// batch is joined.
-fn join_deferred_probe_batch(
+/// The outputs of a probe piece and of the batches it pushed out, in that order, with the admission
+/// of the slices that stay deferred.
+fn join_partitioned_probe_piece_outputs(
     execution: &mut BoundedExecutionAttempt<'_>,
     plan: PartitionedJoinDriverPlan<'_>,
     build_partitioned: &PartitionedJoinSide,
-    partition: usize,
-    slices: Vec<BoundedJoinSideFrame>,
+    tables: &RetainedPartitionHashTables,
+    probe_partitioned: &PartitionedJoinSide,
+    deferred: Option<&DeferredProbePartitions>,
     hash_table_builds: &mut u64,
-) -> Result<Vec<PartitionedJoinPartitionOutput>> {
-    let probe = concatenate_deferred_probe_slices(execution, plan, partition, slices)?;
-    let probe_partitioned = single_partition_join_side(probe, partition, plan.partition_count);
-    let (left_partitioned, right_partitioned) = match plan.node.spec.build_side {
-        JoinSide::Left => (build_partitioned, &probe_partitioned),
-        JoinSide::Right => (&probe_partitioned, build_partitioned),
+) -> Result<(Vec<PartitionedJoinPartitionOutput>, Option<DeferredProbeAdmission>)> {
+    let mut piece = ProbePieceCursor::new(plan.partition_count, tables.clone(), deferred.is_some());
+    let mut outputs = Vec::new();
+    while let Some(leaf) = piece.next(execution, plan, build_partitioned, probe_partitioned, hash_table_builds) {
+        outputs.push(leaf?.output);
+    }
+    let Some((deferred, arriving)) = deferred.zip(piece.into_arriving()) else {
+        return Ok((outputs, None));
     };
-    let outputs = materialize_partitioned_join_partition_with_retry(
-        execution,
-        plan,
-        left_partitioned,
-        right_partitioned,
-        partition,
-        &mut |execution: &mut BoundedExecutionAttempt<'_>,
-              node_id: NodeId,
-              node: &JoinNode,
-              left: BoundedJoinSideFrame,
-              right: BoundedJoinSideFrame,
-              _whole_build_partition: Option<usize>| {
-            materialize_partitioned_hash_equi_join_partition(
-                execution,
-                node_id,
-                node,
-                left,
-                right,
-                None,
-                hash_table_builds,
-            )
-        },
-    );
-    release_partitioned_join_side(probe_partitioned);
-    outputs
+    let (batches, admission) = deferred.admit(arriving);
+    let batches = DeferredBatchCursor::new(batches, None);
+    outputs.extend(batches.join_all(execution, plan, build_partitioned, hash_table_builds)?);
+    Ok((outputs, Some(admission)))
 }
 
 fn concatenate_deferred_probe_slices(
@@ -537,10 +707,14 @@ fn join_deferred_probe_remainder(
     deferred: DeferredProbePartitions,
     summary: &mut StreamedPartitionedJoinSummary,
 ) -> Result<Vec<ResidentGpuFrame>> {
+    let (batches, charge) = deferred.into_batches();
     let mut hash_table_builds = 0;
-    let outputs = deferred.join_all(|partition, slices| {
-        join_deferred_probe_batch(execution, plan, build_partitioned, partition, slices, &mut hash_table_builds)
-    });
+    let outputs = DeferredBatchCursor::new(batches, Some(charge)).join_all(
+        execution,
+        plan,
+        build_partitioned,
+        &mut hash_table_builds,
+    );
     summary.record_hash_table_builds(hash_table_builds);
     Ok(record_partition_outputs(outputs?, summary))
 }
@@ -698,9 +872,8 @@ pub(in crate::exec::bounded::join::compiled) fn execute_compiled_partitioned_has
             &build_partitioned,
             &tables,
             &probe_partitioned,
-            deferred.as_mut().map_or(ProbeDeferral::Off, ProbeDeferral::Held),
+            deferred.as_mut(),
             &mut summary,
-            |execution, outputs| concatenate_piece_outputs(execution, node_id, outputs),
         );
         release_partitioned_join_side(probe_partitioned);
         outputs.extend(output?);
@@ -916,9 +1089,9 @@ pub(in crate::exec::bounded::join::compiled) fn release_partitioned_hash_equi_jo
     release_partitioned_join_side(build_partitioned);
 }
 
-/// Wraps a lazy probe state in a `ResidentFrameStreamPayload` whose producer joins one probe piece
-/// per pull. Each yielded frame is one input piece's output, so the payload's frame size hint is the
-/// inputs' hint.
+/// Wraps a lazy probe state in a `ResidentFrameStreamPayload` whose producer joins a part of one
+/// probe piece per pull. The payload's frame size hint is the inputs' hint, which a join whose
+/// output is larger than its probe exceeds.
 pub(in crate::exec::bounded::join::compiled) fn partitioned_hash_equi_join_frame_stream_probe_to_payload(
     node_id: NodeId,
     node: &JoinNode,
@@ -938,25 +1111,28 @@ pub(in crate::exec::bounded::join::compiled) fn partitioned_hash_equi_join_frame
     )
 }
 
-/// Producer behind a lazy partitioned probe. Each pull yields one frame: the output of the next
-/// probe piece that produced any, or at the end of the input the batches still deferred. A piece
-/// whose output the query cap does not let it copy into one frame takes several pulls
+/// Producer behind a lazy partitioned probe. A pull joins partitions of the current probe piece
+/// until their outputs reach the output target of a partitioned join or the piece ends, and
+/// yields them as one frame. A partition pair joined in probe row ranges yields one frame per
+/// range. The batches a piece pushes past the deferred share follow it, and the batches still
+/// deferred at the end of the input come last. Between pulls the source holds joined outputs only
+/// when the query cap rejected copying them into one frame, or when a range's output follows them
 /// (`ProbePieceOutputs`).
 ///
 /// Per probe piece, `load_next_probe_piece` reads the next chunk, prepares it and hash-partitions
-/// it, and `join_partitioned_probe_piece` joins it against the build partitions. The first piece
+/// it, and a `ProbePieceCursor` joins it against the build partitions. The first piece
 /// decides the kept tables and whether rows of partitions without one are deferred; with no other
 /// piece to follow, it keeps no table and defers nothing. A piece whose rows were all deferred
 /// yields nothing, and the pull goes on to the next piece. A chunk that fails to partition under a
 /// resource limit is split into row ranges (`pending_probe_chunk`) and its pieces are partitioned
 /// and joined in order.
 ///
-/// The source retains the build partitions, the kept tables, the deferred slices, the outputs it
-/// has not delivered and the unread inputs until `release`. The owning payload calls it after the
-/// stream drains, on early stop and on error, and the source also releases itself at exhaustion
-/// and on its own errors. A source that `reports_metrics` records the join metric row once, at
-/// exhaustion; a lane's source leaves its summary to the coordinator and returns its deferred
-/// slices to it.
+/// The source retains the build partitions, the kept tables, the probe piece being joined with the
+/// table held for its current pair, the deferred slices, the outputs it has not delivered and the
+/// unread inputs until `release`. The owning payload calls it after the stream drains, on early
+/// stop and on error, and the source also releases itself at exhaustion and on its own errors. A
+/// source that `reports_metrics` records the join metric row once, at exhaustion; a lane's source
+/// leaves its summary to the coordinator and returns its deferred slices to it.
 struct PartitionedHashEquiJoinProbeStreamSource {
     node_id: NodeId,
     node: JoinNode,
@@ -972,12 +1148,22 @@ struct PartitionedHashEquiJoinProbeStreamSource {
     probe_columns: Vec<String>,
     probe_keys: Vec<String>,
     pending_probe_chunk: Option<PartitionedJoinProbeChunk>,
-    /// Outputs of the last joined piece, or of the deferred batches, not delivered yet.
+    /// The probe piece being joined.
+    piece: Option<SourceProbePiece>,
+    /// Deferred batches to join after the piece, or at the end of the input.
+    batches: Option<DeferredBatchCursor>,
+    /// Outputs joined by the last pull and not delivered yet.
     pending_outputs: Option<ProbePieceOutputs>,
     deferral: ProbeSourceDeferral,
     summary: StreamedPartitionedJoinSummary,
     reports_metrics: bool,
     metrics_recorded: bool,
+}
+
+/// A partitioned probe piece and how far it is joined.
+struct SourceProbePiece {
+    probe_partitioned: PartitionedJoinSide,
+    cursor: ProbePieceCursor,
 }
 
 /// What a lazy partitioned probe does with the rows of partitions without a kept table.
@@ -988,16 +1174,6 @@ enum ProbeSourceDeferral {
     Held(DeferredProbePartitions),
     /// A lane's slices for the coordinator. They are the lane's output, so `release` keeps them.
     Export(DeferredProbeSlices),
-}
-
-impl ProbeSourceDeferral {
-    fn piece_deferral(&mut self) -> ProbeDeferral<'_> {
-        match self {
-            Self::Undecided | Self::Off => ProbeDeferral::Off,
-            Self::Held(deferred) => ProbeDeferral::Held(deferred),
-            Self::Export(slices) => ProbeDeferral::Export(slices),
-        }
-    }
 }
 
 impl PartitionedHashEquiJoinProbeStreamSource {
@@ -1022,6 +1198,8 @@ impl PartitionedHashEquiJoinProbeStreamSource {
             probe_columns: probe.probe_columns,
             probe_keys: probe.probe_keys,
             pending_probe_chunk: None,
+            piece: None,
+            batches: None,
             pending_outputs: None,
             deferral: ProbeSourceDeferral::Undecided,
             summary: StreamedPartitionedJoinSummary::new(
@@ -1106,15 +1284,13 @@ impl PartitionedHashEquiJoinProbeStreamSource {
         Some(Ok(probe_partitioned))
     }
 
-    /// Joins one partitioned probe piece and returns its partition outputs, deciding the kept
-    /// tables and the deferral at the first piece. Another piece can follow while a retry range or
-    /// an input frame remains. Nothing reads this piece again, so its counters and deferred slices
-    /// are published with the joins, before the outputs are delivered.
-    fn join_probe_piece(
+    /// Makes `probe_partitioned` the piece being joined, deciding the kept tables and the deferral
+    /// at the first piece. Another piece can follow while a retry range or an input frame remains.
+    fn start_probe_piece(
         &mut self,
         execution: &mut BoundedExecutionAttempt<'_>,
-        probe_partitioned: &PartitionedJoinSide,
-    ) -> Result<Vec<ResidentGpuFrame>> {
+        probe_partitioned: PartitionedJoinSide,
+    ) -> Result<()> {
         let more_pieces =
             self.pending_probe_chunk.is_some() || self.inputs.as_ref().is_some_and(|inputs| !inputs.is_empty());
         let build_partitioned =
@@ -1133,6 +1309,30 @@ impl PartitionedHashEquiJoinProbeStreamSource {
                 Some(None) | None => ProbeSourceDeferral::Off,
             };
         }
+        let defers_rows = matches!(self.deferral, ProbeSourceDeferral::Held(_) | ProbeSourceDeferral::Export(_));
+        let cursor = ProbePieceCursor::new(self.partition_count, tables, defers_rows);
+        self.piece = Some(SourceProbePiece { probe_partitioned, cursor });
+        Ok(())
+    }
+
+    /// Joins the next leaf of the current piece, or of the batches that follow it. `None` once both
+    /// are joined. The leaf's counters are added to the summary here, because nothing joins it
+    /// again.
+    fn next_leaf(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Option<Result<JoinedPartitionLeaf>> {
+        let mut hash_table_builds = 0;
+        let leaf = self.join_next_leaf(execution, &mut hash_table_builds).transpose();
+        self.summary.record_hash_table_builds(hash_table_builds);
+        if let Some(Ok(leaf)) = &leaf {
+            self.summary.record_output(&leaf.output);
+        }
+        leaf
+    }
+
+    fn join_next_leaf(
+        &mut self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        hash_table_builds: &mut u64,
+    ) -> Result<Option<JoinedPartitionLeaf>> {
         let plan = PartitionedJoinDriverPlan {
             node_id: self.node_id,
             node: &self.node,
@@ -1140,44 +1340,75 @@ impl PartitionedHashEquiJoinProbeStreamSource {
             strategy_options: self.strategy_options,
             partition_count: self.partition_count,
             partition_target_bytes: self.partition_target_bytes,
-        };
-        join_partitioned_probe_piece(
-            execution,
-            plan,
-            build_partitioned,
-            &tables,
-            probe_partitioned,
-            self.deferral.piece_deferral(),
-            &mut self.summary,
-            |_, outputs| Ok(outputs),
-        )
-    }
-
-    /// Joins the batches still held once the input is exhausted and returns their outputs.
-    /// Deferral ends here, so a later call returns `None`. Slices a lane exports stay in place for
-    /// the lane to return.
-    fn join_deferred_remainder(
-        &mut self,
-        execution: &mut BoundedExecutionAttempt<'_>,
-    ) -> Result<Option<Vec<ResidentGpuFrame>>> {
-        let deferred = match std::mem::replace(&mut self.deferral, ProbeSourceDeferral::Off) {
-            ProbeSourceDeferral::Held(deferred) => deferred,
-            other => {
-                self.deferral = other;
-                return Ok(None);
-            },
         };
         let build_partitioned =
             self.build_partitioned.as_ref().expect("partitioned hash join build side released before stream end");
-        let plan = PartitionedJoinDriverPlan {
-            node_id: self.node_id,
-            node: &self.node,
-            strategy: PARTITIONED_HASH_EQUI_STRATEGY,
-            strategy_options: self.strategy_options,
-            partition_count: self.partition_count,
-            partition_target_bytes: self.partition_target_bytes,
-        };
-        join_deferred_probe_remainder(execution, plan, build_partitioned, deferred, &mut self.summary).map(Some)
+        if let Some(SourceProbePiece { probe_partitioned, cursor }) = &mut self.piece
+            && let Some(leaf) = cursor.next(execution, plan, build_partitioned, probe_partitioned, hash_table_builds)
+        {
+            return leaf.map(Some);
+        }
+        if let Some(SourceProbePiece { probe_partitioned, cursor }) = self.piece.take() {
+            release_partitioned_join_side(probe_partitioned);
+            if let Some(arriving) = cursor.into_arriving() {
+                match &mut self.deferral {
+                    // Committed before the batches are joined: the consumer runs between their
+                    // leaves, and another join of the attempt may charge the deferred share then.
+                    ProbeSourceDeferral::Held(deferred) => {
+                        let (batches, admission) = deferred.admit(arriving);
+                        deferred.commit(admission)?;
+                        self.batches = Some(DeferredBatchCursor::new(batches, None));
+                    },
+                    ProbeSourceDeferral::Export(exported) => exported.append(arriving),
+                    ProbeSourceDeferral::Undecided | ProbeSourceDeferral::Off => {},
+                }
+            }
+        }
+        if let Some(batches) = &mut self.batches {
+            if let Some(leaf) = batches.next(execution, plan, build_partitioned, hash_table_builds) {
+                return leaf.map(Some);
+            }
+            self.batches = None;
+        }
+        Ok(None)
+    }
+
+    /// Joins leaves until their outputs reach the output target, a leaf of a pair joined in ranges
+    /// arrives, or the piece and its batches end, and queues the outputs for delivery.
+    fn join_next_outputs(&mut self, execution: &mut BoundedExecutionAttempt<'_>) -> Result<()> {
+        let target_bytes = BoundedPartitionTargetPolicy::default()
+            .partitioned_join_output_target_bytes(execution.device_budget_bytes());
+        let mut outputs = Vec::new();
+        let mut bytes = 0u64;
+        let mut last_on_its_own = false;
+        while bytes < target_bytes
+            && !last_on_its_own
+            && let Some(leaf) = self.next_leaf(execution)
+        {
+            let JoinedPartitionLeaf { output, of_ranges } = leaf?;
+            bytes = bytes.saturating_add(output.output_bytes);
+            last_on_its_own = of_ranges && output.output_rows > 0;
+            outputs.push(output.frame);
+        }
+        self.pending_outputs = ProbePieceOutputs::new(outputs, last_on_its_own);
+        Ok(())
+    }
+
+    /// Queues the batches still held once the input is exhausted and returns whether there were
+    /// any. Deferral ends here, so a later call returns `false`. Slices a lane exports stay in
+    /// place for the lane to return.
+    fn start_deferred_remainder(&mut self) -> bool {
+        match std::mem::replace(&mut self.deferral, ProbeSourceDeferral::Off) {
+            ProbeSourceDeferral::Held(deferred) => {
+                let (batches, charge) = deferred.into_batches();
+                self.batches = Some(DeferredBatchCursor::new(batches, Some(charge)));
+                true
+            },
+            other => {
+                self.deferral = other;
+                false
+            },
+        }
     }
 }
 
@@ -1204,35 +1435,32 @@ impl ResidentFrameStreamSource for PartitionedHashEquiJoinProbeStreamSource {
                     None => {},
                 }
             }
-            let outputs = match self.load_next_probe_piece(execution) {
-                Some(Ok(probe_partitioned)) => {
-                    let outputs = self.join_probe_piece(execution, &probe_partitioned);
-                    release_partitioned_join_side(probe_partitioned);
-                    outputs
-                },
-                Some(Err(error)) => Err(error),
-                None => match self.join_deferred_remainder(execution) {
-                    Ok(None) => {
+            let started = if self.piece.is_some() || self.batches.is_some() {
+                Ok(())
+            } else {
+                match self.load_next_probe_piece(execution) {
+                    Some(probe_partitioned) => {
+                        probe_partitioned.and_then(|partitioned| self.start_probe_piece(execution, partitioned))
+                    },
+                    None if self.start_deferred_remainder() => Ok(()),
+                    None => {
                         self.record_success_metrics(execution);
                         self.release(execution);
                         return None;
                     },
-                    Ok(Some(outputs)) => Ok(outputs),
-                    Err(error) => Err(error),
-                },
+                }
             };
-            match outputs {
-                Ok(outputs) => self.pending_outputs = ProbePieceOutputs::new(outputs),
-                Err(error) => {
-                    self.release(execution);
-                    return Some(Err(error));
-                },
+            if let Err(error) = started.and_then(|()| self.join_next_outputs(execution)) {
+                self.release(execution);
+                return Some(Err(error));
             }
         }
     }
 
     fn release(&mut self, execution: &mut BoundedExecutionAttempt<'_>) {
         self.pending_probe_chunk = None;
+        self.piece = None;
+        self.batches = None;
         self.pending_outputs = None;
         if !matches!(self.deferral, ProbeSourceDeferral::Export(_)) {
             self.deferral = ProbeSourceDeferral::Off;
@@ -1443,18 +1671,15 @@ pub(in crate::exec::bounded) fn parallel_partitioned_lazy_drain(
                     return Ok(());
                 };
                 let mut hash_table_builds = 0;
-                let admitted = deferred.admit(exported, |partition, slices| {
-                    join_deferred_probe_batch(
-                        execution,
-                        plan,
-                        &shared.partitioned,
-                        partition,
-                        slices,
-                        &mut hash_table_builds,
-                    )
-                });
+                let (batches, admission) = deferred.admit(exported);
+                let batch_outputs = DeferredBatchCursor::new(batches, None).join_all(
+                    execution,
+                    plan,
+                    &shared.partitioned,
+                    &mut hash_table_builds,
+                );
                 state.summary.record_hash_table_builds(hash_table_builds);
-                let (batch_outputs, admission) = admitted?;
+                let batch_outputs = batch_outputs?;
                 deferred.commit(admission)?;
                 for output in batch_outputs {
                     state.summary.record_output(&output);
@@ -1473,18 +1698,8 @@ pub(in crate::exec::bounded) fn parallel_partitioned_lazy_drain(
     if let Some(deferred) = state.deferred.take()
         && result.is_ok()
     {
-        let mut hash_table_builds = 0;
-        let outputs = deferred.join_all(|partition, slices| {
-            join_deferred_probe_batch(execution, plan, &shared.partitioned, partition, slices, &mut hash_table_builds)
-        });
-        state.summary.record_hash_table_builds(hash_table_builds);
-        match outputs {
-            Ok(outputs) => {
-                for output in outputs {
-                    state.summary.record_output(&output);
-                    state.outputs.push(output.frame);
-                }
-            },
+        match join_deferred_probe_remainder(execution, plan, &shared.partitioned, deferred, &mut state.summary) {
+            Ok(outputs) => state.outputs.extend(outputs),
             Err(error) => result = Err(error),
         }
     }
