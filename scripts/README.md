@@ -54,8 +54,8 @@ summarizes the same run directory into `tables.md` and `results.json`.
 counters that this driver and the relational driver share.
 
 `dev/relational_benchmarks_driver.py` produces every number of the website's
-relational benchmarks page from one build: TPC-H and TPC-DS at SF100 and
-SF500, and the server load matrix. Its stages
+relational benchmarks page from one build: TPC-H at SF100 and SF500,
+TPC-DS at SF100 and SF1000, and the server load matrix. Its stages
 (`build`, `tpch ID`, `tpch-memory ID`, `tpcds ID`, `tpcds-memory ID`, `server-load`, `check`, `website`, `run-all`)
 write DONE or STOP into `target/relational-benchmarks/RUN`, and the `website`
 stage runs the three generators under `website/scripts/` only when the release

@@ -40,7 +40,7 @@ from generate_tpch_benchmark_ts import (
 
 QUERY_COUNT = 99
 # id, label
-DATASETS = (("sf100", "SF100"), ("sf500", "SF500"))
+DATASETS = (("sf100", "SF100"), ("sf1000", "SF1000"))
 
 
 def read_tsv(path: Path) -> tuple[dict[str, str], list[dict[str, str]]]:

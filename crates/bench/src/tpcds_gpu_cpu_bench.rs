@@ -194,7 +194,7 @@ async fn run_in_session(
                 native_runtime_started: false,
                 native_metrics: None,
                 timing_metrics: NativeTimingMetrics::default(),
-                failure: Some(err.to_string()),
+                failure: Some(failure_text(&err)),
                 failure_code: algeon_error_code(&err),
             });
         },
@@ -223,7 +223,7 @@ async fn run_in_session(
                 native_runtime_started: false,
                 native_metrics: None,
                 timing_metrics: NativeTimingMetrics::default(),
-                failure: Some(err.to_string()),
+                failure: Some(failure_text(&err)),
                 failure_code: algeon_error_code(&err),
             });
         },
@@ -295,10 +295,17 @@ async fn run_in_session(
             native_runtime_started,
             native_metrics: None,
             timing_metrics: NativeTimingMetrics::default(),
-            failure: Some(err.to_string()),
+            failure: Some(failure_text(&err)),
             failure_code: algeon_error_code(&err),
         },
     })
+}
+
+/// The failure for the TSV. The full error with its sources goes to stderr, because the outer message
+/// does not name the operation that failed.
+fn failure_text(error: &DataFusionError) -> String {
+    eprintln!("[tpcds_gpu_cpu_bench] failure={error:?}");
+    error.to_string()
 }
 
 fn algeon_error_code(error: &DataFusionError) -> Option<&'static str> {

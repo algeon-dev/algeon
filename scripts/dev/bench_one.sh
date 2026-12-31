@@ -23,8 +23,8 @@
 # otherwise the default below applies):
 #   --scale N                   dataset scale factor (default: 1; sfN also
 #                               accepted): tpch 1|10|100|300|500|1000,
-#                               tpcds 1|10|100|500. tpch 300, 500 and 1000
-#                               and tpcds 500 have no in-repo fixture root and need
+#                               tpcds 1|10|100|1000. tpch 300, 500 and 1000
+#                               and tpcds 1000 have no in-repo fixture root and need
 #                               --parquet-dir, $ALGEON_PARQUET_DIR or /scratch
 #   --warmups N                 warmup iterations (default: 0)
 #   --iterations N              measured iterations (default: 1)
@@ -197,7 +197,7 @@ ENGINE="$(pick ALGEON_TPCDS_BENCH_ENGINE "${ENGINE_FLAG}" native_gpu)"
 if [[ "${WORKLOAD}" == "tpch" ]]; then
     SCALES="1 10 100 300 500 1000"
 else
-    SCALES="1 10 100 500"
+    SCALES="1 10 100 1000"
 fi
 if [[ " ${SCALES} " != *" ${SCALE} "* ]]; then
     echo "ERROR: ${WORKLOAD} --scale must be one of ${SCALES// /, } (sfN also accepted); got '${SCALE}'" >&2

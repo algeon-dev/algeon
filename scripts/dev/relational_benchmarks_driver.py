@@ -2,7 +2,7 @@
 """Relational benchmark driver behind the website's TPC-H, TPC-DS and server-load numbers.
 
 One run directory holds one build and every measurement the benchmarks page shows:
-TPC-H and TPC-DS at SF100 and SF500, the same queries under several GPU memory
+TPC-H at SF100 and SF500 and TPC-DS at SF100 and SF1000, the same queries under several GPU memory
 limits, and the server load matrix. Each stage writes
 DONE on success or STOP (with reasons) and the driver then exits non-zero.
 Re-running a stage skips a stage directory that holds DONE and refuses one that exists
@@ -20,7 +20,7 @@ Prerequisites
     --porcelain` output, on a HEAD change and on a binary or native library sha256 change.
   * The four Parquet directories written by fixture/tpc-h/generate.py and
     fixture/tpc-ds/generate.py, each with its _generation.json, one table per file:
-    --tpch-sf100, --tpch-sf500, --tpcds-sf100 and --tpcds-sf500, written by tpcgen-cli as
+    --tpch-sf100, --tpch-sf500, --tpcds-sf100 and --tpcds-sf1000, written by tpcgen-cli as
     it generates them (generate.py --variant raw --row-group-bytes 134217728).
   * --host-facts: a JSON file with the hardware description and the TPC-DS `cpuSettings`
     (instanceType, cpu, cpuThreads, memoryGiB, gpu, gpuMemoryGB, gpuDriver, cudaToolkit,
@@ -34,7 +34,7 @@ Prerequisites
 Commands (global options first, then the command)
   python3 scripts/dev/relational_benchmarks_driver.py --out-dir target/relational-benchmarks/RUN \\
       --tpch-sf100 DIR --tpch-sf500 DIR --tpcds-sf100 DIR \
-      --tpcds-sf500 DIR --host-facts FILE run-all
+      --tpcds-sf1000 DIR --host-facts FILE run-all
 
   build           clean-worktree check, release build of the three bench binaries,
                   algeon_server and algeon_tools; records HEAD, tree hash, cuDF revision,
@@ -63,8 +63,8 @@ Commands (global options first, then the command)
   website         check, environment.json, then the three website generators; with
                   `website --only tpch` or `--only tpcds` only the build and that suite are
                   checked and only its data file is written, so the others keep their data
-  run-all         build, the tpch, tpch-memory, tpcds and tpcds-memory stages of sf100 and then
-                  of sf500, check, server-load, website
+  run-all         build, tpch and tpch-memory of each TPC-H dataset, tpcds and tpcds-memory of
+                  each TPC-DS dataset, check, server-load, website
 
 Release gate (a violated condition writes STOP and publishes no data file)
   * The worktree is not clean at the start or end of a stage, or HEAD or a binary sha256
@@ -100,7 +100,7 @@ Output layout under --out-dir
 
 Every option except the command also reads an environment variable (RELATIONAL_BENCH_OUT,
 RELATIONAL_BENCH_TPCH_SF100, RELATIONAL_BENCH_TPCH_SF500, RELATIONAL_BENCH_TPCDS_SF100,
-RELATIONAL_BENCH_TPCDS_SF500, RELATIONAL_BENCH_HOST_FACTS).
+RELATIONAL_BENCH_TPCDS_SF1000, RELATIONAL_BENCH_HOST_FACTS).
 """
 import argparse, datetime, hashlib, json, os, signal, subprocess, sys
 from functools import partial
@@ -127,7 +127,9 @@ ITERATIONS = 5
 TPCH_QUERIES = [f'q{i:02d}' for i in range(1, 23)]
 # id: scale factor
 TPCH_DATASETS = {'sf100': 100, 'sf500': 500}
-TPCDS_DATASETS = {'sf100': 100, 'sf500': 500}
+# dsdgen defines row counts for 1, 10, 100, 300, 1000 and larger scale factors only. Between them it
+# interpolates from the SF1 counts, so the dimension tables of SF500 are smaller than those of SF100.
+TPCDS_DATASETS = {'sf100': 100, 'sf1000': 1000}
 # The generate.py flags of every dataset and the manifest fields describe_layout must
 # report for them. tpcgen-cli keeps generation order; --row-group-bytes is its approximate
 # uncompressed row-group size.
@@ -152,7 +154,7 @@ MEMORY_LIMIT_GIB = 64
 TPCH_MEMORY_LIMITS_GIB = {'sf100': (MEMORY_LIMIT_GIB, 48, 32, 24, 16, 12, 8),
                           'sf500': (MEMORY_LIMIT_GIB, 48, 32, 24, 16)}
 TPCDS_MEMORY_LIMITS_GIB = {'sf100': (MEMORY_LIMIT_GIB, 48, 32, 24, 16, 12, 8),
-                           'sf500': (MEMORY_LIMIT_GIB, 48, 32, 24, 16)}
+                           'sf1000': (MEMORY_LIMIT_GIB, 48, 32, 24, 16)}
 MEMORY_LIMIT_FAILURE = 'query_memory_limit_exceeded'
 # Source chunk settings of the published TPC-H and TPC-DS runs: the product defaults. The bench binaries' own defaults
 # for these two differ (512 MiB chunks, conservative planning), so they are set here; u64::MAX leaves the
@@ -928,7 +930,7 @@ def env_default(name, default=None):
 def configure(args):
     global OUT, DATA
     OUT = Path(args.out_dir).resolve()
-    DATA = {'tpch_sf100': args.tpch_sf100, 'tpch_sf500': args.tpch_sf500, 'tpcds_sf100': args.tpcds_sf100, 'tpcds_sf500': args.tpcds_sf500}
+    DATA = {'tpch_sf100': args.tpch_sf100, 'tpch_sf500': args.tpch_sf500, 'tpcds_sf100': args.tpcds_sf100, 'tpcds_sf1000': args.tpcds_sf1000}
     DATA = {key: (Path(value).absolute() if value else None) for key, value in DATA.items()}
 
 
@@ -941,8 +943,8 @@ def main():
                     help=f'TPC-H SF500 Parquet directory (generate.py {GENERATION_FLAGS})')
     ap.add_argument('--tpcds-sf100', default=env_default('RELATIONAL_BENCH_TPCDS_SF100'),
                     help=f'TPC-DS SF100 Parquet directory (generate.py {GENERATION_FLAGS})')
-    ap.add_argument('--tpcds-sf500', default=env_default('RELATIONAL_BENCH_TPCDS_SF500'),
-                    help=f'TPC-DS SF500 Parquet directory (generate.py {GENERATION_FLAGS})')
+    ap.add_argument('--tpcds-sf1000', default=env_default('RELATIONAL_BENCH_TPCDS_SF1000'),
+                    help=f'TPC-DS SF1000 Parquet directory (generate.py {GENERATION_FLAGS})')
     ap.add_argument('--host-facts', default=env_default('RELATIONAL_BENCH_HOST_FACTS'), help='JSON file with the hardware description and cpuSettings')
     sub = ap.add_subparsers(dest='cmd', required=True)
     for name, text in (('build', 'clean-worktree check and release build, with hashes and a hardware probe'),
@@ -983,9 +985,10 @@ def main():
             raise SystemExit(f'run-all needs all dataset directories and --host-facts; missing {missing}')
         load_host_facts(a.host_facts)
         cmd_build()
-        for dataset_id in ('sf100', 'sf500'):
+        for dataset_id in TPCH_DATASETS:
             cmd_tpch(dataset_id)
             cmd_tpch_memory(dataset_id)
+        for dataset_id in TPCDS_DATASETS:
             cmd_tpcds(dataset_id)
             cmd_tpcds_memory(dataset_id)
         cmd_server_load()

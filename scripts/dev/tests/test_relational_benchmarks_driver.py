@@ -85,7 +85,7 @@ class CheckTests(unittest.TestCase):
             with mock.patch.object(sys, "argv", ["driver", "--out-dir", self.tmp.name, "check", "--only", "tpch"]):
                 DRIVER.main()
             self.assertEqual(DRIVER.check_all(), ["tpcds/sf100 has not finished", "tpcds-memory/sf100 has not finished",
-                                                  "tpcds/sf500 has not finished", "tpcds-memory/sf500 has not finished",
+                                                  "tpcds/sf1000 has not finished", "tpcds-memory/sf1000 has not finished",
                                                   "server-load has not finished"])
 
     def test_a_clean_dataset_passes(self):
