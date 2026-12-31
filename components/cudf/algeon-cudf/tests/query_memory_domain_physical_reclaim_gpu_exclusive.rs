@@ -1,6 +1,6 @@
-//! A query domain whose grant admits an allocation that the async pool cannot
-//! map until frees ordered on another stream complete. The target occupies
-//! most of the device, so it runs alone.
+//! Allocations from the async pool while a block's free is still pending on
+//! another stream. One test occupies most of the device, so the target runs
+//! alone.
 
 use std::{
     ffi::c_void,
@@ -109,4 +109,29 @@ fn admitted_allocation_waits_for_frees_pending_on_another_stream() {
     drop(wide);
     drop(blocks);
     freeing.synchronize().unwrap();
+}
+
+#[test]
+fn event_chain_does_not_hand_over_a_block_before_its_owner_finishes() {
+    const BLOCK: usize = 4096;
+    let device = DeviceId::current().unwrap();
+    let manager = DeviceMemoryManager::install(device, InstallSpec::default()).unwrap().0;
+    let lane = || Runtime::builder().with_device(device).with_memory_resource(manager.resource().clone()).build();
+    let (owner, relay, next) = (lane().unwrap(), lane().unwrap(), lane().unwrap());
+
+    let block = owner.device_buffer(BLOCK).unwrap();
+    let address = block.as_ptr().unwrap();
+    owner.synchronize().unwrap();
+    let gate = Arc::new(StreamGate::default());
+    hold_stream(&owner, &gate);
+    drop(block);
+
+    // `next` is ordered after the free through `relay`, so reuse would be legal
+    // here. The driver can also infer this order when it does not hold.
+    relay.stream().wait_event(&owner.stream().record_completion_event().unwrap()).unwrap();
+    next.stream().wait_event(&relay.stream().record_completion_event().unwrap()).unwrap();
+    let reused = next.device_buffer(BLOCK).and_then(|buffer| Ok(buffer.as_ptr()? == address));
+    gate.release();
+    assert!(!reused.unwrap(), "the pool reused a block by following events while its owner was still running");
+    next.synchronize().unwrap();
 }

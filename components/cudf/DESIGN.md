@@ -262,6 +262,13 @@ for the process lifetime. Operations do not swap it. A `QueryMemoryDomain` has
 an immutable cap; each stream of a query attaches one `StreamReservationLease`,
 and the final clone of that lease detaches the member.
 
+The shim turns off `cudaMemPoolReuseFollowEventDependencies` on every CUDA
+async pool it creates. With it on, driver 595.112.07 can hand a block to a
+stream while the block's last owner is still running, if one thread records an
+event on a stream while another makes that stream wait for an event. A freed
+block still moves to another stream once its free has completed, or behind a
+wait that the driver inserts.
+
 The memory resource selected through `Exec` governs outputs only. libcudf takes
 a `cudf::memory_resources` pair, and the shim fills its output slot with the
 `Exec` resource and its temporary slot with the device's tracked current
