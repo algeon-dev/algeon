@@ -202,8 +202,8 @@ def tpcds_tsv(limit_gib, **overrides):
     return "\n".join(lines) + "\n"
 
 
-def parity_tsv(queries, **statuses):
-    return "query_id\tparity_status\n" + "".join(f"{query}\t{statuses.get(query, 'matched')}\n" for query in queries)
+def parity_tsv(queries, column="parity_status", **statuses):
+    return f"query_id\t{column}\n" + "".join(f"{query}\t{statuses.get(query, 'matched')}\n" for query in queries)
 
 
 class TpcdsCheckTests(unittest.TestCase):
@@ -225,6 +225,23 @@ class TpcdsCheckTests(unittest.TestCase):
         self.assertEqual(DRIVER.check_tpcds("sf100"),
                          [f"sf100/gpu.tsv: native_device_budget_bytes={48 << 30}, expected {64 << 30}",
                           "sf100 q14: parity_status=mismatched", "sf100 q99: parity_status=None"])
+
+    def test_a_query_over_the_cpu_memory_limit_needs_an_answer_verified_by_duckdb(self):
+        over_limit = {"outcome": "execution_failed", "failure_code": "resources_exhausted"}
+        (self.directory / "cpu.tsv").write_text(tpcds_tsv(0, q78=over_limit))
+        (self.directory / "parity.tsv").write_text(parity_tsv(TPCDS_QUERIES, q78="cpu_failed"))
+        oracle = self.directory / "parity-duckdb.tsv"
+        self.assertEqual(DRIVER.check_tpcds("sf100"), [f"{oracle} is missing"])
+        oracle.write_text(parity_tsv(["q78"], "duckdb_native_parity_status", q78="mismatched"))
+        self.assertEqual(DRIVER.check_tpcds("sf100"), ["sf100 q78: duckdb_native_parity_status=mismatched"])
+        oracle.write_text(parity_tsv(["q78"], "duckdb_native_parity_status"))
+        self.assertEqual(DRIVER.check_tpcds("sf100"), [])
+        # Any other failure, and a GPU failure of any kind, still blocks publication.
+        (self.directory / "cpu.tsv").write_text(tpcds_tsv(0, q78={"outcome": "execution_failed"}))
+        self.assertIn("cpu.tsv q78 iteration 0: outcome=execution_failed", DRIVER.check_tpcds("sf100"))
+        (self.directory / "cpu.tsv").write_text(tpcds_tsv(0, q78=over_limit))
+        (self.directory / "gpu.tsv").write_text(tpcds_tsv(64, q78=over_limit))
+        self.assertIn("gpu.tsv q78 iteration 0: outcome=execution_failed", DRIVER.check_tpcds("sf100"))
 
     def test_a_memory_limit_run_may_only_fail_on_its_limit_or_return_a_verified_answer(self):
         directory = DRIVER.stage_dir("tpcds-memory", "sf100", "8gib")

@@ -51,7 +51,8 @@ Commands (global options first, then the command)
                   output fingerprints with
   tpcds ID        parity report, then the CPU and GPU runs of all 99 queries, one process per
                   path with 1 warm-up and 5 measured iterations, layout.json and
-                  page-cache.json
+                  page-cache.json. A query may run out of the CPU memory limit; DuckDB, which
+                  must be on PATH then, verifies its GPU answer in parity-duckdb.tsv
   tpcds-memory ID the GPU path of the 99 queries under each limit in TPCDS_MEMORY_LIMITS_GIB,
                   one process per limit. Needs the finished `tpcds ID` stage. A query whose
                   output fingerprint differs from that stage's is compared with the CPU path
@@ -102,7 +103,7 @@ Every option except the command also reads an environment variable (RELATIONAL_B
 RELATIONAL_BENCH_TPCH_SF100, RELATIONAL_BENCH_TPCH_SF500, RELATIONAL_BENCH_TPCDS_SF100,
 RELATIONAL_BENCH_TPCDS_SF1000, RELATIONAL_BENCH_HOST_FACTS).
 """
-import argparse, datetime, hashlib, json, os, signal, subprocess, sys
+import argparse, datetime, hashlib, json, os, shutil, signal, subprocess, sys
 from functools import partial
 from pathlib import Path
 
@@ -140,7 +141,12 @@ TPCDS_QUERY_COUNT = 99
 QUERY_TIMEOUT_SECONDS = 3 * 3600
 # A TPC-DS process runs all 99 queries.
 TPCDS_TIMEOUT_SECONDS = 24 * 3600
-TPCDS_CPU_ENV = {'ALGEON_TPCDS_CPU_TARGET_PARTITIONS': '32', 'ALGEON_TPCDS_CPU_BATCH_SIZE': '32768'}
+# Hash joins of DataFusion 56 do not spill. The limit leaves room on the 256 GiB host for the memory the pool does not
+# account, so a query above it fails on its own and the kernel does not kill the process that runs the other queries.
+CPU_MEMORY_LIMIT_GIB = 180
+CPU_MEMORY_LIMIT_FAILURE = 'resources_exhausted'
+TPCDS_CPU_ENV = {'ALGEON_TPCDS_CPU_TARGET_PARTITIONS': '32', 'ALGEON_TPCDS_CPU_BATCH_SIZE': '32768',
+                 'ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES': str(CPU_MEMORY_LIMIT_GIB << 30)}
 PARITY_TOLERANCE_ENV = {
     'ALGEON_TPCDS_PARITY_FLOAT_ABS_TOLERANCE': '0.00000001',
     'ALGEON_TPCDS_PARITY_FLOAT_REL_TOLERANCE': '0.00000001',
@@ -488,12 +494,18 @@ def check_layout_file(path, expected):
             for key, value in expected.items() if generation.get(key) != value]
 
 
-def check_parity_tsv(path, queries):
-    """Reasons the parity report at `path` does not match the CPU answer for each of `queries`."""
+def check_parity_tsv(path, queries, column='parity_status'):
+    """Reasons the parity report at `path` does not match the GPU answer for each of `queries`; `column` names the comparison."""
     if not path.exists():
         return [f'{path} is missing']
-    status = {row['query_id']: row.get('parity_status') for row in read_tsv(path)[1]}
-    return [f'{path.parent.name} {query}: parity_status={status.get(query)}' for query in queries if status.get(query) != 'matched']
+    status = {row['query_id']: row.get(column) for row in read_tsv(path)[1]}
+    return [f'{path.parent.name} {query}: {column}={status.get(query)}' for query in queries if status.get(query) != 'matched']
+
+
+def tpcds_cpu_over_limit(path):
+    """Queries of a CPU timing TSV that ran out of the CPU memory limit in every measured iteration."""
+    return [query for query, rows in tpcds_measured_rows(path)[1].items()
+            if {row['failure_code'] for row in rows} == {CPU_MEMORY_LIMIT_FAILURE}]
 
 
 def tpcds_measured_rows(path):
@@ -531,13 +543,18 @@ def check_tpcds(dataset_id):
     if missing:
         return missing
     reasons = check_tpcds_timing(directory / 'cpu.tsv') + check_tpcds_timing(directory / 'gpu.tsv', MEMORY_LIMIT_GIB)
+    over_limit = tpcds_cpu_over_limit(directory / 'cpu.tsv')
     for name in ('cpu.tsv', 'gpu.tsv'):
         measured = tpcds_measured_rows(directory / name)[1]
         for query, rows in measured.items():
+            if name == 'cpu.tsv' and query in over_limit:
+                continue
             reasons += [f'{name} {query} iteration {row.get("iteration")}: outcome={row.get("outcome")}'
                         for row in rows if row.get('outcome') != 'succeeded']
     # A query with no parity row has no status and is reported as unmatched.
-    reasons += check_parity_tsv(directory / 'parity.tsv', measured)
+    reasons += check_parity_tsv(directory / 'parity.tsv', [query for query in measured if query not in over_limit])
+    if over_limit:
+        reasons += check_parity_tsv(directory / 'parity-duckdb.tsv', over_limit, 'duckdb_native_parity_status')
     return reasons + check_layout_file(directory / 'layout.json', {**RAW_MANIFEST, 'scale_factor': TPCDS_DATASETS[dataset_id]})
 
 
@@ -741,14 +758,17 @@ def tpcds_env(dataset_id, limit_gib):
     })
 
 
-def run_tpcds_parity(directory, dataset_id, limit_gib, queries=None):
-    """Write directory/parity.tsv for `queries`, all of them by default; reasons when the process failed."""
+def run_tpcds_parity(directory, dataset_id, limit_gib, queries=None, name='parity', duckdb=None):
+    """Write directory/NAME.tsv for `queries`, all of them by default; reasons when the process failed.
+
+    `duckdb` is the binary of the oracle that also answers the queries."""
     log(f'{directory.relative_to(OUT)} parity report{"" if queries is None else " " + ",".join(queries)}')
     env = tpcds_env(dataset_id, limit_gib) | ({} if queries is None else {'ALGEON_TPCDS_PARITY_QUERY_IDS': ','.join(queries)})
+    env |= {} if duckdb is None else {'ALGEON_TPCDS_PARITY_DUCKDB_BIN': duckdb}
     cmd = ['flock', '/tmp/cudf-gpu.lock', 'cargo', 'run', '--release', '-p', 'bench', '--all-features', '--bin',
            'native_tpcds_parity_report']
-    rc = run_logged(cmd, directory / 'logs/parity.log', env=env, timeout=TPCDS_TIMEOUT_SECONDS, stdout_path=directory / 'parity.tsv')
-    return [f'native_tpcds_parity_report returned {rc}; see {directory / "logs/parity.log"}'] if rc != 0 else []
+    rc = run_logged(cmd, directory / 'logs' / f'{name}.log', env=env, timeout=TPCDS_TIMEOUT_SECONDS, stdout_path=directory / f'{name}.tsv')
+    return [f'native_tpcds_parity_report returned {rc}; see {directory / "logs" / f"{name}.log"}'] if rc != 0 else []
 
 
 def run_tpcds_engine(directory, dataset_id, engine, name, limit_gib):
@@ -774,6 +794,12 @@ def cmd_tpcds(dataset_id):
         reasons = run_tpcds_parity(directory, dataset_id, MEMORY_LIMIT_GIB)
         for engine, name in (('cpu_datafusion', 'cpu'), ('native_gpu', 'gpu')):
             reasons = reasons or run_tpcds_engine(directory, dataset_id, engine, name, MEMORY_LIMIT_GIB)
+        over_limit = [] if reasons else tpcds_cpu_over_limit(directory / 'cpu.tsv')
+        if over_limit:
+            # The CPU path has no answer to compare, so DuckDB provides it.
+            duckdb = shutil.which('duckdb')
+            reasons = [f'{over_limit} ran out of the CPU memory limit; install duckdb to verify the GPU answers'] if duckdb is None else \
+                run_tpcds_parity(directory, dataset_id, MEMORY_LIMIT_GIB, over_limit, 'parity-duckdb', duckdb)
         if reasons:
             finish(directory, reasons)
 

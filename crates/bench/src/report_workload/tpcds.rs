@@ -14,7 +14,9 @@ use arrow::record_batch::RecordBatch;
 use datafusion::{
     common::utils::memory::get_record_batch_memory_size,
     error::DataFusionError,
-    execution::{SessionStateBuilder, context::TaskContext},
+    execution::{
+        SessionStateBuilder, context::TaskContext, memory_pool::GreedyMemoryPool, runtime_env::RuntimeEnvBuilder,
+    },
     physical_plan::{ExecutionPlan, collect},
     prelude::{ParquetReadOptions, SessionConfig, SessionContext},
 };
@@ -173,6 +175,30 @@ pub fn tpcds_tuned_cpu_session_config() -> SessionConfig {
     config.options_mut().optimizer.enable_dynamic_filter_pushdown = true;
     config.options_mut().execution.parquet.pushdown_filters = false;
     config
+}
+
+/// Bytes the CPU sessions of the TPC-DS benchmark and parity report may account; unset is unbounded.
+pub const ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES_ENV: &str = "ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES";
+
+/// The configured [`ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES_ENV`]. An invalid value panics.
+pub fn tpcds_cpu_memory_limit_bytes_from_env() -> Option<usize> {
+    let value = std::env::var(ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES_ENV).ok()?;
+    Some(value.parse().unwrap_or_else(|error| panic!("{ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES_ENV}={value}: {error}")))
+}
+
+/// A CPU DataFusion session under `memory_limit_bytes`.
+///
+/// A query over the limit fails with `ResourcesExhausted` and leaves the process running. The pool is
+/// greedy: a query below the limit gets the memory it asks for, as without a limit.
+pub fn tpcds_cpu_session_context(
+    config: SessionConfig,
+    memory_limit_bytes: Option<usize>,
+) -> Result<SessionContext, DataFusionError> {
+    let Some(limit) = memory_limit_bytes else {
+        return Ok(SessionContext::new_with_config(config));
+    };
+    let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::new(GreedyMemoryPool::new(limit))).build_arc()?;
+    Ok(SessionContext::new_with_config_rt(config, runtime))
 }
 
 /// Session config used for native TPC-DS planning and execution contexts.

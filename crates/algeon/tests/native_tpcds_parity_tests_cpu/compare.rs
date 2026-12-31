@@ -155,6 +155,51 @@ fn external_oracle_decimal_precision_widening_matches_cpu_value() {
 }
 
 #[test]
+fn external_oracle_verifies_the_native_answer_when_the_cpu_path_fails() {
+    let schema = int_string_schema();
+    let native = int_string_batch(&schema, &[1, 2], &[Some("a"), Some("b")]);
+    for (oracle_ids, expected) in [([1, 2], ParityStatus::Matched), ([1, 3], ParityStatus::Mismatched)] {
+        let item = NativeTpcdsParityWorkloadItem {
+            cpu_outcome: NativeTpcdsParityCpuOutcome::ExecutionFailed { message: "out of memory".to_string() },
+            duckdb_output: NativeTpcdsParityExternalOutput::Succeeded {
+                schema: Arc::clone(&schema),
+                batches: vec![int_string_batch(&schema, &oracle_ids, &[Some("a"), Some("b")])],
+            },
+            ..parity_item("SELECT * FROM t ORDER BY 1", native.clone(), native.clone())
+        };
+
+        let report = NativeTpcdsParityReport::collect([item], ParityFloatTolerance::exact());
+
+        assert_eq!(report.rows[0].parity_status, ParityStatus::CpuFailed);
+        assert_eq!(report.rows[0].duckdb_output.cpu_parity_status, ParityStatus::NotCompared);
+        assert_eq!(report.rows[0].duckdb_output.native_parity_status, expected);
+    }
+}
+
+#[test]
+fn external_oracle_integer_sum_exported_as_double_matches_only_whole_values() {
+    let integers = Arc::new(Schema::new(vec![Field::new("qty", DataType::Int64, true)]));
+    let doubles = Arc::new(Schema::new(vec![Field::new("qty", DataType::Float64, true)]));
+    let native = RecordBatch::try_new(integers, vec![Arc::new(Int64Array::from(vec![None, Some(36)])) as _]).unwrap();
+    for (sum, expected) in
+        [(36.0, ParityStatus::Matched), (37.0, ParityStatus::Mismatched), (36.5, ParityStatus::Mismatched)]
+    {
+        let oracle = Float64Array::from(vec![None, Some(sum)]);
+        let item = NativeTpcdsParityWorkloadItem {
+            duckdb_output: NativeTpcdsParityExternalOutput::Succeeded {
+                schema: Arc::clone(&doubles),
+                batches: vec![RecordBatch::try_new(Arc::clone(&doubles), vec![Arc::new(oracle)]).unwrap()],
+            },
+            ..parity_item("SELECT qty FROM t ORDER BY qty", native.clone(), native.clone())
+        };
+
+        let report = NativeTpcdsParityReport::collect([item], ParityFloatTolerance::exact());
+
+        assert_eq!(report.rows[0].duckdb_output.native_parity_status, expected, "{sum}");
+    }
+}
+
+#[test]
 fn compare_record_batches_float_tolerance_matches_close_values() {
     let schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Float64, false)]));
     let cpu =

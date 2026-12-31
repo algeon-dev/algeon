@@ -37,6 +37,8 @@ fn parity_tsv_header_pins_columns() {
             "duckdb_output_status",
             "duckdb_cpu_parity_status",
             "duckdb_cpu_parity_detail",
+            "duckdb_native_parity_status",
+            "duckdb_native_parity_detail",
             "duckdb_output_rows",
             "duckdb_output_batches",
             "duckdb_output_fingerprint",
@@ -84,7 +86,7 @@ fn parity_report_to_tsv_emits_metadata_and_header() {
     assert!(tsv.contains("# cpu_target_partitions=16\n"));
     assert!(tsv.contains("# cpu_batch_size=4096\n"));
     assert!(tsv.contains(NATIVE_TPCDS_PARITY_TSV_HEADER));
-    // 28 columns separated by tabs in the data row.
+    // 30 columns separated by tabs in the data row.
     let data_line = tsv.lines().find(|line| line.starts_with("q01\t")).expect("data row should exist");
-    assert_eq!(data_line.split('\t').count(), 28);
+    assert_eq!(data_line.split('\t').count(), 30);
 }

@@ -195,7 +195,7 @@ async fn run_in_session(
                 native_metrics: None,
                 timing_metrics: NativeTimingMetrics::default(),
                 failure: Some(failure_text(&err)),
-                failure_code: algeon_error_code(&err),
+                failure_code: failure_code(&err),
             });
         },
     };
@@ -224,7 +224,7 @@ async fn run_in_session(
                 native_metrics: None,
                 timing_metrics: NativeTimingMetrics::default(),
                 failure: Some(failure_text(&err)),
-                failure_code: algeon_error_code(&err),
+                failure_code: failure_code(&err),
             });
         },
     };
@@ -296,7 +296,7 @@ async fn run_in_session(
             native_metrics: None,
             timing_metrics: NativeTimingMetrics::default(),
             failure: Some(failure_text(&err)),
-            failure_code: algeon_error_code(&err),
+            failure_code: failure_code(&err),
         },
     })
 }
@@ -308,8 +308,12 @@ fn failure_text(error: &DataFusionError) -> String {
     error.to_string()
 }
 
-fn algeon_error_code(error: &DataFusionError) -> Option<&'static str> {
-    error.find_algeon_error().map(|error| error.code().as_str())
+/// The Algeon error code, or `resources_exhausted` when the CPU path ran out of its memory limit.
+fn failure_code(error: &DataFusionError) -> Option<&'static str> {
+    if let Some(error) = error.find_algeon_error() {
+        return Some(error.code().as_str());
+    }
+    matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)).then_some("resources_exhausted")
 }
 
 fn plan_contains_native_runtime(plan: &dyn ExecutionPlan) -> bool {

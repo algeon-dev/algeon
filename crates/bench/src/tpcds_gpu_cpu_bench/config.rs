@@ -7,7 +7,12 @@ use super::{
     tpcds_native_profile_settings_and_device_memory_limit_from_env, tpcds_native_profile_settings_with_env,
     tpcds_native_report_session_config,
 };
-use crate::{gpu_backend::build_report_gpu_backend, report_workload::tpcds::tpcds_tuned_cpu_session_config};
+use crate::{
+    gpu_backend::build_report_gpu_backend,
+    report_workload::tpcds::{
+        tpcds_cpu_memory_limit_bytes_from_env, tpcds_cpu_session_context, tpcds_tuned_cpu_session_config,
+    },
+};
 
 const DEFAULT_QUERY_IDS: &[&str] =
     &["q03", "q07", "q22", "q26", "q32", "q37", "q42", "q52", "q55", "q62", "q82", "q85", "q92", "q93", "q97"];
@@ -95,7 +100,7 @@ pub(super) fn build_runtime(cfg: &BenchConfig) -> Result<BenchRuntime, Box<dyn E
 /// A new session of the measured engine with the TPC-DS tables registered.
 pub(super) async fn build_session(runtime: &BenchRuntime) -> Result<SessionContext, Box<dyn Error>> {
     let ctx = match &runtime.backend {
-        None => SessionContext::new_with_config(tpcds_tuned_cpu_session_config()),
+        None => tpcds_cpu_session_context(tpcds_tuned_cpu_session_config(), tpcds_cpu_memory_limit_bytes_from_env())?,
         Some(backend) => {
             let builder =
                 SessionStateBuilder::new_with_default_features().with_config(tpcds_native_report_session_config());

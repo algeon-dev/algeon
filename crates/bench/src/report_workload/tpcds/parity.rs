@@ -33,7 +33,7 @@ use workloads::tpcds::TpcdsQuery;
 
 use super::{
     TPCDS_QUERIES, TPCDS_TABLES, WorkloadResult, discover_tpcds_table_layout, native_tpcds_session_config,
-    register_tpcds_tables_with_native_metadata,
+    register_tpcds_tables_with_native_metadata, tpcds_cpu_memory_limit_bytes_from_env, tpcds_cpu_session_context,
 };
 use crate::gpu_backend::{build_report_gpu_backend, close_report_gpu_backend};
 
@@ -242,16 +242,17 @@ impl TpcdsParityRunner {
         device_memory_limit: GpuDeviceMemoryLimit,
         host_spill_limit_bytes: u64,
     ) -> WorkloadResult<Self> {
+        let memory_limit_bytes = tpcds_cpu_memory_limit_bytes_from_env();
         let cpu_stats_fallback_ctx = if cpu_session_config.options().execution.collect_statistics {
             let mut fallback_config = cpu_session_config.clone();
             fallback_config.options_mut().execution.collect_statistics = false;
-            let fallback_ctx = SessionContext::new_with_config(fallback_config);
+            let fallback_ctx = tpcds_cpu_session_context(fallback_config, memory_limit_bytes)?;
             register_tpcds_tables_with_native_metadata(&fallback_ctx, root).await?;
             Some(fallback_ctx)
         } else {
             None
         };
-        let cpu_ctx = SessionContext::new_with_config(cpu_session_config);
+        let cpu_ctx = tpcds_cpu_session_context(cpu_session_config, memory_limit_bytes)?;
         register_tpcds_tables_with_native_metadata(&cpu_ctx, root).await?;
         let cpu_contexts = (cpu_ctx, cpu_stats_fallback_ctx);
 

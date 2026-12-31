@@ -32,8 +32,12 @@ const colorSpeedup = '#10b981';
 const colorMemory = '#6366f1';
 const colorMemoryLimited = '#f59e0b';
 
-type Row = Pick<TpchBenchmarkRow,
+type ComparedRow = Pick<TpchBenchmarkRow,
   'queryId' | 'cpuMs' | 'gpuMs' | 'speedup' | 'cpuPlanningMs' | 'gpuPlanningMs' | 'peakGpuMemoryBytes' | 'rowGroupsSelected'>;
+
+// The CPU fields are null when the query ran out of the CPU memory limit.
+type CpuField = 'cpuMs' | 'speedup' | 'cpuPlanningMs';
+type Row = Omit<ComparedRow, CpuField> & {readonly [K in CpuField]: number | null};
 
 type Dataset = {
   readonly id: string;
@@ -51,7 +55,7 @@ type Dataset = {
   readonly memoryLimits: readonly TpchMemoryLimit[];
 };
 
-type Config = {readonly warmups: number; readonly iterations: number};
+type Config = {readonly warmups: number; readonly iterations: number; readonly cpuMemoryLimitBytes?: number};
 
 // The data files of the TPC-H and TPC-DS generators.
 type Benchmark = {readonly config: Config; readonly datasets: readonly Dataset[]};
@@ -61,6 +65,10 @@ type MemoryRuns = {
   limits: readonly TpchMemoryLimit[];
   smallest: TpchMemoryLimit;
 };
+
+function isCompared(row: Row): row is ComparedRow {
+  return row.cpuMs != null;
+}
 
 function formatMs(value: number): string {
   return Math.abs(value) >= 1000 ? `${(value / 1000).toFixed(2)}s` : `${value.toFixed(0)}ms`;
@@ -140,10 +148,14 @@ function QueryChart({label, data, tooltip, children}: {
 function Times({row}: {row: Row}): React.ReactElement {
   return (
     <>
-      <Series color={colorCpu}>CPU</Series><b>{formatMs(row.cpuMs)}</b>
+      <Series color={colorCpu}>CPU</Series><b>{isCompared(row) ? formatMs(row.cpuMs) : 'Over limit'}</b>
       <Series color={colorGpu}>GPU</Series><b>{formatMs(row.gpuMs)}</b>
-      <span>Speedup</span><b>{ratio(row.speedup)}</b>
-      <span>Time saved</span><b>{formatMs(row.cpuMs - row.gpuMs)}</b>
+      {isCompared(row) && (
+        <>
+          <span>Speedup</span><b>{ratio(row.speedup)}</b>
+          <span>Time saved</span><b>{formatMs(row.cpuMs - row.gpuMs)}</b>
+        </>
+      )}
     </>
   );
 }
@@ -151,7 +163,7 @@ function Times({row}: {row: Row}): React.ReactElement {
 function Runtime({dataset, config, scale}: {dataset: Dataset; config: Config; scale: ViewState<boolean>}): React.ReactElement {
   const [log] = scale;
   const {rows, pageCache} = dataset;
-  const times = rows.flatMap((row) => [row.cpuMs, row.gpuMs]);
+  const times = rows.flatMap((row) => row.cpuMs == null ? [row.gpuMs] : [row.cpuMs, row.gpuMs]);
   const max = Math.max(...times);
   const step = max > 100000 ? 25000 : max > 10000 ? 5000 : 1000;
   const upper = Math.ceil(max / step) * step;
@@ -185,7 +197,7 @@ function Runtime({dataset, config, scale}: {dataset: Dataset; config: Config; sc
 
 function Speedup({dataset, order}: {dataset: Dataset; order: ViewState<boolean>}): React.ReactElement {
   const [ranked] = order;
-  const {rows} = dataset;
+  const rows = dataset.rows.filter(isCompared);
   const mean = geometricMeanSpeedup(rows);
   const sorted = [...rows].sort((a, b) => b.speedup - a.speedup);
   const data = ranked ? sorted : rows;
@@ -204,7 +216,7 @@ function Speedup({dataset, order}: {dataset: Dataset; order: ViewState<boolean>}
         <YAxis width={42} tick={{fontSize: 12}} tickLine={false} axisLine={false} tickFormatter={(n) => `${n}×`} />
         <Bar dataKey="speedup" fill={colorSpeedup} isAnimationActive={false}>
           <LabelList
-            dataKey={(row: Row) =>
+            dataKey={(row: ComparedRow) =>
               row.queryId === highest.queryId || row.queryId === lowest.queryId ? ratio(row.speedup) : ''}
             position="top" fontSize={12} fontWeight={600} fill="var(--ifm-heading-color)"
           />
@@ -366,10 +378,10 @@ function Results({rows, sorting: [sort, setSort]}: {
   sorting: ViewState<Sort>;
 }): React.ReactElement {
   const sorted = [...rows].sort((a, b) => {
-    const delta = sort.key === 'queryId' ? a.queryId.localeCompare(b.queryId) : a[sort.key] - b[sort.key];
+    const delta = sort.key === 'queryId' ? a.queryId.localeCompare(b.queryId) : (a[sort.key] ?? Infinity) - (b[sort.key] ?? Infinity);
     return sort.ascending ? delta : -delta;
   });
-  const maxSpeedup = Math.max(...rows.map((row) => row.speedup));
+  const maxSpeedup = Math.max(...rows.filter(isCompared).map((row) => row.speedup));
   return (
     <>
       <p className={styles.chartCaption}>
@@ -396,12 +408,16 @@ function Results({rows, sorting: [sort, setSort]}: {
             {sorted.map((row) => (
               <tr key={row.queryId}>
                 <th scope="row">{row.queryId}</th>
-                <td>{formatMs(row.cpuMs)}</td>
+                {isCompared(row) ? <td>{formatMs(row.cpuMs)}</td> : <td className={ui.failure}>Over limit</td>}
                 <td>{formatMs(row.gpuMs)}</td>
-                <td className={ui.speed} style={{backgroundSize: `${100 * row.speedup / maxSpeedup}% 70%`}}>
-                  {ratio(row.speedup)}
-                </td>
-                <td>{formatMs(row.cpuPlanningMs)} <span>({percent(row.cpuPlanningMs / row.cpuMs)})</span></td>
+                {isCompared(row) ? (
+                  <>
+                    <td className={ui.speed} style={{backgroundSize: `${100 * row.speedup / maxSpeedup}% 70%`}}>
+                      {ratio(row.speedup)}
+                    </td>
+                    <td>{formatMs(row.cpuPlanningMs)} <span>({percent(row.cpuPlanningMs / row.cpuMs)})</span></td>
+                  </>
+                ) : <><td>–</td><td>–</td></>}
                 <td>{formatMs(row.gpuPlanningMs)} <span>({percent(row.gpuPlanningMs / row.gpuMs)})</span></td>
                 <td>{formatGiB(row.peakGpuMemoryBytes)}</td>
                 <td>{formatNumber(row.rowGroupsSelected)}</td>
@@ -414,31 +430,40 @@ function Results({rows, sorting: [sort, setSort]}: {
   );
 }
 
-function Summary({dataset}: {dataset: Dataset}): React.ReactElement {
+function Summary({dataset, config}: {dataset: Dataset; config: Config}): React.ReactElement {
   const {summary, rows, memoryLimits} = dataset;
+  const overLimit = rows.filter((row) => !isCompared(row)).map((row) => row.queryId);
   return (
-    <dl className={ui.summary}>
-      <div>
-        <dt>CPU total</dt>
-        <dd>{formatMs(summary.cpuTotalMs)}<small>{percent(summary.cpuPlanningShare)} planning</small></dd>
-      </div>
-      <div>
-        <dt>GPU total</dt>
-        <dd>{formatMs(summary.gpuTotalMs)}<small>{percent(summary.gpuPlanningShare)} planning</small></dd>
-      </div>
-      <div>
-        <dt>Geometric mean</dt>
-        <dd>{ratio(geometricMeanSpeedup(rows))}<small>CPU / GPU per query</small></dd>
-      </div>
-      <div>
-        <dt>Total time ratio</dt>
-        <dd>{ratio(summary.speedup)}<small>CPU / GPU totals</small></dd>
-      </div>
-      <div>
-        <dt>Peak GPU memory</dt>
-        <dd>{formatGiB(summary.maxPeakGpuMemoryBytes)}<small>{limitLabel(memoryLimits[0])} limit</small></dd>
-      </div>
-    </dl>
+    <>
+      <dl className={ui.summary}>
+        <div>
+          <dt>CPU total</dt>
+          <dd>{formatMs(summary.cpuTotalMs)}<small>{percent(summary.cpuPlanningShare)} planning</small></dd>
+        </div>
+        <div>
+          <dt>GPU total</dt>
+          <dd>{formatMs(summary.gpuTotalMs)}<small>{percent(summary.gpuPlanningShare)} planning</small></dd>
+        </div>
+        <div>
+          <dt>Geometric mean</dt>
+          <dd>{ratio(geometricMeanSpeedup(rows))}<small>CPU / GPU per query</small></dd>
+        </div>
+        <div>
+          <dt>Total time ratio</dt>
+          <dd>{ratio(summary.speedup)}<small>CPU / GPU totals</small></dd>
+        </div>
+        <div>
+          <dt>Peak GPU memory</dt>
+          <dd>{formatGiB(summary.maxPeakGpuMemoryBytes)}<small>{limitLabel(memoryLimits[0])} limit</small></dd>
+        </div>
+      </dl>
+      {overLimit.length > 0 && (
+        <p className={styles.chartCaption}>
+          Totals, planning shares and ratios cover the {rows.length - overLimit.length} queries that completed on both paths.
+          On the CPU path, {overLimit.join(', ')} ran out of the {config.cpuMemoryLimitBytes! / bytesPerGiB} GiB memory limit.
+        </p>
+      )}
+    </>
   );
 }
 
@@ -462,7 +487,7 @@ export default function RelationalBenchmark({suite, logScale = false, benchmark}
     const smallest = memoryLimits.filter((limit) => limit.completedCount === rows.length).at(-1)!;
     return (
       <div className={clsx(styles.benchmark, ui.benchmark)}>
-        <Summary dataset={dataset} />
+        <Summary dataset={dataset} config={config} />
         <section
           className={clsx(styles.chartCard, styles.tabChartCard, ui.card)}
           aria-label={`${suite} ${dataset.label} benchmarks`}>

@@ -8,7 +8,8 @@ Usage:
 
 The run directory comes from scripts/dev/relational_benchmarks_driver.py. tpcds/ID/ holds
 cpu.tsv and gpu.tsv (tpcds_gpu_cpu_bench, one row per iteration), parity.tsv
-(native_tpcds_parity_report), layout.json and page-cache.json; tpcds-memory/ID/LIMITgib/ holds
+(native_tpcds_parity_report), parity-duckdb.tsv when the CPU path ran out of its memory limit,
+layout.json and page-cache.json; tpcds-memory/ID/LIMITgib/ holds
 gpu.tsv and page-cache.json for the GPU path under each per-attempt memory limit. The
 driver has checked every row. The data has the shape of tpchBenchmark.ts, and the page
 renders both with one component.
@@ -120,15 +121,17 @@ def load_parity(path: Path, root: str, queries: set[str], environment: dict, lay
 
 
 def website_row(query: str, cpu_path: Path, cpu: list, gpu_path: Path, gpu: list, parity: dict[str, str]) -> dict:
-    cpu_ms, gpu_ms = median(cpu, "wall_ms", cpu_path), median(gpu, "wall_ms", gpu_path)
+    # The driver accepts one CPU failure, running out of the memory limit; such a query has no CPU time.
+    completed = cpu[0]["outcome"] == "succeeded"
+    cpu_ms, gpu_ms = median(cpu, "wall_ms", cpu_path) if completed else None, median(gpu, "wall_ms", gpu_path)
     return {
         "queryId": query.upper(),
         "cpuMs": cpu_ms,
         "gpuMs": gpu_ms,
-        "speedup": round(cpu_ms / gpu_ms, 3),
-        "cpuPlanningMs": median(cpu, "planning_ms", cpu_path),
+        "speedup": round(cpu_ms / gpu_ms, 3) if completed else None,
+        "cpuPlanningMs": median(cpu, "planning_ms", cpu_path) if completed else None,
         "gpuPlanningMs": median(gpu, "planning_ms", gpu_path),
-        "cpuExecutionMs": median(cpu, "execution_ms", cpu_path),
+        "cpuExecutionMs": median(cpu, "execution_ms", cpu_path) if completed else None,
         "gpuExecutionMs": median(gpu, "execution_ms", gpu_path),
         "runtimeOutcome": gpu[0]["outcome"],
         "parityStatus": parity["parity_status"],
@@ -173,11 +176,15 @@ def load_memory_limits(run_dir: Path, dataset_id: str, main_limit_bytes: int) ->
 
 
 def summarize(rows: list[dict]) -> dict:
+    """Totals and their ratio cover the queries that finished on both paths."""
+    compared = [row for row in rows if row["cpuMs"] is not None]
+
     def total(column: str) -> float:
-        return sum(row[column] for row in rows)
+        return sum(row[column] for row in compared)
 
     return {
         "queryCount": len(rows),
+        "comparedCount": len(compared),
         "cpuTotalMs": round(total("cpuMs"), 3),
         "gpuTotalMs": round(total("gpuMs"), 3),
         "speedup": round(total("cpuMs") / total("gpuMs"), 3),
@@ -192,7 +199,7 @@ def summarize(rows: list[dict]) -> dict:
     }
 
 
-def build_config(meta: dict[str, str], path: Path, parity_meta: dict[str, str], parity_path: Path) -> dict:
+def build_config(cpu_memory_limit: str, meta: dict[str, str], path: Path, parity_meta: dict[str, str], parity_path: Path) -> dict:
     def req(name: str) -> str:
         return required_meta(meta, f"tpcds_benchmark_{name}", path)
 
@@ -201,6 +208,7 @@ def build_config(meta: dict[str, str], path: Path, parity_meta: dict[str, str], 
         "warmups": int(req("warmups")),
         "iterations": int(req("iterations")),
         "wallTimeBoundary": req("wall_time_boundary"),
+        "cpuMemoryLimitBytes": int(cpu_memory_limit),
         "relationalExecution": req("relational_execution"),
         "nativeDeviceBudgetBytes": int(req("native_device_budget_bytes")),
         "nativeMaxSourceChunkBytes": None if source_chunk_bytes == UNSET_SOURCE_CHUNK_BYTES else source_chunk_bytes,
@@ -220,12 +228,13 @@ TYPE_BLOCK = """import type {TpchMemoryLimit} from './tpchBenchmark';
 
 export type TpcdsBenchmarkRow = {
   queryId: string;
-  cpuMs: number;
+  /** Null when the query ran out of the CPU memory limit. */
+  cpuMs: number | null;
   gpuMs: number;
-  speedup: number;
-  cpuPlanningMs: number;
+  speedup: number | null;
+  cpuPlanningMs: number | null;
   gpuPlanningMs: number;
-  cpuExecutionMs: number;
+  cpuExecutionMs: number | null;
   gpuExecutionMs: number;
   runtimeOutcome: string;
   parityStatus: string;
@@ -245,8 +254,15 @@ def load_dataset(run_dir: Path, dataset_id: str, label: str, environment: dict) 
     gpu_meta, gpu = load_timing(gpu_path)
     check_same_run(cpu_path, cpu_meta, gpu_path, gpu_meta)
     parity_meta, parity = load_parity(parity_path, gpu_meta["tpcds_benchmark_root"], set(gpu), environment, layout)
-    config = build_config(gpu_meta, gpu_path, parity_meta, parity_path)
+    config = build_config(required_meta(cpu_meta, "tpcds_benchmark_cpu_memory_limit_bytes", cpu_path), gpu_meta, gpu_path, parity_meta, parity_path)
     rows = [website_row(query, cpu_path, cpu[query], gpu_path, gpu[query], parity[query]) for query in gpu]
+    oracle_path = directory / "parity-duckdb.tsv"
+    if oracle_path.exists():
+        oracle = {row["query_id"].upper(): row for row in read_tsv(oracle_path)[1]}
+        for row in rows:
+            if row["cpuMs"] is None:
+                row["parityStatus"] = oracle[row["queryId"]]["duckdb_native_parity_status"]
+                row["comparisonMode"] = "duckdb"
     return config, {
         "id": dataset_id,
         "label": label,

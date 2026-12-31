@@ -1,13 +1,19 @@
 use std::{fmt::Write, sync::Arc};
 
+use arrow::{
+    array::AsArray,
+    compute::cast,
+    datatypes::{DataType, Float64Type, Schema},
+};
 use datafusion::prelude::SessionConfig;
 
 use super::{
     CandidateOutcomeKind, ExecutionPlan, FinalPlanDisposition, MetricsSet, NATIVE_TPCDS_PARITY_TSV_HEADER,
     NativeDataFusionExecutionMetrics, NativeDataFusionRuntimeOutcome, NativePlanningDiagnostics, NativePlanningFailure,
-    ParityCompareOptions, ParityRowOrdering, RecordBatch, SchemaRef, StatisticalAggregateExecutionMode, TsvRow,
-    WorkloadDatasetMetadata, compare_record_batches_with_options, fingerprint_batches, post_native_plan_coverage,
-    sql_row_ordering, stable_tsv_field, unsupported_category, write_workload_dataset_metadata,
+    ParityCompareOptions, ParityComparisonResult, ParityRowOrdering, RecordBatch, SchemaRef,
+    StatisticalAggregateExecutionMode, TsvRow, WorkloadDatasetMetadata, compare_record_batches_with_options,
+    fingerprint_batches, post_native_plan_coverage, sql_row_ordering, stable_tsv_field, unsupported_category,
+    write_workload_dataset_metadata,
 };
 use crate::report::CandidateOutcome;
 
@@ -164,7 +170,7 @@ pub struct NativeTpcdsParityRow {
     pub native_output_fingerprint: Option<String>,
     /// Comparison mode chosen from SQL ordering and float tolerance.
     pub comparison_mode: ParityComparisonMode,
-    /// DuckDB oracle output and CPU parity summary.
+    /// DuckDB oracle output and its parity with the CPU and native outputs.
     pub duckdb_output: NativeTpcdsParityExternalOutputSummary,
     /// Number of native retry attempts recorded during runtime.
     pub native_retry_count: Option<usize>,
@@ -198,6 +204,12 @@ impl TsvRow for NativeTpcdsParityRow {
             self.duckdb_output.status.as_str().to_string(),
             self.duckdb_output.cpu_parity_status.as_str().to_string(),
             self.duckdb_output.cpu_parity_detail.as_deref().map(stable_tsv_field).unwrap_or_else(|| "none".to_string()),
+            self.duckdb_output.native_parity_status.as_str().to_string(),
+            self.duckdb_output
+                .native_parity_detail
+                .as_deref()
+                .map(stable_tsv_field)
+                .unwrap_or_else(|| "none".to_string()),
             format_optional_usize(self.duckdb_output.output_rows),
             format_optional_usize(self.duckdb_output.output_batches),
             self.duckdb_output.output_fingerprint.as_deref().unwrap_or("none").to_string(),
@@ -278,6 +290,10 @@ pub struct NativeTpcdsParityExternalOutputSummary {
     pub cpu_parity_status: ParityStatus,
     /// Oracle-vs-CPU mismatch or execution detail.
     pub cpu_parity_detail: Option<String>,
+    /// Oracle-vs-native parity result. It verifies the native answer when the CPU path fails.
+    pub native_parity_status: ParityStatus,
+    /// Oracle-vs-native mismatch detail, or why there was no comparison.
+    pub native_parity_detail: Option<String>,
     /// Oracle output row count.
     pub output_rows: Option<usize>,
     /// Oracle output batch count.
@@ -293,6 +309,8 @@ impl NativeTpcdsParityExternalOutputSummary {
             status: NativeTpcdsParityExternalOutputStatus::NotConfigured,
             cpu_parity_status: ParityStatus::NotCompared,
             cpu_parity_detail: None,
+            native_parity_status: ParityStatus::NotCompared,
+            native_parity_detail: None,
             output_rows: None,
             output_batches: None,
             output_fingerprint: None,
@@ -524,7 +542,7 @@ fn parity_row_for_item(
             (ParityStageStatus::Succeeded, ParityStageStatus::Failed, None, None, Some(message))
         },
     };
-    let ordering = sql_row_ordering(&item.sql, cpu_schema.as_deref());
+    let cpu_ordering = sql_row_ordering(&item.sql, cpu_schema.as_deref());
 
     let (
         native_planning_outcome,
@@ -585,14 +603,14 @@ fn parity_row_for_item(
             cpu_batches: cpu_batches.as_deref(),
             native_schema: native_schema.as_ref(),
             native_batches: native_batches.as_deref(),
-            ordering: &ordering,
+            ordering: &cpu_ordering,
             float_tolerance,
         });
     let duckdb_output = summarize_external_output(
         item.duckdb_output,
-        cpu_schema.as_ref(),
-        cpu_batches.as_deref(),
-        &ordering,
+        &item.sql,
+        cpu_schema.as_ref().zip(cpu_batches.as_deref()),
+        native_schema.as_ref().zip(native_batches.as_deref()),
         float_tolerance,
     );
 
@@ -623,65 +641,97 @@ fn parity_row_for_item(
     }
 }
 
+/// Restores the integer columns that DuckDB exports as DOUBLE, because Parquet has no type for its
+/// HUGEINT sums. A column with a fraction, or a value beyond the integers a double holds exactly, stays
+/// as it is and the comparison reports its type.
+fn restore_integer_sums(
+    reference: &SchemaRef,
+    schema: &SchemaRef,
+    batches: &[RecordBatch],
+) -> (SchemaRef, Vec<RecordBatch>) {
+    const EXACT: f64 = (1_u64 << 53) as f64;
+    let restored = |index: usize| {
+        reference.fields().get(index).is_some_and(|field| *field.data_type() == DataType::Int64)
+            && *schema.field(index).data_type() == DataType::Float64
+            && batches.iter().all(|batch| {
+                let values = batch.column(index).as_primitive::<Float64Type>();
+                values.iter().flatten().all(|value| value.fract() == 0.0 && value.abs() <= EXACT)
+            })
+    };
+    let restored = (0..schema.fields().len()).map(restored).collect::<Vec<_>>();
+    let fields = schema.fields().iter().zip(&restored).map(|(field, restored)| {
+        if *restored { Arc::new(field.as_ref().clone().with_data_type(DataType::Int64)) } else { Arc::clone(field) }
+    });
+    let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+    let batches = batches.iter().map(|batch| {
+        let columns = batch.columns().iter().zip(&restored).map(|(column, restored)| {
+            if *restored {
+                cast(column, &DataType::Int64).expect("a double casts to an integer")
+            } else {
+                Arc::clone(column)
+            }
+        });
+        RecordBatch::try_new(Arc::clone(&schema), columns.collect()).expect("the restored columns match the schema")
+    });
+    let batches = batches.collect();
+    (schema, batches)
+}
+
+type OracleReference<'a> = Option<(&'a SchemaRef, &'a [RecordBatch])>;
+
 fn summarize_external_output(
     output: NativeTpcdsParityExternalOutput,
-    cpu_schema: Option<&SchemaRef>,
-    cpu_batches: Option<&[RecordBatch]>,
-    ordering: &ParityRowOrdering,
+    sql: &str,
+    cpu: OracleReference<'_>,
+    native: OracleReference<'_>,
     float_tolerance: ParityFloatTolerance,
 ) -> NativeTpcdsParityExternalOutputSummary {
-    match output {
-        NativeTpcdsParityExternalOutput::NotConfigured => NativeTpcdsParityExternalOutputSummary::not_configured(),
-        NativeTpcdsParityExternalOutput::Failed { message } => NativeTpcdsParityExternalOutputSummary {
-            status: NativeTpcdsParityExternalOutputStatus::Failed,
-            cpu_parity_status: ParityStatus::NotCompared,
-            cpu_parity_detail: Some(message),
-            output_rows: None,
-            output_batches: None,
-            output_fingerprint: None,
+    let (schema, batches) = match output {
+        NativeTpcdsParityExternalOutput::NotConfigured => {
+            return NativeTpcdsParityExternalOutputSummary::not_configured();
         },
-        NativeTpcdsParityExternalOutput::Succeeded { schema, batches } => {
-            let output_rows = Some(total_rows(&batches));
-            let output_batches = Some(batches.len());
-            let output_fingerprint = Some(fingerprint_batches(schema.as_ref(), &batches));
-            let Some(cpu_schema) = cpu_schema else {
-                return NativeTpcdsParityExternalOutputSummary {
-                    status: NativeTpcdsParityExternalOutputStatus::Succeeded,
-                    cpu_parity_status: ParityStatus::NotCompared,
-                    cpu_parity_detail: Some("missing CPU schema".to_string()),
-                    output_rows,
-                    output_batches,
-                    output_fingerprint,
-                };
+        NativeTpcdsParityExternalOutput::Failed { message } => {
+            return NativeTpcdsParityExternalOutputSummary {
+                status: NativeTpcdsParityExternalOutputStatus::Failed,
+                cpu_parity_detail: Some(message.clone()),
+                native_parity_detail: Some(message),
+                ..NativeTpcdsParityExternalOutputSummary::not_configured()
             };
-            let Some(cpu_batches) = cpu_batches else {
-                return NativeTpcdsParityExternalOutputSummary {
-                    status: NativeTpcdsParityExternalOutputStatus::Succeeded,
-                    cpu_parity_status: ParityStatus::NotCompared,
-                    cpu_parity_detail: Some("missing CPU batches".to_string()),
-                    output_rows,
-                    output_batches,
-                    output_fingerprint,
-                };
-            };
-            let comparison = compare_record_batches_with_options(
-                cpu_schema.as_ref(),
-                cpu_batches,
-                schema.as_ref(),
-                &batches,
-                ordering,
-                float_tolerance,
-                ParityCompareOptions::cross_engine_oracle(),
-            );
-            NativeTpcdsParityExternalOutputSummary {
-                status: NativeTpcdsParityExternalOutputStatus::Succeeded,
-                cpu_parity_status: comparison.status,
-                cpu_parity_detail: comparison.detail,
-                output_rows,
-                output_batches,
-                output_fingerprint: Some(comparison.native_fingerprint),
-            }
         },
+        NativeTpcdsParityExternalOutput::Succeeded { schema, batches } => (schema, batches),
+    };
+    let compare = |reference: OracleReference<'_>| {
+        let (reference_schema, reference_batches) = reference?;
+        let (schema, batches) = restore_integer_sums(reference_schema, &schema, &batches);
+        Some(compare_record_batches_with_options(
+            reference_schema.as_ref(),
+            reference_batches,
+            schema.as_ref(),
+            &batches,
+            &sql_row_ordering(sql, Some(reference_schema.as_ref())),
+            float_tolerance,
+            ParityCompareOptions::cross_engine_oracle(),
+        ))
+    };
+    let (cpu, native) = (compare(cpu), compare(native));
+    let output_fingerprint = cpu
+        .as_ref()
+        .map_or_else(|| fingerprint_batches(schema.as_ref(), &batches), |result| result.native_fingerprint.clone());
+    let parity = |result: Option<ParityComparisonResult>, missing: &str| match result {
+        Some(result) => (result.status, result.detail),
+        None => (ParityStatus::NotCompared, Some(missing.to_string())),
+    };
+    let (cpu_parity_status, cpu_parity_detail) = parity(cpu, "missing CPU output");
+    let (native_parity_status, native_parity_detail) = parity(native, "missing native output");
+    NativeTpcdsParityExternalOutputSummary {
+        status: NativeTpcdsParityExternalOutputStatus::Succeeded,
+        cpu_parity_status,
+        cpu_parity_detail,
+        native_parity_status,
+        native_parity_detail,
+        output_rows: Some(total_rows(&batches)),
+        output_batches: Some(batches.len()),
+        output_fingerprint: Some(output_fingerprint),
     }
 }
 
