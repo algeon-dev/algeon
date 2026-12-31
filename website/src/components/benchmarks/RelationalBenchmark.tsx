@@ -103,10 +103,12 @@ function QueryChart({label, data, tooltip, children}: {
   tooltip: (index: number) => React.ReactNode;
   children: React.ReactNode;
 }): React.ReactElement {
+  // Room for a pair of bars and a label per query; 46rem is the minimum in the stylesheet.
+  const trackRem = data.length * 1.75;
   return (
     <div className={ui.plot}>
       <div className={clsx(styles.chartScroll, 'thin-scrollbar')} role="region" aria-label={label} tabIndex={0}>
-        <div className={clsx(styles.chart, styles.chartScrollTrack, ui.track)} style={{width: `${data.length * 1.75}rem`}}>
+        <div className={clsx(styles.chart, styles.chartScrollTrack, ui.track)} style={{width: `max(100%, ${trackRem}rem)`}}>
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={data} margin={{top: 22, right: 14, left: 0, bottom: 0}} barGap={3}>
               <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="var(--ifm-color-emphasis-300)" />
@@ -129,7 +131,7 @@ function QueryChart({label, data, tooltip, children}: {
           </ResponsiveContainer>
         </div>
       </div>
-      <div className={ui.scrollHint}>Scroll horizontally to see all {data.length} queries.</div>
+      <div className={clsx(ui.scrollHint, trackRem > 46 && ui.alwaysScrolls)}>Scroll horizontally to see all {data.length} queries.</div>
     </div>
   );
 }
@@ -150,7 +152,7 @@ function Runtime({dataset, config, scale}: {dataset: Dataset; config: Config; sc
   const {rows, pageCache} = dataset;
   const times = rows.flatMap((row) => [row.cpuMs, row.gpuMs]);
   const max = Math.max(...times);
-  const step = max > 10000 ? 5000 : 1000;
+  const step = max > 100000 ? 25000 : max > 10000 ? 5000 : 1000;
   const upper = Math.ceil(max / step) * step;
   // Log scales require a positive baseline below the shortest measured time.
   const lower = 10 ** Math.floor(Math.log10(Math.min(...times) / 2));
@@ -434,15 +436,17 @@ function Summary({dataset}: {dataset: Dataset}): React.ReactElement {
   );
 }
 
-export default function RelationalBenchmark({suite, benchmark}: {
+export default function RelationalBenchmark({suite, logScale = false, benchmark}: {
   suite: string;
+  /** Opens the runtime chart on a log scale, for suites whose longest query hides the others. */
+  logScale?: boolean;
   benchmark: Benchmark;
 }): React.ReactElement {
   const {config, datasets} = benchmark;
   const compact = useWindowSize() === 'mobile';
   const tabGroup = suite.toLowerCase();
   // Keep the same view when comparing scale factors or revisiting a chart.
-  const scale = useState(false);
+  const scale = useState(logScale);
   const order = useState(false);
   const unit = useState(false);
   const sorting = useState<Sort>({key: 'queryId', ascending: true});

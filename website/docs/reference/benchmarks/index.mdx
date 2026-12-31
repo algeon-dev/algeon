@@ -64,6 +64,11 @@ export const merrecStageSeconds = (name, stageKey) => {
 };
 export const tpcds = tpcdsSf100Benchmark.datasets[0];
 export const tpcdsGpuFaster = tpcds.rows.filter((row) => row.speedup > 1).length;
+export const tpcdsLongestCpu = [...tpcds.rows].sort((a, b) => b.cpuMs - a.cpuMs)[0];
+export const tpcdsWithoutLongest = {
+  cpuMs: tpcds.summary.cpuTotalMs - tpcdsLongestCpu.cpuMs,
+  gpuMs: tpcds.summary.gpuTotalMs - tpcdsLongestCpu.gpuMs,
+};
 export const tpcdsWidestCpuLead = tpcds.rows
   .filter((row) => row.gpuMs > row.cpuMs)
   .sort((a, b) => (b.gpuMs - b.cpuMs) - (a.gpuMs - a.cpuMs))[0];
@@ -447,13 +452,21 @@ every other column must match exactly.
   </tbody>
 </Table>
 
+{tpcdsLongestCpu.queryId} accounts for {percent(tpcdsLongestCpu.cpuMs / tpcds.summary.cpuTotalMs)} of the CPU total. The
+other {tpcds.rows.length - 1} queries took {seconds(tpcdsWithoutLongest.cpuMs)} on the CPU and {seconds(tpcdsWithoutLongest.gpuMs)} on the
+GPU, a ratio of {(tpcdsWithoutLongest.cpuMs / tpcdsWithoutLongest.gpuMs).toFixed(2)}×.
+
+The fact tables are not sorted by date, so date predicates skip few row groups.
+Sorting them by date and item shortens many of the CPU runs and some of the GPU
+runs, which changes these ratios.
+
 GPU execution was faster for {tpcdsGpuFaster} queries and CPU execution for
 {tpcds.rows.length - tpcdsGpuFaster}.{tpcdsWidestCpuLead
   ? ` The largest absolute CPU lead was ${tpcdsWidestCpuLead.queryId} (${(tpcdsWidestCpuLead.cpuMs / 1000).toFixed(2)} s CPU, ${(tpcdsWidestCpuLead.gpuMs / 1000).toFixed(2)} s GPU).`
   : ''} Each GPU query ran alone under the memory limit of the TPC-H runs,
 {tpcds.memoryLimits[0].limitBytes / 2 ** 30} GiB, and the "Memory limits" tab repeats the GPU runs under smaller ones.
 
-<RelationalBenchmark suite="TPC-DS" benchmark={tpcdsSf100Benchmark} />
+<RelationalBenchmark suite="TPC-DS" logScale benchmark={tpcdsSf100Benchmark} />
 
 #### TPC-DS Parquet layout
 
