@@ -30,36 +30,18 @@ std::optional<std::size_t> optional_threshold_bytes(std::uint64_t value)
   return static_cast<std::size_t>(value);
 }
 
-namespace {
-
-/// Stops the driver from reusing a freed block on another stream because of events between the two.
-///
-/// When one thread records an event on a stream while another makes that stream wait for an event,
-/// driver 595.112.07 can give a waiter on the recorded event a block whose last owner is still
-/// running. Neither order of the two calls permits that reuse. Blocks still move between streams
-/// once their free has completed, or behind a wait that the driver inserts.
-void disable_event_dependency_reuse(cudaMemPool_t pool)
-{
-  int enabled = 0;
-  CUDF_CUDA_TRY(
-    cudaMemPoolSetAttribute(pool, cudaMemPoolReuseFollowEventDependencies, &enabled));
-}
-
-}  // namespace
-
 std::unique_ptr<cuda_async_resource_box> make_cuda_async_resource_box(
   std::uint64_t initial_pool_size, std::uint64_t release_threshold)
 {
-  auto box = std::make_unique<cuda_async_resource_box>(optional_nonzero_bytes(initial_pool_size),
-                                                       optional_threshold_bytes(release_threshold));
-  disable_event_dependency_reuse(box->resource().pool_handle());
-  return box;
+  return std::make_unique<cuda_async_resource_box>(optional_nonzero_bytes(initial_pool_size),
+                                                   optional_threshold_bytes(release_threshold));
 }
 
 std::shared_ptr<cuda_async_resource_box> make_shared_cuda_async_resource_box(
   std::uint64_t initial_pool_size, std::uint64_t release_threshold)
 {
-  return make_cuda_async_resource_box(initial_pool_size, release_threshold);
+  return std::make_shared<cuda_async_resource_box>(optional_nonzero_bytes(initial_pool_size),
+                                                   optional_threshold_bytes(release_threshold));
 }
 
 cudaMemPool_t async_pool_handle(cuda_async_resource_box* async_pool) noexcept
