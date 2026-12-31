@@ -35,7 +35,7 @@ SORT_MEMORY_FRACTION = 0.5
 SORT_SLICE_MEMORY_SHARE = 0.5
 # "spark" sorts with DuckDB and writes the final file with parquet-java through Spark.
 OptimizeEngine = Literal["duckdb", "pyarrow", "spark"]
-# The writer of TPC-H files kept as tpcgen-cli wrote them with parquet-rs.
+# The writer of TPC-H and TPC-DS files kept as tpcgen-cli wrote them with parquet-rs.
 TPCHGEN_WRITER = "tpchgen-rs"
 LayoutWriter = Literal["duckdb", "pyarrow", "spark", "tpchgen-rs"]
 
@@ -547,6 +547,11 @@ def parquet_rs_version(file: Path) -> str:
     return created_by_version(file, "parquet-rs")
 
 
+def declares_every_column_not_null(tables: Iterable[str]) -> bool:
+    """TPC-H declares every column NOT NULL; TPC-DS, the suite with `store_sales`, does so for its key columns only."""
+    return "store_sales" not in tables
+
+
 def verify_required_columns(file: Path, metadata: pq.FileMetaData) -> None:
     """Check that every column is REQUIRED, as tpcgen-cli writes the NOT NULL TPC-H columns."""
     optional = [
@@ -821,7 +826,8 @@ def verify_layout(
             verify_page_row_limit(file, SPARK_PARQUET_PAGE_ROW_COUNT_LIMIT)
         elif writer == TPCHGEN_WRITER:
             parquet_rs_version(file)
-            verify_required_columns(file, metadata)
+            if declares_every_column_not_null(expected):
+                verify_required_columns(file, metadata)
         if require_sorted:
             verify_sorted_row_groups(file, metadata, layout.sort_keys)
     print(f"verified {len(layouts)} tables, {total_rows} rows, {total_row_groups} row groups in {output_dir}", file=sys.stderr)
@@ -1114,7 +1120,7 @@ def describe_layout(parquet_dir: Path) -> dict[str, object]:
     the manifest text, the partitioning derived from the directory contents, and the
     measurements of each table file. A mismatch between the manifest and the footers
     (table set, files per table, codec, writer version, page row limit, REQUIRED columns
-    of tpcgen-cli output, sort order) raises RuntimeError.
+    of TPC-H tpcgen-cli output, sort order) raises RuntimeError.
     """
     manifest = json.loads((parquet_dir / "_generation.json").read_text())
     expected_tables = [table["name"] for table in manifest["tables"]]
@@ -1141,7 +1147,8 @@ def describe_layout(parquet_dir: Path) -> dict[str, object]:
         elif manifest.get("writer") == TPCHGEN_WRITER:
             if parquet_rs_version(file) != manifest["parquet_rs_version"]:
                 raise RuntimeError(f"{file} was written by parquet-rs {parquet_rs_version(file)}, manifest says {manifest['parquet_rs_version']}")
-            verify_required_columns(file, pq.ParquetFile(file).metadata)
+            if declares_every_column_not_null(expected_tables):
+                verify_required_columns(file, pq.ParquetFile(file).metadata)
         if sorted_layout:
             verify_sorted_row_groups(file, pq.ParquetFile(file).metadata, table["sort_keys"])
     return {

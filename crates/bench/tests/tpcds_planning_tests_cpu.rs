@@ -1,6 +1,6 @@
 //! TPC-DS planning under the GPU execution requirement of the SF100 benchmark.
 //!
-//! `tpcds_gpu_cpu_bench` plans with the `sf100_gpu_throughput` profile, the
+//! `tpcds_gpu_cpu_bench` accepts the `sf100_gpu_throughput` profile planned here, the
 //! tolerant statistical aggregate mode and `native_no_datafusion_cpu`, which
 //! fails planning when the completed plan keeps a DataFusion CPU operator.
 //! These cases plan the same configuration over the tiny TPC-DS dataset, which
@@ -117,7 +117,7 @@ async fn native_diagnostics(ctx: &SessionContext, query_id: &str) -> NativePlann
     plan_with_native_diagnostics(&state, &logical).await.unwrap().1
 }
 
-/// The tiny TPC-DS dataset, planned as `tpcds_gpu_cpu_bench` plans SF100.
+/// The tiny TPC-DS dataset, planned with the `sf100_gpu_throughput` profile of `tpcds_gpu_cpu_bench`.
 struct TinyTpcds {
     dir: PathBuf,
 }

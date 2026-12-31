@@ -43,7 +43,7 @@ mod iceberg_source;
 mod provenance;
 mod reports;
 mod strategy_gate;
-mod validation;
+pub(crate) mod validation;
 
 use case_runner::run_native_tpch_benchmark;
 use config::{

@@ -84,7 +84,7 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(DRIVER.check_all(only="tpch"), [])
             with mock.patch.object(sys, "argv", ["driver", "--out-dir", self.tmp.name, "check", "--only", "tpch"]):
                 DRIVER.main()
-            self.assertEqual(DRIVER.check_all(), ["tpcds has not finished", "server-load has not finished"])
+            self.assertEqual(DRIVER.check_all(), ["tpcds has not finished", "tpcds-memory has not finished", "server-load has not finished"])
 
     def test_a_clean_dataset_passes(self):
         self.write_dataset("sf100")
@@ -180,6 +180,74 @@ class CheckTests(unittest.TestCase):
                 self.assertEqual(len(reasons), 1)
                 self.assertIn(f"manifest {field} {value}, expected {TPCHGEN_MANIFEST[field]}", reasons[0])
                 shutil.rmtree(directory)
+
+
+TPCDS_QUERIES = [f"q{i:02d}" for i in range(1, 100)]
+
+
+def tpcds_tsv(limit_gib, **overrides):
+    """A tpcds_gpu_cpu_bench TSV; `overrides` replace fields in every measured row of a query."""
+    preamble = {"wall_time_boundary": "sql_planning_and_collect", "warmups": 1, "iterations": 5,
+                "native_device_budget_bytes": limit_gib << 30, "native_max_source_chunk_bytes": 2**64 - 1,
+                "native_source_chunk_planning_mode": "parquet_throughput"}
+    columns = ["query_id", "iteration", "warmup", "outcome", "failure_code", "output_fingerprint"]
+    lines = [f"# tpcds_benchmark_{key}={value}" for key, value in preamble.items()] + ["\t".join(columns)]
+    for query in TPCDS_QUERIES:
+        for iteration, warmup in [(0, "true"), *((i, "false") for i in range(5))]:
+            row = {"query_id": query, "iteration": iteration, "warmup": warmup, "outcome": "succeeded", "failure_code": "",
+                   "output_fingerprint": "output-fnv1a64:1", **overrides.get(query, {})}
+            lines.append("\t".join(str(row[column]) for column in columns))
+    return "\n".join(lines) + "\n"
+
+
+def parity_tsv(queries, **statuses):
+    return "query_id\tparity_status\n" + "".join(f"{query}\t{statuses.get(query, 'matched')}\n" for query in queries)
+
+
+class TpcdsCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        DRIVER.OUT = Path(self.tmp.name)
+        self.directory = DRIVER.stage_dir("tpcds")
+        self.directory.mkdir(parents=True)
+        (self.directory / "cpu.tsv").write_text(tpcds_tsv(0))
+        (self.directory / "gpu.tsv").write_text(tpcds_tsv(64))
+        (self.directory / "parity.tsv").write_text(parity_tsv(TPCDS_QUERIES))
+        (self.directory / "layout.json").write_text(json.dumps({"generation": TPCHGEN_MANIFEST}))
+
+    def test_the_tpcds_stage_needs_matched_answers_and_the_published_settings(self):
+        self.assertEqual(DRIVER.check_tpcds(self.directory), [])
+        (self.directory / "parity.tsv").write_text(parity_tsv(TPCDS_QUERIES[:-1], q14="mismatched"))
+        (self.directory / "gpu.tsv").write_text(tpcds_tsv(48))
+        self.assertEqual(DRIVER.check_tpcds(self.directory),
+                         [f"tpcds/gpu.tsv: native_device_budget_bytes={48 << 30}, expected {64 << 30}",
+                          "tpcds q14: parity_status=mismatched", "tpcds q99: parity_status=None"])
+
+    def test_a_memory_limit_run_may_only_fail_on_its_limit_or_return_a_verified_answer(self):
+        directory = DRIVER.stage_dir("tpcds-memory", "8gib")
+        directory.mkdir(parents=True)
+        (directory / "page-cache.json").write_text("{}")
+        over_limit = {"outcome": "execution_failed", "failure_code": "query_memory_limit_exceeded"}
+        out_of_memory = {"outcome": "execution_failed", "failure_code": "device_out_of_memory"}
+        other_answer = {"output_fingerprint": "output-fnv1a64:2"}
+        cases = [
+            ({}, None, []),
+            (over_limit, None, []),
+            (out_of_memory, None, ["8gib q67: ['device_out_of_memory']"]),
+            (other_answer, None, [f"{directory / 'parity.tsv'} is missing"]),
+            (other_answer, parity_tsv(["q67"], q67="mismatched"), ["8gib q67: parity_status=mismatched"]),
+            (other_answer, parity_tsv(["q67"]), []),
+        ]
+        for fields, parity, reasons in cases:
+            with self.subTest(fields=fields, parity=parity):
+                (directory / "gpu.tsv").write_text(tpcds_tsv(8, q67=fields))
+                if parity is not None:
+                    (directory / "parity.tsv").write_text(parity)
+                self.assertEqual(DRIVER.check_tpcds_memory_limit(directory, 8), reasons)
+        # Every query succeeded under this limit in the `tpcds` stage.
+        (directory / "gpu.tsv").write_text(tpcds_tsv(64, q67=over_limit))
+        self.assertEqual(DRIVER.check_tpcds_memory_limit(directory, 64), ["64gib q67: ['query_memory_limit_exceeded']"])
 
 
 class HostFactsTests(unittest.TestCase):

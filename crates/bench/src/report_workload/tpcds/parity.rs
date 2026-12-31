@@ -379,7 +379,7 @@ async fn run_cpu_query_once(ctx: &SessionContext, sql: &str) -> CpuQueryAttempt 
         Err(payload) => return CpuQueryAttempt::PhysicalPlanningPanicked(panic_payload_to_string(payload.as_ref())),
     };
     let schema = plan.schema();
-    match collect(plan, Arc::new(TaskContext::default())).await {
+    match collect(plan, ctx.task_ctx()).await {
         Ok(batches) => CpuQueryAttempt::Outcome(NativeTpcdsParityCpuOutcome::Succeeded { schema, batches }),
         Err(error) => {
             CpuQueryAttempt::Outcome(NativeTpcdsParityCpuOutcome::ExecutionFailed { message: error.to_string() })
@@ -442,14 +442,20 @@ async fn run_native_query(
         planned_plan: Arc::clone(&plan),
         diagnostics: Box::new(diagnostics),
     };
-    let runtime_outcome =
-        if accepted { execute_native(plan).await } else { NativeTpcdsParityNativeRuntimeOutcome::NotStarted };
+    let runtime_outcome = if accepted {
+        execute_native(plan, ctx.task_ctx()).await
+    } else {
+        NativeTpcdsParityNativeRuntimeOutcome::NotStarted
+    };
     (planning_outcome, runtime_outcome)
 }
 
-async fn execute_native(plan: Arc<dyn ExecutionPlan>) -> NativeTpcdsParityNativeRuntimeOutcome {
+async fn execute_native(
+    plan: Arc<dyn ExecutionPlan>,
+    task_ctx: Arc<TaskContext>,
+) -> NativeTpcdsParityNativeRuntimeOutcome {
     let schema = plan.schema();
-    match collect(Arc::clone(&plan), Arc::new(TaskContext::default())).await {
+    match collect(Arc::clone(&plan), task_ctx).await {
         Ok(batches) => {
             let metrics = below_native_admission(&plan).metrics().unwrap_or_default();
             NativeTpcdsParityNativeRuntimeOutcome::Succeeded { schema, batches, metrics }

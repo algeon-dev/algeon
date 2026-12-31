@@ -1201,6 +1201,15 @@ class FixtureGeneratorCompatibilityTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, r"OPTIONAL columns \['id'\]"):
                 layout_module.describe_layout(out_dir)
 
+            # TPC-DS declares nullable columns, so its tpcgen-cli output has OPTIONAL ones.
+            file.rename(out_dir / "store_sales.parquet")
+            layouts = (layout_module.TableLayout("store_sales", ("id",)),)
+            layout_module.verify_layout(output_dir=out_dir, layouts=layouts, compression="SNAPPY", require_sorted=False,
+                                        writer="tpchgen-rs")
+            layout_module.record_tpchgen_layout(output_dir=out_dir, layouts=layouts, row_group_bytes=128 * 1024 * 1024,
+                                                compression="SNAPPY", scale=100.0)
+            self.assertEqual(list(layout_module.describe_layout(out_dir)["tables"]), ["store_sales"])
+
     def test_verify_layout_rejects_files_past_the_row_group_limit(self) -> None:
         layout_module = load_script_module("tpc_parquet_layout_row_groups", TPC_PARQUET_LAYOUT)
         with tempfile.TemporaryDirectory(prefix="algeon_row_groups.") as tmp:
