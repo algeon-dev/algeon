@@ -1,4 +1,8 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use algeon::{
     native_exec::{NativeExecutionConfig, SourceChunking, below_native_admission},
@@ -22,6 +26,7 @@ use datafusion::{
 };
 use query_planning::{execution_contracts::SourceChunkPlanningMode, mode::StatisticalAggregateExecutionMode};
 use query_runtime::runtime::GpuDeviceMemoryLimit;
+use tokio::time::timeout;
 use workloads::tpcds::{
     TPCDS_QUERIES, TPCDS_TABLES, TpcdsQuery, WorkloadError, WorkloadResult, discover_tpcds_table_layout,
     registration::tpcds_table_schema,
@@ -199,6 +204,47 @@ pub fn tpcds_cpu_session_context(
     };
     let runtime = RuntimeEnvBuilder::new().with_memory_pool(Arc::new(GreedyMemoryPool::new(limit))).build_arc()?;
     Ok(SessionContext::new_with_config_rt(config, runtime))
+}
+
+/// Seconds one execution of a TPC-DS query may take in the benchmark and parity report; unset is unlimited.
+pub const ALGEON_TPCDS_QUERY_TIMEOUT_SECONDS_ENV: &str = "ALGEON_TPCDS_QUERY_TIMEOUT_SECONDS";
+
+/// The configured [`ALGEON_TPCDS_QUERY_TIMEOUT_SECONDS_ENV`]. An invalid value panics.
+pub fn tpcds_query_timeout_from_env() -> Option<Duration> {
+    let value = std::env::var(ALGEON_TPCDS_QUERY_TIMEOUT_SECONDS_ENV).ok()?;
+    let seconds =
+        value.parse().unwrap_or_else(|error| panic!("{ALGEON_TPCDS_QUERY_TIMEOUT_SECONDS_ENV}={value}: {error}"));
+    Some(Duration::from_secs(seconds))
+}
+
+/// An execution that ran past the configured limit and was dropped.
+#[derive(Debug)]
+pub struct TpcdsQueryTimeout(Duration);
+
+impl std::fmt::Display for TpcdsQueryTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the query ran longer than {} s", self.0.as_secs())
+    }
+}
+
+impl std::error::Error for TpcdsQueryTimeout {}
+
+/// Collects `plan`. A query that started at `started` and passes `limit` ends in a [`TpcdsQueryTimeout`].
+///
+/// The execution is dropped when its workers next yield. A DataFusion join that discards most of its
+/// matches can hold them all for over a minute, so a query that completes past the limit in that time
+/// is a timeout too.
+pub async fn collect_within(
+    plan: Arc<dyn ExecutionPlan>,
+    task_ctx: Arc<TaskContext>,
+    started: Instant,
+    limit: Option<Duration>,
+) -> Result<Vec<RecordBatch>, DataFusionError> {
+    let Some(limit) = limit else { return collect(plan, task_ctx).await };
+    match timeout(limit.saturating_sub(started.elapsed()), collect(plan, task_ctx)).await {
+        Ok(collected) if started.elapsed() <= limit => collected,
+        _ => Err(DataFusionError::External(Box::new(TpcdsQueryTimeout(limit)))),
+    }
 }
 
 /// Session config used for native TPC-DS planning and execution contexts.

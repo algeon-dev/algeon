@@ -28,7 +28,7 @@ use datafusion::{
     error::DataFusionError,
     execution::SessionStateBuilder,
     physical_plan::{
-        ExecutionPlan, collect,
+        ExecutionPlan,
         metrics::{MetricValue, MetricsSet},
     },
     prelude::SessionContext,
@@ -42,9 +42,10 @@ use crate::{
         RelationalExecutionSelection,
         tpcds::{
             ALGEON_TPCDS_NATIVE_STATISTICAL_AGGREGATE_EXECUTION_MODE_ENV, TpcdsNativeProfileSettings,
-            register_tpcds_tables_with_native_metadata, tpcds_native_analytics_optimizer_config_with_profile_settings,
+            TpcdsQueryTimeout, collect_within, register_tpcds_tables_with_native_metadata,
+            tpcds_native_analytics_optimizer_config_with_profile_settings,
             tpcds_native_profile_settings_and_device_memory_limit_from_env, tpcds_native_profile_settings_with_env,
-            tpcds_native_report_session_config,
+            tpcds_native_report_session_config, tpcds_query_timeout_from_env,
         },
     },
     tpch_benchmark::validation::{fingerprint_batches, row_ordering},
@@ -77,18 +78,25 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
 
     print_metadata(&cfg);
     println!("{TSV_HEADER}");
-    for query in &cfg.queries {
+    // A query that reaches the time limit is not run again: its row ends the query.
+    'queries: for query in &cfg.queries {
         for warmup_index in 0..cfg.warmups {
             print_progress(&cfg, query, warmup_index, true, "start");
             let outcome = run_once(&runtime, query).await?;
             print_row(query, warmup_index, true, &outcome, cfg.engine);
             print_progress(&cfg, query, warmup_index, true, outcome.outcome);
+            if outcome.failure_code == Some(QUERY_TIMEOUT) {
+                continue 'queries;
+            }
         }
         for iteration in 0..cfg.iterations {
             print_progress(&cfg, query, iteration, false, "start");
             let outcome = run_once(&runtime, query).await?;
             print_row(query, iteration, false, &outcome, cfg.engine);
             print_progress(&cfg, query, iteration, false, outcome.outcome);
+            if outcome.failure_code == Some(QUERY_TIMEOUT) {
+                continue 'queries;
+            }
         }
     }
     runtime.close()?;
@@ -169,13 +177,14 @@ impl IterOutcome {
 /// fingerprinted is an error.
 async fn run_once(runtime: &BenchRuntime, query: &TpcdsQuery) -> Result<IterOutcome, Box<dyn Error>> {
     let ctx = build_session(runtime).await?;
-    Ok(run_in_session(&ctx, runtime.backend.is_some(), query).await?)
+    Ok(run_in_session(&ctx, runtime.backend.is_some(), query, tpcds_query_timeout_from_env()).await?)
 }
 
 async fn run_in_session(
     ctx: &SessionContext,
     native_rule_installed: bool,
     query: &TpcdsQuery,
+    time_limit: Option<Duration>,
 ) -> Result<IterOutcome, DataFusionError> {
     let started_plan = Instant::now();
     let df = match ctx.sql(query.sql).await {
@@ -253,7 +262,7 @@ async fn run_in_session(
     // the session the plan was made in.
     let task_ctx = ctx.task_ctx();
     let started = Instant::now();
-    let collected = collect(Arc::clone(&plan), task_ctx).await;
+    let collected = collect_within(Arc::clone(&plan), task_ctx, started_plan, time_limit).await;
     let execution = started.elapsed();
 
     Ok(match collected {
@@ -308,12 +317,20 @@ fn failure_text(error: &DataFusionError) -> String {
     error.to_string()
 }
 
-/// The Algeon error code, or `resources_exhausted` when the CPU path ran out of its memory limit.
+/// `failure_code` of a query that reached the time limit.
+const QUERY_TIMEOUT: &str = "query_timeout";
+
+/// The Algeon error code, `resources_exhausted` when the CPU path ran out of its memory limit, or
+/// `query_timeout`.
 fn failure_code(error: &DataFusionError) -> Option<&'static str> {
     if let Some(error) = error.find_algeon_error() {
         return Some(error.code().as_str());
     }
-    matches!(error.find_root(), DataFusionError::ResourcesExhausted(_)).then_some("resources_exhausted")
+    match error.find_root() {
+        DataFusionError::ResourcesExhausted(_) => Some("resources_exhausted"),
+        DataFusionError::External(error) if error.is::<TpcdsQueryTimeout>() => Some(QUERY_TIMEOUT),
+        _ => None,
+    }
 }
 
 fn plan_contains_native_runtime(plan: &dyn ExecutionPlan) -> bool {
@@ -389,6 +406,8 @@ fn metric_sum(metrics: Option<&MetricsSet>, name: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use datafusion::prelude::{SessionConfig, SessionContext};
     use workloads::tpcds::TpcdsQuery;
 
@@ -402,12 +421,22 @@ mod tests {
         };
         let run = async |batch_size| {
             let config = SessionConfig::new().with_target_partitions(1).with_batch_size(batch_size);
-            run_in_session(&SessionContext::new_with_config(config), false, &query).await.unwrap()
+            run_in_session(&SessionContext::new_with_config(config), false, &query, None).await.unwrap()
         };
         let (single, whole) = (run(1).await, run(8192).await);
 
         assert_eq!((single.output_batches, whole.output_batches), (Some(3), Some(1)));
         assert_eq!(single.output_fingerprint, whole.output_fingerprint);
         assert!(whole.output_fingerprint.is_some_and(|fingerprint| fingerprint.starts_with("output-fnv1a64:")));
+    }
+
+    #[tokio::test]
+    async fn a_query_past_the_time_limit_is_dropped_with_its_own_failure_code() {
+        let query = TpcdsQuery { id: "long", sql: "SELECT sum(value) FROM generate_series(1, 1000000000000)" };
+        let limit = Some(Duration::from_millis(50));
+        let outcome = run_in_session(&SessionContext::new(), false, &query, limit).await.unwrap();
+
+        assert_eq!((outcome.outcome, outcome.failure_code), ("execution_failed", Some("query_timeout")));
+        assert!(outcome.output_fingerprint.is_none());
     }
 }

@@ -35,9 +35,9 @@ const colorMemoryLimited = '#f59e0b';
 type ComparedRow = Pick<TpchBenchmarkRow,
   'queryId' | 'cpuMs' | 'gpuMs' | 'speedup' | 'cpuPlanningMs' | 'gpuPlanningMs' | 'peakGpuMemoryBytes' | 'rowGroupsSelected'>;
 
-// The CPU fields are null when the query ran out of the CPU memory limit.
+// The CPU fields are null when the query reached the memory or time limit of the CPU path.
 type CpuField = 'cpuMs' | 'speedup' | 'cpuPlanningMs';
-type Row = Omit<ComparedRow, CpuField> & {readonly [K in CpuField]: number | null};
+type Row = Omit<ComparedRow, CpuField> & {readonly [K in CpuField]: number | null} & {readonly cpuFailureCode?: string | null};
 
 type Dataset = {
   readonly id: string;
@@ -55,7 +55,7 @@ type Dataset = {
   readonly memoryLimits: readonly TpchMemoryLimit[];
 };
 
-type Config = {readonly warmups: number; readonly iterations: number; readonly cpuMemoryLimitBytes?: number};
+type Config = {readonly warmups: number; readonly iterations: number; readonly cpuMemoryLimitBytes?: number; readonly queryTimeoutSeconds?: number};
 
 // The data files of the TPC-H and TPC-DS generators.
 type Benchmark = {readonly config: Config; readonly datasets: readonly Dataset[]};
@@ -68,6 +68,17 @@ type MemoryRuns = {
 
 function isCompared(row: Row): row is ComparedRow {
   return row.cpuMs != null;
+}
+
+function timedOut(row: Row): boolean {
+  return row.cpuFailureCode === 'query_timeout';
+}
+
+function cpuTime(row: Row): string {
+  if (isCompared(row)) {
+    return formatMs(row.cpuMs);
+  }
+  return timedOut(row) ? 'Timeout' : 'Over limit';
 }
 
 function formatMs(value: number): string {
@@ -148,7 +159,7 @@ function QueryChart({label, data, tooltip, children}: {
 function Times({row}: {row: Row}): React.ReactElement {
   return (
     <>
-      <Series color={colorCpu}>CPU</Series><b>{isCompared(row) ? formatMs(row.cpuMs) : 'Over limit'}</b>
+      <Series color={colorCpu}>CPU</Series><b>{cpuTime(row)}</b>
       <Series color={colorGpu}>GPU</Series><b>{formatMs(row.gpuMs)}</b>
       {isCompared(row) && (
         <>
@@ -378,7 +389,7 @@ function Results({rows, sorting: [sort, setSort]}: {
   sorting: ViewState<Sort>;
 }): React.ReactElement {
   const sorted = [...rows].sort((a, b) => {
-    const delta = sort.key === 'queryId' ? a.queryId.localeCompare(b.queryId) : (a[sort.key] ?? Infinity) - (b[sort.key] ?? Infinity);
+    const delta = sort.key === 'queryId' ? a.queryId.localeCompare(b.queryId) : (a[sort.key] ?? Number.MAX_VALUE) - (b[sort.key] ?? Number.MAX_VALUE);
     return sort.ascending ? delta : -delta;
   });
   const maxSpeedup = Math.max(...rows.filter(isCompared).map((row) => row.speedup));
@@ -408,7 +419,7 @@ function Results({rows, sorting: [sort, setSort]}: {
             {sorted.map((row) => (
               <tr key={row.queryId}>
                 <th scope="row">{row.queryId}</th>
-                {isCompared(row) ? <td>{formatMs(row.cpuMs)}</td> : <td className={ui.failure}>Over limit</td>}
+                <td className={clsx(!isCompared(row) && ui.failure)}>{cpuTime(row)}</td>
                 <td>{formatMs(row.gpuMs)}</td>
                 {isCompared(row) ? (
                   <>
@@ -432,7 +443,10 @@ function Results({rows, sorting: [sort, setSort]}: {
 
 function Summary({dataset, config}: {dataset: Dataset; config: Config}): React.ReactElement {
   const {summary, rows, memoryLimits} = dataset;
-  const overLimit = rows.filter((row) => !isCompared(row)).map((row) => row.queryId);
+  const failed = rows.filter((row) => !isCompared(row));
+  const ids = (group: readonly Row[]) => group.map((row) => row.queryId).join(', ');
+  const slow = failed.filter(timedOut);
+  const overLimit = failed.filter((row) => !timedOut(row));
   return (
     <>
       <dl className={ui.summary}>
@@ -457,10 +471,11 @@ function Summary({dataset, config}: {dataset: Dataset; config: Config}): React.R
           <dd>{formatGiB(summary.maxPeakGpuMemoryBytes)}<small>{limitLabel(memoryLimits[0])} limit</small></dd>
         </div>
       </dl>
-      {overLimit.length > 0 && (
+      {failed.length > 0 && (
         <p className={styles.chartCaption}>
-          Totals, planning shares and ratios cover the {rows.length - overLimit.length} queries that completed on both paths.
-          On the CPU path, {overLimit.join(', ')} ran out of the {config.cpuMemoryLimitBytes! / bytesPerGiB} GiB memory limit.
+          Totals, planning shares and ratios cover the {rows.length - failed.length} queries that completed on both paths.
+          {overLimit.length > 0 && ` On the CPU path, ${ids(overLimit)} ran out of the ${config.cpuMemoryLimitBytes! / bytesPerGiB} GiB memory limit.`}
+          {slow.length > 0 && ` On the CPU path, ${ids(slow)} reached the ${config.queryTimeoutSeconds! / 60} minute limit.`}
         </p>
       )}
     </>

@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
+    time::Instant,
 };
 
 use algeon::{
@@ -23,7 +24,7 @@ use algeon::{
 use datafusion::{
     error::DataFusionError,
     execution::{SessionStateBuilder, context::TaskContext},
-    physical_plan::{ExecutionPlan, collect},
+    physical_plan::ExecutionPlan,
     prelude::{SessionConfig, SessionContext},
 };
 use futures::FutureExt;
@@ -32,8 +33,9 @@ use query_runtime::runtime::GpuDeviceMemoryLimit;
 use workloads::tpcds::TpcdsQuery;
 
 use super::{
-    TPCDS_QUERIES, TPCDS_TABLES, WorkloadResult, discover_tpcds_table_layout, native_tpcds_session_config,
-    register_tpcds_tables_with_native_metadata, tpcds_cpu_memory_limit_bytes_from_env, tpcds_cpu_session_context,
+    TPCDS_QUERIES, TPCDS_TABLES, WorkloadResult, collect_within, discover_tpcds_table_layout,
+    native_tpcds_session_config, register_tpcds_tables_with_native_metadata, tpcds_cpu_memory_limit_bytes_from_env,
+    tpcds_cpu_session_context, tpcds_query_timeout_from_env,
 };
 use crate::gpu_backend::{build_report_gpu_backend, close_report_gpu_backend};
 
@@ -380,7 +382,7 @@ async fn run_cpu_query_once(ctx: &SessionContext, sql: &str) -> CpuQueryAttempt 
         Err(payload) => return CpuQueryAttempt::PhysicalPlanningPanicked(panic_payload_to_string(payload.as_ref())),
     };
     let schema = plan.schema();
-    match collect(plan, ctx.task_ctx()).await {
+    match collect_within(plan, ctx.task_ctx(), Instant::now(), tpcds_query_timeout_from_env()).await {
         Ok(batches) => CpuQueryAttempt::Outcome(NativeTpcdsParityCpuOutcome::Succeeded { schema, batches }),
         Err(error) => {
             CpuQueryAttempt::Outcome(NativeTpcdsParityCpuOutcome::ExecutionFailed { message: error.to_string() })
@@ -456,7 +458,7 @@ async fn execute_native(
     task_ctx: Arc<TaskContext>,
 ) -> NativeTpcdsParityNativeRuntimeOutcome {
     let schema = plan.schema();
-    match collect(Arc::clone(&plan), task_ctx).await {
+    match collect_within(Arc::clone(&plan), task_ctx, Instant::now(), tpcds_query_timeout_from_env()).await {
         Ok(batches) => {
             let metrics = below_native_admission(&plan).metrics().unwrap_or_default();
             NativeTpcdsParityNativeRuntimeOutcome::Succeeded { schema, batches, metrics }

@@ -189,7 +189,7 @@ TPCDS_QUERIES = [f"q{i:02d}" for i in range(1, 100)]
 
 def tpcds_tsv(limit_gib, **overrides):
     """A tpcds_gpu_cpu_bench TSV; `overrides` replace fields in every measured row of a query."""
-    preamble = {"wall_time_boundary": "sql_planning_and_collect", "warmups": 1, "iterations": 5,
+    preamble = {"wall_time_boundary": "sql_planning_and_collect", "warmups": 1, "iterations": 5, "query_timeout_seconds": 600,
                 "native_device_budget_bytes": limit_gib << 30, "native_max_source_chunk_bytes": 2**64 - 1,
                 "native_source_chunk_planning_mode": "parquet_throughput"}
     columns = ["query_id", "iteration", "warmup", "outcome", "failure_code", "output_fingerprint"]
@@ -242,6 +242,19 @@ class TpcdsCheckTests(unittest.TestCase):
         (self.directory / "cpu.tsv").write_text(tpcds_tsv(0, q78=over_limit))
         (self.directory / "gpu.tsv").write_text(tpcds_tsv(64, q78=over_limit))
         self.assertIn("gpu.tsv q78 iteration 0: outcome=execution_failed", DRIVER.check_tpcds("sf100"))
+
+    def test_a_cpu_query_that_reached_the_time_limit_has_one_row_and_an_answer_verified_by_duckdb(self):
+        lines = tpcds_tsv(0, q72={"outcome": "execution_failed", "failure_code": "query_timeout"}).splitlines()
+        warmup = next(line for line in lines if line.startswith("q72\t"))
+        timed_out = "\n".join(line for line in lines if line == warmup or not line.startswith("q72\t")) + "\n"
+        (self.directory / "cpu.tsv").write_text(timed_out)
+        (self.directory / "parity.tsv").write_text(parity_tsv(TPCDS_QUERIES, q72="cpu_failed"))
+        oracle = self.directory / "parity-duckdb.tsv"
+        self.assertEqual(DRIVER.check_tpcds("sf100"), [f"{oracle} is missing"])
+        oracle.write_text(parity_tsv(["q72"], "duckdb_native_parity_status"))
+        self.assertEqual(DRIVER.check_tpcds("sf100"), [])
+        (self.directory / "gpu.tsv").write_text(timed_out.replace("budget_bytes=0", f"budget_bytes={64 << 30}"))
+        self.assertEqual(DRIVER.check_tpcds("sf100"), ["gpu.tsv q72 iteration 0: outcome=execution_failed"])
 
     def test_a_memory_limit_run_may_only_fail_on_its_limit_or_return_a_verified_answer(self):
         directory = DRIVER.stage_dir("tpcds-memory", "sf100", "8gib")

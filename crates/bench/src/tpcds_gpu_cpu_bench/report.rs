@@ -11,7 +11,7 @@ use super::{
     NativeDataFusionExecutionMetrics, NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow,
     StatisticalAggregateExecutionMode, TpcdsQuery, Write, io,
 };
-use crate::report_workload::tpcds::tpcds_cpu_memory_limit_bytes_from_env;
+use crate::report_workload::tpcds::{tpcds_cpu_memory_limit_bytes_from_env, tpcds_query_timeout_from_env};
 
 pub(super) const TSV_HEADER: &str = concat!(
     "engine\tquery_id\titeration\twarmup\twall_ms\tplanning_ms\texecution_ms\toutcome\tplanning_outcome\toutput_batches\toutput_rows\toutput_bytes\toutput_fingerprint",
@@ -120,6 +120,10 @@ pub(super) fn print_metadata(cfg: &BenchConfig) {
     println!(
         "# tpcds_benchmark_cpu_memory_limit_bytes={}",
         tpcds_cpu_memory_limit_bytes_from_env().map_or_else(|| "none".to_string(), |limit| limit.to_string())
+    );
+    println!(
+        "# tpcds_benchmark_query_timeout_seconds={}",
+        tpcds_query_timeout_from_env().map_or_else(|| "none".to_string(), |limit| limit.as_secs().to_string())
     );
     println!("# tpcds_benchmark_native_profile_name={}", cfg.native_profile.profile_name);
     println!("# tpcds_benchmark_native_profile_source={}", cfg.native_profile.profile_source);

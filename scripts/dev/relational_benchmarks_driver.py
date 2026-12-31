@@ -51,8 +51,10 @@ Commands (global options first, then the command)
                   output fingerprints with
   tpcds ID        parity report, then the CPU and GPU runs of all 99 queries, one process per
                   path with 1 warm-up and 5 measured iterations, layout.json and
-                  page-cache.json. A query may run out of the CPU memory limit; DuckDB, which
-                  must be on PATH then, verifies its GPU answer in parity-duckdb.tsv
+                  page-cache.json. An execution longer than TPCDS_QUERY_TIMEOUT_SECONDS is stopped
+                  and the query is not run again. A query may run out of the CPU memory limit or
+                  time on the CPU path; DuckDB, which must be on PATH then, verifies its GPU
+                  answer in parity-duckdb.tsv
   tpcds-memory ID the GPU path of the 99 queries under each limit in TPCDS_MEMORY_LIMITS_GIB,
                   one process per limit. Needs the finished `tpcds ID` stage. A query whose
                   output fingerprint differs from that stage's is compared with the CPU path
@@ -77,8 +79,9 @@ Release gate (a violated condition writes STOP and publishes no data file)
     (query_memory_limit_exceeded), failed under the limit of the `tpch` stage, where every
     query succeeded, or returned another answer than that stage; or a limit has no
     page-cache.json.
-  * A TPC-DS parity row is not matched, a measured timing row did not succeed or ran with
-    other source chunk settings than the TPC-H runs, or a tpcds-memory query failed for
+  * A TPC-DS parity row is not matched, a measured GPU row did not succeed or ran with
+    other source chunk settings than the TPC-H runs, a CPU row failed for another reason than
+    the memory or time limit, or a tpcds-memory query failed for
     another reason than its limit, failed under the limit of the `tpcds` stage or returned
     an answer that is neither that stage's nor matched by the parity report.
   * describe_layout finds a manifest and footer mismatch, or the manifest is not the
@@ -139,12 +142,15 @@ GENERATION_FLAGS = f'--variant raw --row-group-bytes {ROW_GROUP_BYTES}'
 RAW_MANIFEST = {'layout': 'single_file_per_table_unsorted', 'writer': 'tpchgen-rs', 'row_group_bytes': ROW_GROUP_BYTES}
 TPCDS_QUERY_COUNT = 99
 QUERY_TIMEOUT_SECONDS = 3 * 3600
+# One execution of a TPC-DS query, on either path and in the parity report.
+TPCDS_QUERY_TIMEOUT_SECONDS = 600
 # A TPC-DS process runs all 99 queries.
 TPCDS_TIMEOUT_SECONDS = 24 * 3600
 # Hash joins of DataFusion 56 do not spill. Under this limit a query that needs more than the 256 GiB host fails on
 # its own, before the kernel kills the process that runs the other queries. The pool counts more than the process
 # holds: TPC-DS Q67 at SF1000 fails at 180 GiB and completes at 240 GiB with 121 GiB resident.
 CPU_MEMORY_LIMIT_GIB = 240
+QUERY_TIMEOUT_FAILURE = 'query_timeout'
 CPU_MEMORY_LIMIT_FAILURE = 'resources_exhausted'
 TPCDS_CPU_ENV = {'ALGEON_TPCDS_CPU_TARGET_PARTITIONS': '32', 'ALGEON_TPCDS_CPU_BATCH_SIZE': '32768',
                  'ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES': str(CPU_MEMORY_LIMIT_GIB << 30)}
@@ -504,17 +510,23 @@ def check_parity_tsv(path, queries, column='parity_status'):
 
 
 def tpcds_cpu_over_limit(path):
-    """Queries of a CPU timing TSV that ran out of the CPU memory limit in every measured iteration."""
+    """Queries of a CPU timing TSV that reached the time limit, or ran out of the memory limit in every measured iteration."""
     return [query for query, rows in tpcds_measured_rows(path)[1].items()
-            if {row['failure_code'] for row in rows} == {CPU_MEMORY_LIMIT_FAILURE}]
+            if timed_out(rows) or {row['failure_code'] for row in rows} == {CPU_MEMORY_LIMIT_FAILURE}]
+
+
+def timed_out(rows):
+    """Whether a query reached the time limit, which ends its rows."""
+    return rows[-1]['failure_code'] == QUERY_TIMEOUT_FAILURE
 
 
 def tpcds_measured_rows(path):
-    """The preamble of a tpcds_gpu_cpu_bench TSV and its measured rows by query."""
+    """The preamble of a tpcds_gpu_cpu_bench TSV and its measured rows by query. A warm-up that reached the
+    time limit counts as measured, because it is the only row of its query."""
     meta, rows = read_tsv(path)
     measured = {}
     for row in rows:
-        if row.get('warmup') != 'true':
+        if row.get('warmup') != 'true' or row['failure_code'] == QUERY_TIMEOUT_FAILURE:
             measured.setdefault(row['query_id'], []).append(row)
     return meta, measured
 
@@ -525,7 +537,8 @@ def check_tpcds_timing(path, limit_gib=None):
     if not path.exists():
         return [f'{path} is missing']
     meta, measured = tpcds_measured_rows(path)
-    wanted = {'wall_time_boundary': 'sql_planning_and_collect', 'warmups': str(WARMUPS), 'iterations': str(ITERATIONS)}
+    wanted = {'wall_time_boundary': 'sql_planning_and_collect', 'warmups': str(WARMUPS), 'iterations': str(ITERATIONS),
+              'query_timeout_seconds': str(TPCDS_QUERY_TIMEOUT_SECONDS)}
     if limit_gib is not None:
         wanted |= {'native_device_budget_bytes': str(limit_gib << 30), 'native_max_source_chunk_bytes': MAX_SOURCE_CHUNK_BYTES,
                    'native_source_chunk_planning_mode': SOURCE_CHUNK_PLANNING_MODE}
@@ -534,7 +547,7 @@ def check_tpcds_timing(path, limit_gib=None):
     if len(measured) != TPCDS_QUERY_COUNT:
         reasons.append(f'{name} holds {len(measured)} queries, expected {TPCDS_QUERY_COUNT}')
     return reasons + [f'{name} {query}: {len(rows)} measured rows, expected {ITERATIONS}'
-                      for query, rows in measured.items() if len(rows) != ITERATIONS]
+                      for query, rows in measured.items() if len(rows) != ITERATIONS and not timed_out(rows)]
 
 
 def check_tpcds(dataset_id):
@@ -751,6 +764,7 @@ def tpcds_env(dataset_id, limit_gib):
     scale, data = TPCDS_DATASETS[dataset_id], required_data('tpcds', dataset_id)
     return bench_env({
         **TPCDS_CPU_ENV, **TPCDS_NATIVE_ENV, **PARITY_TOLERANCE_ENV,
+        'ALGEON_TPCDS_QUERY_TIMEOUT_SECONDS': str(TPCDS_QUERY_TIMEOUT_SECONDS),
         'ALGEON_TPCDS_NATIVE_DEVICE_BUDGET_BYTES': str(limit_gib << 30),
         'ALGEON_TPCDS_SCALE_FACTOR': f'sf{scale}',
         'ALGEON_TPCDS_GENERATION_COMMAND':
@@ -799,7 +813,7 @@ def cmd_tpcds(dataset_id):
         if over_limit:
             # The CPU path has no answer to compare, so DuckDB provides it.
             duckdb = shutil.which('duckdb')
-            reasons = [f'{over_limit} ran out of the CPU memory limit; install duckdb to verify the GPU answers'] if duckdb is None else \
+            reasons = [f'{over_limit} reached a limit of the CPU path; install duckdb to verify the GPU answers'] if duckdb is None else \
                 run_tpcds_parity(directory, dataset_id, MEMORY_LIMIT_GIB, over_limit, 'parity-duckdb', duckdb)
         if reasons:
             finish(directory, reasons)
