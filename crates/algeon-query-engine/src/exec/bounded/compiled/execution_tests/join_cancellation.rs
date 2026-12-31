@@ -14,7 +14,7 @@ use crate::exec::{
     ExecutionMetrics,
     bounded::{
         BoundedCompiledJoinMaterializeOutput, BoundedExecutionAttempt, BoundedJoinBuildInputStream, GpuDataFrame,
-        JoinOutputConsumer, ResidentGpuFrame,
+        JoinBuildInputMode, JoinOutputConsumer, ResidentGpuFrame,
         attempt::cancel_at_checkpoint,
         compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource},
         consume_bounded_join_build_input_stream, execute_bounded_compiled_join_build_from_resident_frame,
@@ -267,7 +267,7 @@ fn assert_build_stops(partitioned: bool, cancel_at: usize, operation: &str) {
             NodeId::from_index_for_test(2),
             &node,
             BoundedJoinBuildInputStream::Frames(CancellingFrames::payload(cancel_at)),
-            true,
+            JoinBuildInputMode::KeyedHash,
             &mut |execution, observation| {
                 chunks += 1;
                 let options = PlanningPolicy::default().keyed_hash_join;

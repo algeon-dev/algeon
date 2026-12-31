@@ -78,8 +78,9 @@ mod streamed;
 pub(in crate::exec) mod transaction;
 use cross::{execute_compiled_keyless_outer_cross_join_materialize, execute_compiled_projected_cross_join_materialize};
 use filtered::{
-    FilteredJoinFrameStreamProbeState, execute_compiled_filtered_join_build_from_resident_frame,
-    execute_compiled_filtered_join_materialize, execute_compiled_filtered_join_probe_chunk_from_resident_frame,
+    FilteredJoinBuildAccumulator, FilteredJoinFrameStreamProbeState,
+    execute_compiled_filtered_join_build_from_resident_frame, execute_compiled_filtered_join_materialize,
+    execute_compiled_filtered_join_probe_chunk_from_resident_frame,
     execute_compiled_filtered_join_probe_from_resident_frame, filtered_join_frame_stream_probe_to_payload,
     filtered_probe_chunks_independent, parallel_filtered_probe_frames, release_compiled_filtered_join_build_state,
     release_compiled_filtered_join_probe_state,
@@ -96,17 +97,18 @@ use one_shot::{
     one_shot_equi_join_frame_stream_probe_to_payload,
 };
 pub(in crate::exec::bounded) use partitioned::{
-    BoundedJoinBuildInputStream, BoundedJoinBuildStreamObservation, BoundedJoinBuildStreamOutcome,
+    BoundedJoinBuildInputStream, BoundedJoinBuildStreamObservation, BoundedJoinBuildStreamOutcome, JoinBuildInputMode,
     PartitionedJoinBuildCommitment, consume_bounded_join_build_input_stream, partitioned_join_build_commitment,
 };
 use partitioned::{
-    PartitionedJoinHashTables, execute_compiled_partitioned_hash_equi_join_materialize,
+    PartitionedJoinHashTables, concatenate_join_build_input_frames,
+    execute_compiled_partitioned_hash_equi_join_materialize,
     execute_compiled_partitioned_hash_equi_join_materialize_preserving_stream,
     execute_compiled_partitioned_hash_equi_join_probe_from_frame_stream,
     execute_compiled_partitioned_hash_equi_join_probe_from_split_build_frame_stream,
     execute_compiled_partitioned_hash_equi_join_probe_from_stream,
     execute_compiled_partitioned_mixed_keyed_residual_join_materialize,
-    execute_compiled_partitioned_mixed_keyed_residual_join_materialize_preserving_stream,
+    execute_compiled_partitioned_mixed_keyed_residual_join_materialize_preserving_stream, hash_join_build_bytes,
     parallel_partitioned_lazy_drain, partitioned_hash_equi_join_frame_stream_probe_to_payload,
     partitioned_parallel_probe_supported, partitioned_streaming_probe_supported,
     release_partitioned_hash_equi_join_frame_stream_probe_state, release_partitioned_join_side,

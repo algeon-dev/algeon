@@ -78,8 +78,8 @@ use final_sort::{
 pub(in crate::exec::bounded) use join::{
     BoundedCompiledJoinBuildState, BoundedCompiledJoinMaterializeOutput, BoundedCompiledJoinProbeState,
     BoundedJoinBuildInputStream, BoundedJoinBuildStreamObservation, BoundedJoinBuildStreamOutcome,
-    BoundedJoinLeafLocalParquetSourcePrefetch, BoundedJoinLeafLocalParquetSourceStream, JoinOutputConsumer,
-    PartitionedJoinBuildCommitment, consume_bounded_join_build_input_stream,
+    BoundedJoinLeafLocalParquetSourcePrefetch, BoundedJoinLeafLocalParquetSourceStream, JoinBuildInputMode,
+    JoinOutputConsumer, PartitionedJoinBuildCommitment, consume_bounded_join_build_input_stream,
     execute_bounded_compiled_join_build_from_resident_frame, execute_bounded_compiled_join_materialize,
     execute_bounded_compiled_join_materialize_preserving_stream, execute_bounded_compiled_join_probe_from_frame_stream,
     execute_bounded_compiled_join_probe_from_resident_frame, execute_bounded_compiled_join_probe_from_stream,

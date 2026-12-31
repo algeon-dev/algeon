@@ -24,12 +24,12 @@ use query_planning::{
 };
 
 use super::{
-    BTreeMap, BoundedCompiledJoinMaterializeOutput, BoundedCompiledJoinProbeState,
-    BoundedCompiledPartitionedJoinBuildState, BoundedCompiledPreparedJoinBuildState, BoundedExecutionAttempt,
-    BoundedJoinLeafLocalParquetSourceStream, BoundedJoinSideFrame, BoundedPartitionRowPolicy,
+    BTreeMap, BoundedCompiledFilteredJoinBuildState, BoundedCompiledJoinMaterializeOutput,
+    BoundedCompiledJoinProbeState, BoundedCompiledPartitionedJoinBuildState, BoundedCompiledPreparedJoinBuildState,
+    BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream, BoundedJoinSideFrame, BoundedPartitionRowPolicy,
     BoundedPartitionTargetPolicy, CompiledEqualityJoinPreflightIndices, CompiledMixedJoinCall, DataFrame, Exec,
-    ExecutionContext, ExecutionMetrics, GpuDataFrame, Instant, JoinMaterializationTxn, JoinNode, JoinSide,
-    JoinStrategy, JoinType, KeyedHashJoinStrategyOptions, MemoryControlPolicy, NodeId,
+    ExecutionContext, ExecutionMetrics, FilteredJoinBuildAccumulator, GpuDataFrame, Instant, JoinMaterializationTxn,
+    JoinNode, JoinSide, JoinStrategy, JoinType, KeyedHashJoinStrategyOptions, MemoryControlPolicy, NodeId,
     PartitionedHashEquiJoinFrameStreamProbeState, PartitionedJoinPartitionOutput, PartitionedJoinSide, QueryError,
     QueryErrorCode, ResidentFrameStreamPayload, ResidentGpuFrame, Result, RetryFacts, StreamedPartitionedJoinSummary,
     VecDeque, bounded_invariant_violation, compiled_join_input_columns, compiled_keyed_equality_hash_join_options,
@@ -52,8 +52,9 @@ mod hash_tables;
 mod mixed_keyed;
 mod piece_outputs;
 
+pub(super) use build::concatenate_join_build_input_frames;
 pub(in crate::exec::bounded) use build::{
-    BoundedJoinBuildInputStream, BoundedJoinBuildStreamObservation, BoundedJoinBuildStreamOutcome,
+    BoundedJoinBuildInputStream, BoundedJoinBuildStreamObservation, BoundedJoinBuildStreamOutcome, JoinBuildInputMode,
     PartitionedJoinBuildCommitment, consume_bounded_join_build_input_stream, partitioned_join_build_commitment,
 };
 use driver::{

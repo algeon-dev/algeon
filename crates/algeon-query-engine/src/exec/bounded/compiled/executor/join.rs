@@ -14,7 +14,7 @@ use super::{
 use crate::exec::bounded::{
     BoundedCompiledJoinBuildState, BoundedCompiledJoinMaterializeOutput, BoundedExecutionAttempt,
     BoundedJoinBuildInputStream, BoundedJoinBuildStreamObservation, BoundedJoinBuildStreamOutcome,
-    BoundedJoinLeafLocalParquetSourceStream, ResidentGpuFrame,
+    BoundedJoinLeafLocalParquetSourceStream, JoinBuildInputMode, ResidentGpuFrame,
     compiled::{
         ResidentFrameStreamPayload,
         frame_stream::chained_source_streams_frame_stream,
@@ -168,24 +168,26 @@ impl CompiledGpuTaskExecutor<'_> {
     ) -> Result<BoundedCompiledJoinBuildState> {
         let plan = self.plan;
         let options = self.policy.keyed_hash_join;
-        let keyed_hash_inputs = task_join_plan(task, node_id)?.form() == JoinForm::KeyedEqui;
+        let mode = match task_join_plan(task, node_id)?.form() {
+            JoinForm::KeyedEqui => JoinBuildInputMode::KeyedHash,
+            JoinForm::KeyedFilteredSemiAnti => JoinBuildInputMode::DistinctKeys,
+            _ => JoinBuildInputMode::Whole,
+        };
         let mut settle = |execution: &mut BoundedExecutionAttempt<'_>,
                           observation: BoundedJoinBuildStreamObservation| {
             settle_partitioned_join_build(plan, options, task, node_id, estimate, execution, observation)
         };
-        let outcome = consume_bounded_join_build_input_stream(
-            &mut self.execution,
-            node_id,
-            node,
-            input,
-            keyed_hash_inputs,
-            &mut settle,
-        )?;
+        let outcome =
+            consume_bounded_join_build_input_stream(&mut self.execution, node_id, node, input, mode, &mut settle)?;
         match outcome {
             BoundedJoinBuildStreamOutcome::Materialized(frame) => {
                 // The task's start check ran before the whole build input was read.
                 self.execution.check_cancellation("query_engine.bounded.join.build")?;
                 self.execute_join_build_from_resident_frame(task, node_id, node, frame)
+            },
+            BoundedJoinBuildStreamOutcome::Filtered(build) => {
+                self.produce_hash_join_build_dynamic_filters(node_id, node, &[&build.build.frame])?;
+                Ok(BoundedCompiledJoinBuildState::Filtered(build))
             },
             BoundedJoinBuildStreamOutcome::Partitioned(build) => {
                 let partitions = build.partitions().iter().collect::<Vec<_>>();
