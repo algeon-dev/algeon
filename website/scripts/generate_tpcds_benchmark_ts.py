@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Regenerate website/src/data/tpcdsSf100Benchmark.ts from a relational benchmark run directory.
+"""Regenerate website/src/data/tpcdsBenchmark.ts from a relational benchmark run directory.
 
 Usage:
-  python3 website/scripts/generate_tpcds_sf100_benchmark_ts.py \
+  python3 website/scripts/generate_tpcds_benchmark_ts.py \
     --run-dir target/relational-benchmarks/RUN \
-    --out website/src/data/tpcdsSf100Benchmark.ts
+    --out website/src/data/tpcdsBenchmark.ts
 
-The run directory comes from scripts/dev/relational_benchmarks_driver.py. tpcds/ holds
+The run directory comes from scripts/dev/relational_benchmarks_driver.py. tpcds/ID/ holds
 cpu.tsv and gpu.tsv (tpcds_gpu_cpu_bench, one row per iteration), parity.tsv
-(native_tpcds_parity_report), layout.json and page-cache.json; tpcds-memory/LIMITgib/ holds
+(native_tpcds_parity_report), layout.json and page-cache.json; tpcds-memory/ID/LIMITgib/ holds
 gpu.tsv and page-cache.json for the GPU path under each per-attempt memory limit. The
 driver has checked every row. The data has the shape of tpchBenchmark.ts, and the page
 renders both with one component.
@@ -39,6 +39,8 @@ from generate_tpch_benchmark_ts import (
 )
 
 QUERY_COUNT = 99
+# id, label
+DATASETS = (("sf100", "SF100"), ("sf500", "SF500"))
 
 
 def read_tsv(path: Path) -> tuple[dict[str, str], list[dict[str, str]]]:
@@ -136,10 +138,10 @@ def website_row(query: str, cpu_path: Path, cpu: list, gpu_path: Path, gpu: list
     }
 
 
-def load_memory_limits(run_dir: Path, main_limit_bytes: int) -> list[dict]:
+def load_memory_limits(run_dir: Path, dataset_id: str, main_limit_bytes: int) -> list[dict]:
     """The GPU path under each per-attempt memory limit, largest limit first."""
     limits = []
-    for directory in (path for path in (run_dir / "tpcds-memory").iterdir() if path.is_dir() and path.name.endswith("gib")):
+    for directory in (path for path in (run_dir / "tpcds-memory" / dataset_id).iterdir() if path.is_dir() and path.name.endswith("gib")):
         path = directory / "gpu.tsv"
         meta, measured = load_timing(path)
         rows = []
@@ -166,7 +168,7 @@ def load_memory_limits(run_dir: Path, main_limit_bytes: int) -> list[dict]:
         )
     limits.sort(key=lambda limit: -limit["limitBytes"])
     if not limits or limits[0]["limitBytes"] != main_limit_bytes:
-        fail(f"the largest tpcds-memory limit is {limits[0]['limitBytes'] if limits else None}, expected the main run's {main_limit_bytes}")
+        fail(f"{dataset_id}: the largest tpcds-memory limit is {limits[0]['limitBytes'] if limits else None}, expected the main run's {main_limit_bytes}")
     return limits
 
 
@@ -234,15 +236,10 @@ export type TpcdsBenchmarkRow = {
 """
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--run-dir", type=Path, required=True)
-    ap.add_argument("--out", type=Path, required=True)
-    args = ap.parse_args()
-
-    directory = args.run_dir / "tpcds"
+def load_dataset(run_dir: Path, dataset_id: str, label: str, environment: dict) -> tuple[dict, dict]:
+    """The page's record of one dataset and the settings it ran with."""
+    directory = run_dir / "tpcds" / dataset_id
     cpu_path, gpu_path, parity_path = (directory / name for name in ("cpu.tsv", "gpu.tsv", "parity.tsv"))
-    environment = json.loads((args.run_dir / "environment.json").read_text())
     layout = json.loads((directory / "layout.json").read_text())
     cpu_meta, cpu = load_timing(cpu_path)
     gpu_meta, gpu = load_timing(gpu_path)
@@ -250,32 +247,47 @@ def main() -> None:
     parity_meta, parity = load_parity(parity_path, gpu_meta["tpcds_benchmark_root"], set(gpu), environment, layout)
     config = build_config(gpu_meta, gpu_path, parity_meta, parity_path)
     rows = [website_row(query, cpu_path, cpu[query], gpu_path, gpu[query], parity[query]) for query in gpu]
-    dataset = {
-        "id": "sf100",
-        "label": "SF100",
-        "scaleFactor": "sf100",
+    return config, {
+        "id": dataset_id,
+        "label": label,
+        "scaleFactor": dataset_id,
         "generationCommand": required_meta(parity_meta, "dataset_generation_command", parity_path),
         "layout": layout,
         "pageCache": page_cache_record(json.loads((directory / "page-cache.json").read_text())),
         "summary": summarize(rows),
         "rows": rows,
-        "memoryLimits": load_memory_limits(args.run_dir, config["nativeDeviceBudgetBytes"]),
+        "memoryLimits": load_memory_limits(run_dir, dataset_id, config["nativeDeviceBudgetBytes"]),
     }
-    body = json.dumps({"environment": environment, "config": config, "datasets": [dataset]}, indent=2)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run-dir", type=Path, required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    args = ap.parse_args()
+
+    environment = json.loads((args.run_dir / "environment.json").read_text())
+    configs, datasets = zip(*(load_dataset(args.run_dir, dataset_id, label, environment) for dataset_id, label in DATASETS))
+    for config, dataset in zip(configs, datasets):
+        if config != configs[0]:
+            differing = sorted(key for key in config if config[key] != configs[0][key])
+            fail(f"config of {dataset['id']} differs from {datasets[0]['id']} in {differing}")
+    body = json.dumps({"environment": environment, "config": configs[0], "datasets": datasets}, indent=2)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(
-        f"// Generated from {args.run_dir.name}/tpcds/*.tsv, tpcds-memory/*/gpu.tsv, layout.json and page-cache.json.\n"
+        f"// Generated from {args.run_dir.name}/tpcds/*/*.tsv, tpcds-memory/*/*/gpu.tsv, layout.json and page-cache.json.\n"
         f"// Do not hand-edit benchmark values; regenerate from the run directory.\n\n"
         f"{TYPE_BLOCK}\n"
-        f"export const tpcdsSf100Benchmark = {body} as const satisfies "
+        f"export const tpcdsBenchmark = {body} as const satisfies "
         f"{{ datasets: readonly {{ rows: readonly TpcdsBenchmarkRow[]; memoryLimits: readonly TpchMemoryLimit[]; [key: string]: unknown }}[]; [key: string]: unknown }};\n"
     )
-    s = dataset["summary"]
     print(f"wrote {args.out}")
-    print(
-        f"sf100: queries={s['queryCount']} cpu_s={s['cpuTotalMs'] / 1000:.3f} gpu_s={s['gpuTotalMs'] / 1000:.3f} "
-        f"speedup={s['speedup']:.3f} parity_ok={s['parityMatchedCount'] == s['queryCount']}"
-    )
+    for dataset in datasets:
+        s = dataset["summary"]
+        print(
+            f"{dataset['id']}: queries={s['queryCount']} cpu_s={s['cpuTotalMs'] / 1000:.3f} gpu_s={s['gpuTotalMs'] / 1000:.3f} "
+            f"speedup={s['speedup']:.3f} parity_ok={s['parityMatchedCount'] == s['queryCount']}"
+        )
 
 
 if __name__ == "__main__":

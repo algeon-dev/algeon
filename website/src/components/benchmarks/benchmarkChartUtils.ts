@@ -10,6 +10,11 @@ export function formatGiBShort(value: number): string {
   return `${value.toFixed(1)} GiB`;
 }
 
+/** Geometric mean of the per-query CPU / GPU ratios: every query counts equally, whatever its duration. */
+export function geometricMeanSpeedup(rows: readonly {readonly speedup: number}[]): number {
+  return Math.exp(rows.reduce((sum, row) => sum + Math.log(row.speedup), 0) / rows.length);
+}
+
 export function formatNumber(value: number): string {
   return new Intl.NumberFormat('en-US').format(value);
 }

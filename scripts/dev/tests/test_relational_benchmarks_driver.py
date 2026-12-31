@@ -84,7 +84,9 @@ class CheckTests(unittest.TestCase):
             self.assertEqual(DRIVER.check_all(only="tpch"), [])
             with mock.patch.object(sys, "argv", ["driver", "--out-dir", self.tmp.name, "check", "--only", "tpch"]):
                 DRIVER.main()
-            self.assertEqual(DRIVER.check_all(), ["tpcds has not finished", "tpcds-memory has not finished", "server-load has not finished"])
+            self.assertEqual(DRIVER.check_all(), ["tpcds/sf100 has not finished", "tpcds-memory/sf100 has not finished",
+                                                  "tpcds/sf500 has not finished", "tpcds-memory/sf500 has not finished",
+                                                  "server-load has not finished"])
 
     def test_a_clean_dataset_passes(self):
         self.write_dataset("sf100")
@@ -121,7 +123,7 @@ class CheckTests(unittest.TestCase):
 
         (self.write_dataset(dataset_id) / "DONE").write_text("")
         residency = {"total_bytes": 10, "resident_fraction_by_bytes": 1.0, "min_file_fraction": 1.0}
-        with mock.patch.object(DRIVER, "DATA", {dataset_id: Path(self.tmp.name)}), \
+        with mock.patch.object(DRIVER, "DATA", {f"tpch_{dataset_id}": Path(self.tmp.name)}), \
                 mock.patch.object(DRIVER, "guard"), \
                 mock.patch.object(DRIVER, "load_build", return_value={}), \
                 mock.patch.object(DRIVER, "build_drift", return_value=[]), \
@@ -209,7 +211,7 @@ class TpcdsCheckTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         DRIVER.OUT = Path(self.tmp.name)
-        self.directory = DRIVER.stage_dir("tpcds")
+        self.directory = DRIVER.stage_dir("tpcds", "sf100")
         self.directory.mkdir(parents=True)
         (self.directory / "cpu.tsv").write_text(tpcds_tsv(0))
         (self.directory / "gpu.tsv").write_text(tpcds_tsv(64))
@@ -217,15 +219,15 @@ class TpcdsCheckTests(unittest.TestCase):
         (self.directory / "layout.json").write_text(json.dumps({"generation": TPCHGEN_MANIFEST}))
 
     def test_the_tpcds_stage_needs_matched_answers_and_the_published_settings(self):
-        self.assertEqual(DRIVER.check_tpcds(self.directory), [])
+        self.assertEqual(DRIVER.check_tpcds("sf100"), [])
         (self.directory / "parity.tsv").write_text(parity_tsv(TPCDS_QUERIES[:-1], q14="mismatched"))
         (self.directory / "gpu.tsv").write_text(tpcds_tsv(48))
-        self.assertEqual(DRIVER.check_tpcds(self.directory),
-                         [f"tpcds/gpu.tsv: native_device_budget_bytes={48 << 30}, expected {64 << 30}",
-                          "tpcds q14: parity_status=mismatched", "tpcds q99: parity_status=None"])
+        self.assertEqual(DRIVER.check_tpcds("sf100"),
+                         [f"sf100/gpu.tsv: native_device_budget_bytes={48 << 30}, expected {64 << 30}",
+                          "sf100 q14: parity_status=mismatched", "sf100 q99: parity_status=None"])
 
     def test_a_memory_limit_run_may_only_fail_on_its_limit_or_return_a_verified_answer(self):
-        directory = DRIVER.stage_dir("tpcds-memory", "8gib")
+        directory = DRIVER.stage_dir("tpcds-memory", "sf100", "8gib")
         directory.mkdir(parents=True)
         (directory / "page-cache.json").write_text("{}")
         over_limit = {"outcome": "execution_failed", "failure_code": "query_memory_limit_exceeded"}
@@ -244,10 +246,10 @@ class TpcdsCheckTests(unittest.TestCase):
                 (directory / "gpu.tsv").write_text(tpcds_tsv(8, q67=fields))
                 if parity is not None:
                     (directory / "parity.tsv").write_text(parity)
-                self.assertEqual(DRIVER.check_tpcds_memory_limit(directory, 8), reasons)
+                self.assertEqual(DRIVER.check_tpcds_memory_limit(directory, "sf100", 8), reasons)
         # Every query succeeded under this limit in the `tpcds` stage.
         (directory / "gpu.tsv").write_text(tpcds_tsv(64, q67=over_limit))
-        self.assertEqual(DRIVER.check_tpcds_memory_limit(directory, 64), ["64gib q67: ['query_memory_limit_exceeded']"])
+        self.assertEqual(DRIVER.check_tpcds_memory_limit(directory, "sf100", 64), ["64gib q67: ['query_memory_limit_exceeded']"])
 
 
 class HostFactsTests(unittest.TestCase):

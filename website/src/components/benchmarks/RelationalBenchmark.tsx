@@ -19,6 +19,7 @@ import {
   bytesPerGiB,
   formatGiB,
   formatNumber,
+  geometricMeanSpeedup,
   tooltipContentStyle,
   tooltipCursorStyle,
 } from './benchmarkChartUtils';
@@ -184,7 +185,8 @@ function Runtime({dataset, config, scale}: {dataset: Dataset; config: Config; sc
 
 function Speedup({dataset, order}: {dataset: Dataset; order: ViewState<boolean>}): React.ReactElement {
   const [ranked] = order;
-  const {rows, summary} = dataset;
+  const {rows} = dataset;
+  const mean = geometricMeanSpeedup(rows);
   const sorted = [...rows].sort((a, b) => b.speedup - a.speedup);
   const data = ranked ? sorted : rows;
   const highest = sorted[0];
@@ -193,7 +195,7 @@ function Speedup({dataset, order}: {dataset: Dataset; order: ViewState<boolean>}
     <>
       <div className={ui.toolbar}>
         <div className={ui.key}>
-          <span className={ui.total}>Total CPU / GPU <b>{ratio(summary.speedup)}</b></span>
+          <span className={ui.total}>Geometric mean <b>{ratio(mean)}</b></span>
           <span className={ui.parity}>Equal time <b>1×</b></span>
         </div>
         <Toggle label="Speedup order" options={['Query order', 'Highest speedup']} state={order} />
@@ -208,7 +210,7 @@ function Speedup({dataset, order}: {dataset: Dataset; order: ViewState<boolean>}
           />
         </Bar>
         <ReferenceLine y={1} stroke="var(--ifm-font-color-base)" />
-        <ReferenceLine y={summary.speedup} stroke="var(--ifm-color-primary)" strokeDasharray="6 4" strokeWidth={2} />
+        <ReferenceLine y={mean} stroke="var(--ifm-color-primary)" strokeDasharray="6 4" strokeWidth={2} />
       </QueryChart>
       <div className={ui.key}>
         <span>Highest <b>{highest.queryId} · {ratio(highest.speedup)}</b></span>
@@ -413,7 +415,7 @@ function Results({rows, sorting: [sort, setSort]}: {
 }
 
 function Summary({dataset}: {dataset: Dataset}): React.ReactElement {
-  const {summary, memoryLimits} = dataset;
+  const {summary, rows, memoryLimits} = dataset;
   return (
     <dl className={ui.summary}>
       <div>
@@ -425,8 +427,12 @@ function Summary({dataset}: {dataset: Dataset}): React.ReactElement {
         <dd>{formatMs(summary.gpuTotalMs)}<small>{percent(summary.gpuPlanningShare)} planning</small></dd>
       </div>
       <div>
-        <dt>Overall speedup</dt>
-        <dd>{ratio(summary.speedup)}<small>CPU / GPU</small></dd>
+        <dt>Geometric mean</dt>
+        <dd>{ratio(geometricMeanSpeedup(rows))}<small>CPU / GPU per query</small></dd>
+      </div>
+      <div>
+        <dt>Total time ratio</dt>
+        <dd>{ratio(summary.speedup)}<small>CPU / GPU totals</small></dd>
       </div>
       <div>
         <dt>Peak GPU memory</dt>

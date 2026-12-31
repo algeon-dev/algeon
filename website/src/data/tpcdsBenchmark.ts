@@ -19,7 +19,7 @@ export type TpcdsBenchmarkRow = {
   peakGpuMemoryBytes: number;
 };
 
-export const tpcdsSf100Benchmark = {
+export const tpcdsBenchmark = {
   "environment": {
     "instanceType": "g7e.8xlarge",
     "cpu": "Intel Xeon Platinum 8559C",
