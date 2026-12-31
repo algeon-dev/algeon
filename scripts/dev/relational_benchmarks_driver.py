@@ -141,9 +141,10 @@ TPCDS_QUERY_COUNT = 99
 QUERY_TIMEOUT_SECONDS = 3 * 3600
 # A TPC-DS process runs all 99 queries.
 TPCDS_TIMEOUT_SECONDS = 24 * 3600
-# Hash joins of DataFusion 56 do not spill. The limit leaves room on the 256 GiB host for the memory the pool does not
-# account, so a query above it fails on its own and the kernel does not kill the process that runs the other queries.
-CPU_MEMORY_LIMIT_GIB = 180
+# Hash joins of DataFusion 56 do not spill. Under this limit a query that needs more than the 256 GiB host fails on
+# its own, before the kernel kills the process that runs the other queries. The pool counts more than the process
+# holds: TPC-DS Q67 at SF1000 fails at 180 GiB and completes at 240 GiB with 121 GiB resident.
+CPU_MEMORY_LIMIT_GIB = 240
 CPU_MEMORY_LIMIT_FAILURE = 'resources_exhausted'
 TPCDS_CPU_ENV = {'ALGEON_TPCDS_CPU_TARGET_PARTITIONS': '32', 'ALGEON_TPCDS_CPU_BATCH_SIZE': '32768',
                  'ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES': str(CPU_MEMORY_LIMIT_GIB << 30)}
