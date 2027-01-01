@@ -581,14 +581,16 @@ def tpcds_unverified_queries(path, dataset_id):
 
 
 def check_tpcds_memory_limit(directory, dataset_id, limit_gib):
-    """Reasons a tpcds-memory limit cannot be published. Running out of a limit below the `tpcds` stage's is a result."""
+    """Reasons a tpcds-memory limit cannot be published. Running out of a limit below the `tpcds` stage's
+    is a result, in some or all of the iterations."""
     path = directory / 'gpu.tsv'
     reasons = check_tpcds_timing(path, limit_gib)
     if not path.exists():
         return reasons
     for query, rows in tpcds_measured_rows(path)[1].items():
         outcomes = {'succeeded' if row['outcome'] == 'succeeded' else row['failure_code'] or row['outcome'] for row in rows}
-        if outcomes != {'succeeded'} and (outcomes != {MEMORY_LIMIT_FAILURE} or limit_gib == MEMORY_LIMIT_GIB):
+        allowed = {'succeeded'} if limit_gib == MEMORY_LIMIT_GIB else {'succeeded', MEMORY_LIMIT_FAILURE}
+        if not outcomes <= allowed:
             reasons.append(f'{limit_gib}gib {query}: {sorted(outcomes)}')
     unverified = tpcds_unverified_queries(path, dataset_id)
     if unverified:

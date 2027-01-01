@@ -277,6 +277,11 @@ class TpcdsCheckTests(unittest.TestCase):
                 if parity is not None:
                     (directory / "parity.tsv").write_text(parity)
                 self.assertEqual(DRIVER.check_tpcds_memory_limit(directory, "sf100", 8), reasons)
+        # A query close to the limit can run out of it in some iterations only.
+        complete, failed = (tpcds_tsv(8, q67=fields).splitlines() for fields in ({}, over_limit))
+        last = max(index for index, line in enumerate(failed) if line.startswith("q67\t"))
+        (directory / "gpu.tsv").write_text("\n".join(complete[:last] + failed[last:]) + "\n")
+        self.assertEqual(DRIVER.check_tpcds_memory_limit(directory, "sf100", 8), [])
         # Every query succeeded under this limit in the `tpcds` stage.
         (directory / "gpu.tsv").write_text(tpcds_tsv(64, q67=over_limit))
         self.assertEqual(DRIVER.check_tpcds_memory_limit(directory, "sf100", 64), ["64gib q67: ['query_memory_limit_exceeded']"])

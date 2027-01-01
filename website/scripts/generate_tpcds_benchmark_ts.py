@@ -64,7 +64,7 @@ def read_tsv(path: Path) -> tuple[dict[str, str], list[dict[str, str]]]:
     return meta, rows
 
 
-def load_timing(path: Path) -> tuple[dict[str, str], dict[str, list[dict[str, str]]]]:
+def load_timing(path: Path, mixed_outcomes: bool = False) -> tuple[dict[str, str], dict[str, list[dict[str, str]]]]:
     """The preamble and the measured rows of each query, in query order.
 
     A row that reached the time limit ends its query and stands for it, whether it was the
@@ -87,7 +87,7 @@ def load_timing(path: Path) -> tuple[dict[str, str], dict[str, list[dict[str, st
             continue
         if len(query_rows) != iterations:
             fail(f"{path}: {query} has {len(query_rows)} measured rows, expected {iterations}")
-        if len({row["outcome"] for row in query_rows}) != 1:
+        if not mixed_outcomes and len({row["outcome"] for row in query_rows}) != 1:
             fail(f"{path}: {query} has different outcomes across its measured iterations")
     return meta, {query: measured[query] for query in sorted(measured)}
 
@@ -156,16 +156,17 @@ def load_memory_limits(run_dir: Path, dataset_id: str, main_limit_bytes: int) ->
     limits = []
     for directory in (path for path in (run_dir / "tpcds-memory" / dataset_id).iterdir() if path.is_dir() and path.name.endswith("gib")):
         path = directory / "gpu.tsv"
-        meta, measured = load_timing(path)
+        meta, measured = load_timing(path, mixed_outcomes=True)
         rows = []
         for query, query_rows in measured.items():
-            succeeded = query_rows[0]["outcome"] == "succeeded"
+            # A query close to the limit can run out of it in some iterations; the others give its time.
+            finished = [row for row in query_rows if row["outcome"] == "succeeded"]
             rows.append(
                 {
                     "queryId": query.upper(),
-                    "gpuMs": median(query_rows, "wall_ms", path) if succeeded else None,
-                    "peakGpuMemoryBytes": largest(query_rows, "allocator_high_water_bytes", path) if succeeded else None,
-                    "failureCode": None if succeeded else query_rows[0]["failure_code"],
+                    "gpuMs": median(finished, "wall_ms", path) if finished else None,
+                    "peakGpuMemoryBytes": largest(finished, "allocator_high_water_bytes", path) if finished else None,
+                    "failureCode": None if finished else query_rows[0]["failure_code"],
                 }
             )
         completed = [row for row in rows if row["failureCode"] is None]
