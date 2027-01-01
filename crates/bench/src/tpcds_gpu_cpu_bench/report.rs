@@ -11,17 +11,18 @@ use super::{
     NativeDataFusionExecutionMetrics, NativeTaskOperatorMetricRow, NativeTaskRuntimeMetricRow,
     StatisticalAggregateExecutionMode, TpcdsQuery, Write, io,
 };
+use crate::report_workload::tpcds::{tpcds_cpu_memory_limit_bytes_from_env, tpcds_query_timeout_from_env};
 
 pub(super) const TSV_HEADER: &str = concat!(
-    "engine\tquery_id\titeration\twarmup\twall_ms\tplanning_ms\texecution_ms\toutcome\tplanning_outcome\toutput_batches\toutput_rows\toutput_bytes",
-    "\tretry_count\tnative_runtime_started\tfailure",
+    "engine\tquery_id\titeration\twarmup\twall_ms\tplanning_ms\texecution_ms\toutcome\tplanning_outcome\toutput_batches\toutput_rows\toutput_bytes\toutput_fingerprint",
+    "\tretry_count\tnative_runtime_started\tfailure\tfailure_code",
     "\tparquet_read_time_ms\tsource_read_time_ms\tsource_read_queue_wait_time_ms",
     "\toperator_time_ms\tchunk_operator_time_ms\tfinal_merge_time_ms\tfinal_sort_time_ms\tmaterialization_time_ms",
     "\truntime_operator_class\truntime_operator_class_ms\tpeak_memory_operator_class\tpeak_memory_operator_class_bytes",
     "\tsource_chunks_planned\tsource_chunks_attempted\tsource_chunks_committed\tsource_chunks_retried",
     "\tsource_read_prefetches_started\tsource_read_prefetches_completed\tsource_read_prefetches_skipped",
     "\tsource_read_prefetches_abandoned",
-    "\trow_groups_planned\trow_groups_committed",
+    "\trow_groups_planned\trow_groups_committed\trow_groups_selected\tallocator_high_water_bytes",
     "\thash_join_build_count\tfiltered_join_build_count\tone_shot_join_count\tpartitioned_join_count",
     "\tjoin_partitioning_status\tdynamic_filter_produced_count\tdynamic_filter_skipped_count",
     "\tdynamic_filter_applied_count\tdynamic_filter_row_groups_pruned\tdynamic_filter_source_bytes_pruned",
@@ -48,9 +49,11 @@ const TSV_COLUMNS: &[&str] = &[
     "output_batches",
     "output_rows",
     "output_bytes",
+    "output_fingerprint",
     "retry_count",
     "native_runtime_started",
     "failure",
+    "failure_code",
     "parquet_read_time_ms",
     "source_read_time_ms",
     "source_read_queue_wait_time_ms",
@@ -73,6 +76,8 @@ const TSV_COLUMNS: &[&str] = &[
     "source_read_prefetches_abandoned",
     "row_groups_planned",
     "row_groups_committed",
+    "row_groups_selected",
+    "allocator_high_water_bytes",
     "hash_join_build_count",
     "filtered_join_build_count",
     "one_shot_join_count",
@@ -112,6 +117,14 @@ pub(super) fn print_metadata(cfg: &BenchConfig) {
     println!("# tpcds_benchmark_iterations={}", cfg.iterations);
     println!("# tpcds_benchmark_wall_time_fields=per_measured_iteration");
     println!("# tpcds_benchmark_wall_time_boundary=sql_planning_and_collect");
+    println!(
+        "# tpcds_benchmark_cpu_memory_limit_bytes={}",
+        tpcds_cpu_memory_limit_bytes_from_env().map_or_else(|| "none".to_string(), |limit| limit.to_string())
+    );
+    println!(
+        "# tpcds_benchmark_query_timeout_seconds={}",
+        tpcds_query_timeout_from_env().map_or_else(|| "none".to_string(), |limit| limit.as_secs().to_string())
+    );
     println!("# tpcds_benchmark_native_profile_name={}", cfg.native_profile.profile_name);
     println!("# tpcds_benchmark_native_profile_source={}", cfg.native_profile.profile_source);
     println!("# tpcds_benchmark_relational_execution={}", cfg.relational_execution.as_str());
@@ -174,9 +187,11 @@ fn row_fields(
         format_opt(outcome.output_batches),
         format_opt(outcome.output_rows),
         format_opt(outcome.output_bytes),
+        sanitize(outcome.output_fingerprint.as_deref().unwrap_or("")),
         format_opt(outcome.retry_count),
         outcome.native_runtime_started.to_string(),
         sanitize(outcome.failure.as_deref().unwrap_or("")),
+        outcome.failure_code.unwrap_or("").to_string(),
         optional_f64_text(outcome.timing_metrics.parquet_read_time_ms),
         optional_f64_text(outcome.timing_metrics.source_read_time_ms),
         optional_f64_text(outcome.timing_metrics.source_read_queue_wait_time_ms),
@@ -199,6 +214,8 @@ fn row_fields(
         metric_field(metrics, |metrics| metrics.source_read_prefetches_abandoned),
         metric_field(metrics, |metrics| metrics.row_groups_planned),
         metric_field(metrics, |metrics| metrics.row_groups_committed),
+        metric_field(metrics, |metrics| metrics.row_groups_selected),
+        metrics.map_or_else(|| "not_run".to_string(), |metrics| format_opt(metrics.allocator_high_water_bytes)),
         metric_field(metrics, |metrics| metrics.hash_join_build_count),
         metric_field(metrics, |metrics| metrics.filtered_join_build_count),
         metric_field(metrics, |metrics| metrics.one_shot_join_count),
@@ -563,11 +580,13 @@ mod tests {
             output_batches: Some(1),
             output_rows: Some(2),
             output_bytes: Some(3),
+            output_fingerprint: None,
             retry_count: None,
             native_runtime_started: false,
             native_metrics: None,
             timing_metrics: NativeTimingMetrics::default(),
             failure: None,
+            failure_code: None,
         };
         let bottleneck = BottleneckSummary::from_outcome(&outcome);
         assert_eq!(bottleneck.runtime_operator_class, "not_run");
@@ -585,6 +604,7 @@ mod tests {
             output_batches: Some(1),
             output_rows: Some(2),
             output_bytes: Some(3),
+            output_fingerprint: None,
             retry_count: Some(0),
             native_runtime_started: true,
             native_metrics: Some(Box::new(NativeDataFusionExecutionMetrics {
@@ -606,6 +626,7 @@ mod tests {
             })),
             timing_metrics: NativeTimingMetrics::default(),
             failure: None,
+            failure_code: None,
         };
         let bottleneck = BottleneckSummary::from_outcome(&outcome);
         assert_eq!(bottleneck.peak_memory_operator_class, "aggregate");
@@ -632,11 +653,13 @@ mod tests {
             output_batches: Some(1),
             output_rows: Some(2),
             output_bytes: Some(3),
+            output_fingerprint: None,
             retry_count: Some(0),
             native_runtime_started: true,
             native_metrics: None,
             timing_metrics: NativeTimingMetrics::default(),
             failure: None,
+            failure_code: None,
         };
         let header = TSV_HEADER.split('\t').collect::<Vec<_>>();
         let mode_index = header.iter().position(|field| *field == "statistical_aggregate_execution_mode").unwrap();
@@ -663,11 +686,13 @@ mod tests {
             output_batches: None,
             output_rows: None,
             output_bytes: None,
+            output_fingerprint: None,
             retry_count: None,
             native_runtime_started: false,
             native_metrics: None,
             timing_metrics: NativeTimingMetrics::default(),
             failure: None,
+            failure_code: None,
         };
         let header = TSV_HEADER.split('\t').collect::<Vec<_>>();
         let index = |name: &str| header.iter().position(|field| *field == name).unwrap();
@@ -694,11 +719,13 @@ mod tests {
             output_batches: None,
             output_rows: None,
             output_bytes: None,
+            output_fingerprint: None,
             retry_count: None,
             native_runtime_started: false,
             native_metrics: None,
             timing_metrics: NativeTimingMetrics::default(),
             failure: None,
+            failure_code: None,
         };
 
         let fields = row_fields(query, 0, false, &outcome, Engine::NativeGpu);

@@ -262,6 +262,14 @@ for the process lifetime. Operations do not swap it. A `QueryMemoryDomain` has
 an immutable cap; each stream of a query attaches one `StreamReservationLease`,
 and the final clone of that lease detaches the member.
 
+The shim records events and makes streams wait for them only through libcudf's
+`detail::record_event` and `detail::wait_event`, which share one process-wide
+mutex with `fork_streams` and `join_streams`. If one thread records an event on
+a stream while another makes that stream wait for an event, driver 595.112.07
+can order a later waiter wrongly, and the CUDA async pool then gives it a block
+that is still in use. The pool's reuse attributes do not prevent this. RMM's
+own pools call CUDA directly, outside the mutex.
+
 The memory resource selected through `Exec` governs outputs only. libcudf takes
 a `cudf::memory_resources` pair, and the shim fills its output slot with the
 `Exec` resource and its temporary slot with the device's tracked current

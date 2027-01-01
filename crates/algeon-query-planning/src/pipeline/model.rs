@@ -301,6 +301,16 @@ pub enum SortStrategy {
         /// Plan node of the fused limit.
         limit_node: NodeId,
     },
+    /// Keep only the rows whose window rank can still pass the filter above
+    /// the window. The window and the filter run unchanged on those rows.
+    PartitionRankBound {
+        /// Plan node of the window that reads the sorted rows.
+        window_node: NodeId,
+        /// Index of the bounded ranking function in the window's functions.
+        function: usize,
+        /// Largest rank the filter keeps, at least 1.
+        max_rank: u64,
+    },
 }
 
 /// Symbolic native work categories.

@@ -487,6 +487,90 @@ fn an_aggregate_under_a_having_streams_into_the_filter_whatever_reads_the_filter
     assert_eq!(output_form(PipelineTaskKind::Unary), ResidentDataForm::Frame);
 }
 
+/// A grouped aggregate over a cross join with a one-row aggregate pulls the keyed join under the
+/// cross join chunk by chunk, so no task holds the whole output of either join.
+#[test]
+fn a_keyed_join_under_a_cross_join_and_a_grouped_aggregate_streams() {
+    let int64 = |name: &str| Field::new(name, DataType::Int64, true);
+    let schema = |names: &[&str]| Arc::new(Schema::new(names.iter().map(|name| int64(name)).collect::<Vec<_>>()));
+    let left_column = |name: &str| JoinOutputColumn::left(ColumnRef::input(0, name, name), name);
+    let mut builder = QueryPlanBuilder::new();
+    let source = |builder: &mut QueryPlanBuilder, file: &str, names: &[&str]| {
+        builder.add_source(SourceNode::LocalParquet(LocalParquetSource::new(
+            format!("/tmp/capability-first-cross-{file}.parquet"),
+            schema(names),
+            names.iter().map(|name| (*name).to_string()).collect(),
+        )))
+    };
+    let sales = source(&mut builder, "sales", &["customer", "price"]);
+    let customers = source(&mut builder, "customers", &["id"]);
+    let limits = source(&mut builder, "limits", &["amount"]);
+    let keyed = builder
+        .add_join(
+            sales,
+            customers,
+            JoinSpec::new(
+                JoinType::Inner,
+                vec![JoinKey::new(ColumnRef::input(0, "customer", "customer"), ColumnRef::input(1, "id", "id"))],
+            )
+            .with_output_projection(vec![left_column("customer"), left_column("price")])
+            .with_build_side(JoinSide::Right),
+            schema(&["customer", "price"]),
+        )
+        .unwrap();
+    let largest = AggregateExpr::new(AggregateFunction::Max, Expr::column("amount"), "largest");
+    let largest =
+        builder.add_aggregate(limits, AggregateSpec::new(vec![], vec![largest]), schema(&["largest"])).unwrap();
+    let cross = builder
+        .add_join(
+            keyed,
+            largest,
+            JoinSpec::new(JoinType::Cross, vec![])
+                .with_output_projection(vec![
+                    left_column("customer"),
+                    left_column("price"),
+                    JoinOutputColumn::right(ColumnRef::input(1, "largest", "largest"), "largest"),
+                ])
+                .with_build_side(JoinSide::Right),
+            schema(&["customer", "price", "largest"]),
+        )
+        .unwrap();
+    let projection = builder
+        .add_projection(
+            cross,
+            vec![
+                ProjectionOutput::new(Expr::column("customer"), int64("customer")),
+                ProjectionOutput::new(
+                    Expr::binary(Expr::column("price"), BinaryOp::Add, Expr::column("largest")),
+                    int64("total"),
+                ),
+            ],
+        )
+        .unwrap();
+    let sum = AggregateExpr::new(AggregateFunction::Sum, Expr::column("total"), "total");
+    let aggregate = builder
+        .add_aggregate(
+            projection,
+            AggregateSpec::new(vec![Expr::column("customer")], vec![sum]),
+            schema(&["customer", "total"]),
+        )
+        .unwrap();
+    let plan = builder.finish_with_host_sink(aggregate).unwrap();
+
+    let decision = admit_default(&plan).expect("admission should not error");
+    let pipeline = decision.admission().expect("the plan is admitted").pipeline();
+    let forms = pipeline
+        .tasks()
+        .iter()
+        .filter(|task| task.kind() == PipelineTaskKind::JoinMaterialize)
+        .map(|task| {
+            let output = pipeline.resources().iter().find(|resource| resource.producer() == task.id());
+            output.expect("join output").data_form()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(forms, [ResidentDataForm::FrameStream; 2]);
+}
+
 /// A row-number window over a literal source, ordered by `value` when `order_by`.
 fn literal_row_number_plan(order_by: bool) -> QueryPlan {
     let input_schema = Arc::new(Schema::new(vec![Field::new("value", DataType::Int32, false)]));

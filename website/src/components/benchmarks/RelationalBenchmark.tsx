@@ -14,16 +14,17 @@ import {
 } from 'recharts';
 import Tabs from '@theme/Tabs';
 import TabItem from '@theme/TabItem';
-import {tpchBenchmark, type TpchBenchmarkRow, type TpchMemoryLimit} from '@site/src/data/tpchBenchmark';
+import type {TpchBenchmarkRow, TpchMemoryLimit} from '@site/src/data/tpchBenchmark';
 import {
   bytesPerGiB,
   formatGiB,
   formatNumber,
+  geometricMeanSpeedup,
   tooltipContentStyle,
   tooltipCursorStyle,
 } from './benchmarkChartUtils';
 import styles from './benchmarks.module.css';
-import ui from './TpchBenchmark.module.css';
+import ui from './RelationalBenchmark.module.css';
 
 const colorCpu = '#0071C5';
 const colorGpu = '#76B900';
@@ -31,12 +32,54 @@ const colorSpeedup = '#10b981';
 const colorMemory = '#6366f1';
 const colorMemoryLimited = '#f59e0b';
 
-type Dataset = (typeof tpchBenchmark)['datasets'][number];
+type ComparedRow = Pick<TpchBenchmarkRow,
+  'queryId' | 'cpuMs' | 'gpuMs' | 'speedup' | 'cpuPlanningMs' | 'gpuPlanningMs' | 'peakGpuMemoryBytes' | 'rowGroupsSelected'>;
+
+// The CPU fields are null when the query reached the memory or time limit of the CPU path.
+type CpuField = 'cpuMs' | 'speedup' | 'cpuPlanningMs';
+type Row = Omit<ComparedRow, CpuField> & {readonly [K in CpuField]: number | null} & {readonly cpuFailureCode?: string | null};
+
+type Dataset = {
+  readonly id: string;
+  readonly label: string;
+  readonly pageCache: {readonly residentFractionBefore: number; readonly residentFractionAfter: number};
+  readonly summary: {
+    readonly cpuTotalMs: number;
+    readonly gpuTotalMs: number;
+    readonly speedup: number;
+    readonly cpuPlanningShare: number;
+    readonly gpuPlanningShare: number;
+    readonly maxPeakGpuMemoryBytes: number;
+  };
+  readonly rows: readonly Row[];
+  readonly memoryLimits: readonly TpchMemoryLimit[];
+};
+
+type Config = {readonly warmups: number; readonly iterations: number; readonly cpuMemoryLimitBytes?: number; readonly queryTimeoutSeconds?: number};
+
+// The data files of the TPC-H and TPC-DS generators.
+type Benchmark = {readonly config: Config; readonly datasets: readonly Dataset[]};
+
 type ViewState<T> = [T, (value: T) => void];
 type MemoryRuns = {
   limits: readonly TpchMemoryLimit[];
   smallest: TpchMemoryLimit;
 };
+
+function isCompared(row: Row): row is ComparedRow {
+  return row.cpuMs != null;
+}
+
+function timedOut(row: Row): boolean {
+  return row.cpuFailureCode === 'query_timeout';
+}
+
+function cpuTime(row: Row): string {
+  if (isCompared(row)) {
+    return formatMs(row.cpuMs);
+  }
+  return timedOut(row) ? 'Timeout' : 'Over limit';
+}
 
 function formatMs(value: number): string {
   return Math.abs(value) >= 1000 ? `${(value / 1000).toFixed(2)}s` : `${value.toFixed(0)}ms`;
@@ -80,10 +123,12 @@ function QueryChart({label, data, tooltip, children}: {
   tooltip: (index: number) => React.ReactNode;
   children: React.ReactNode;
 }): React.ReactElement {
+  // Room for a pair of bars and a label per query; 46rem is the minimum in the stylesheet.
+  const trackRem = data.length * 1.75;
   return (
     <div className={ui.plot}>
       <div className={clsx(styles.chartScroll, 'thin-scrollbar')} role="region" aria-label={label} tabIndex={0}>
-        <div className={clsx(styles.chart, styles.chartScrollTrack, ui.track)}>
+        <div className={clsx(styles.chart, styles.chartScrollTrack, ui.track)} style={{width: `max(100%, ${trackRem}rem)`}}>
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={data} margin={{top: 22, right: 14, left: 0, bottom: 0}} barGap={3}>
               <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="var(--ifm-color-emphasis-300)" />
@@ -106,29 +151,32 @@ function QueryChart({label, data, tooltip, children}: {
           </ResponsiveContainer>
         </div>
       </div>
-      <div className={ui.scrollHint}>Scroll horizontally to see all {data.length} queries.</div>
+      <div className={clsx(ui.scrollHint, trackRem > 46 && ui.alwaysScrolls)}>Scroll horizontally to see all {data.length} queries.</div>
     </div>
   );
 }
 
-function Times({row}: {row: TpchBenchmarkRow}): React.ReactElement {
+function Times({row}: {row: Row}): React.ReactElement {
   return (
     <>
-      <Series color={colorCpu}>CPU</Series><b>{formatMs(row.cpuMs)}</b>
+      <Series color={colorCpu}>CPU</Series><b>{cpuTime(row)}</b>
       <Series color={colorGpu}>GPU</Series><b>{formatMs(row.gpuMs)}</b>
-      <span>Speedup</span><b>{ratio(row.speedup)}</b>
-      <span>Time saved</span><b>{formatMs(row.cpuMs - row.gpuMs)}</b>
+      {isCompared(row) && (
+        <>
+          <span>Speedup</span><b>{ratio(row.speedup)}</b>
+          <span>Time saved</span><b>{formatMs(row.cpuMs - row.gpuMs)}</b>
+        </>
+      )}
     </>
   );
 }
 
-function Runtime({dataset, scale}: {dataset: Dataset; scale: ViewState<boolean>}): React.ReactElement {
+function Runtime({dataset, config, scale}: {dataset: Dataset; config: Config; scale: ViewState<boolean>}): React.ReactElement {
   const [log] = scale;
   const {rows, pageCache} = dataset;
-  const {config} = tpchBenchmark;
-  const times = rows.flatMap((row) => [row.cpuMs, row.gpuMs]);
+  const times = rows.flatMap((row) => row.cpuMs == null ? [row.gpuMs] : [row.cpuMs, row.gpuMs]);
   const max = Math.max(...times);
-  const step = max > 10000 ? 5000 : 1000;
+  const step = max > 100000 ? 25000 : max > 10000 ? 5000 : 1000;
   const upper = Math.ceil(max / step) * step;
   // Log scales require a positive baseline below the shortest measured time.
   const lower = 10 ** Math.floor(Math.log10(Math.min(...times) / 2));
@@ -160,7 +208,8 @@ function Runtime({dataset, scale}: {dataset: Dataset; scale: ViewState<boolean>}
 
 function Speedup({dataset, order}: {dataset: Dataset; order: ViewState<boolean>}): React.ReactElement {
   const [ranked] = order;
-  const {rows, summary} = dataset;
+  const rows = dataset.rows.filter(isCompared);
+  const mean = geometricMeanSpeedup(rows);
   const sorted = [...rows].sort((a, b) => b.speedup - a.speedup);
   const data = ranked ? sorted : rows;
   const highest = sorted[0];
@@ -169,7 +218,7 @@ function Speedup({dataset, order}: {dataset: Dataset; order: ViewState<boolean>}
     <>
       <div className={ui.toolbar}>
         <div className={ui.key}>
-          <span className={ui.total}>Total CPU / GPU <b>{ratio(summary.speedup)}</b></span>
+          <span className={ui.total}>Geometric mean <b>{ratio(mean)}</b></span>
           <span className={ui.parity}>Equal time <b>1×</b></span>
         </div>
         <Toggle label="Speedup order" options={['Query order', 'Highest speedup']} state={order} />
@@ -178,13 +227,13 @@ function Speedup({dataset, order}: {dataset: Dataset; order: ViewState<boolean>}
         <YAxis width={42} tick={{fontSize: 12}} tickLine={false} axisLine={false} tickFormatter={(n) => `${n}×`} />
         <Bar dataKey="speedup" fill={colorSpeedup} isAnimationActive={false}>
           <LabelList
-            dataKey={(row: TpchBenchmarkRow) =>
+            dataKey={(row: ComparedRow) =>
               row.queryId === highest.queryId || row.queryId === lowest.queryId ? ratio(row.speedup) : ''}
             position="top" fontSize={12} fontWeight={600} fill="var(--ifm-heading-color)"
           />
         </Bar>
         <ReferenceLine y={1} stroke="var(--ifm-font-color-base)" />
-        <ReferenceLine y={summary.speedup} stroke="var(--ifm-color-primary)" strokeDasharray="6 4" strokeWidth={2} />
+        <ReferenceLine y={mean} stroke="var(--ifm-color-primary)" strokeDasharray="6 4" strokeWidth={2} />
       </QueryChart>
       <div className={ui.key}>
         <span>Highest <b>{highest.queryId} · {ratio(highest.speedup)}</b></span>
@@ -336,14 +385,14 @@ type SortKey = (typeof columns)[number][0];
 type Sort = {key: SortKey; ascending: boolean};
 
 function Results({rows, sorting: [sort, setSort]}: {
-  rows: readonly TpchBenchmarkRow[];
+  rows: readonly Row[];
   sorting: ViewState<Sort>;
 }): React.ReactElement {
   const sorted = [...rows].sort((a, b) => {
-    const delta = sort.key === 'queryId' ? a.queryId.localeCompare(b.queryId) : a[sort.key] - b[sort.key];
+    const delta = sort.key === 'queryId' ? a.queryId.localeCompare(b.queryId) : (a[sort.key] ?? Number.MAX_VALUE) - (b[sort.key] ?? Number.MAX_VALUE);
     return sort.ascending ? delta : -delta;
   });
-  const maxSpeedup = Math.max(...rows.map((row) => row.speedup));
+  const maxSpeedup = Math.max(...rows.filter(isCompared).map((row) => row.speedup));
   return (
     <>
       <p className={styles.chartCaption}>
@@ -370,12 +419,16 @@ function Results({rows, sorting: [sort, setSort]}: {
             {sorted.map((row) => (
               <tr key={row.queryId}>
                 <th scope="row">{row.queryId}</th>
-                <td>{formatMs(row.cpuMs)}</td>
+                <td className={clsx(!isCompared(row) && ui.failure)}>{cpuTime(row)}</td>
                 <td>{formatMs(row.gpuMs)}</td>
-                <td className={ui.speed} style={{backgroundSize: `${100 * row.speedup / maxSpeedup}% 70%`}}>
-                  {ratio(row.speedup)}
-                </td>
-                <td>{formatMs(row.cpuPlanningMs)} <span>({percent(row.cpuPlanningMs / row.cpuMs)})</span></td>
+                {isCompared(row) ? (
+                  <>
+                    <td className={ui.speed} style={{backgroundSize: `${100 * row.speedup / maxSpeedup}% 70%`}}>
+                      {ratio(row.speedup)}
+                    </td>
+                    <td>{formatMs(row.cpuPlanningMs)} <span>({percent(row.cpuPlanningMs / row.cpuMs)})</span></td>
+                  </>
+                ) : <><td>–</td><td>–</td></>}
                 <td>{formatMs(row.gpuPlanningMs)} <span>({percent(row.gpuPlanningMs / row.gpuMs)})</span></td>
                 <td>{formatGiB(row.peakGpuMemoryBytes)}</td>
                 <td>{formatNumber(row.rowGroupsSelected)}</td>
@@ -388,72 +441,103 @@ function Results({rows, sorting: [sort, setSort]}: {
   );
 }
 
-function Summary({dataset}: {dataset: Dataset}): React.ReactElement {
-  const {summary, memoryLimits} = dataset;
+function Summary({dataset, config}: {dataset: Dataset; config: Config}): React.ReactElement {
+  const {summary, rows, memoryLimits} = dataset;
+  const failed = rows.filter((row) => !isCompared(row));
+  const ids = (group: readonly Row[]) => group.map((row) => row.queryId).join(', ');
+  const slow = failed.filter(timedOut);
+  const overLimit = failed.filter((row) => !timedOut(row));
   return (
-    <dl className={ui.summary}>
-      <div>
-        <dt>CPU total</dt>
-        <dd>{formatMs(summary.cpuTotalMs)}<small>{percent(summary.cpuPlanningShare)} planning</small></dd>
-      </div>
-      <div>
-        <dt>GPU total</dt>
-        <dd>{formatMs(summary.gpuTotalMs)}<small>{percent(summary.gpuPlanningShare)} planning</small></dd>
-      </div>
-      <div>
-        <dt>Overall speedup</dt>
-        <dd>{ratio(summary.speedup)}<small>CPU / GPU</small></dd>
-      </div>
-      <div>
-        <dt>Peak GPU memory</dt>
-        <dd>{formatGiB(summary.maxPeakGpuMemoryBytes)}<small>{limitLabel(memoryLimits[0])} limit</small></dd>
-      </div>
-    </dl>
+    <>
+      <dl className={ui.summary}>
+        <div>
+          <dt>CPU total</dt>
+          <dd>{formatMs(summary.cpuTotalMs)}<small>{percent(summary.cpuPlanningShare)} planning</small></dd>
+        </div>
+        <div>
+          <dt>GPU total</dt>
+          <dd>{formatMs(summary.gpuTotalMs)}<small>{percent(summary.gpuPlanningShare)} planning</small></dd>
+        </div>
+        <div>
+          <dt>Geometric mean</dt>
+          <dd>{ratio(geometricMeanSpeedup(rows))}<small>CPU / GPU per query</small></dd>
+        </div>
+        <div>
+          <dt>Total time ratio</dt>
+          <dd>{ratio(summary.speedup)}<small>CPU / GPU totals</small></dd>
+        </div>
+        <div>
+          <dt>Peak GPU memory</dt>
+          <dd>{formatGiB(summary.maxPeakGpuMemoryBytes)}<small>{limitLabel(memoryLimits[0])} limit</small></dd>
+        </div>
+      </dl>
+      {failed.length > 0 && (
+        <p className={styles.chartCaption}>
+          Totals, planning shares and ratios cover the {rows.length - failed.length} queries that completed on both paths.
+          {overLimit.length > 0 && ` On the CPU path, ${ids(overLimit)} ran out of the ${config.cpuMemoryLimitBytes! / bytesPerGiB} GiB memory limit.`}
+          {slow.length > 0 && ` On the CPU path, ${ids(slow)} reached the ${config.queryTimeoutSeconds! / 60} minute limit.`}
+        </p>
+      )}
+    </>
   );
 }
 
-export default function TpchBenchmark(): React.ReactElement {
+export default function RelationalBenchmark({suite, logScale = false, benchmark}: {
+  suite: string;
+  /** Opens the runtime chart on a log scale, for suites whose longest query hides the others. */
+  logScale?: boolean;
+  benchmark: Benchmark;
+}): React.ReactElement {
+  const {config, datasets} = benchmark;
   const compact = useWindowSize() === 'mobile';
+  const tabGroup = suite.toLowerCase();
   // Keep the same view when comparing scale factors or revisiting a chart.
-  const scale = useState(false);
+  const scale = useState(logScale);
   const order = useState(false);
   const unit = useState(false);
   const sorting = useState<Sort>({key: 'queryId', ascending: true});
 
+  const panel = (dataset: Dataset) => {
+    const {rows, memoryLimits} = dataset;
+    const smallest = memoryLimits.filter((limit) => limit.completedCount === rows.length).at(-1)!;
+    return (
+      <div className={clsx(styles.benchmark, ui.benchmark)}>
+        <Summary dataset={dataset} config={config} />
+        <section
+          className={clsx(styles.chartCard, styles.tabChartCard, ui.card)}
+          aria-label={`${suite} ${dataset.label} benchmarks`}>
+          <Tabs lazy className={clsx(styles.chartTabs, ui.tabs)} groupId={`${tabGroup}-chart-tabs`} queryString={false}>
+            <TabItem value="runtime" label={compact ? 'Runtime' : 'Per-query runtime'} default>
+              <Runtime dataset={dataset} config={config} scale={scale} />
+            </TabItem>
+            <TabItem value="speedup" label="Speedup">
+              <Speedup dataset={dataset} order={order} />
+            </TabItem>
+            <TabItem value="memory" label={compact ? 'Memory' : 'Memory pressure'}>
+              <MemoryPressure limits={memoryLimits} smallest={smallest} unit={unit} />
+            </TabItem>
+            <TabItem value="limits" label={compact ? 'Limits' : 'Memory limits'}>
+              <MemoryLimitTable limits={memoryLimits} smallest={smallest} />
+            </TabItem>
+            <TabItem value="results" label={compact ? 'Results' : 'Per-query results'}>
+              <Results rows={rows} sorting={sorting} />
+            </TabItem>
+          </Tabs>
+        </section>
+      </div>
+    );
+  };
+
+  if (datasets.length === 1) {
+    return panel(datasets[0]);
+  }
   return (
-    <Tabs lazy groupId="tpch-dataset-tabs" queryString={false}>
-      {tpchBenchmark.datasets.map((dataset) => {
-        const {rows, memoryLimits} = dataset;
-        const smallest = memoryLimits.filter((limit) => limit.completedCount === rows.length).at(-1)!;
-        return (
-          <TabItem key={dataset.id} value={dataset.id} label={dataset.label}>
-            <div className={clsx(styles.benchmark, ui.benchmark)}>
-              <Summary dataset={dataset} />
-              <section
-                className={clsx(styles.chartCard, styles.tabChartCard, ui.card)}
-                aria-label={`TPC-H ${dataset.label} benchmarks`}>
-                <Tabs lazy className={clsx(styles.chartTabs, ui.tabs)} groupId="tpch-chart-tabs" queryString={false}>
-                  <TabItem value="runtime" label={compact ? 'Runtime' : 'Per-query runtime'} default>
-                    <Runtime dataset={dataset} scale={scale} />
-                  </TabItem>
-                  <TabItem value="speedup" label="Speedup">
-                    <Speedup dataset={dataset} order={order} />
-                  </TabItem>
-                  <TabItem value="memory" label={compact ? 'Memory' : 'Memory pressure'}>
-                    <MemoryPressure limits={memoryLimits} smallest={smallest} unit={unit} />
-                  </TabItem>
-                  <TabItem value="limits" label={compact ? 'Limits' : 'Memory limits'}>
-                    <MemoryLimitTable limits={memoryLimits} smallest={smallest} />
-                  </TabItem>
-                  <TabItem value="results" label={compact ? 'Results' : 'Per-query results'}>
-                    <Results rows={rows} sorting={sorting} />
-                  </TabItem>
-                </Tabs>
-              </section>
-            </div>
-          </TabItem>
-        );
-      })}
+    <Tabs lazy groupId={`${tabGroup}-dataset-tabs`} queryString={false}>
+      {datasets.map((dataset) => (
+        <TabItem key={dataset.id} value={dataset.id} label={dataset.label}>
+          {panel(dataset)}
+        </TabItem>
+      ))}
     </Tabs>
   );
 }

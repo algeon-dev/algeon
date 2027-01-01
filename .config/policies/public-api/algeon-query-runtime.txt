@@ -1296,6 +1296,7 @@ impl query_runtime::observability::RuntimeOperatorStageGuard
 pub fn query_runtime::observability::RuntimeOperatorStageGuard::cancel(self)
 pub fn query_runtime::observability::RuntimeOperatorStageGuard::fail(self, &query_planning::error::QueryError)
 pub fn query_runtime::observability::RuntimeOperatorStageGuard::finish(self, core::option::Option<u64>, core::option::Option<u64>)
+pub fn query_runtime::observability::RuntimeOperatorStageGuard::finish_with_input_rows(self, u64, core::option::Option<u64>, core::option::Option<u64>)
 pub fn query_runtime::observability::RuntimeOperatorStageGuard::finish_with_strategy_label(self, impl core::convert::Into<alloc::string::String>, core::option::Option<u64>, core::option::Option<u64>)
 pub fn query_runtime::observability::RuntimeOperatorStageGuard::start(query_runtime::observability::RuntimeObservationHandle, core::option::Option<query_runtime::observability::PlanExecutionId>, core::option::Option<query_runtime::observability::RuntimeSpanId>, query_runtime::observability::RuntimeOperatorStageKind, query_runtime::observability::RuntimeOperatorStageIdentity) -> Self
 impl core::ops::drop::Drop for query_runtime::observability::RuntimeOperatorStageGuard

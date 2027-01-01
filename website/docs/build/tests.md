@@ -238,7 +238,7 @@ root. The commands include GPU locking.
 <details>
 <summary>TPC-DS parity report</summary>
 
-Provide the complete dataset. Set `ALGEON_TPCDS_CPU_TARGET_PARTITIONS` (default 16) and `ALGEON_TPCDS_CPU_BATCH_SIZE` (default 8192) for the CPU baseline.
+Provide the complete dataset. Set `ALGEON_TPCDS_CPU_TARGET_PARTITIONS` (default 16) and `ALGEON_TPCDS_CPU_BATCH_SIZE` (default 8192) for the CPU baseline. `ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES` limits its memory; unset is unlimited. `ALGEON_TPCDS_QUERY_TIMEOUT_SECONDS` stops an execution on either path after that time; unset is unlimited. When the CPU path fails, `ALGEON_TPCDS_PARITY_DUCKDB_BIN` names a DuckDB binary that answers the query, and `duckdb_native_parity_status` compares that answer with the GPU result.
 
 ```bash
 ALGEON_PARQUET_DIR=/path/to/complete/tpcds-sf1 flock /tmp/cudf-gpu.lock cargo run -p bench --all-features --bin native_tpcds_parity_report

@@ -112,6 +112,16 @@ REQUIRED columns, and the generator then writes the manifest with layout
 `sort_keys`. `--no-verify` skips both, so raw output generated with it has no
 manifest. `--parts` output is not one file per table and fails verification.
 
+### TPC-DS files as tpcgen-cli writes them
+
+`tpc-ds/generate.py --variant raw` keeps the `tpcgen-cli` files the same way
+and writes the same manifest. TPC-DS declares only key columns NOT NULL, so
+OPTIONAL columns are allowed. The website's TPC-DS benchmark uses this layout:
+
+```bash
+fixture/tpc-ds/generate.py --scale 100 --variant raw --row-group-bytes 134217728 --out "$ALGEON_FIXTURE_ROOT/tpcds/sf100/parquet" --force
+```
+
 ### TPC-H Spark writer
 
 TPC-H files are written by Spark 4.0.1 (parquet-java 1.15.2) in local mode.

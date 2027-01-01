@@ -96,6 +96,10 @@ fn keyless_cases() {
             "bounded_joins::root_joins::keyless::bounded_native_query_null_extends_keyless_predicate_free_full_join_when_left_is_empty",
             bounded_native_query_null_extends_keyless_predicate_free_full_join_when_left_is_empty,
         ),
+        (
+            "bounded_joins::root_joins::keyless::a_keyless_join_over_a_source_without_row_groups_keeps_its_schema",
+            a_keyless_join_over_a_source_without_row_groups_keeps_its_schema,
+        ),
     ]);
 }
 
@@ -387,6 +391,55 @@ fn bounded_native_query_null_extends_keyless_predicate_free_full_join_when_left_
     categories.sort();
     assert_eq!(categories, vec!["four".to_string(), "three".to_string(), "two".to_string()]);
 
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A left source with no row group to read gives a cross join and a keyless left join an empty
+/// output with the declared columns.
+fn a_keyless_join_over_a_source_without_row_groups_keeps_its_schema() {
+    let runtime = backend_runtime();
+    let dir = unique_temp_dir("query-engine-bounded-keyless-no-row-groups");
+    let left_path = dir.join("lineitem.parquet");
+    let right_path = dir.join("orders.parquet");
+    let left_schema = write_join_left_parquet(&runtime, &left_path);
+    let right_schema = write_join_right_parquet(&runtime, &right_path);
+    for join_type in [JoinType::Cross, JoinType::Left] {
+        let output_schema = Arc::new(Schema::new(vec![
+            Field::new("qty", DataType::Int32, false),
+            Field::new("category", DataType::Utf8, true),
+        ]));
+        let mut builder = QueryPlanBuilder::new();
+        let left = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::from_files(
+            vec![LocalParquetFile::new(&left_path).with_row_groups(vec![])],
+            Arc::clone(&left_schema),
+            vec!["qty".to_string()],
+        )));
+        let right =
+            builder.add_source(SourceNode::LocalParquet(join_right_source(&right_path, &right_schema, &["category"])));
+        let join = builder
+            .add_join(
+                left,
+                right,
+                JoinSpec::new(join_type.clone(), vec![])
+                    .with_output_projection(vec![
+                        JoinOutputColumn::left(ColumnRef::input(0, "qty", "qty"), "qty"),
+                        JoinOutputColumn::right(ColumnRef::input(1, "category", "category"), "category"),
+                    ])
+                    .with_build_side(JoinSide::Right),
+                output_schema,
+            )
+            .unwrap();
+        let plan = builder.finish_with_host_sink(join).unwrap();
+
+        let context = bounded_join_execution_context(&runtime);
+        let result = execute_query_plan(&context, &plan).unwrap();
+        let QueryOutput::HostArrow(batch) = result.output() else {
+            panic!("host sink should materialize one RecordBatch");
+        };
+        assert_eq!(batch.num_rows(), 0, "{join_type}");
+        let types = batch.schema().fields().iter().map(|field| field.data_type().clone()).collect::<Vec<_>>();
+        assert_eq!(types, [DataType::Int32, DataType::Utf8], "{join_type}");
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 

@@ -1,12 +1,13 @@
-//! A query domain whose grant admits an allocation that the async pool cannot
-//! map until frees ordered on another stream complete. The target occupies
-//! most of the device, so it runs alone.
+//! Allocations from the async pool while a block's free is still pending on
+//! another stream. One test occupies most of the device, so the target runs
+//! alone.
 
 use std::{
     ffi::c_void,
-    sync::{Arc, Condvar, Mutex},
+    hint,
+    sync::{Arc, Barrier, Condvar, Mutex},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cudf::{
@@ -109,4 +110,64 @@ fn admitted_allocation_waits_for_frees_pending_on_another_stream() {
     drop(wide);
     drop(blocks);
     freeing.synchronize().unwrap();
+}
+
+/// The driver can hand `next` the owner's block when the record on `relay`
+/// overlaps the wait on `relay`, unless the two calls are serialized.
+#[test]
+fn overlapping_event_record_and_wait_do_not_hand_over_a_block_in_use() {
+    const BLOCK: usize = 4096;
+    const RUN: Duration = Duration::from_secs(3);
+    // `next` completes within this time unless it is ordered after the owner.
+    const SETTLE: Duration = Duration::from_micros(200);
+    let device = DeviceId::current().unwrap();
+    let manager = DeviceMemoryManager::install(device, InstallSpec::default()).unwrap().0;
+    let lane = || Runtime::builder().with_device(device).with_memory_resource(manager.resource().clone()).build();
+    let (owner, relay, next) = (lane().unwrap(), lane().unwrap(), lane().unwrap());
+
+    let started = Instant::now();
+    let (mut rounds, mut reused) = (0_u32, 0_u32);
+    while started.elapsed() < RUN {
+        rounds += 1;
+        let gate = Arc::new(StreamGate::default());
+        let block = owner.device_buffer(BLOCK).unwrap();
+        let address = block.as_ptr().unwrap();
+        hold_stream(&owner, &gate);
+        drop(block);
+        let freed = owner.stream().record_completion_event().unwrap();
+
+        let start = Barrier::new(2);
+        let recorded = thread::scope(|scope| {
+            let recorder = scope.spawn(|| {
+                start.wait();
+                relay.stream().record_completion_event()
+            });
+            start.wait();
+            // Move the wait across the record, which first creates its event.
+            for _ in 0..rounds % 64 * 32 {
+                hint::spin_loop();
+            }
+            relay.stream().wait_event(&freed).unwrap();
+            recorder.join().unwrap().unwrap()
+        });
+        next.stream().wait_event(&recorded).unwrap();
+
+        let buffer = next.device_buffer(BLOCK).unwrap();
+        let mut in_use = false;
+        if buffer.as_ptr().unwrap() == address {
+            reused += 1;
+            let reached = next.stream().record_completion_event().unwrap();
+            let polled = Instant::now();
+            while !in_use && polled.elapsed() < SETTLE {
+                in_use = reached.is_ready().unwrap();
+            }
+        }
+        gate.release();
+        assert!(!in_use, "round {rounds}: the pool handed over a block while its owner was still running");
+        drop(buffer);
+        for runtime in [&owner, &relay, &next] {
+            runtime.synchronize().unwrap();
+        }
+    }
+    assert!(reused > 0, "no round reused the block, so the test checked nothing");
 }

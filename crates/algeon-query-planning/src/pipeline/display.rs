@@ -8,6 +8,7 @@ use std::fmt;
 
 use crate::pipeline::model::{
     CompiledPipeline, PipelineBarrierId, PipelineEdgeId, PipelineTaskId, ResidentLifetime, ResidentResourceId,
+    SortStrategy,
 };
 
 impl fmt::Display for PipelineTaskId {
@@ -52,7 +53,7 @@ impl fmt::Display for CompiledPipeline {
         writeln!(f, "  tasks:")?;
         for task in self.tasks() {
             let node = task.plan_node().map_or_else(|| "none".to_string(), |node| node.to_string());
-            writeln!(
+            write!(
                 f,
                 "    {} kind={} node={} inputs={} outputs={}",
                 task.id(),
@@ -61,6 +62,10 @@ impl fmt::Display for CompiledPipeline {
                 format_ids(task.input_resources()),
                 format_ids(task.output_resources())
             )?;
+            match task.sort_strategy() {
+                Some(strategy) => writeln!(f, " strategy={}", format_sort_strategy(strategy))?,
+                None => writeln!(f)?,
+            }
         }
 
         writeln!(f, "  edges:")?;
@@ -102,6 +107,18 @@ impl fmt::Display for CompiledPipeline {
 
         let sink = self.sink();
         writeln!(f, "  sink: kind={} input={}", sink.kind().as_str(), sink.input())
+    }
+}
+
+fn format_sort_strategy(strategy: SortStrategy) -> String {
+    match strategy {
+        SortStrategy::FullSort => "full_sort".to_string(),
+        SortStrategy::FusedTopK { limit_task, limit_node } => {
+            format!("fused_topk(limit_task={limit_task},limit_node={limit_node})")
+        },
+        SortStrategy::PartitionRankBound { window_node, function, max_rank } => {
+            format!("partition_rank_bound(window_node={window_node},function={function},max_rank={max_rank})")
+        },
     }
 }
 

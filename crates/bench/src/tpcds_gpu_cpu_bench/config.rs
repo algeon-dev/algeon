@@ -8,8 +8,10 @@ use super::{
     tpcds_native_report_session_config,
 };
 use crate::{
-    gpu_backend::{build_report_gpu_backend, close_report_gpu_backend},
-    report_workload::tpcds::tpcds_tuned_cpu_session_config,
+    gpu_backend::build_report_gpu_backend,
+    report_workload::tpcds::{
+        tpcds_cpu_memory_limit_bytes_from_env, tpcds_cpu_session_context, tpcds_tuned_cpu_session_config,
+    },
 };
 
 const DEFAULT_QUERY_IDS: &[&str] =
@@ -75,14 +77,9 @@ fn env_usize(name: &str, default: usize) -> Result<usize, Box<dyn Error>> {
     }
 }
 
-pub(super) async fn build_runtime(cfg: &BenchConfig) -> Result<BenchRuntime, Box<dyn Error>> {
-    match cfg.engine {
-        Engine::CpuDataFusion => {
-            let session_config = tpcds_tuned_cpu_session_config();
-            let ctx = SessionContext::new_with_config(session_config);
-            register_tpcds_tables_with_native_metadata(&ctx, &cfg.root).await?;
-            Ok(BenchRuntime { execution_ctx: ctx, native_rule_installed: false, backend: None })
-        },
+pub(super) fn build_runtime(cfg: &BenchConfig) -> Result<BenchRuntime, Box<dyn Error>> {
+    let backend = match cfg.engine {
+        Engine::CpuDataFusion => None,
         Engine::NativeGpu => {
             let optimizer_config = cfg
                 .relational_execution
@@ -90,28 +87,26 @@ pub(super) async fn build_runtime(cfg: &BenchConfig) -> Result<BenchRuntime, Box
                     &cfg.native_profile,
                 ))
                 .expect("native GPU benchmark installs the native rule");
-            let backend = build_report_gpu_backend(
+            Some(build_report_gpu_backend(
                 optimizer_config,
                 cfg.native_device_memory_limit,
                 cfg.native_profile.host_spill_limit_bytes,
-            )?;
-            let native = async {
-                let builder =
-                    SessionStateBuilder::new_with_default_features().with_config(tpcds_native_report_session_config());
-                let state = backend.install_on(builder)?.build();
-                let ctx = SessionContext::new_with_state(state);
-                register_tpcds_tables_with_native_metadata(&ctx, &cfg.root).await?;
-                Ok(ctx)
-            }
-            .await;
-            let ctx = match native {
-                Ok(native) => native,
-                Err(error) => {
-                    let _ = close_report_gpu_backend(backend);
-                    return Err(error);
-                },
-            };
-            Ok(BenchRuntime { execution_ctx: ctx, native_rule_installed: true, backend: Some(backend) })
+            )?)
         },
-    }
+    };
+    Ok(BenchRuntime { root: cfg.root.clone(), backend })
+}
+
+/// A new session of the measured engine with the TPC-DS tables registered.
+pub(super) async fn build_session(runtime: &BenchRuntime) -> Result<SessionContext, Box<dyn Error>> {
+    let ctx = match &runtime.backend {
+        None => tpcds_cpu_session_context(tpcds_tuned_cpu_session_config(), tpcds_cpu_memory_limit_bytes_from_env())?,
+        Some(backend) => {
+            let builder =
+                SessionStateBuilder::new_with_default_features().with_config(tpcds_native_report_session_config());
+            SessionContext::new_with_state(backend.install_on(builder)?.build())
+        },
+    };
+    register_tpcds_tables_with_native_metadata(&ctx, &runtime.root).await?;
+    Ok(ctx)
 }

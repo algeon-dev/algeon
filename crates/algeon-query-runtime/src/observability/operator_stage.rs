@@ -240,6 +240,14 @@ impl RuntimeOperatorStageGuard {
         self.terminal_recorded = true;
     }
 
+    /// Records successful completion of a stage that pulled its input, whose
+    /// row count is known only at the end.
+    pub fn finish_with_input_rows(mut self, input_rows: u64, output_rows: Option<u64>, output_bytes: Option<u64>) {
+        self.identity = self.identity.clone().with_input_rows(input_rows);
+        self.record(RuntimeOperatorStageState::Finished, output_rows, output_bytes);
+        self.terminal_recorded = true;
+    }
+
     /// Records structured failure or cancellation from a native error.
     pub fn fail(mut self, error: &QueryError) {
         let state = if error.code() == QueryErrorCode::Cancelled {

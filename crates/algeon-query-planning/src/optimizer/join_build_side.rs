@@ -1,7 +1,9 @@
 //! Join build-side selection.
 //!
-//! The rule matches a keyed inner, left-semi or left-anti join with no reusable
-//! build artifact that a native executor can run with either input as the build.
+//! The rule matches a keyed inner, left-semi or left-anti join, or a cross join,
+//! with no reusable build artifact that a native executor can run with either
+//! input as the build. A cross join keeps its build resident and streams the
+//! other input.
 //! In the rewrite, `build_side` is set to the input the evidence says is smaller;
 //! the node, its keys and its output projection are otherwise unchanged, so the
 //! edit is in place and every route and advisory survives. As a precondition,
@@ -296,13 +298,16 @@ pub(crate) fn optimize_join_build_side_selection(
     Ok(JoinBuildSideSelectionResult { plan: plan.rewrite(RewrittenNodes::in_place(nodes, root))?, change, diagnostics })
 }
 
-/// Keyed inner, semi, and anti joins whose build side no reusable artifact
-/// fixes are candidates when a native executor runs either direction.
+/// Keyed inner, semi, and anti joins and cross joins whose build side no
+/// reusable artifact fixes are candidates when a native executor runs either
+/// direction.
 fn join_build_side_selection_supported(node_id: NodeId, join: &JoinNode, inputs: &[&Schema]) -> bool {
-    if join.spec.keys.is_empty()
-        || join.spec.build_artifact_id.is_some()
-        || !matches!(join.spec.join_type, JoinType::Inner | JoinType::LeftSemi | JoinType::LeftAnti { .. })
-    {
+    let candidate = match join.spec.join_type {
+        JoinType::Inner | JoinType::LeftSemi | JoinType::LeftAnti { .. } => !join.spec.keys.is_empty(),
+        JoinType::Cross => join.spec.keys.is_empty() && join.spec.residual_predicate.is_none(),
+        JoinType::Left | JoinType::Full | JoinType::LeftMark { .. } => false,
+    };
+    if !candidate || join.spec.build_artifact_id.is_some() {
         return false;
     }
     [JoinSide::Left, JoinSide::Right].into_iter().all(|build_side| {

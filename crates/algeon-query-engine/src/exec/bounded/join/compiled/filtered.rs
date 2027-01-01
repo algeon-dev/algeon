@@ -3,7 +3,8 @@
 //! The strategy runs a keyed join without a residual predicate whose output is left columns only
 //! (plus a Boolean mark column for a mark join), with the right side as the build side. Each left
 //! row is tested for membership of its key in the right key set. The right side is therefore
-//! reduced to its distinct keys first.
+//! reduced to its distinct keys first. A streamed right side is reduced while it arrives
+//! (`FilteredJoinBuildAccumulator`), so it may have more rows than one cuDF column holds.
 //!
 //! The cuDF primitive is the filtered join. `build_filtered_join` creates a reusable object over
 //! the deduplicated right keys; its device size is `hash_table_bytes`. Each probe chunk calls
@@ -27,21 +28,26 @@
 
 use std::time::Instant;
 
+use query_planning::backend::BackendCapabilities;
 use query_runtime::metrics::{JoinOperatorMetrics, OperatorMetrics};
 
 use super::{
     BoundedCompiledFilteredJoinBuildState, BoundedCompiledFilteredJoinProbeState, BoundedExecutionAttempt,
-    BoundedJoinSideFrame, DropDuplicatesOptions, DuplicateKeepOption, Exec, ExecutionMetrics, GpuDataFrame,
-    GpuFilteredJoinBuildHandle, JoinNode, JoinSide, JoinType, NodeId, ResidentGpuFrame, Result,
-    attach_budget_token_failure_facts, cudf_query_error, execution_budget_token_for_boundary, join_index_error,
-    lower_null_equality, materialize_left_only_join_output_projection, materialize_mark_join_output_projection,
-    null_aware_anti_probe, null_aware_anti_probe_input, observe_device_memory_bytes,
-    prepare_bounded_join_side_input_from_resident_frame, projected_input_columns, release_bounded_join_side_frame,
-    reported_join_output_upper_bound_bytes, validate_executable_join_subset,
+    BoundedJoinSideFrame, BoundedPartitionTargetPolicy, DropDuplicatesOptions, DuplicateKeepOption, Exec,
+    ExecutionMetrics, GpuDataFrame, GpuFilteredJoinBuildHandle, JoinNode, JoinSide, JoinType, NodeId, ResidentGpuFrame,
+    Result, attach_budget_token_failure_facts, concatenate_join_build_input_frames, cudf_query_error,
+    execution_budget_token_for_boundary, hash_join_build_bytes, join_index_error, lower_null_equality,
+    materialize_left_only_join_output_projection, materialize_mark_join_output_projection, null_aware_anti_probe,
+    null_aware_anti_probe_input, observe_device_memory_bytes, prepare_bounded_join_side_input_from_resident_frame,
+    projected_input_columns, release_bounded_join_side_frame, reported_join_output_upper_bound_bytes,
+    validate_executable_join_subset,
 };
-use crate::exec::{
-    bounded::compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource, lanes::AggregateLaneDispatch},
-    join::NullAwareAntiProbe,
+use crate::{
+    exec::{
+        bounded::compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource, lanes::AggregateLaneDispatch},
+        join::NullAwareAntiProbe,
+    },
+    rapids_backend::rapids_backend,
 };
 
 /// Build task: projects the right input to its key columns, deduplicates the keys and builds the
@@ -56,7 +62,113 @@ pub(super) fn execute_compiled_filtered_join_build_from_resident_frame(
     let setup = filtered_join_build_setup(node);
     let build =
         prepare_bounded_join_side_input_from_resident_frame(execution, input, &setup.right_columns, JoinSide::Right)?;
-    build_filtered_join_artifact(execution, node_id, node, setup, build)
+    let (input_rows, input_bytes) = (build.rows, build.bytes);
+    build_filtered_join_artifact(execution, node_id, node, setup, build, input_rows, input_bytes)
+}
+
+/// Right-side keys of a filtered join while its build input streams in.
+///
+/// Chunks stay as they arrive until holding one more would pass `limit_bytes` or `row_limit`. Then
+/// the held chunks are concatenated and reduced to distinct keys. A build whose rows exceed one cuDF
+/// column therefore still runs as long as its distinct keys and one chunk fit in a column. A null
+/// key stays among the distinct keys, so the null-aware decision of `NOT IN` is the same.
+///
+/// `held_bytes` counts the keys and the hash table that reducing them needs, by the estimate the
+/// partitioned hash join uses (`hash_join_build_bytes`).
+pub(super) struct FilteredJoinBuildAccumulator {
+    setup: FilteredJoinBuildSetup,
+    frames: Vec<BoundedJoinSideFrame>,
+    limit_bytes: u64,
+    row_limit: u64,
+    input_rows: u64,
+    input_bytes: u64,
+}
+
+impl FilteredJoinBuildAccumulator {
+    pub(super) fn new(node: &JoinNode, device_budget_bytes: u64) -> Result<Self> {
+        validate_executable_join_subset(node)?;
+        Ok(Self {
+            setup: filtered_join_build_setup(node),
+            frames: Vec::new(),
+            limit_bytes: BoundedPartitionTargetPolicy::default().undecided_join_build_hold_bytes(device_budget_bytes),
+            row_limit: rapids_backend().max_column_elements(),
+            input_rows: 0,
+            input_bytes: 0,
+        })
+    }
+
+    pub(super) fn input_columns(&self) -> &[String] {
+        &self.setup.right_columns
+    }
+
+    fn held_rows(&self) -> u64 {
+        self.frames.iter().map(|frame| frame.rows).sum()
+    }
+
+    fn held_bytes(&self) -> u64 {
+        self.frames.iter().map(|frame| hash_join_build_bytes(frame.rows, frame.bytes)).fold(0, u64::saturating_add)
+    }
+
+    /// Adds one chunk that holds `input_columns`. A failure leaves the held keys complete and
+    /// without this chunk, so the leaf stream can re-read the chunk in smaller pieces.
+    pub(super) fn push(
+        &mut self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        node_id: NodeId,
+        input: BoundedJoinSideFrame,
+    ) -> Result<()> {
+        let bytes = self.held_bytes().saturating_add(hash_join_build_bytes(input.rows, input.bytes));
+        if self.frames.len() > 1 && (bytes > self.limit_bytes || self.held_rows() + input.rows > self.row_limit) {
+            self.reduce(execution, node_id)?;
+        }
+        self.input_rows = self.input_rows.saturating_add(input.rows);
+        self.input_bytes = self.input_bytes.saturating_add(input.bytes);
+        self.frames.push(input);
+        Ok(())
+    }
+
+    /// Replaces the held chunks with one frame of their distinct keys. When the keys barely repeat,
+    /// the byte limit doubles from what is left, so the held keys are not reduced again for every
+    /// chunk.
+    fn reduce(&mut self, execution: &mut BoundedExecutionAttempt<'_>, node_id: NodeId) -> Result<()> {
+        let shared = self
+            .frames
+            .iter()
+            .map(|frame| BoundedJoinSideFrame { frame: frame.frame.clone(), rows: frame.rows, bytes: frame.bytes })
+            .collect();
+        let held = concatenate_filtered_join_build_frames(execution, node_id, shared)?;
+        let distinct = deduplicate_filtered_join_build_keys(execution, node_id, held, &self.setup.right_keys)?;
+        for frame in std::mem::take(&mut self.frames) {
+            release_bounded_join_side_frame(frame);
+        }
+        self.frames.push(distinct);
+        self.limit_bytes = self.limit_bytes.max(self.held_bytes().saturating_mul(2));
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+        node_id: NodeId,
+        node: &JoinNode,
+    ) -> Result<BoundedCompiledFilteredJoinBuildState> {
+        let Self { setup, frames, input_rows, input_bytes, .. } = self;
+        let build = concatenate_filtered_join_build_frames(execution, node_id, frames)?;
+        // The build input was read since the task's start check.
+        execution.check_cancellation("query_engine.bounded.join.build")?;
+        build_filtered_join_artifact(execution, node_id, node, setup, build, input_rows, input_bytes)
+    }
+}
+
+fn concatenate_filtered_join_build_frames(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    node_id: NodeId,
+    frames: Vec<BoundedJoinSideFrame>,
+) -> Result<BoundedJoinSideFrame> {
+    let frame = concatenate_join_build_input_frames(execution, node_id, JoinSide::Right, frames)?;
+    let bytes = frame.device_bytes();
+    let frame = frame.frame.into_frame();
+    Ok(BoundedJoinSideFrame { rows: frame.num_rows() as u64, bytes, frame })
 }
 
 struct FilteredJoinBuildSetup {
@@ -76,8 +188,8 @@ fn filtered_join_build_setup(node: &JoinNode) -> FilteredJoinBuildSetup {
 
 /// Reduces the build frame to distinct keys and builds the filtered join over them.
 ///
-/// The null-aware decision is taken from the build frame before deduplication. The row counts and
-/// bytes in the state are those of the input before deduplication. `timer` starts once the filtered
+/// The null-aware decision is taken from the build frame. `input_build_rows` and
+/// `input_build_bytes` describe the build input before any deduplication. `timer` starts once the filtered
 /// join exists, and the single-probe materialize stage charges the time elapsed since then as
 /// operator time, which includes the time the state waited between tasks. A failure drops the build
 /// frame with this call's scope.
@@ -87,10 +199,10 @@ fn build_filtered_join_artifact(
     node: &JoinNode,
     setup: FilteredJoinBuildSetup,
     build: BoundedJoinSideFrame,
+    input_build_rows: u64,
+    input_build_bytes: u64,
 ) -> Result<BoundedCompiledFilteredJoinBuildState> {
     let FilteredJoinBuildSetup { left_keys, right_keys, left_columns, .. } = setup;
-    let input_build_rows = build.rows;
-    let input_build_bytes = build.bytes;
     let null_aware_probe = null_aware_anti_probe(node, &build.frame, &right_keys)?;
     let build = deduplicate_filtered_join_build_keys(execution, node_id, build, &right_keys)?;
     let exec_runtime = execution.context().runtime()?;
@@ -729,4 +841,56 @@ fn serial_filtered_probe_frames(
         )?);
     }
     Ok(outputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::{array::Int64Array, record_batch::RecordBatch};
+    use query_planning::{
+        expr::ColumnRef,
+        plan::{JoinKey, JoinOutputColumn, JoinSpec},
+    };
+
+    use super::*;
+    use crate::exec::bounded::join::cap_fixture::{CapFixture, upload};
+
+    const CHUNK_ROWS: u64 = 4096;
+    const CHUNK_KEYS: u64 = 10;
+
+    /// Five chunks hold more rows than the row limit allows in one frame. The build keeps their
+    /// distinct keys with the null key, so `NOT IN` still finds no qualifying row.
+    #[test]
+    fn build_with_more_rows_than_one_column_holds_keeps_its_distinct_keys() {
+        let node = JoinNode {
+            inputs: [NodeId::from_index_for_test(0), NodeId::from_index_for_test(1)],
+            spec: JoinSpec::new(
+                JoinType::LeftAnti { null_aware: true },
+                vec![JoinKey::new(ColumnRef::input(0, "k", "k"), ColumnRef::input(1, "k", "k"))],
+            )
+            .with_build_side(JoinSide::Right)
+            .with_output_projection(vec![JoinOutputColumn::left(ColumnRef::input(0, "k", "k"), "k")]),
+        };
+        let node_id = NodeId::from_index_for_test(2);
+        let fixture = CapFixture::new(64 << 20, "filtered_join_build_tests");
+        let mut execution = fixture.attempt();
+        let mut build = FilteredJoinBuildAccumulator::new(&node, u64::MAX).expect("filtered join accumulator");
+        build.row_limit = 2 * CHUNK_ROWS;
+        for chunk in 0..5 {
+            let keys = (0..CHUNK_ROWS)
+                .map(|row| (chunk > 0 || row > 0).then_some((chunk * CHUNK_KEYS + row % CHUNK_KEYS) as i64))
+                .collect::<Int64Array>();
+            let keys = RecordBatch::try_from_iter([("k", Arc::new(keys) as _)]).expect("key batch");
+            let input = upload(&execution, &keys);
+            let bytes = input.device_bytes();
+            let input = BoundedJoinSideFrame { frame: input.frame.into_frame(), rows: CHUNK_ROWS, bytes };
+            build.push(&mut execution, node_id, input).expect("chunk accepted");
+            assert!(build.held_rows() <= build.row_limit, "held {} rows", build.held_rows());
+        }
+        let state = build.finish(&mut execution, node_id, &node).expect("filtered join build");
+        assert_eq!(state.build.rows, 5 * CHUNK_KEYS + 1);
+        assert_eq!(state.input_build_rows, 5 * CHUNK_ROWS);
+        assert!(matches!(state.null_aware_probe, NullAwareAntiProbe::Empty));
+    }
 }

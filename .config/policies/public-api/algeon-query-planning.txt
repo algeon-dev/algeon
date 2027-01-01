@@ -171,6 +171,7 @@ pub query_planning::capability::Reason::CompiledPipelineGraphNotConstructible
 pub query_planning::capability::Reason::CompiledPipelineJoinBuildBeforeProbeMissing
 pub query_planning::capability::Reason::CompiledPipelineJoinTaskGroupIncomplete
 pub query_planning::capability::Reason::CompiledPipelineJoinTaskGroupPlanNodeMismatch
+pub query_planning::capability::Reason::CompiledPipelinePartitionRankBoundBindingInvalid
 pub query_planning::capability::Reason::CompiledPipelineRequiresJoinTaskGroup
 pub query_planning::capability::Reason::CompiledPipelineResourceFlowInvalid
 pub query_planning::capability::Reason::CompiledPipelineResourceIdentityInvalid
@@ -1947,6 +1948,10 @@ pub query_planning::pipeline::SortStrategy::FullSort
 pub query_planning::pipeline::SortStrategy::FusedTopK
 pub query_planning::pipeline::SortStrategy::FusedTopK::limit_node: query_planning::plan::NodeId
 pub query_planning::pipeline::SortStrategy::FusedTopK::limit_task: query_planning::pipeline::PipelineTaskId
+pub query_planning::pipeline::SortStrategy::PartitionRankBound
+pub query_planning::pipeline::SortStrategy::PartitionRankBound::function: usize
+pub query_planning::pipeline::SortStrategy::PartitionRankBound::max_rank: u64
+pub query_planning::pipeline::SortStrategy::PartitionRankBound::window_node: query_planning::plan::NodeId
 pub enum query_planning::pipeline::SourceOutput
 pub query_planning::pipeline::SourceOutput::AggregateInputStream
 pub query_planning::pipeline::SourceOutput::AggregateInputStream::adjacent_stages: bool

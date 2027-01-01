@@ -96,6 +96,10 @@ fn partitioned_counted_large_build_cases() {
             bounded_native_query_streams_partitioned_mixed_join_into_grouped_aggregate,
         ),
         (
+            "bounded_joins::root_joins::hash::partitioned::bounded_native_query_cuts_an_expanding_partitioned_mixed_join_into_probe_ranges",
+            bounded_native_query_cuts_an_expanding_partitioned_mixed_join_into_probe_ranges,
+        ),
+        (
             "bounded_joins::root_joins::hash::partitioned::bounded_native_query_executes_q72_shaped_flat_string_hash_prebuild",
             bounded_native_query_executes_q72_shaped_flat_string_hash_prebuild,
         ),
@@ -783,6 +787,87 @@ fn bounded_native_query_streams_partitioned_mixed_join_into_grouped_aggregate() 
     assert_eq!(batch.num_columns(), 2);
     assert_eq!(string_array(batch, 0).iter().collect::<Vec<_>>(), vec![Some("two")]);
     assert_eq!(int64_array(batch, 1).values().as_ref(), &[1]);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// One key with 4.7 million pairs, most of which pass the residual, under a cap that holds the
+/// output but not the gather maps beside it. The join cuts the probe rows before it allocates a
+/// map, so the cap rejects nothing.
+fn bounded_native_query_cuts_an_expanding_partitioned_mixed_join_into_probe_ranges() {
+    const PROBE_ROWS: i64 = 8000;
+    const BUILD_ROWS: i64 = 590;
+    let context = backend_context_with_grant_and_planning_policy(64 << 20, planning_policy_with_large_build_rows(3));
+    let dir = unique_temp_dir("query-engine-bounded-expanding-partitioned-mixed");
+    let mut builder = QueryPlanBuilder::new();
+    let mut add_side = |value: &str, rows: i64| {
+        let path = dir.join(format!("{value}.parquet"));
+        let field = |name: &str| Field::new(name, DataType::Int64, false);
+        let schema = Arc::new(Schema::new(vec![field("k"), field(value)]));
+        let columns: Vec<ArrayRef> =
+            vec![Arc::new(Int64Array::from(vec![7; rows as usize])), Arc::new(Int64Array::from_iter_values(0..rows))];
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
+        write_record_batch_with_row_group_rows(&path, Arc::clone(&schema), batch, rows as usize);
+        let file = LocalParquetFile::new(&path).with_file_size_bytes(fs::metadata(&path).unwrap().len());
+        builder.add_source(SourceNode::LocalParquet(LocalParquetSource::from_files(
+            vec![file],
+            schema,
+            vec!["k".to_string(), value.to_string()],
+        )))
+    };
+    let (probe, build) = (add_side("id", PROBE_ROWS), add_side("v", BUILD_ROWS));
+    let tenfold =
+        Expr::binary(Expr::input_column(1, "v", "v"), BinaryOp::Multiply, Expr::literal(LiteralValue::Int64(10)));
+    let join = builder
+        .add_join(
+            probe,
+            build,
+            JoinSpec::new(
+                JoinType::Inner,
+                vec![JoinKey::new(ColumnRef::input(0, "k", "k"), ColumnRef::input(1, "k", "k"))],
+            )
+            .with_residual_predicate(Expr::binary(Expr::input_column(0, "id", "id"), BinaryOp::Gt, tenfold))
+            .with_output_projection(vec![
+                JoinOutputColumn::left(ColumnRef::input(0, "id", "id"), "id"),
+                JoinOutputColumn::right(ColumnRef::input(1, "v", "v"), "v"),
+            ])
+            .with_build_side(JoinSide::Right),
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int64, false),
+            ])),
+        )
+        .unwrap();
+    let sums = ["id", "v"]
+        .map(|column| AggregateExpr::new(AggregateFunction::Sum, Expr::column(column), format!("{column}_sum")));
+    let aggregate = builder
+        .add_aggregate(
+            join,
+            AggregateSpec::new(vec![], sums.to_vec()),
+            Arc::new(Schema::new(vec![
+                Field::new("id_sum", DataType::Int64, true),
+                Field::new("v_sum", DataType::Int64, true),
+            ])),
+        )
+        .unwrap();
+    let plan = builder.finish_with_host_sink(aggregate).unwrap();
+
+    let result = execute_query_plan(&context, &plan).unwrap();
+    let metrics = result.metrics();
+    let join = metrics.operators.iter().find_map(|operator| operator.join.as_ref()).expect("join metrics");
+    assert_eq!(join.execution_strategy, "bounded_partitioned_mixed_keyed_residual_join");
+    // Build row `v` passes with the probe ids above `10 * v`.
+    let passing_ids = |v: i64| 10 * v + 1..PROBE_ROWS;
+    let rows = (0..BUILD_ROWS).map(|v| passing_ids(v).count() as u64).sum::<u64>();
+    assert_eq!(join.output_rows, rows);
+    assert_eq!(metrics.retry_count, 0);
+    let QueryOutput::HostArrow(batch) = result.output() else {
+        panic!("host sink should materialize one RecordBatch");
+    };
+    let id_sum = (0..BUILD_ROWS).map(|v| passing_ids(v).sum::<i64>()).sum::<i64>();
+    let v_sum = (0..BUILD_ROWS).map(|v| v * passing_ids(v).count() as i64).sum::<i64>();
+    assert_eq!(int64_array(batch, 0).values().as_ref(), &[id_sum]);
+    assert_eq!(int64_array(batch, 1).values().as_ref(), &[v_sum]);
 
     fs::remove_dir_all(dir).unwrap();
 }

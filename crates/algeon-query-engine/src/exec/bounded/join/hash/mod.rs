@@ -27,8 +27,9 @@ use super::{
     GpuDataFrame, GpuHashJoinBuildHandle, Instant, JoinNode, JoinSide, JoinType, NodeId, ResidentGpuFrame, Result,
     RetryFacts, attach_budget_token_failure_facts,
     common::{
-        BoundedJoinSideFrame, JoinSideOutputBound, prepare_bounded_join_side_input_from_resident_frame,
-        projected_output_columns_for_retained_sizing, release_bounded_join_side_frame, sum_bounds,
+        BoundedJoinSideFrame, JoinSideOutputBound, equal_row_ranges, gather_map_fitting_pairs,
+        prepare_bounded_join_side_input_from_resident_frame, projected_output_columns_for_retained_sizing,
+        release_bounded_join_side_frame, replacement_range_count, sum_bounds,
     },
     cudf_query_error, execution_budget_token_for_boundary, join_index_error, lower_null_equality,
     materialize_join_output_projection, observe_device_memory_bytes, probe_side, projected_input_columns, side_metric,
@@ -48,6 +49,7 @@ pub(in crate::exec::bounded) use build::execute_bounded_root_hash_join_build_fro
 pub(in crate::exec::bounded) use materialize::{
     execute_bounded_root_hash_join_materialize, execute_bounded_root_hash_join_materialize_preserving_stream,
 };
+pub(in crate::exec::bounded::join) use probe::RootHashJoinOutputBound;
 pub(in crate::exec::bounded) use probe::{
     execute_bounded_root_hash_join_probe_chunk_stream_from_resident_frame,
     execute_bounded_root_hash_join_probe_from_resident_frame, reusable_hash_join_single_pass_inner_probe_supported,

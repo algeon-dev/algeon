@@ -58,6 +58,33 @@ the join batches probe rows for the remaining partitions and builds a table
 per batch. The [join implementation](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-engine/src/exec/bounded/join.rs)
 chooses the strategy as it counts incoming rows and bytes.
 
+## Can a rank filter shrink the sort? {/* #rank-bounded-sorts */}
+
+A query that keeps the first rows of each group sorts its input, computes a
+rank and filters on it:
+
+```sql
+SELECT * FROM (
+  SELECT category, item, sales,
+         rank() OVER (PARTITION BY category ORDER BY sales DESC) AS rk
+  FROM totals
+) WHERE rk <= 100
+```
+
+When the input arrives in several frames, the sort takes one frame at a time and
+drops the rows whose rank within that frame is already above 100. A row's rank
+in the whole input is never lower than its rank in one frame. The sort then
+merges the remaining rows and applies the bound again. The window and the
+filter run on the result.
+
+`EXPLAIN` shows the bound on the sort, as in `rank_bound=[n14 rank <= 100]`. The
+[accepted queries](../reference/native-sql-support.mdx#windows) are listed with
+the window functions.
+
+`rank` and `dense_rank` keep every row tied at the bound. With many ties, or
+with about as many groups as rows, few rows are dropped and the merge needs as
+much GPU memory as sorting the whole input.
+
 ## Can a join skip rows before it runs? {/* #runtime-dynamic-filters */}
 
 For an inner join against customers in Taiwan, the GPU can use the completed

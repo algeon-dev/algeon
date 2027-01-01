@@ -3,13 +3,13 @@ use std::sync::Arc;
 use query_planning::{
     error::Result,
     pipeline::{AggregatePlan, PipelineTask, ResidentDataForm, ResidentResourceId, SortStrategy, TaskPhysical},
-    plan::{PlanNode, QueryPlan},
+    plan::{NodeId, PlanNode, QueryPlan},
 };
 
 use super::{CompiledGpuResource, CompiledGpuTaskExecutor, CompiledPipelineState};
 use crate::exec::{
     bounded::{
-        BoundedUnaryStage, SourceAggregateTopK,
+        BoundedUnaryStage, RankBound, SourceAggregateTopK,
         compiled::{
             GroupKeyState,
             helpers::{
@@ -22,6 +22,7 @@ use crate::exec::{
         execute_compiled_bounded_aggregate_from_source_stream, execute_compiled_bounded_aggregate_from_source_streams,
         execute_compiled_bounded_aggregate_from_stream, execute_final_sort_node_from_committed_with_retry,
         execute_final_sort_node_from_frame_with_retry, execute_final_sort_node_from_stream_with_retry,
+        execute_rank_bound_sort_from_stream_with_retry,
     },
     operators::execute_window,
 };
@@ -208,12 +209,50 @@ impl CompiledGpuTaskExecutor<'_> {
             return Ok(vec![(output, CompiledGpuResource::frame_with_applied_limit(frame, limit_node_id))]);
         }
 
-        let input_frame = self.take_frame_input(task, state, input)?;
-        let frame =
-            execute_final_sort_node_from_frame_with_retry(&mut self.execution, node_id, &sort, input_frame.frame)
-                .map_err(|error| attach_task_facts(error, task, node_id))?;
+        let frame = match (self.take_task_input(task, state, input)?, task.sort_strategy()) {
+            // Without a stream to reduce, the bounded sort is a full sort: the window and the
+            // filter above drop the same rows.
+            (CompiledGpuResourcePayload::ResidentFrame { frame: input_frame, .. }, _) => {
+                execute_final_sort_node_from_frame_with_retry(&mut self.execution, node_id, &sort, input_frame.frame)
+            },
+            (
+                CompiledGpuResourcePayload::ResidentFrameStream(stream),
+                Some(SortStrategy::PartitionRankBound { window_node, function, max_rank }),
+            ) => match compiled_rank_bound(self.plan, task, window_node, function, max_rank) {
+                Ok(bound) => {
+                    execute_rank_bound_sort_from_stream_with_retry(&mut self.execution, node_id, &sort, &bound, stream)
+                },
+                Err(error) => {
+                    stream.release_all(&mut self.execution);
+                    Err(error)
+                },
+            },
+            (payload, _) => Err(self.reject_task_input(task, input, payload)?),
+        }
+        .map_err(|error| attach_task_facts(error, task, node_id))?;
         Ok(vec![(output, CompiledGpuResource::new(frame))])
     }
+}
+
+/// Resolves the rank bound of a compiled sort against its window. The sort emits its input's
+/// columns, so the window's input schema is the schema of the rows the bound reduces.
+fn compiled_rank_bound(
+    plan: &QueryPlan,
+    task: &PipelineTask,
+    window_node: NodeId,
+    function: usize,
+    max_rank: u64,
+) -> Result<RankBound> {
+    let window = plan.node(window_node).and_then(|node| match &node.kind {
+        PlanNode::Window(window) => Some((window, plan.node(window.input)?.output_schema())),
+        _ => None,
+    });
+    let Some((window, input_schema)) = window else {
+        return Err(invalid("compiled rank-bounded sort references a missing window")
+            .with_fact("compiled_task_id", task.id())
+            .with_fact("plan_node_id", window_node));
+    };
+    RankBound::new(window, function, max_rank, input_schema)
 }
 
 /// Resolves the top-k the compiled aggregate plan fused into plan nodes.

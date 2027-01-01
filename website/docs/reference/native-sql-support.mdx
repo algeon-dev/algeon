@@ -272,6 +272,13 @@ Each of these aggregates accepts a `FILTER` clause. Other frames and
 - `rank`, `dense_rank` and `row_number` stay on DataFusion when a filter fixes
   an `ORDER BY` key to one value, as in `ORDER BY i` under `WHERE i = 1`.
   DataFusion leaves that key out of the sort.
+- A filter on `rank`, `dense_rank` or `row_number` can
+  [reduce the sort](../design/gpu-execution.mdx#rank-bounded-sorts) below the
+  window. It must compare the rank with an integer literal by `<=`, `<` or `=`,
+  alone or joined to other conditions by `AND`. The `OVER` clause needs an
+  `ORDER BY`, and window functions computed over the same sort must all be
+  ranking functions. An expression that can fail, such as an integer division,
+  in the filter or between the window and the filter keeps the full sort.
 
 ## Sources
 

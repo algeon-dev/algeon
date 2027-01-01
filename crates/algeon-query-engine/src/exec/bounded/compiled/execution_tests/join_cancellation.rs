@@ -14,7 +14,7 @@ use crate::exec::{
     ExecutionMetrics,
     bounded::{
         BoundedCompiledJoinMaterializeOutput, BoundedExecutionAttempt, BoundedJoinBuildInputStream, GpuDataFrame,
-        JoinOutputConsumer, ResidentGpuFrame,
+        JoinBuildInputMode, JoinOutputConsumer, ResidentGpuFrame,
         attempt::cancel_at_checkpoint,
         compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource},
         consume_bounded_join_build_input_stream, execute_bounded_compiled_join_build_from_resident_frame,
@@ -65,18 +65,21 @@ fn upload(execution: &BoundedExecutionAttempt<'_>, batch: &RecordBatch) -> Resul
     Ok(ResidentGpuFrame::with_device_bytes(frame, bytes))
 }
 
+/// A join on `k` that builds its right side and outputs the left columns, or a cross join that also
+/// outputs a right column.
 fn join_node(join_type: JoinType) -> JoinNode {
+    let mut keys = vec![JoinKey::new(ColumnRef::input(0, "k", "k"), ColumnRef::input(1, "k", "k"))];
+    let mut output = vec![
+        JoinOutputColumn::left(ColumnRef::input(0, "k", "k"), "k"),
+        JoinOutputColumn::left(ColumnRef::input(0, "v", "v"), "v"),
+    ];
+    if join_type == JoinType::Cross {
+        keys.clear();
+        output.push(JoinOutputColumn::right(ColumnRef::input(1, "v", "v"), "right_v"));
+    }
     JoinNode {
         inputs: [NodeId::from_index_for_test(0), NodeId::from_index_for_test(1)],
-        spec: JoinSpec::new(
-            join_type,
-            vec![JoinKey::new(ColumnRef::input(0, "k", "k"), ColumnRef::input(1, "k", "k"))],
-        )
-        .with_build_side(JoinSide::Right)
-        .with_output_projection(vec![
-            JoinOutputColumn::left(ColumnRef::input(0, "k", "k"), "k"),
-            JoinOutputColumn::left(ColumnRef::input(0, "v", "v"), "v"),
-        ]),
+        spec: JoinSpec::new(join_type, keys).with_build_side(JoinSide::Right).with_output_projection(output),
     }
 }
 
@@ -187,7 +190,8 @@ fn assert_partitioned_probe_stops(operation: &'static str, keeps_tables: bool) {
 }
 
 /// Builds the join's right side from one frame, probes it with a stream that cancels on pull
-/// `cancel_at`, and asserts that one output per earlier pull arrived before the stop.
+/// `cancel_at`, and asserts that one output per earlier pull arrived before the stop. A cross join
+/// builds one row, so each output has the rows of its probe frame.
 fn assert_probe_stops(
     join_type: JoinType,
     strategy: JoinStrategy,
@@ -197,8 +201,9 @@ fn assert_probe_stops(
 ) {
     let node = join_node(join_type);
     let node_id = NodeId::from_index_for_test(2);
+    let build_rows = if strategy == JoinStrategy::ProjectedCross { 1 } else { FRAME_ROWS as usize };
     assert_join_stops(operation, |execution| {
-        let build_input = upload(execution, &key_value_batch())?;
+        let build_input = upload(execution, &key_value_batch().slice(0, build_rows))?;
         let build = execute_bounded_compiled_join_build_from_resident_frame(
             execution,
             node_id,
@@ -251,6 +256,13 @@ fn one_shot_join_stops_between_probe_chunks() {
     assert_probe_stops(JoinType::Inner, JoinStrategy::OneShotEqui, JoinOutputConsumer::Stream, 1, operation);
 }
 
+fn cross_join_stops_between_probe_chunks() {
+    let operation = "query_engine.bounded.join.cross_probe_chunk";
+    for output in [JoinOutputConsumer::Stream, JoinOutputConsumer::Frame] {
+        assert_probe_stops(JoinType::Cross, JoinStrategy::ProjectedCross, output, 1, operation);
+    }
+}
+
 fn join_stops_before_it_concatenates_the_chunk_outputs() {
     let operation = "query_engine.bounded.join.streamed_hash_output_concat";
     assert_probe_stops(JoinType::Inner, JoinStrategy::ReusableHashEqui, JoinOutputConsumer::Frame, FRAMES, operation);
@@ -267,7 +279,7 @@ fn assert_build_stops(partitioned: bool, cancel_at: usize, operation: &str) {
             NodeId::from_index_for_test(2),
             &node,
             BoundedJoinBuildInputStream::Frames(CancellingFrames::payload(cancel_at)),
-            true,
+            JoinBuildInputMode::KeyedHash,
             &mut |execution, observation| {
                 chunks += 1;
                 let options = PlanningPolicy::default().keyed_hash_join;
@@ -336,6 +348,7 @@ fn join_cancellation_cases() {
         ("hash_join_stops_between_probe_chunks", hash_join_stops_between_probe_chunks),
         ("filtered_join_stops_between_probe_chunks", filtered_join_stops_between_probe_chunks),
         ("one_shot_join_stops_between_probe_chunks", one_shot_join_stops_between_probe_chunks),
+        ("cross_join_stops_between_probe_chunks", cross_join_stops_between_probe_chunks),
         ("join_stops_before_it_concatenates_the_chunk_outputs", join_stops_before_it_concatenates_the_chunk_outputs),
         (
             "partitioned_build_stops_before_it_partitions_the_next_chunk",

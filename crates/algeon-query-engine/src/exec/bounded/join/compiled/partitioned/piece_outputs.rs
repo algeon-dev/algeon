@@ -1,9 +1,12 @@
-//! The partition outputs of one probe piece, as the lazy partitioned probe source delivers them.
+//! Joined partition outputs, as the lazy partitioned probe source delivers them.
 //!
-//! The source delivers a piece's partition outputs as one frame, so its consumer sees one frame
-//! per probe piece. Building that frame copies the outputs, which holds the piece's output twice.
+//! The source joins partitions until their outputs reach the output target or the probe piece ends,
+//! and delivers those outputs as one frame. Building that frame copies the outputs, which holds
+//! them twice. An output of a pair that is joined in probe row ranges is large already, so it is
+//! delivered on its own, without a copy.
+//!
 //! When the query cap rejects the copy, the outputs are already joined and stay resident, and the
-//! source delivers them in two groups, one group per pull, each of which can be cut again. A
+//! source delivers a group in two parts, one group per pull, each of which can be cut again. A
 //! group of one output is delivered as it is and allocates nothing, so the cuts end. The groups
 //! follow partition order, so the rows keep the order of the single frame.
 //!
@@ -35,10 +38,12 @@ pub(super) struct ProbePieceOutputs {
 }
 
 impl ProbePieceOutputs {
-    /// Queues `outputs` as one frame. `None` when the piece produced no output.
-    pub(super) fn new(outputs: Vec<ResidentGpuFrame>) -> Option<Self> {
-        (!outputs.is_empty())
-            .then(|| Self { groups: RetryWork::new(RETRY_STAGE, [outputs.len()]), outputs: outputs.into() })
+    /// Queues `outputs` as one frame, or as two with the last output on its own when
+    /// `last_on_its_own`. `None` when there is no output.
+    pub(super) fn new(outputs: Vec<ResidentGpuFrame>, last_on_its_own: bool) -> Option<Self> {
+        let last = usize::from(last_on_its_own).min(outputs.len());
+        let groups = [outputs.len() - last, last].into_iter().filter(|group| *group > 0);
+        (!outputs.is_empty()).then(|| Self { groups: RetryWork::new(RETRY_STAGE, groups), outputs: outputs.into() })
     }
 
     /// Whether every output was delivered, or an error ended the delivery.

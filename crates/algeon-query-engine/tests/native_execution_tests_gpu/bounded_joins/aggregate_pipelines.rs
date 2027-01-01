@@ -704,6 +704,131 @@ fn row_group_batched_join_context() -> BackendQueryContext {
     })
 }
 
+/// An aggregate over a cross join with a one-row aggregate runs under a cap that the output of the
+/// keyed join below the cross join exceeds, because each source chunk passes through both joins
+/// before the next one is read. The aggregate has no groups, so it holds no input frames that would
+/// count against the cap.
+#[test]
+fn a_cross_join_with_a_one_row_aggregate_streams_the_keyed_join_below_it() {
+    const CAP: u64 = 48 << 20;
+    let dir = unique_temp_dir("query-engine-bounded-cross-over-keyed-join");
+    let rows = 1 << 22;
+    let row_group_rows = 1 << 17;
+    let (mut builder, keyed) = dimension_join_plan(
+        &dir,
+        rows,
+        row_group_rows,
+        |row| (row % 4) as i64,
+        |row| (row % 8) as i64,
+        &[0, 1, 2, 3, 4, 5, 6, 7],
+        JoinType::Inner,
+    );
+    let limit_path = dir.join("limit.parquet");
+    let limit_schema = Arc::new(Schema::new(vec![Field::new("amount", DataType::Int64, false)]));
+    let limit = RecordBatch::try_new(Arc::clone(&limit_schema), vec![Arc::new(Int64Array::from(vec![3, 9, 5]))]);
+    write_record_batch_with_row_group_rows(&limit_path, Arc::clone(&limit_schema), limit.unwrap(), 1024);
+    let limit = builder.add_source(SourceNode::LocalParquet(LocalParquetSource::from_files(
+        vec![LocalParquetFile::new(&limit_path).with_file_size_bytes(fs::metadata(&limit_path).unwrap().len())],
+        limit_schema,
+        vec!["amount".to_string()],
+    )));
+    let nullable = |name: &str| Field::new(name, DataType::Int64, true);
+    let largest = AggregateExpr::new(AggregateFunction::Max, Expr::column("amount"), "largest");
+    let largest = builder
+        .add_aggregate(
+            limit,
+            AggregateSpec::new(vec![], vec![largest]),
+            Arc::new(Schema::new(vec![nullable("largest")])),
+        )
+        .unwrap();
+    let cross = builder
+        .add_join(
+            keyed,
+            largest,
+            JoinSpec::new(JoinType::Cross, vec![])
+                .with_output_projection(vec![
+                    JoinOutputColumn::left(ColumnRef::input(0, "key", "key"), "key"),
+                    JoinOutputColumn::left(ColumnRef::input(0, "value", "value"), "value"),
+                    JoinOutputColumn::right(ColumnRef::input(1, "largest", "largest"), "largest"),
+                ])
+                .with_build_side(JoinSide::Right),
+            Arc::new(Schema::new(vec![
+                Field::new("key", DataType::Int64, false),
+                Field::new("value", DataType::Int64, false),
+                nullable("largest"),
+            ])),
+        )
+        .unwrap();
+    let sums = ["key", "value", "largest"]
+        .map(|column| AggregateExpr::new(AggregateFunction::Sum, Expr::column(column), format!("{column}_sum")));
+    let aggregate = builder
+        .add_aggregate(
+            cross,
+            AggregateSpec::new(vec![], sums.to_vec()),
+            Arc::new(Schema::new(vec![nullable("key_sum"), nullable("value_sum"), nullable("largest_sum")])),
+        )
+        .unwrap();
+    let plan = builder.finish_with_host_sink(aggregate).unwrap();
+    let keyed_output_bytes = 16 * rows as u64;
+    assert!(keyed_output_bytes > CAP);
+    let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
+        device_budget_bytes: CAP,
+        max_source_chunk_bytes: 1024,
+        max_row_groups_per_chunk: 1,
+        max_retry_attempts: 3,
+        min_retry_chunk_row_groups: 1,
+    });
+
+    let result = execute_query_plan(&context, &plan).unwrap();
+    let QueryOutput::HostArrow(batch) = result.output() else {
+        panic!("host sink should materialize one RecordBatch");
+    };
+    // The keys 0 to 3 repeat, and the largest amount is 9.
+    let rows = rows as i64;
+    assert_eq!(int64_array(batch, 0).values().as_ref(), &[rows / 4 * 6]);
+    assert_eq!(int64_array(batch, 1).values().as_ref(), &[rows]);
+    assert_eq!(int64_array(batch, 2).values().as_ref(), &[9 * rows]);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A grouped aggregate over a many-to-many join on a large build runs under a cap below the join's
+/// output. The build is partitioned, and each partition is joined in probe row ranges that the
+/// aggregate reads one at a time, so the cap rejects nothing.
+#[test]
+fn a_grouped_aggregate_reads_an_expanding_partitioned_join_in_ranges() {
+    const CAP: u64 = 256 << 20;
+    const ROWS: usize = 20_000;
+    const BUILD_ROWS_PER_KEY: usize = 2000;
+    let dir = unique_temp_dir("query-engine-bounded-expanding-partitioned-join-aggregate");
+    let dimension_keys = (0..4 * BUILD_ROWS_PER_KEY).map(|row| (row % 4) as i64).collect::<Vec<_>>();
+    let plan = grouped_sums_over_dimension_join_plan(
+        &dir,
+        ROWS,
+        ROWS,
+        |row| (row % 8) as i64,
+        |row| (row % 4) as i64,
+        &dimension_keys,
+        1,
+    );
+    assert!((16 * ROWS * BUILD_ROWS_PER_KEY) as u64 > CAP);
+    let context = backend_context_with_grant_and_planning_policy(CAP, planning_policy_with_large_build_rows(3));
+
+    let result = execute_query_plan(&context, &plan).unwrap();
+    let metrics = result.metrics();
+    let join = metrics.operators.iter().find_map(|operator| operator.join.as_ref()).expect("join metrics");
+    assert_eq!(join.execution_strategy, "bounded_partitioned_hash_equi_join");
+    assert_eq!(join.output_rows, (ROWS * BUILD_ROWS_PER_KEY) as u64);
+    assert_eq!(metrics.retry_count, 0);
+    let QueryOutput::HostArrow(batch) = result.output() else {
+        panic!("host sink should materialize one RecordBatch");
+    };
+    assert_eq!(int64_array(batch, 0).values().as_ref(), &[0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(int64_array(batch, 1).values().as_ref(), &[(ROWS / 8 * BUILD_ROWS_PER_KEY) as i64; 8]);
+
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn final_merge_fact<'a>(metrics: &'a QueryMetrics, fact: &str) -> Option<&'a str> {
     metrics
         .aggregate_strategy_decisions

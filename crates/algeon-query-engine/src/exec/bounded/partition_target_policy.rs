@@ -57,6 +57,19 @@ impl BoundedPartitionTargetPolicy {
         MemoryControlPolicy::partitioned_join_target_bytes(device_budget_bytes)
     }
 
+    /// Output bytes one call of a partitioned join may produce, and that its lazy
+    /// source joins before it yields them as one frame. It is the target of one
+    /// partition's input, limited to the share of the cap that also limits a slice
+    /// of the reusable hash join. The reusable join gathers its slices from one
+    /// pair of maps. A partitioned join probes again for each range, and a grouped
+    /// aggregate above it makes one partial state per frame, so its frames stay
+    /// larger.
+    pub(in crate::exec::bounded) fn partitioned_join_output_target_bytes(self, device_budget_bytes: u64) -> u64 {
+        self.partitioned_join_target_bytes(device_budget_bytes)
+            .min(device_budget_bytes / self.reusable_hash_join_stream_live_divisor)
+            .max(1)
+    }
+
     /// Bytes of partition hash tables that the attempt's partitioned hash joins
     /// may keep across probe pieces, in total, together with what grouped
     /// aggregates charge to the same share (`HoldShare::RetainedState`). The rest of the cap

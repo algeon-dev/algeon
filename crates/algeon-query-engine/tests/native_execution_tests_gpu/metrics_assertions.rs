@@ -186,6 +186,9 @@ fn assert_representative_budgeted_contract(event: &BudgetedExecutionEvent) {
                 "final_sort_topk_chunk" | "final_sort_topk_stream_chunk" | "final_sort_topk_merge"
             ));
         },
+        "query_engine.final_sort.rank_bound" => {
+            assert!(matches!(event.boundary.as_str(), "final_sort_topk_stream_chunk" | "final_sort_topk_merge"));
+        },
         "query_engine.local_parquet_chunk.zero_column_count" => {
             assert!(matches!(event.boundary.as_str(), "source_chunk_read" | "source_chunk_prefetch"));
         },

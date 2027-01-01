@@ -213,3 +213,112 @@ fn bounded_native_full_sort_without_limit_fits_a_cap_below_input_plus_output() {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// Runs `rollup -> wide projection -> rank() over (order by <order_key> desc) -> rank <= 5` over
+/// `ROLLUP_KEYS` distinct keys whose sums are constant, with a grant of `ROLLUP_BUDGET_BYTES`.
+///
+/// An aggregate partition holds at least 128 MiB, so the rollup carries `ROLLUP_SUMS` sums to get
+/// about 512 MiB of state and several partitions. The projection widens each row to about 290
+/// bytes, 1.2 GB in total, which is more than half of the grant and cannot be held twice.
+fn execute_rolled_up_rank(order_key: &str) -> QueryEngineResult<QueryExecutionResult> {
+    let dir = unique_temp_dir("query-engine-bounded-rank-bound");
+    let path = dir.join("input.parquet");
+    let input_schema = write_single_row_group_final_sort_input_parquet(&path, ROLLUP_KEYS);
+    let source = LocalParquetSource::from_files(
+        vec![LocalParquetFile::new(&path).with_file_size_bytes(fs::metadata(&path).unwrap().len())],
+        input_schema,
+        vec!["key".to_string(), "m00".to_string()],
+    );
+    let sum = |index: i64| format!("sum{index}");
+    let mut measure_fields = vec![Field::new("key", DataType::Int32, false)];
+    let mut measures = vec![Expr::column("key")];
+    let mut sums = Vec::new();
+    for index in 0..ROLLUP_SUMS {
+        let measure = format!("m{index}");
+        measure_fields.push(Field::new(&measure, DataType::Int64, true));
+        measures.push(
+            Expr::binary(Expr::column("m00"), BinaryOp::Add, Expr::literal(LiteralValue::Int64(index))).alias(&measure),
+        );
+        sums.push(AggregateExpr::new(AggregateFunction::Sum, Expr::column(&measure), sum(index)));
+    }
+    let mut aggregated_fields =
+        vec![Field::new("key", DataType::Int32, true), Field::new("__grouping_id", DataType::UInt32, false)];
+    aggregated_fields.extend((0..ROLLUP_SUMS).map(|index| Field::new(sum(index), DataType::Int64, true)));
+    let mut projected_fields = vec![Field::new("key", DataType::Int32, true)];
+    let mut projection = vec![Expr::column("key")];
+    for index in 0..ROLLUP_COLUMNS {
+        projected_fields.push(Field::new(format!("x{index}"), DataType::Int64, true));
+        projection.push(Expr::column(sum(index % ROLLUP_SUMS)).alias(format!("x{index}")));
+    }
+
+    let mut builder = QueryPlanBuilder::new();
+    let source = builder.add_source(SourceNode::LocalParquet(source));
+    let measures =
+        builder.add_projection(source, projection_outputs(measures, Arc::new(Schema::new(measure_fields)))).unwrap();
+    let aggregate = builder
+        .add_aggregate(
+            measures,
+            AggregateSpec::new(vec![Expr::column("key")], sums)
+                .with_grouping_sets(GroupingSetsSpec::new(vec![vec![false], vec![true]], "__grouping_id")),
+            Arc::new(Schema::new(aggregated_fields)),
+        )
+        .unwrap();
+    let keys = builder
+        .add_filter(
+            aggregate,
+            Expr::binary(Expr::column("__grouping_id"), BinaryOp::Eq, Expr::literal(LiteralValue::UInt32(0))),
+        )
+        .unwrap();
+    let projection =
+        builder.add_projection(keys, projection_outputs(projection, Arc::new(Schema::new(projected_fields)))).unwrap();
+    let order_by = vec![SortExpr::new(Expr::column(order_key), true, false)];
+    let sort = builder.add_sort(projection, SortSpec::new(order_by.clone())).unwrap();
+    let window =
+        builder.add_window(sort, WindowSpec::new(Vec::new(), order_by, vec![WindowFunction::rank("rk")])).unwrap();
+    let filter = builder
+        .add_filter(window, Expr::binary(Expr::column("rk"), BinaryOp::LtEq, Expr::literal(LiteralValue::UInt64(5))))
+        .unwrap();
+    let plan = builder.finish_with_host_sink(filter).unwrap();
+
+    let context = backend_context_with_memory_control_policy(MemoryControlPolicy {
+        device_budget_bytes: ROLLUP_BUDGET_BYTES,
+        max_source_chunk_bytes: 1024 * 1024 * 1024,
+        max_row_groups_per_chunk: 1,
+        max_retry_attempts: 3,
+        min_retry_chunk_row_groups: 1,
+    });
+    let result = execute_query_plan(&context, &plan);
+    fs::remove_dir_all(dir).unwrap();
+    result
+}
+
+const ROLLUP_KEYS: i32 = 1 << 22;
+const ROLLUP_SUMS: i64 = 15;
+const ROLLUP_COLUMNS: i64 = 36;
+const ROLLUP_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+#[test]
+fn bounded_native_rank_bound_sorts_an_aggregate_larger_than_half_the_grant() {
+    let result = execute_rolled_up_rank("key").unwrap();
+    let metrics = result.metrics();
+    let kept = budgeted_events(metrics, "query_engine.final_sort.rank_bound");
+    assert!(
+        kept.iter().filter(|event| event.boundary == "final_sort_topk_stream_chunk").count() > 1,
+        "the aggregate should reach the sort in several frames: {kept:?}"
+    );
+    assert!(kept.iter().all(|event| event.output_rows == Some(5)), "{kept:?}");
+    let QueryOutput::HostArrow(batch) = result.output() else {
+        panic!("host sink should materialize one RecordBatch");
+    };
+    let mut keys = int32_array(batch, 0).values().to_vec();
+    keys.sort_unstable();
+    assert_eq!(keys, (ROLLUP_KEYS - 5..ROLLUP_KEYS).collect::<Vec<_>>());
+}
+
+/// Every row ties at rank 1, so the bound removes nothing and the merge needs a full sort's memory.
+#[test]
+fn bounded_native_rank_bound_reports_the_merge_when_every_row_ties() {
+    let error = execute_rolled_up_rank("x0").map(|_| ()).expect_err("the tied rows exceed the grant");
+    assert_eq!(error.code().as_str(), "query_memory_limit_exceeded", "{error:?}");
+    assert_eq!(error.fact_value("retry_action"), Some("fail_min_topk_fan_in"), "{error:?}");
+}

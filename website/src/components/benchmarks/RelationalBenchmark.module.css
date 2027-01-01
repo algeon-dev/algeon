@@ -7,7 +7,7 @@
 
 .summary {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(5, 1fr);
   gap: 1rem;
   margin: 0;
 }
@@ -153,7 +153,7 @@
   height: clamp(20rem, 50cqi, 28rem);
 }
 
-.scrollHint {
+.scrollHint:not(.alwaysScrolls) {
   display: none;
 }
 
@@ -283,7 +283,7 @@
 }
 
 @container (max-width: 48rem) {
-  .scrollHint {
+  .scrollHint:not(.alwaysScrolls) {
     display: block;
   }
 
@@ -307,6 +307,10 @@
 @container (max-width: 39rem) {
   .summary {
     grid-template-columns: repeat(2, 1fr);
+  }
+
+  .summary div:last-child {
+    grid-column: 1 / -1;
   }
 
   .card {

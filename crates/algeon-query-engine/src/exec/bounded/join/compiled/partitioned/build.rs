@@ -8,13 +8,18 @@
 //! last of them is partitioned, and a commitment holds them twice until then. `finish`
 //! concatenates each partition's slices into one frame, which gives a `Split` build side without
 //! ever concatenating the whole side.
+//!
+//! A semi, anti or mark join that builds its right side needs only the distinct keys of that side.
+//! Its chunks go to `FilteredJoinBuildAccumulator`, which reduces them to distinct keys while they
+//! arrive.
 
 use super::{
-    BoundedCompiledPartitionedJoinBuildState, BoundedExecutionAttempt, BoundedJoinLeafLocalParquetSourceStream,
-    BoundedJoinSideFrame, DataFrame, GpuDataFrame, JOIN_PARTITION_HASH_SEED, JoinNode, JoinSide, JoinStrategy,
-    KeyedHashJoinStrategyOptions, NodeId, PartitionedJoinSide, QueryError, QueryErrorCode, ResidentFrameStreamPayload,
-    ResidentGpuFrame, Result, compiled_join_input_columns, cudf_query_error, hash_partition_join_side,
-    join_keys_for_side, materialize_bounded_join_leaf_local_parquet_source_stream, observe_device_memory_bytes,
+    BoundedCompiledFilteredJoinBuildState, BoundedCompiledPartitionedJoinBuildState, BoundedExecutionAttempt,
+    BoundedJoinLeafLocalParquetSourceStream, BoundedJoinSideFrame, DataFrame, FilteredJoinBuildAccumulator,
+    GpuDataFrame, JOIN_PARTITION_HASH_SEED, JoinNode, JoinSide, JoinStrategy, KeyedHashJoinStrategyOptions, NodeId,
+    PartitionedJoinSide, QueryError, QueryErrorCode, ResidentFrameStreamPayload, ResidentGpuFrame, Result,
+    compiled_join_input_columns, cudf_query_error, hash_partition_join_side, join_keys_for_side,
+    materialize_bounded_join_leaf_local_parquet_source_stream, observe_device_memory_bytes,
     partitioned_join_target_bytes_for_context, prepare_bounded_join_side_input_from_resident_frame,
     release_bounded_join_side_frame, stream_bounded_join_leaf_local_parquet_source,
     streamed_probe_join_partition_count,
@@ -44,10 +49,24 @@ pub(in crate::exec::bounded) enum BoundedJoinBuildInputStream {
     Frames(ResidentFrameStreamPayload),
 }
 
+/// How a streamed build input is held while it arrives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::exec::bounded) enum JoinBuildInputMode {
+    /// Whole chunks with every input column, for the strategies that build from one frame.
+    Whole,
+    /// Chunks projected to the columns every keyed hash strategy reads, which may commit to
+    /// partitions.
+    KeyedHash,
+    /// Right-side keys of a filtered join, reduced to distinct keys.
+    DistinctKeys,
+}
+
 /// Result of consuming a build input stream. `Materialized` is one frame for the existing strategy
-/// selection; `Partitioned` is a build side already split by key hash.
+/// selection; `Filtered` is a finished filtered join build; `Partitioned` is a build side already
+/// split by key hash.
 pub(in crate::exec::bounded) enum BoundedJoinBuildStreamOutcome {
     Materialized(ResidentGpuFrame),
+    Filtered(BoundedCompiledFilteredJoinBuildState),
     Partitioned(BoundedCompiledPartitionedJoinBuildState),
 }
 
@@ -77,13 +96,12 @@ pub(in crate::exec::bounded) fn partitioned_join_build_commitment(
 
 /// Consumes a join build input one chunk at a time.
 ///
-/// Chunks are projected to the join input columns as they arrive when the node
-/// is keyed-hash capable (`keyed_hash_inputs`), so every keyed strategy can
-/// still be selected afterwards. `settle` is asked after every accumulated
+/// `JoinBuildInputMode::KeyedHash` projects chunks to the join input columns as they arrive, so
+/// every keyed strategy can still be selected afterwards. `settle` is asked after every accumulated
 /// chunk; once it commits, accumulated and later chunks are hash-partitioned
 /// into per-partition slices and the result is a split build side. Without a
 /// commitment the chunks are concatenated into one frame for the existing
-/// strategy selection.
+/// strategy selection. `JoinBuildInputMode::DistinctKeys` never asks `settle`.
 ///
 /// A leaf stream with no chunks returns `Materialized` with the leaf's empty frame. On an error
 /// the pending chunks are released and any partition slices drop with the accumulator.
@@ -94,16 +112,21 @@ pub(in crate::exec::bounded) fn consume_bounded_join_build_input_stream(
     node_id: NodeId,
     node: &JoinNode,
     input: BoundedJoinBuildInputStream,
-    keyed_hash_inputs: bool,
+    mode: JoinBuildInputMode,
     settle: PartitionedJoinBuildSettle<'_>,
 ) -> Result<BoundedJoinBuildStreamOutcome> {
     let side = node.spec.build_side;
-    let columns = if keyed_hash_inputs {
-        Some(compiled_join_input_columns(node, JoinStrategy::PartitionedHashEqui, side)?)
-    } else {
-        None
+    let (columns, mut accumulator) = match mode {
+        JoinBuildInputMode::Whole => (None, JoinBuildAccumulator::pending()),
+        JoinBuildInputMode::KeyedHash => (
+            Some(compiled_join_input_columns(node, JoinStrategy::PartitionedHashEqui, side)?),
+            JoinBuildAccumulator::pending(),
+        ),
+        JoinBuildInputMode::DistinctKeys => {
+            let distinct = FilteredJoinBuildAccumulator::new(node, execution.device_budget_bytes())?;
+            (Some(distinct.input_columns().to_vec()), JoinBuildAccumulator::DistinctKeys(Box::new(distinct)))
+        },
     };
-    let mut accumulator = JoinBuildAccumulator::Pending { frames: Vec::new(), rows: 0, bytes: 0 };
     let stream_result = {
         let mut consume = |input: ResidentGpuFrame, execution: &mut BoundedExecutionAttempt<'_>| {
             let prepared = match columns.as_deref() {
@@ -132,6 +155,7 @@ pub(in crate::exec::bounded) fn consume_bounded_join_build_input_stream(
                         chunks: frames.len() + 1,
                     }
                 },
+                JoinBuildAccumulator::DistinctKeys(distinct) => return distinct.push(execution, node_id, prepared),
                 JoinBuildAccumulator::Partitioned(partitioned) => {
                     return partitioned.push(execution, node_id, node, prepared);
                 },
@@ -185,13 +209,19 @@ pub(in crate::exec::bounded) fn consume_bounded_join_build_input_stream(
 }
 
 /// Build chunks held so far. `Pending` keeps whole prepared frames until a commitment or the end of
-/// the stream; `Partitioned` holds per-partition slices after a commitment.
+/// the stream; `DistinctKeys` holds the keys of a filtered join; `Partitioned` holds per-partition
+/// slices after a commitment.
 enum JoinBuildAccumulator {
     Pending { frames: Vec<BoundedJoinSideFrame>, rows: u64, bytes: u64 },
+    DistinctKeys(Box<FilteredJoinBuildAccumulator>),
     Partitioned(Box<PartitionedJoinBuildAccumulator>),
 }
 
 impl JoinBuildAccumulator {
+    fn pending() -> Self {
+        Self::Pending { frames: Vec::new(), rows: 0, bytes: 0 }
+    }
+
     fn push_pending(&mut self, prepared: BoundedJoinSideFrame) {
         let Self::Pending { frames, rows, bytes } = self else {
             unreachable!("only a pending build accumulator keeps whole chunks")
@@ -238,8 +268,13 @@ impl JoinBuildAccumulator {
         node: &JoinNode,
     ) -> Result<BoundedJoinBuildStreamOutcome> {
         match self {
-            Self::Pending { frames, .. } => concatenate_join_build_input_frames(execution, node_id, node, frames)
-                .map(BoundedJoinBuildStreamOutcome::Materialized),
+            Self::Pending { frames, .. } => {
+                concatenate_join_build_input_frames(execution, node_id, node.spec.build_side, frames)
+                    .map(BoundedJoinBuildStreamOutcome::Materialized)
+            },
+            Self::DistinctKeys(distinct) => {
+                distinct.finish(execution, node_id, node).map(BoundedJoinBuildStreamOutcome::Filtered)
+            },
             Self::Partitioned(partitioned) => {
                 partitioned.finish(execution, node_id, node).map(BoundedJoinBuildStreamOutcome::Partitioned)
             },
@@ -253,15 +288,15 @@ impl JoinBuildAccumulator {
                     release_bounded_join_side_frame(frame);
                 }
             },
-            Self::Partitioned(_) => {},
+            Self::DistinctKeys(_) | Self::Partitioned(_) => {},
         }
     }
 }
 
-fn concatenate_join_build_input_frames(
+pub(in crate::exec::bounded::join) fn concatenate_join_build_input_frames(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
-    node: &JoinNode,
+    side: JoinSide,
     mut frames: Vec<BoundedJoinSideFrame>,
 ) -> Result<ResidentGpuFrame> {
     if frames.is_empty() {
@@ -271,7 +306,7 @@ fn concatenate_join_build_input_frames(
             "join build input stream produced no input frames",
         )
         .with_fact("node_id", node_id)
-        .with_fact("build_side", node.spec.build_side));
+        .with_fact("build_side", side));
     }
     if frames.len() == 1 {
         let BoundedJoinSideFrame { frame, bytes, .. } = frames.pop().expect("single frame checked");
@@ -291,7 +326,7 @@ fn concatenate_join_build_input_frames(
             error,
         )
         .with_fact("node_id", node_id)
-        .with_fact("build_side", node.spec.build_side)
+        .with_fact("build_side", side)
         .with_fact("chunk_count", chunk_count)
     })?;
     let output = GpuDataFrame::new(output);

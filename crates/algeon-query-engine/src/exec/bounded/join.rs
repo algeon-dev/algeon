@@ -41,8 +41,8 @@ mod probe_parallel;
 
 pub(in crate::exec::bounded) use compiled::{
     BoundedCompiledJoinBuildState, BoundedCompiledJoinMaterializeOutput, BoundedCompiledJoinProbeState,
-    BoundedJoinBuildInputStream, BoundedJoinBuildStreamObservation, BoundedJoinBuildStreamOutcome, JoinOutputConsumer,
-    PartitionedJoinBuildCommitment, consume_bounded_join_build_input_stream,
+    BoundedJoinBuildInputStream, BoundedJoinBuildStreamObservation, BoundedJoinBuildStreamOutcome, JoinBuildInputMode,
+    JoinOutputConsumer, PartitionedJoinBuildCommitment, consume_bounded_join_build_input_stream,
     execute_bounded_compiled_join_build_from_resident_frame, execute_bounded_compiled_join_materialize,
     execute_bounded_compiled_join_materialize_preserving_stream, execute_bounded_compiled_join_probe_from_frame_stream,
     execute_bounded_compiled_join_probe_from_resident_frame, execute_bounded_compiled_join_probe_from_stream,
@@ -55,6 +55,7 @@ use hash::{
     execute_bounded_root_hash_join_probe_chunk_stream_from_resident_frame,
     execute_bounded_root_hash_join_probe_from_resident_frame, release_bounded_root_hash_join_build_state,
     release_bounded_root_hash_join_probe_state, reusable_hash_join_single_pass_inner_probe_supported,
+    reusable_hash_join_stream_target_output_bytes,
 };
 pub(super) use leaf::{
     BoundedJoinLeafLocalParquetSourcePrefetch, BoundedJoinLeafLocalParquetSourceStream,

@@ -27,6 +27,7 @@ use query_engine::{
 };
 use query_planning::{
     admission::{AdmittedPlan, AttemptCapabilityEvidence},
+    pipeline::CompiledPipeline,
     plan::{QueryPlan, ResultSink, row_bounds::query_plan_hard_row_upper_bound},
 };
 #[cfg(test)]
@@ -349,6 +350,10 @@ impl AlgeonNativeExec {
 
     pub(crate) fn native_plan(&self) -> &QueryPlan {
         self.admitted.plan()
+    }
+
+    pub(crate) fn native_pipeline(&self) -> &CompiledPipeline {
+        self.admitted.pipeline()
     }
 
     #[cfg(feature = "bench-support")]
@@ -859,7 +864,7 @@ impl DisplayAs for AlgeonNativeExec {
                 for (key, value) in self.tree_render_fields() {
                     writeln!(f, "{key}={value}")?;
                 }
-                write_compact_native_plan_tree(f, plan)
+                write_compact_native_plan_tree(f, plan, self.native_pipeline())
             },
         }
     }

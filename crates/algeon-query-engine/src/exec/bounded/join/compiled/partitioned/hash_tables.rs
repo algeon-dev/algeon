@@ -28,6 +28,10 @@
 //! Execution lanes hold nothing: they return their slices to the coordinator, which holds and joins
 //! them (`DeferredProbeSlices`).
 //!
+//! A pair whose join does not fit one call is joined in ranges of its probe rows (`driver.rs`).
+//! Without a kept table, the table built for the pair then stays for its ranges if the retained
+//! share takes its charge, and is dropped with the pair (`PairHashTable`).
+//!
 //! A lazy probe owns its build partitions before its first probe piece exists, and that piece may
 //! come from a source that sizes its reads to the attempt's free device bytes. The probe therefore
 //! charges the tables it may keep when it takes the build partitions and announces their bytes
@@ -43,10 +47,9 @@ use std::sync::Arc;
 use query_runtime::runtime::{HoldCharge, PendingDeviceAllocation, resident::GpuHashJoinBuildHandle};
 
 use super::{
-    BoundedExecutionAttempt, BoundedJoinSideFrame, DataFrame, GpuDataFrame, JoinNode, JoinSide,
-    PartitionedJoinPartitionOutput, PartitionedJoinSide, Result, StreamedPartitionedJoinSummary,
-    bounded_invariant_violation, compiled_keyed_equality_hash_join_options, cudf_query_error, join_keys_for_side,
-    observe_device_memory_bytes,
+    BoundedExecutionAttempt, BoundedJoinSideFrame, DataFrame, GpuDataFrame, JoinNode, JoinSide, PartitionedJoinSide,
+    Result, StreamedPartitionedJoinSummary, bounded_invariant_violation, compiled_keyed_equality_hash_join_options,
+    cudf_query_error, join_keys_for_side, observe_device_memory_bytes,
 };
 use crate::exec::{
     bounded::{
@@ -188,42 +191,93 @@ fn charge_kept_tables(
     build_side: JoinSide,
     partitions: &[DataFrame],
 ) -> Result<(Vec<Option<HoldCharge>>, u64)> {
-    let build_keys = join_keys_for_side(node, build_side);
-    let hash_options = compiled_keyed_equality_hash_join_options(node);
-    let exec_runtime = execution.context().runtime()?;
-    let overrides = exec_runtime.exec();
     let mut charged_bytes = 0u64;
     let mut charges = Vec::with_capacity(partitions.len());
     for (partition, frame) in partitions.iter().enumerate() {
-        let table_bytes = frame
-            .on(overrides)
-            .hash_join_pre_build_reservation_size_bytes(&build_keys, hash_options)
-            .map_err(|error| {
-                cudf_query_error(
-                    "query_engine.bounded.join.partition_hash_table_size",
-                    "failed to size a partitioned join build partition hash table",
-                    error,
-                )
-                .with_fact("partition", partition)
-                .with_fact("build_side", build_side)
-            })?;
-        let key_frame = select_join_key_columns(frame, &build_keys).map_err(|error| {
-            cudf_query_error(
-                "query_engine.bounded.join.partition_hash_table_keys",
-                "failed to select the key columns of a partitioned join build partition",
-                error,
-            )
-            .with_fact("partition", partition)
-        })?;
-        let key_bytes = observe_device_memory_bytes(&GpuDataFrame::new(key_frame), execution.metrics())?;
-        let bytes = (table_bytes as u64).saturating_add(key_bytes);
-        let charge = execution.charge_retained_join_table(bytes);
+        let (charge, bytes) = charge_partition_table(execution, node, build_side, partition, frame)?;
         if charge.is_some() {
             charged_bytes = charged_bytes.saturating_add(bytes);
         }
         charges.push(charge);
     }
     Ok((charges, charged_bytes))
+}
+
+/// Charges the attempt's retained share for a table over `frame`, the whole build partition
+/// `partition`, and returns the charge, or `None` when it does not fit, with its bytes.
+fn charge_partition_table(
+    execution: &BoundedExecutionAttempt<'_>,
+    node: &JoinNode,
+    build_side: JoinSide,
+    partition: usize,
+    frame: &DataFrame,
+) -> Result<(Option<HoldCharge>, u64)> {
+    let build_keys = join_keys_for_side(node, build_side);
+    let hash_options = compiled_keyed_equality_hash_join_options(node);
+    let exec_runtime = execution.context().runtime()?;
+    let table_bytes = frame
+        .on(exec_runtime.exec())
+        .hash_join_pre_build_reservation_size_bytes(&build_keys, hash_options)
+        .map_err(|error| {
+            cudf_query_error(
+                "query_engine.bounded.join.partition_hash_table_size",
+                "failed to size a partitioned join build partition hash table",
+                error,
+            )
+            .with_fact("partition", partition)
+            .with_fact("build_side", build_side)
+        })?;
+    let key_frame = select_join_key_columns(frame, &build_keys).map_err(|error| {
+        cudf_query_error(
+            "query_engine.bounded.join.partition_hash_table_keys",
+            "failed to select the key columns of a partitioned join build partition",
+            error,
+        )
+        .with_fact("partition", partition)
+    })?;
+    let key_bytes = observe_device_memory_bytes(&GpuDataFrame::new(key_frame), execution.metrics())?;
+    let bytes = (table_bytes as u64).saturating_add(key_bytes);
+    Ok((execution.charge_retained_join_table(bytes), bytes))
+}
+
+/// The hash table built for one partition pair, held while probe row ranges replace the pair.
+///
+/// Its owner drops it when the pair is joined, on error and on release.
+#[derive(Default)]
+pub(super) struct PairHashTable(Option<HeldPairTable>);
+
+struct HeldPairTable {
+    partition: usize,
+    table: GpuHashJoinBuildHandle,
+    /// Returns the table's bytes to the retained share when the table drops.
+    _charge: HoldCharge,
+}
+
+impl PairHashTable {
+    /// The held table, when the pair about to be joined has the whole build partition the table was
+    /// built over (`whole_build_partition`). Any other pair, such as a repartitioned child, drops
+    /// the held table before it allocates.
+    pub(super) fn for_pair(&mut self, whole_build_partition: Option<usize>) -> Option<GpuHashJoinBuildHandle> {
+        if self.0.as_ref().map(|held| held.partition) != whole_build_partition {
+            self.0 = None;
+        }
+        self.0.as_ref().map(|held| held.table.clone())
+    }
+
+    /// Holds `table`, built over the whole build partition `partition` in `frame`, if the retained
+    /// share takes its charge. Otherwise the table drops here and each range builds its own.
+    pub(super) fn hold(
+        &mut self,
+        execution: &BoundedExecutionAttempt<'_>,
+        node: &JoinNode,
+        partition: usize,
+        frame: &DataFrame,
+        table: GpuHashJoinBuildHandle,
+    ) -> Result<()> {
+        let (charge, _) = charge_partition_table(execution, node, node.spec.build_side, partition, frame)?;
+        self.0 = charge.map(|charge| HeldPairTable { partition, table, _charge: charge });
+        Ok(())
+    }
 }
 
 /// Probe slices of the partitions without a kept table, indexed by build partition. Each slice is a
@@ -279,8 +333,14 @@ pub(super) struct DeferredProbePartitions {
     charge: HoldCharge,
 }
 
-/// Arriving slices whose batches `DeferredProbePartitions::admit` joined, to be committed once the
-/// caller has kept the joined output.
+/// The slices of one build partition to join as one batch.
+pub(super) struct DeferredProbeBatch {
+    pub(super) partition: usize,
+    pub(super) slices: Vec<BoundedJoinSideFrame>,
+}
+
+/// Arriving slices whose batches `DeferredProbePartitions::admit` returned, to be committed when
+/// this probe piece is not read again.
 pub(super) struct DeferredProbeAdmission {
     arriving: DeferredProbeSlices,
     joined: Vec<usize>,
@@ -295,42 +355,37 @@ impl DeferredProbePartitions {
         Some(Self { held: DeferredProbeSlices::new(partition_count), charge })
     }
 
-    /// Joins the batches that `arriving` makes too large to hold, and returns their outputs with
-    /// the admission that `commit` applies.
+    /// The batches that `arriving` makes too large to hold, to be joined now, with the admission
+    /// that `commit` applies.
     ///
     /// The partitions are chosen by `deferred_partitions_to_join` against what this join's charge
-    /// can grow to. `join_partition` joins one partition's held and arriving slices as one batch.
-    /// The held slices are shared, not moved, so a failure leaves the set as it was and drops only
-    /// the arriving slices.
-    pub(super) fn admit<F>(
-        &self,
-        arriving: DeferredProbeSlices,
-        mut join_partition: F,
-    ) -> Result<(Vec<PartitionedJoinPartitionOutput>, DeferredProbeAdmission)>
-    where
-        F: FnMut(usize, Vec<BoundedJoinSideFrame>) -> Result<Vec<PartitionedJoinPartitionOutput>>,
-    {
+    /// can grow to. A batch is one partition's held and arriving slices. The held slices are
+    /// shared, not moved, so an admission that is not committed leaves the set as it was and drops
+    /// only the arriving slices.
+    pub(super) fn admit(&self, arriving: DeferredProbeSlices) -> (Vec<DeferredProbeBatch>, DeferredProbeAdmission) {
         let combined_bytes = (0..self.held.partitions.len())
             .map(|partition| self.held.partition_bytes(partition).saturating_add(arriving.partition_bytes(partition)))
             .collect::<Vec<_>>();
         let (joined, held_bytes) = deferred_partitions_to_join(&combined_bytes, self.charge.limit_bytes());
-        let mut outputs = Vec::new();
-        for &partition in &joined {
-            let batch = self.held.partitions[partition]
-                .iter()
-                .chain(&arriving.partitions[partition])
-                .map(share_side_frame)
-                .collect();
-            outputs.extend(join_partition(partition, batch)?);
-        }
-        Ok((outputs, DeferredProbeAdmission { arriving, joined, held_bytes }))
+        let batches = joined
+            .iter()
+            .map(|&partition| {
+                let slices = self.held.partitions[partition]
+                    .iter()
+                    .chain(&arriving.partitions[partition])
+                    .map(share_side_frame)
+                    .collect();
+                DeferredProbeBatch { partition, slices }
+            })
+            .collect();
+        (batches, DeferredProbeAdmission { arriving, joined, held_bytes })
     }
 
     /// Drops the joined partitions' slices and holds the other arriving slices.
     pub(super) fn commit(&mut self, admission: DeferredProbeAdmission) -> Result<()> {
         let DeferredProbeAdmission { mut arriving, joined, held_bytes } = admission;
-        // `admit` sized the held total against this charge's limit, and only this join's probe
-        // owner changes the charge in between.
+        // `admit` sized the held total against this charge's limit. The caller commits before its
+        // consumer runs again, so no other join of the attempt charged the share in between.
         if !self.charge.try_resize(held_bytes) {
             return Err(bounded_invariant_violation(
                 "deferred partitioned join probe slices no longer fit the attempt's deferred share",
@@ -347,17 +402,18 @@ impl DeferredProbePartitions {
         Ok(())
     }
 
-    /// Joins every partition that still holds slices, at the end of the probe input. The charge
-    /// returns to the attempt with the set.
-    pub(super) fn join_all<F>(self, mut join_partition: F) -> Result<Vec<PartitionedJoinPartitionOutput>>
-    where F: FnMut(usize, Vec<BoundedJoinSideFrame>) -> Result<Vec<PartitionedJoinPartitionOutput>> {
-        let mut outputs = Vec::new();
-        for (partition, slices) in self.held.partitions.into_iter().enumerate() {
-            if !slices.is_empty() {
-                outputs.extend(join_partition(partition, slices)?);
-            }
-        }
-        Ok(outputs)
+    /// A batch for every partition that still holds slices, at the end of the probe input, with the
+    /// charge of the set. The caller drops the charge after the batches are joined.
+    pub(super) fn into_batches(self) -> (Vec<DeferredProbeBatch>, HoldCharge) {
+        let batches = self
+            .held
+            .partitions
+            .into_iter()
+            .enumerate()
+            .filter(|(_, slices)| !slices.is_empty())
+            .map(|(partition, slices)| DeferredProbeBatch { partition, slices })
+            .collect();
+        (batches, self.charge)
     }
 }
 

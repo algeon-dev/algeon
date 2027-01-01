@@ -113,7 +113,7 @@ fn outputs_match(
 /// A query without a top-level ORDER BY is unordered. When a key is not an
 /// output column (an expression, or a hidden key the planner projects away
 /// above the Sort), the whole emitted row sequence must match.
-pub(super) fn row_ordering(plan: &LogicalPlan) -> ParityRowOrdering {
+pub(crate) fn row_ordering(plan: &LogicalPlan) -> ParityRowOrdering {
     let mut node = plan;
     let mut projected = false;
     loop {
@@ -154,7 +154,7 @@ pub(super) fn row_ordering(plan: &LogicalPlan) -> ParityRowOrdering {
 /// although [`parity_status`] matches it. A tie run cut by a LIMIT can
 /// legitimately keep different rows in two engines; those outputs still get
 /// different fingerprints.
-pub(super) fn fingerprint_batches(
+pub(crate) fn fingerprint_batches(
     schema: &SchemaRef,
     row_ordering: &ParityRowOrdering,
     batches: &[RecordBatch],
@@ -169,13 +169,13 @@ pub(super) fn fingerprint_batches(
     for batch in batches {
         if batch.schema().as_ref() != schema.as_ref() {
             return Err(DataFusionError::Plan(
-                "TPC-H output fingerprint requires collected batches to match the planned output schema".to_string(),
+                "output fingerprint requires collected batches to match the planned output schema".to_string(),
             ));
         }
     }
     if let Some(column) = order_key_columns.iter().find(|&&column| column >= schema.fields().len()) {
         return Err(DataFusionError::Plan(format!(
-            "TPC-H output fingerprint ORDER BY key column {column} is outside the {}-column output schema",
+            "output fingerprint ORDER BY key column {column} is outside the {}-column output schema",
             schema.fields().len()
         )));
     }
