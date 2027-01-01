@@ -64,7 +64,8 @@ export const merrecStageSeconds = (name, stageKey) => {
   return seconds < 0.01 ? 'under 0.01 s' : merrecSeconds(seconds);
 };
 export const tpcdsDatasets = tpcdsBenchmark.datasets;
-export const tpcdsNotes = tpcdsDatasets.map(({id, label, rows, summary}) => {
+export const tpcdsNotes = tpcdsDatasets.map(({id, label, rows: allRows, summary}) => {
+  const rows = allRows.filter((row) => row.cpuMs != null);
   const longest = [...rows].sort((a, b) => b.cpuMs - a.cpuMs)[0];
   const cpuLeads = rows.filter((row) => row.gpuMs > row.cpuMs).sort((a, b) => (b.gpuMs - b.cpuMs) - (a.gpuMs - a.cpuMs));
   return {
@@ -73,6 +74,8 @@ export const tpcdsNotes = tpcdsDatasets.map(({id, label, rows, summary}) => {
     otherGpuMs: summary.gpuTotalMs - longest.gpuMs,
   };
 });
+export const tpcdsCpuFailures = tpcdsDatasets.flatMap(({label, rows}) =>
+  rows.filter((row) => row.cpuMs == null).map((row) => ({label, row})));
 export const tpchDatasets = tpchBenchmark.datasets;
 export const tpchDataset = (id) => tpchDatasets.find((dataset) => dataset.id === id);
 export const timing = (() => {
@@ -114,8 +117,8 @@ export const formatOperations = (queries, datasetRows) => {
 # Benchmarks
 
 The MerRec benchmarks compare Algeon with CPU pipelines over 1.27 billion
-events. TPC-H and TPC-DS at scale factors 100 and 500
-compare CPU and GPU execution. The server load tests measure concurrent
+events. TPC-H (scale factors 100 and 500) and TPC-DS (scale factors 100
+and 1000) compare CPU and GPU execution. The server load tests measure concurrent
 TPC-H streams over Arrow Flight SQL.
 
 ## GPU algorithms
@@ -301,7 +304,8 @@ PageRank call.
 
 ## Relational path
 
-The TPC-H and TPC-DS suites at scale factors 100 and 500, CPU path against GPU path, on an AWS EC2 **g7e.8xlarge**.
+The TPC-H suite at scale factors 100 and 500 and the TPC-DS suite at scale
+factors 100 and 1000, CPU path against GPU path, on an AWS EC2 **g7e.8xlarge**.
 The TPC-H suite was measured on {tpchBenchmark.environment.measuredAtUtcDate} at revision
 <code>{tpchBenchmark.environment.sourceRevision.slice(0, 9)}</code>. The TPC-DS suite
 was measured on {tpcdsBenchmark.environment.measuredAtUtcDate} at revision
@@ -343,8 +347,8 @@ Before each run, files from other datasets were evicted. The resident shares
 by bytes were {tpchDatasets.map((dataset) => `${dataset.label} ${residency(dataset.pageCache)}`).join(', ')}
 for TPC-H and
 {tpcdsDatasets.map((dataset) => `${dataset.label} ${residency(dataset.pageCache)}`).join(', ')} for TPC-DS.
-SF500 occupied {gib(tpchDataset('sf500').pageCache.totalBytes)} GiB for TPC-H and
-{gib(tpcdsDatasets.find((dataset) => dataset.id === 'sf500').pageCache.totalBytes)} GiB for TPC-DS on a 256 GiB host that also held the CPU working set.
+TPC-H SF500 occupied {gib(tpchDataset('sf500').pageCache.totalBytes)} GiB and TPC-DS SF1000
+{gib(tpcdsDatasets.find((dataset) => dataset.id === 'sf1000').pageCache.totalBytes)} GiB on a 256 GiB host that also held the CPU working set.
 
 Every iteration used a new session. TPC-H ran one process per query. TPC-DS
 ran one process per path for all 99 queries.
@@ -481,8 +485,25 @@ The fact tables are not sorted by date, so date predicates skip few row groups.
 Sorting them by date and item shortens many of the CPU runs and some of the GPU
 runs, which changes these ratios.
 
+The CPU sessions had a memory limit of {tpcdsBenchmark.config.cpuMemoryLimitBytes / 2 ** 30} GiB. A query on
+either path was stopped after {tpcdsBenchmark.config.queryTimeoutSeconds / 60} minutes and not run again.
+
+{tpcdsCpuFailures.length > 0 && (
+  <ul>
+    {tpcdsCpuFailures.map(({label, row}) => (
+      <li key={`${label} ${row.queryId}`}>
+        {label} {row.queryId} {row.cpuFailureCode === 'query_timeout' ? 'reached the time limit' : 'ran out of memory, because DataFusion\'s hash joins do not spill to disk'}.
+        It took {(row.gpuMs / 1000).toFixed(2)} s on the GPU.
+      </li>
+    ))}
+  </ul>
+)}
+
+The totals and ratios leave out these queries. DuckDB verified their GPU results.
+
 Each GPU query ran alone under the memory limit of the TPC-H runs,
 {tpcdsDatasets[0].memoryLimits[0].limitBytes / 2 ** 30} GiB. The "Memory limits" tab repeats the GPU runs under smaller ones.
+Its times are medians of the runs that finished.
 
 <RelationalBenchmark suite="TPC-DS" logScale benchmark={tpcdsBenchmark} />
 
@@ -545,17 +566,18 @@ python3 scripts/dev/relational_benchmarks_driver.py \
   --tpch-sf100 "$TPCH_SF100" \
   --tpch-sf500 "$TPCH_SF500" \
   --tpcds-sf100 "$TPCDS_SF100" \
-  --tpcds-sf500 "$TPCDS_SF500" \
+  --tpcds-sf1000 "$TPCDS_SF1000" \
   --host-facts host-facts.json run-all
 ```
 
-`run-all` runs `build`, then `tpch`, `tpch-memory`, `tpcds` and `tpcds-memory`
-for `sf100` and again for `sf500`, then `server-load` and `website`. Each stage writes `DONE` or `STOP` with
+`run-all` runs `build`, then `tpch` and `tpch-memory` for each TPC-H dataset,
+`tpcds` and `tpcds-memory` for each TPC-DS dataset, then `server-load` and `website`. Each stage writes `DONE` or `STOP` with
 its reasons. The `website` stage writes the three data files only when the
 worktree stayed clean and the binaries unchanged, every TPC-H row ran on the
 GPU path with matched results and {timing.iterations} samples, every query under a smaller
 memory limit returned a verified result or exceeded that limit, the TPC-DS parity report has no mismatch,
-every measured TPC-DS iteration succeeded, `describe_layout` found no difference
+every measured TPC-DS iteration succeeded or, on the CPU path, reached the memory or time limit
+with the GPU answer verified by DuckDB, `describe_layout` found no difference
 between a manifest and its footers, and no server-load run stopped.
 `website --only tpch` and `website --only tpcds` check the build and the stages
 of that suite alone and write only its data file; both sections were refreshed
@@ -567,6 +589,8 @@ before the CPU and GPU timing runs:
 ```bash
 export ALGEON_TPCDS_CPU_TARGET_PARTITIONS=32
 export ALGEON_TPCDS_CPU_BATCH_SIZE=32768
+export ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES=257698037760
+export ALGEON_TPCDS_QUERY_TIMEOUT_SECONDS=600
 export ALGEON_TPCDS_NATIVE_DEVICE_BUDGET_BYTES=68719476736
 export ALGEON_TPCDS_NATIVE_MAX_SOURCE_CHUNK_BYTES=18446744073709551615
 export ALGEON_TPCDS_NATIVE_SOURCE_CHUNK_PLANNING_MODE=parquet_throughput
