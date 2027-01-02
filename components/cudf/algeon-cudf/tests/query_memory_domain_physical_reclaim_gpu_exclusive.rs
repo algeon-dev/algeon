@@ -3,60 +3,18 @@
 //! alone.
 
 use std::{
-    ffi::c_void,
     hint,
-    sync::{Arc, Barrier, Condvar, Mutex},
+    sync::{Arc, Barrier},
     thread,
     time::{Duration, Instant},
 };
 
 use cudf::{
-    DeviceId, DeviceMemoryManager, InstallSpec, QueryMemoryDomainOptions, Runtime, interop::cuda_stream_handle,
+    DeviceId, DeviceMemoryManager, InstallSpec, QueryMemoryDomainOptions, Runtime,
+    testing::stream_gate::{StreamGate, hold_stream},
 };
-use cudf_sys::test_support;
 
 const ALIGNMENT: usize = 2 * 1024 * 1024;
-
-#[derive(Default)]
-struct StreamGate {
-    released: Mutex<bool>,
-    condition: Condvar,
-}
-
-impl StreamGate {
-    fn release(&self) {
-        *self.released.lock().unwrap_or_else(|error| error.into_inner()) = true;
-        self.condition.notify_all();
-    }
-}
-
-extern "C" fn wait_for_release(raw: *mut c_void) {
-    // SAFETY: submission transfers exactly one Arc reference to this callback.
-    let gate = unsafe { Arc::from_raw(raw.cast::<StreamGate>()) };
-    let mut released = gate.released.lock().unwrap_or_else(|error| error.into_inner());
-    while !*released {
-        released = gate.condition.wait(released).unwrap_or_else(|error| error.into_inner());
-    }
-}
-
-/// Holds `runtime`'s stream at a host callback until `gate` is released.
-fn hold_stream(runtime: &Runtime, gate: &Arc<StreamGate>) {
-    let stream = cuda_stream_handle(runtime.stream()).unwrap();
-    let raw = Arc::into_raw(Arc::clone(gate));
-    // SAFETY: the callback owns its Arc and makes no CUDA calls.
-    let status = unsafe {
-        test_support::cudf_test_cuda_launch_host_function(
-            stream.as_raw(),
-            Some(wait_for_release),
-            raw.cast_mut().cast(),
-        )
-    };
-    if status != cudf_sys::CUDF_SUCCESS {
-        // SAFETY: a failed launch did not consume the callback's Arc.
-        drop(unsafe { Arc::from_raw(raw) });
-        panic!("CUDA callback launch failed with {status}");
-    }
-}
 
 #[test]
 fn admitted_allocation_waits_for_frees_pending_on_another_stream() {

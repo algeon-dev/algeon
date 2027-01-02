@@ -28,7 +28,7 @@ use super::{
     observe_final_sort_output, sort_topk_candidate_with_budget,
 };
 use crate::exec::{
-    bounded::compiled::lanes::AggregateLaneDispatch,
+    bounded::compiled::lanes::{AggregateLaneDispatch, LaneDispatchHandoff, LaneInput},
     operators::attach_budget_token_failure_facts,
     retry::{ResourceFailureRecovery, resource_failure_recovery},
 };
@@ -44,14 +44,25 @@ pub(super) struct SortLaneParams {
 
 /// One lane worker's owned candidate input.
 ///
-/// Frame-path chunks clone the shared parent frame and slice their row range
-/// on the lane's own stream, so the slice copy and the sort share one stream
-/// and no cross-stream edge leaves the coordinator. Stream-path candidates
+/// Frame-path chunks clone the shared parent frame, which the coordinator
+/// publishes for reading, and slice their row range on the lane's own stream,
+/// so the slice copy and the sort share one stream. Stream-path candidates
 /// carry an already independent frame with no slice.
 pub(super) struct SortLaneCandidate {
     pub(super) input: ResidentGpuFrame,
     pub(super) slice: Option<(usize, usize)>,
     pub(super) boundary: &'static str,
+}
+
+impl LaneInput for SortLaneCandidate {
+    fn move_to_lane(self, handoff: &LaneDispatchHandoff<'_>) -> Result<Self> {
+        // A sliced candidate reads a parent that every candidate of the run
+        // shares, so the parent stays with the coordinator.
+        if self.slice.is_some() {
+            return Ok(self);
+        }
+        Ok(Self { input: self.input.move_to_lane(handoff)?, ..self })
+    }
 }
 
 /// Whether one top-k may fan its `chunk_count` independent candidates out to

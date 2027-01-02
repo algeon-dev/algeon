@@ -17,6 +17,7 @@ use super::{
     device_guard::DeviceEntryGuard,
     device_health::{check_device_status_in, record_teardown_failure},
     event::CudaEvent,
+    submit_right::{SubmitRight, Submitter},
 };
 use crate::core::{
     error::{self, Error, ErrorCode, Result},
@@ -238,14 +239,52 @@ struct CudaStreamHandle {
     /// The `cudaStream_t` behind `raw`, read once at creation so interop and
     /// diagnostics never enter the device to read it again.
     cuda_stream: usize,
+    submit_right: SubmitRight,
 }
 
-// SAFETY: CUDA streams are thread-safe by design; operations can be enqueued
-// from any thread. The handle is an opaque pointer to a CUDA runtime object
-// that supports concurrent access. Sync is safe because synchronize() and
-// is_ready() can run from any thread while others enqueue work: synchronize()
-// blocks the calling thread until enqueued work completes, and is_ready()
-// queries stream state without blocking.
+/// A lease of a stream. While it exists the lessee decides which of its
+/// threads submits to the stream, and a caller outside them enters as its
+/// guest. Dropping it ends the lease once the last guest has left.
+pub struct StreamLeaseRight {
+    stream: CudaStream,
+}
+
+impl Drop for StreamLeaseRight {
+    fn drop(&mut self) {
+        self.stream.handle.submit_right.end_lease();
+    }
+}
+
+/// One submission by a caller that holds no lease of the stream. See
+/// [`CudaStream::enter_submission`].
+pub struct StreamSubmission {
+    stream: CudaStream,
+    submitter: Submitter,
+}
+
+impl Drop for StreamSubmission {
+    fn drop(&mut self) {
+        self.stream.handle.submit_right.leave(self.submitter);
+    }
+}
+
+/// Keeps a stream out of reuse. See [`CudaStream::retain_past_lease`].
+pub struct StreamRetention {
+    stream: CudaStream,
+}
+
+impl Drop for StreamRetention {
+    fn drop(&mut self) {
+        self.stream.handle.submit_right.unretain();
+    }
+}
+
+// SAFETY: the handle is an opaque pointer that is never used to mutate host
+// memory, so it can move to and be shared with another thread. Synchronizing
+// and querying the stream are host calls that may overlap submissions. Work,
+// event records, event waits and stream-ordered frees may come from any
+// thread, but only from one at a time: the threads that share the stream
+// arrange that among themselves (see `submit_right.rs`).
 unsafe impl Send for CudaStreamHandle {}
 unsafe impl Sync for CudaStreamHandle {}
 
@@ -265,6 +304,7 @@ impl CudaStream {
             raw: Some(error::require_non_null(handle, "stream::new", "CUDA stream")?),
             device,
             cuda_stream: 0,
+            submit_right: SubmitRight::default(),
         };
         let mut cuda_stream = ptr::null_mut();
         check_device_status_in(
@@ -287,6 +327,47 @@ impl CudaStream {
         let event = CudaEvent::new_on(self.device())?;
         event.record(self)?;
         Ok(event)
+    }
+
+    /// Leases the stream to the caller, once no other lease and no
+    /// submission outside a lease owns it. One host thread at a time submits
+    /// to a stream, and during a lease the lessee decides which. The lessee
+    /// hands a result to another thread only after its own last submission:
+    /// that thread then reads and frees the result on this stream as the
+    /// lease's guest.
+    pub fn lease(&self) -> StreamLeaseRight {
+        self.handle.submit_right.begin_lease();
+        StreamLeaseRight { stream: self.clone() }
+    }
+
+    /// Enters one submission to this stream by a caller that holds no lease
+    /// of it, such as the reader of a result on the result's stream. During a
+    /// lease the caller is the lessee's guest, and one guest submits at a
+    /// time. After the lease the caller owns the stream until the returned
+    /// value drops. Blocks while another caller is inside.
+    pub fn enter_submission(&self) -> StreamSubmission {
+        StreamSubmission { stream: self.clone(), submitter: self.handle.submit_right.enter() }
+    }
+
+    /// Runs `release` as one submission to this stream: on the calling thread
+    /// when no other caller is inside, otherwise on that caller's thread as
+    /// it leaves. It never waits. Memory bound to the stream is freed this
+    /// way when its last owner can drop on any thread.
+    pub fn release_when_free(&self, release: impl FnOnce() + Send + 'static) {
+        self.handle.submit_right.release(Box::new(release));
+    }
+
+    /// Declares an owner that keeps freeing on this stream after the lease it
+    /// was created under. A pool must not lease the stream again while
+    /// [`is_retained_past_lease`](Self::is_retained_past_lease) holds.
+    pub fn retain_past_lease(&self) -> StreamRetention {
+        self.handle.submit_right.retain();
+        StreamRetention { stream: self.clone() }
+    }
+
+    /// Whether an owner from an earlier lease still frees on this stream.
+    pub fn is_retained_past_lease(&self) -> bool {
+        self.handle.submit_right.is_retained()
     }
 
     /// The CUDA device this stream was created on.
@@ -358,6 +439,8 @@ impl CudaStream {
             .with_detail("reason", "cross_device_stream_event"));
         }
         let _entry = DeviceEntryGuard::enter(self.device(), "stream::wait_event")?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        super::stream_submissions::record(super::stream_submissions::StreamSubmissionKind::EventWait, self);
         check_device_status_in(
             unsafe { cudf_sys::cudf_stream_wait_event(self.handle.raw(), event.as_raw()) },
             self.device(),

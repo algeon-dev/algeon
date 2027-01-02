@@ -1,6 +1,9 @@
 use std::{sync::Condvar, time::Duration};
 
-use ::cudf::testing::device_copy;
+use ::cudf::testing::{
+    device_copy,
+    stream_submissions::{self, StreamSubmissionKind},
+};
 use arrow::array::{BooleanArray, Int64Array, StringArray};
 use cudf::testing::run_named_cases;
 use query_planning::{
@@ -19,6 +22,25 @@ use crate::{
     },
     rapids_backend::rapids_analysis_context,
 };
+
+/// Runs `dispatch` on this thread, which coordinates `context`, and returns
+/// its result with the number of publications it made on the coordinator's
+/// stream. Fails if another thread recorded an event on that stream, made it
+/// wait, published from it or freed its storage, or if no other thread
+/// submitted anything.
+fn with_the_coordinator_stream_to_itself<T>(context: &ExecutionContext, dispatch: impl FnOnce() -> T) -> (T, usize) {
+    let stream = context.runtime().expect("coordinator runtime").stream().identity();
+    let coordinator = std::thread::current().id();
+    stream_submissions::start();
+    let output = dispatch();
+    let log = stream_submissions::finish();
+    let foreign = log.iter().filter(|entry| entry.stream == stream && entry.thread != coordinator).collect::<Vec<_>>();
+    assert!(foreign.is_empty(), "another thread submitted to the coordinator's stream: {foreign:?}");
+    assert!(log.iter().any(|entry| entry.thread != coordinator), "the lanes submit on their own threads");
+    let publications =
+        log.iter().filter(|entry| entry.stream == stream && entry.kind == StreamSubmissionKind::Publish).count();
+    (output, publications)
+}
 
 /// The admitted host pipeline returns every Parquet branch row through the serial scheduler.
 fn serial_compiled_executes_parquet_union_branches_on_production_path() {
@@ -274,7 +296,8 @@ fn lane_dispatch_scan_filter_aggregate_widths_preserve_rows_and_overlap_partials
     };
     assert_eq!(run(1, false), expected, "width 1 counts every filtered source row once");
     assert_eq!(run(2, true), expected, "width 2 agrees with the same oracle");
-    assert_eq!(run(4, false), expected, "width 4 agrees with the same oracle");
+    let (rows, _) = with_the_coordinator_stream_to_itself(&test_context, || run(4, false));
+    assert_eq!(rows, expected, "width 4 agrees with the same oracle");
     let observed = arrivals.0.lock().expect("aggregate arrival mutex");
     assert!(observed.len() >= 2);
     assert_ne!(observed[0].0, observed[1].0, "partial work has distinct chunk ordinals");
@@ -834,7 +857,8 @@ fn chained_semi_feeds_hash_probe_chunks_in_parallel() {
     };
     let wide_len = "x".repeat(700_000).len();
     let expected = vec![(Some(2), wide_len), (Some(2), wide_len), (Some(2), wide_len), (Some(2), wide_len)];
-    let (batch, snapshot) = run();
+    let ((batch, snapshot), publications) = with_the_coordinator_stream_to_itself(&test_context, run);
+    assert_eq!(publications, 1, "the four probe chunks read one publication of the build");
     let label = "serial";
     assert_eq!(int32_strlens_sorted(&batch), expected, "{label} joins every chained probe row once");
     assert_eq!(snapshot.hash_join_build_count, 1, "{label} builds the hash table once");
@@ -997,7 +1021,8 @@ fn chained_semi_feeds_partitioned_probe_chunks_in_parallel() {
         (Some(2), wide_len, Some(200)),
         (Some(2), wide_len, Some(200)),
     ];
-    let (batch, snapshot) = run();
+    let ((batch, snapshot), publications) = with_the_coordinator_stream_to_itself(&test_context, run);
+    assert_eq!(publications, 1, "the four probe chunks read one publication of the partition tables");
     let label = "serial";
     assert_eq!(int32_strlen_int64_triples_sorted(&batch), expected, "{label} joins every partitioned probe row once");
     let partition_count = snapshot
@@ -1625,7 +1650,8 @@ fn lane_dispatch_sort_topk_candidates_overlap_lanes_and_match_serial() {
     ];
     assert_eq!(run(None, false), expected, "serial baseline orders nulls first, then keys descending");
     assert_eq!(run(Some(1), false), expected, "width 1 runs the same lane protocol inline");
-    assert_eq!(run(Some(2), true), expected, "width 2 merges lane candidates into the same global top-k");
+    let (rows, _) = with_the_coordinator_stream_to_itself(&test_context, || run(Some(2), true));
+    assert_eq!(rows, expected, "width 2 merges lane candidates into the same global top-k");
     let observed = arrivals.0.lock().expect("sort arrival mutex");
     assert!(observed.len() >= 2, "two top-k candidates must complete on lanes");
     assert_ne!(observed[0].0, observed[1].0, "candidates carry distinct chunk ordinals");

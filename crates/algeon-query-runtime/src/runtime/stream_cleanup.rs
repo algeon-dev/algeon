@@ -29,6 +29,7 @@
 
 use std::{
     any::Any,
+    mem,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Condvar, Mutex, OnceLock, PoisonError, Weak,
@@ -41,6 +42,7 @@ use std::{
 #[cfg(test)]
 use std::{cell::RefCell, sync::Barrier};
 
+use cudf::{ReadGrant, runtime::StreamLeaseRight};
 use query_planning::error::{QueryError, QueryErrorCode, Result};
 
 use super::{
@@ -864,6 +866,7 @@ impl ServiceStreamPool {
         resource_epoch: Option<Arc<QueryServiceResourceEpoch>>,
         mut completion: Option<StreamCleanupCompletion>,
         permit_class: StreamPermitClass,
+        tail: LeaseTail,
     ) {
         if self.inner.process_exit_started.load(Ordering::Acquire) {
             // The process-exit owner has already joined (or is joining) the
@@ -874,6 +877,7 @@ impl ServiceStreamPool {
             std::mem::forget(runtime);
             std::mem::forget(resource_epoch);
             std::mem::forget(completion);
+            std::mem::forget(tail);
             return;
         }
         let registered = match self.inner.state.lock() {
@@ -889,6 +893,7 @@ impl ServiceStreamPool {
         };
         if !registered {
             let synchronized = runtime.synchronize().is_ok();
+            tail.end(synchronized);
             // The runtime is destroyed before the epoch releases the service
             // generation its memory manager belongs to.
             drop(runtime);
@@ -906,6 +911,7 @@ impl ServiceStreamPool {
             resource_epoch,
             completion,
             permit_class,
+            tail,
         ));
         let force_enqueue_fallback = self.inner.cleanup_probe.force_next_cleanup_enqueue_fallback();
         if force_enqueue_fallback {
@@ -945,12 +951,53 @@ impl ServiceStreamPool {
     }
 }
 
+/// What a stream lease leaves for its cleanup besides the runtime.
+///
+/// The fields drop in order when a cleanup path cannot run `end`: each read
+/// grant then waits for the stream by itself, and the lease of the stream
+/// ends last.
+#[derive(Default)]
+pub(super) struct LeaseTail {
+    /// Grants under which the lease's stream read data of other streams.
+    reads: Vec<ReadGrant>,
+    /// The lease of the stream itself; empty for a runtime that was never
+    /// handed to a lessee.
+    right: Option<StreamLeaseRight>,
+}
+
+impl LeaseTail {
+    pub(super) fn begin(runtime: &cudf::Runtime) -> Self {
+        Self { reads: Vec::new(), right: Some(runtime.stream().lease()) }
+    }
+
+    pub(super) fn hold_reads(&mut self, grants: Vec<ReadGrant>) {
+        self.reads.extend(grants);
+    }
+
+    /// Ends the lease after its stream was synchronized. A synchronized
+    /// stream has finished every read, so the grants end without a wait of
+    /// their own.
+    fn end(self, synchronized: bool) {
+        let Self { reads, right } = self;
+        if synchronized {
+            reads.into_iter().for_each(ReadGrant::complete);
+        } else {
+            // Each grant waits for the stream here, while the lease still holds it.
+            drop(reads);
+        }
+        // The lease ends after its grants and before the caller decides
+        // whether the stream can go idle.
+        drop(right);
+    }
+}
+
 /// Owns one queued stream cleanup until both resource accounting and the
 /// external completion handoff have finished. If a prior cleanup panics, the
 /// receiver drops queued jobs. This guard turns that drop into fail-closed
 /// resource cleanup that releases the permits and completes the handoff.
 pub(super) struct DeferredStreamCleanup {
     pool: ServiceStreamPool,
+    tail: LeaseTail,
     runtime: Option<Arc<cudf::Runtime>>,
     resource_epoch: Option<Arc<QueryServiceResourceEpoch>>,
     completion: Option<StreamCleanupCompletion>,
@@ -979,9 +1026,11 @@ impl DeferredStreamCleanup {
         resource_epoch: Option<Arc<QueryServiceResourceEpoch>>,
         completion: Option<StreamCleanupCompletion>,
         permit_class: StreamPermitClass,
+        tail: LeaseTail,
     ) -> Self {
         Self {
             pool,
+            tail,
             runtime: Some(runtime),
             resource_epoch,
             completion,
@@ -997,6 +1046,8 @@ impl DeferredStreamCleanup {
         }
 
         let synchronized = self.synchronize_runtime();
+        // The read grants and the lease end before the stream can go idle.
+        mem::take(&mut self.tail).end(synchronized);
         self.finish_runtime_accounting(synchronized);
         if let Some(completion) = self.completion.as_mut() {
             // This callback releases GPU-side/query admission ownership while
@@ -1065,7 +1116,13 @@ impl DeferredStreamCleanup {
                     StreamPermitClass::Root => state.root_outstanding = state.root_outstanding.saturating_sub(1),
                     StreamPermitClass::Auxiliary => state.aux_outstanding = state.aux_outstanding.saturating_sub(1),
                 }
-                if synchronized && !self.pool.inner.closed.load(Ordering::Acquire) {
+                // An owner from this lease that still frees on the stream keeps
+                // it out of the pool: the next lessee must be the only thread
+                // that submits to its stream. The runtime is destroyed here,
+                // the stream lives until that owner is gone, and the pool
+                // creates a new one for the slot.
+                let retained = self.runtime.as_ref().is_some_and(|runtime| runtime.stream().is_retained_past_lease());
+                if synchronized && !retained && !self.pool.inner.closed.load(Ordering::Acquire) {
                     state.idle.push(self.runtime.take().expect("deferred cleanup runtime is present"));
                 } else {
                     state.created = state.created.saturating_sub(1);
@@ -1113,6 +1170,9 @@ impl DeferredStreamCleanup {
     fn discard_after_accounting_failure(&mut self) {
         if let Some(runtime) = self.runtime.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| runtime.synchronize()));
+            // Nothing was learned from the synchronize, so each read grant
+            // waits for the stream itself.
+            mem::take(&mut self.tail).end(false);
             // Destroyed before the epoch releases the service generation.
             drop(runtime);
         }
@@ -1134,6 +1194,10 @@ impl DeferredStreamCleanup {
         let had_runtime = self.runtime.is_some();
         if let Some(runtime) = self.runtime.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| runtime.synchronize()));
+            // Nothing was learned from the synchronize, so each read grant
+            // waits for the stream itself.
+            let tail = mem::take(&mut self.tail);
+            let _ = catch_unwind(AssertUnwindSafe(|| tail.end(false)));
             // Destroyed before the epoch releases the service generation.
             drop(runtime);
         }

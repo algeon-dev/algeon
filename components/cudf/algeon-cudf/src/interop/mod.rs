@@ -28,6 +28,7 @@ mod table_export;
 #[cfg(any(test, feature = "test-hooks"))]
 pub(crate) mod testing_hooks;
 
+pub(crate) use column::prepare_from_view_of_owned_column;
 use column::{prepare_from_owned_column, prepare_host_from_owned_column};
 use consumer_import::{
     dataframe_import_names, import_column_from_prepared_export, import_table_from_prepared_export,

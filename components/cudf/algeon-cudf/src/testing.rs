@@ -17,6 +17,7 @@ pub mod error;
 pub mod interop;
 mod named_cases;
 pub mod series;
+pub mod stream_gate;
 
 pub use named_cases::run_named_cases;
 
@@ -57,6 +58,12 @@ pub mod device_copy {
     pub fn device_to_device_copy_count_for_test() -> usize {
         testing_hooks::device_to_device_copy_count_for_test()
     }
+}
+
+pub mod stream_submissions {
+    pub use crate::runtime::stream_submissions::{
+        StreamSubmission, StreamSubmissionKind, finish, leased_read_count, start,
+    };
 }
 
 pub mod event {
@@ -135,7 +142,41 @@ pub mod memory {
 }
 
 pub mod stream {
-    use cudf_sys::test_support::{cudf_test_stream_block_synchronize, cudf_test_stream_unblock_synchronize};
+    use cudf_sys::{
+        CUDF_SUCCESS,
+        test_support::{
+            cudf_test_stream_allow_synchronize, cudf_test_stream_block_synchronize, cudf_test_stream_fail_synchronize,
+            cudf_test_stream_synchronize_call_count, cudf_test_stream_unblock_synchronize,
+        },
+    };
+
+    /// Fails every CUDA stream synchronization in the process until dropped.
+    #[must_use = "the fault clears when the guard drops"]
+    pub struct StreamSynchronizeFault(());
+
+    impl StreamSynchronizeFault {
+        pub fn inject() -> Self {
+            // SAFETY: the hook only sets a process-wide test fault flag.
+            unsafe { cudf_test_stream_fail_synchronize() };
+            Self(())
+        }
+    }
+
+    impl Drop for StreamSynchronizeFault {
+        fn drop(&mut self) {
+            // SAFETY: the hook only clears a process-wide test fault flag.
+            unsafe { cudf_test_stream_allow_synchronize() };
+        }
+    }
+
+    /// CUDA stream synchronizations the process has started so far.
+    pub fn stream_synchronize_count_for_test() -> i32 {
+        let mut count = 0;
+        // SAFETY: `count` is a valid output location for the hook.
+        let status = unsafe { cudf_test_stream_synchronize_call_count(&mut count) };
+        assert_eq!(status, CUDF_SUCCESS, "the stream observation hook reads its counter");
+        count
+    }
 
     /// Blocks every CUDA stream synchronization in the process until dropped.
     ///

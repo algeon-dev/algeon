@@ -4,13 +4,17 @@
 //! context for another stream replaces only its [`StreamBinding`], while a per-plan
 //! or per-caller overlay updates [`PlanScope`] without modifying underlying scopes.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    fmt,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use cudf::{
-    PinnedSlabPool, QueryMemoryDomain, Runtime as CudfRuntime, StreamReservationLease, io::parquet::ParquetFooterCache,
+    PinnedSlabPool, QueryMemoryDomain, ReadGrant, Runtime as CudfRuntime, StreamReservationLease,
+    io::parquet::ParquetFooterCache,
 };
 use query_planning::{
     chunk::SourceChunkPlanningOptions,
@@ -128,7 +132,7 @@ impl StandaloneQuery {
         let derived = derived
             .with_retained_lifetime(Arc::new(member.clone()))
             .map_err(|error| cudf_query_error(STANDALONE_BIND, "failed to retain standalone root member", error))?;
-        Ok(StreamBinding::Standalone { member, runtime: Arc::new(derived) })
+        Ok(StreamBinding::Standalone { reads: HeldReads::default(), member, runtime: Arc::new(derived) })
     }
 
     /// Binds a leased work stream for the lifetime of the work context, as an
@@ -137,7 +141,7 @@ impl StandaloneQuery {
     /// are freed. The pooled stream can then join this or another domain.
     pub(super) fn bind_work(&self, runtime: Arc<CudfRuntime>) -> Result<StreamBinding> {
         let (member, derived) = self.attach_member(&runtime)?;
-        Ok(StreamBinding::Standalone { member, runtime: Arc::new(derived) })
+        Ok(StreamBinding::Standalone { reads: HeldReads::default(), member, runtime: Arc::new(derived) })
     }
 
     fn attach_member(&self, runtime: &CudfRuntime) -> Result<(StreamReservationLease, CudfRuntime)> {
@@ -213,11 +217,12 @@ pub(in crate::runtime) struct AdmittedAttempt {
 /// the raw stream from the attempt domain and before the route can unregister
 /// its native mapping; the member and route clone release before the stream
 /// lease, because dropping the root lease runs the attempt's terminal cleanup,
-/// which finds any member still attached as residual domain usage.
+/// which finds any member still attached as residual domain usage. Read
+/// grants a binding holds itself end first, while its stream is still bound.
 #[derive(Debug)]
 pub(in crate::runtime) enum StreamBinding {
     /// A standalone context's runtime: its own, or a leased stream's.
-    Standalone { member: StreamReservationLease, runtime: Arc<CudfRuntime> },
+    Standalone { reads: HeldReads, member: StreamReservationLease, runtime: Arc<CudfRuntime> },
     /// The admitted attempt's root stream, its root domain member, and the
     /// fork-stream route registered on it.
     AttemptRoot {
@@ -229,6 +234,8 @@ pub(in crate::runtime) enum StreamBinding {
     /// Attempt work on a leased stream. The alias holds one auxiliary fork of
     /// the route alone for the binding's lifetime.
     AttemptWork {
+        /// Used when `owned` is empty; an owned lease keeps the grants.
+        reads: HeldReads,
         runtime: Arc<CudfRuntime>,
         alias: Arc<cudf::AttemptStreamProviderAlias>,
         member: StreamReservationLease,
@@ -239,7 +246,36 @@ pub(in crate::runtime) enum StreamBinding {
     },
 }
 
+/// Read grants of a binding that holds no stream lease of its own. They end
+/// when the binding drops, and each grant then waits for the binding's stream.
+#[derive(Default)]
+pub(in crate::runtime) struct HeldReads(Mutex<Vec<ReadGrant>>);
+
+impl HeldReads {
+    fn hold(&self, grants: Vec<ReadGrant>) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).extend(grants);
+    }
+}
+
+impl fmt::Debug for HeldReads {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("HeldReads").finish_non_exhaustive()
+    }
+}
+
 impl StreamBinding {
+    /// Keeps `grants`, under which this binding's stream reads data of other
+    /// streams, until the stream has finished its work: a lease this binding
+    /// owns ends them after cleanup synchronized the stream.
+    pub(super) fn hold_reads(&self, grants: Vec<ReadGrant>) {
+        match self {
+            Self::AttemptRoot { lease, .. } | Self::AttemptWork { owned: Some((lease, _)), .. } => {
+                lease.hold_reads(grants);
+            },
+            Self::Standalone { reads, .. } | Self::AttemptWork { reads, owned: None, .. } => reads.hold(grants),
+        }
+    }
+
     pub(super) fn runtime(&self) -> &Arc<CudfRuntime> {
         match self {
             Self::Standalone { runtime, .. }

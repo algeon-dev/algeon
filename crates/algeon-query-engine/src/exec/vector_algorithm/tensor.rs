@@ -250,7 +250,12 @@ pub(super) fn with_relation_tensor<E: DeviceElement, T>(
             body(&tensor)
         },
         DenseVectorBinding::VectorColumn(column) => {
-            let batch = match GpuRecordBatch::new(input.frame().clone(), Arc::clone(input_schema)).map_err(|error| {
+            let batch = match GpuRecordBatch::new_on(
+                input.frame().clone(),
+                Arc::clone(input_schema),
+                resources.runtime().exec(),
+            )
+            .map_err(|error| {
                 cudf_query_error(
                     PACK_OPERATION,
                     "failed to bind the vector relation to its FixedSizeList schema",
@@ -284,16 +289,18 @@ pub(super) fn with_relation_tensor<E: DeviceElement, T>(
                     return Err(error);
                 },
             };
-            let validated = match batch.try_prepare_fixed_size_list_export(field_index).map_err(|error| {
-                list_export_error(
-                    &VECTOR_OPERATIONS,
-                    "failed to prove the FixedSizeList vector child range and finite values",
-                    error,
-                    node_id,
-                    algorithm.as_str(),
-                    (role, column),
-                )
-            }) {
+            let validated = match batch
+                .try_prepare_fixed_size_list_export_on(field_index, resources.runtime().exec())
+                .map_err(|error| {
+                    list_export_error(
+                        &VECTOR_OPERATIONS,
+                        "failed to prove the FixedSizeList vector child range and finite values",
+                        error,
+                        node_id,
+                        algorithm.as_str(),
+                        (role, column),
+                    )
+                }) {
                 Ok(validated) => validated,
                 Err(error) => {
                     guard.fail(&error);
@@ -405,23 +412,29 @@ fn with_uniform_list_relation_tensor<E: DeviceElement, T>(
 ) -> Result<T> {
     let column = uniform_list_vector_column(binding, node_id, role)?;
     context.check_cancellation("query_engine.vector_algorithm.before_pack")?;
-    let batch = GpuRecordBatch::new(input.frame().clone(), Arc::clone(input_schema)).map_err(|error| {
-        cudf_query_error(PACK_OPERATION, "failed to bind the vector relation to its variable-width List schema", error)
+    let batch = GpuRecordBatch::new_on(input.frame().clone(), Arc::clone(input_schema), resources.runtime().exec())
+        .map_err(|error| {
+            cudf_query_error(
+                PACK_OPERATION,
+                "failed to bind the vector relation to its variable-width List schema",
+                error,
+            )
             .with_fact("node_id", node_id)
             .with_fact("relation_role", role)
             .with_fact("column", column)
-    })?;
+        })?;
     let field_index = uniform_list_field_index(input_schema, column, node_id, role)?;
-    let validated = batch.try_prepare_uniform_list_export(field_index).map_err(|error| {
-        list_export_error(
-            &VECTOR_OPERATIONS,
-            "failed to prove uniform List vector offsets and finite values",
-            error,
-            node_id,
-            algorithm.as_str(),
-            (role, column),
-        )
-    })?;
+    let validated =
+        batch.try_prepare_uniform_list_export_on(field_index, resources.runtime().exec()).map_err(|error| {
+            list_export_error(
+                &VECTOR_OPERATIONS,
+                "failed to prove uniform List vector offsets and finite values",
+                error,
+                node_id,
+                algorithm.as_str(),
+                (role, column),
+            )
+        })?;
     require_vector_element::<E>(validated.element(), node_id, algorithm, role)?;
     let rows = validated.rows();
     let dimension = validated.dimension();

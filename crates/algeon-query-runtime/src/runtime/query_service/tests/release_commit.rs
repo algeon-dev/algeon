@@ -1021,7 +1021,10 @@ fn a_stored_batch_left_in_host_memory_quarantines_the_device() {
     let batch = store.insert(GpuDataFrame::new(frame), 8_000, NextUse::new(0, 0));
     let metrics = MetricsRecorder::new(RuntimeObservationHandle::disabled(), PlanExecutionId::new("leak"));
     assert_eq!(
-        store.evict(1, Spare::UsedBefore(NextUse::new(0, 0)), &metrics).expect("the batch moves").freed_bytes,
+        store
+            .evict(1, Spare::UsedBefore(NextUse::new(0, 0)), runtime.stream(), &metrics)
+            .expect("the batch moves")
+            .freed_bytes,
         8_000
     );
     // A handle that is never dropped stands for an owner that leaked the batch.

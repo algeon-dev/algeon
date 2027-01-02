@@ -106,6 +106,11 @@ pub bench::report_workload::tpcds::TpcdsNativeProfileSettings::min_retry_chunk_r
 pub bench::report_workload::tpcds::TpcdsNativeProfileSettings::profile_name: &'static str
 pub bench::report_workload::tpcds::TpcdsNativeProfileSettings::profile_source: &'static str
 pub bench::report_workload::tpcds::TpcdsNativeProfileSettings::source_chunk_planning_mode: query_planning::execution_contracts::SourceChunkPlanningMode
+pub struct bench::report_workload::tpcds::TpcdsQueryTimeout(_)
+impl core::error::Error for bench::report_workload::tpcds::TpcdsQueryTimeout
+impl core::fmt::Display for bench::report_workload::tpcds::TpcdsQueryTimeout
+pub fn bench::report_workload::tpcds::TpcdsQueryTimeout::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub const bench::report_workload::tpcds::ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES_ENV: &str
 pub const bench::report_workload::tpcds::ALGEON_TPCDS_NATIVE_DEVICE_BUDGET_BYTES_ENV: &str
 pub const bench::report_workload::tpcds::ALGEON_TPCDS_NATIVE_HOST_SPILL_LIMIT_BYTES_ENV: &str
 pub const bench::report_workload::tpcds::ALGEON_TPCDS_NATIVE_MAX_RETRY_ATTEMPTS_ENV: &str
@@ -115,12 +120,16 @@ pub const bench::report_workload::tpcds::ALGEON_TPCDS_NATIVE_MIN_RETRY_CHUNK_ROW
 pub const bench::report_workload::tpcds::ALGEON_TPCDS_NATIVE_PROFILE_ENV: &str
 pub const bench::report_workload::tpcds::ALGEON_TPCDS_NATIVE_SOURCE_CHUNK_PLANNING_MODE_ENV: &str
 pub const bench::report_workload::tpcds::ALGEON_TPCDS_NATIVE_STATISTICAL_AGGREGATE_EXECUTION_MODE_ENV: &str
+pub const bench::report_workload::tpcds::ALGEON_TPCDS_QUERY_TIMEOUT_SECONDS_ENV: &str
 pub const bench::report_workload::tpcds::TPCDS_NATIVE_PROFILE_CONSERVATIVE: &str
 pub const bench::report_workload::tpcds::TPCDS_NATIVE_PROFILE_CUSTOM: &str
 pub const bench::report_workload::tpcds::TPCDS_NATIVE_PROFILE_SF100_GPU_THROUGHPUT: &str
 pub const bench::report_workload::tpcds::TPCDS_SF100_GPU_THROUGHPUT_MAX_ROW_GROUPS_PER_CHUNK: usize
 pub const bench::report_workload::tpcds::TPCDS_SF100_GPU_THROUGHPUT_MAX_SOURCE_CHUNK_BYTES: u64
+pub async fn bench::report_workload::tpcds::collect_within(alloc::sync::Arc<dyn datafusion_physical_plan::execution_plan::ExecutionPlan>, alloc::sync::Arc<datafusion_execution::task::TaskContext>, std::time::Instant, core::option::Option<core::time::Duration>) -> core::result::Result<alloc::vec::Vec<arrow_array::record_batch::RecordBatch>, datafusion_common::error::DataFusionError>
 pub async fn bench::report_workload::tpcds::register_tpcds_tables_with_native_metadata(&datafusion::execution::context::SessionContext, &std::path::Path) -> workloads::error::WorkloadResult<()>
+pub fn bench::report_workload::tpcds::tpcds_cpu_memory_limit_bytes_from_env() -> core::option::Option<usize>
+pub fn bench::report_workload::tpcds::tpcds_cpu_session_context(datafusion_execution::config::SessionConfig, core::option::Option<usize>) -> core::result::Result<datafusion::execution::context::SessionContext, datafusion_common::error::DataFusionError>
 pub async fn bench::report_workload::tpcds::tpcds_datafusion_execution_workload_items(&std::path::Path, datafusion_execution::config::SessionConfig) -> workloads::error::WorkloadResult<alloc::vec::Vec<algeon::native_report::workload::NativeDataFusionExecutionWorkloadItem>>
 pub async fn bench::report_workload::tpcds::tpcds_datafusion_execution_workload_items_filtered(&std::path::Path, datafusion_execution::config::SessionConfig, algeon::planner::NativeOptimizerConfig, core::option::Option<&[&str]>, core::option::Option<&mut dyn core::ops::function::FnMut(bench::report_workload::tpcds::TpcdsExecutionProgressEvent<'_>)>) -> workloads::error::WorkloadResult<alloc::vec::Vec<algeon::native_report::workload::NativeDataFusionExecutionWorkloadItem>>
 pub async fn bench::report_workload::tpcds::tpcds_datafusion_execution_workload_items_filtered_with_device_memory_limit(&std::path::Path, datafusion_execution::config::SessionConfig, algeon::planner::NativeOptimizerConfig, query_runtime::runtime::backend_core::GpuDeviceMemoryLimit, u64, core::option::Option<&[&str]>, core::option::Option<&mut dyn core::ops::function::FnMut(bench::report_workload::tpcds::TpcdsExecutionProgressEvent<'_>)>) -> workloads::error::WorkloadResult<alloc::vec::Vec<algeon::native_report::workload::NativeDataFusionExecutionWorkloadItem>>
@@ -140,6 +149,7 @@ pub async fn bench::report_workload::tpcds::tpcds_parity_report_rows_with_extern
 pub async fn bench::report_workload::tpcds::tpcds_parity_workload_items(&std::path::Path, datafusion_execution::config::SessionConfig, algeon::planner::NativeOptimizerConfig, core::option::Option<&[alloc::string::String]>) -> workloads::error::WorkloadResult<alloc::vec::Vec<algeon::native_report::tpcds_parity::report::NativeTpcdsParityWorkloadItem>>
 pub async fn bench::report_workload::tpcds::tpcds_parity_workload_items_with_external_oracles(&std::path::Path, datafusion_execution::config::SessionConfig, algeon::planner::NativeOptimizerConfig, core::option::Option<&[alloc::string::String]>, core::option::Option<bench::report_workload::tpcds::TpcdsExternalOracleConfig>) -> workloads::error::WorkloadResult<alloc::vec::Vec<algeon::native_report::tpcds_parity::report::NativeTpcdsParityWorkloadItem>>
 pub async fn bench::report_workload::tpcds::tpcds_parity_workload_items_with_session_configs(&std::path::Path, datafusion_execution::config::SessionConfig, datafusion_execution::config::SessionConfig, algeon::planner::NativeOptimizerConfig, core::option::Option<&[alloc::string::String]>) -> workloads::error::WorkloadResult<alloc::vec::Vec<algeon::native_report::tpcds_parity::report::NativeTpcdsParityWorkloadItem>>
+pub fn bench::report_workload::tpcds::tpcds_query_timeout_from_env() -> core::option::Option<core::time::Duration>
 pub fn bench::report_workload::tpcds::tpcds_report_session_config() -> datafusion_execution::config::SessionConfig
 pub fn bench::report_workload::tpcds::tpcds_tuned_cpu_session_config() -> datafusion_execution::config::SessionConfig
 pub mod bench::report_workload::tpch

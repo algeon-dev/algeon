@@ -255,7 +255,10 @@ unsafe impl Sync for Scalar {}
 
 impl Scalar {
     fn from_handle_with_domain(handle: cudf_sys::cudf_scalar_handle, domain: Arc<ExecutionDomain>) -> Result<Self> {
-        Ok(Self { handle: error::require_non_null(handle, "scalar::from_handle_with_domain", "scalar")?, domain })
+        Ok(Self {
+            handle: error::require_non_null(handle, "scalar::from_handle_with_domain", "scalar")?,
+            domain: domain.into_base(),
+        })
     }
 
     pub(crate) fn from_value_in_domain<T: CudfType>(value: T, domain: &Arc<ExecutionDomain>) -> Result<Self> {

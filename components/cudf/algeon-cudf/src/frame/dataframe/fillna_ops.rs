@@ -180,7 +180,8 @@ impl DataFrame {
         output_domain: Arc<ExecutionDomain>,
         operation: &'static str,
     ) -> Result<Self> {
-        let execution = ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.domain], operation)?;
+        let execution =
+            ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.read_domain()], operation)?;
         let output_domain = Arc::clone(execution.output_domain());
 
         let key_indices = resolve_column_names(&self.columns, subset, operation)?;
@@ -200,7 +201,8 @@ impl DataFrame {
         output_domain: Arc<ExecutionDomain>,
         operation: &'static str,
     ) -> Result<Self> {
-        let execution = ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.domain], operation)?;
+        let execution =
+            ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.read_domain()], operation)?;
         let output_domain = Arc::clone(execution.output_domain());
 
         let key_indices = resolve_column_names(&self.columns, subset, operation)?;
@@ -222,7 +224,8 @@ impl DataFrame {
         output_domain: Arc<ExecutionDomain>,
         operation: &'static str,
     ) -> Result<Self> {
-        let execution = ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.domain], operation)?;
+        let execution =
+            ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.read_domain()], operation)?;
         let output_domain = Arc::clone(execution.output_domain());
 
         let key_indices = resolve_column_names(&self.columns, subset, operation)?;

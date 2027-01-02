@@ -278,5 +278,6 @@ pub use runtime::{
     CacheAllocationDomain, CacheAllocationDomainId, CacheAllocationLease, CacheAllocationScope, CacheAllocationScopeId,
     CacheAllocationScopeIdentity, DenseMatrixLayout, DeviceId, Exec, ExecutionBudgetEnforcement, ExecutionBudgetReport,
     ExecutionBudgetRequest, ExecutionBudgetToken, ExecutionPlacement, MissingAsNanMatrix, PackedMatrix, PinnedSlabPool,
-    PinnedSlabPoolUsage, Runtime, RuntimeBuilder, StreamDependencyOutcome, ValidatedPackedMatrix,
+    PinnedSlabPoolUsage, ReadGrant, ReadPublication, ReadPublicationBuilder, Runtime, RuntimeBuilder,
+    StreamDependencyOutcome, ValidatedPackedMatrix,
 };

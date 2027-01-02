@@ -10,7 +10,13 @@ mod enabled {
         datatypes::{DataType, Field, Schema, SchemaRef},
         record_batch::RecordBatch,
     };
-    use cudf::{DataFrame, DenseMatrixLayout, testing::run_named_cases};
+    use cudf::{
+        DataFrame, DenseMatrixLayout,
+        testing::{
+            run_named_cases,
+            stream_submissions::{self, StreamSubmissionKind},
+        },
+    };
     use cuml::{
         CumlResources, DeviceMatrix, ForestModelFormat, ForestOutput, ForestOutputKind, ForestPrecision,
         LogisticRegressionModel, LogisticRegressionParams, MatrixLayout, OwnedFloat32Matrix, forest_inference_version,
@@ -38,7 +44,7 @@ mod enabled {
     use query_runtime::{
         metrics::QueryMetrics,
         observability::{
-            LiveRuntimeObservationSnapshot, RuntimeObservationConfig, RuntimeObservationPayload,
+            AttemptOutcome, LiveRuntimeObservationSnapshot, RuntimeObservationConfig, RuntimeObservationPayload,
             RuntimeOperatorStageKind, RuntimeOperatorStageState,
         },
         runtime::{
@@ -48,7 +54,7 @@ mod enabled {
     };
 
     use super::super::{
-        assert_attempt_domain_released, backend_context, backend_context_with_grant,
+        TestExecutionContext, assert_attempt_domain_released, backend_context, backend_context_with_grant,
         capability_evidence_for_fixture_plan, execute_query_plan_direct,
     };
 
@@ -985,12 +991,8 @@ mod enabled {
         .unwrap()
     }
 
-    /// Scores `rows` with `model` and asserts the attempt domain holds no
-    /// allocation once the inputs are dropped, whatever the outcome.
-    fn execute_forest(
-        model: MlForestModelSnapshot,
-        rows: &[Vec<f32>],
-    ) -> (Result<QueryOutput, QueryError>, LiveRuntimeObservationSnapshot) {
+    /// `rows` as the relation `input`, and the plan that scores it with `model`.
+    fn forest_query(model: MlForestModelSnapshot, rows: &[Vec<f32>]) -> (RecordBatch, QueryPlan) {
         let features = model.num_features();
         let schema = Arc::new(Schema::new(
             iter::once(Field::new("id", DataType::Int64, false))
@@ -1018,7 +1020,16 @@ mod enabled {
                 ),
             )
             .unwrap();
-        let plan = builder.finish_with_host_sink(root).unwrap();
+        (batch, builder.finish_with_host_sink(root).unwrap())
+    }
+
+    /// Scores `rows` with `model` and asserts the attempt domain holds no
+    /// allocation once the inputs are dropped, whatever the outcome.
+    fn execute_forest(
+        model: MlForestModelSnapshot,
+        rows: &[Vec<f32>],
+    ) -> (Result<QueryOutput, QueryError>, LiveRuntimeObservationSnapshot) {
+        let (batch, plan) = forest_query(model, rows);
         let context = backend_context();
         let attempt =
             context.begin_native_attempt("ml-forest", RuntimeObservationConfig::bounded(4096, 16 * 1024 * 1024));
@@ -1032,7 +1043,7 @@ mod enabled {
             GpuResultHandle::new(
                 &admitted,
                 GpuDataFrame::new(DataFrame::from_record_batch(&runtime, &batch).unwrap()),
-                schema,
+                batch.schema(),
             )
             .unwrap(),
         );
@@ -1234,6 +1245,57 @@ mod enabled {
             }
             assert_eq!(stages.last().unwrap().0, RuntimeOperatorStageKind::MlAssemble);
         }
+    }
+
+    /// Each batch is a slice of an input that another attempt owns. The reader
+    /// makes and packs it on its own stream.
+    #[test]
+    fn forest_batches_of_a_resident_input_leave_its_producer_stream_alone() {
+        let model = forest_snapshot("xgb_binary_logistic.json", MlForestModelFormat::XgboostJson, ForestOutput::Scores);
+        let rows = forest_csv::<f32>("xgb_binary_logistic.input.csv");
+        let expected = host_output(execute_forest(model.clone(), &rows).0);
+
+        let (batch, plan) = forest_query(model, &rows);
+        let context = backend_context();
+        let producer = context.admit_plan(&plan).unwrap();
+        let producer_runtime = producer.runtime().unwrap();
+        let frame = GpuDataFrame::new(DataFrame::from_record_batch(&producer_runtime, &batch).unwrap());
+        let lease = producer
+            .memory_grant()
+            .unwrap()
+            .expect("producer grant")
+            .retain_resident_owner_for_test(frame.device_allocated_size_bytes().unwrap())
+            .unwrap();
+        let resident = GpuResultHandle::new_with_resident_owner(&producer, frame, batch.schema(), lease).unwrap();
+        let inputs = GpuResidentInputMap::from_iter([("input".to_owned(), resident)]);
+        let producer_stream = producer_runtime.stream().identity();
+        drop(producer_runtime);
+        producer.handle.commit_test_attempt(AttemptOutcome::Succeeded);
+        drop(producer);
+
+        // One attempt runs at a time, so this admission follows the producer's end.
+        let reader = context.admit_plan(&plan).unwrap();
+        assert_ne!(reader.runtime().unwrap().stream().identity(), producer_stream);
+        // 4 features: 20 elements hold 5 rows, so 16 rows take 4 batches.
+        set_forest_batch_element_limit_for_tests(Some(20));
+        let leased = stream_submissions::leased_read_count();
+        stream_submissions::start();
+        let result = reader.execute_plan(&plan, &inputs);
+        let log = stream_submissions::finish();
+        set_forest_batch_element_limit_for_tests(None);
+
+        let QueryOutput::HostArrow(output) = result.expect("forest prediction").into_parts().0 else {
+            panic!("host output")
+        };
+        assert_eq!(output, expected);
+        let on_producer_stream = log
+            .iter()
+            .filter(|entry| entry.stream == producer_stream && entry.kind != StreamSubmissionKind::Free)
+            .collect::<Vec<_>>();
+        assert!(on_producer_stream.is_empty(), "the reader used the producer's stream: {on_producer_stream:?}");
+        assert!(stream_submissions::leased_read_count() > leased, "the batches are read under a grant");
+
+        reader.finish();
     }
 
     fn cancel_execution(context: &ExecutionContext) {

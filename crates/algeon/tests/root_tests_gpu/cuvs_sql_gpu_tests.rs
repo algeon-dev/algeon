@@ -40,9 +40,12 @@ use arrow::{
 };
 use cudf::{
     testing,
-    testing::arrow::{
-        arrow_host_export_call_count_for_test, arrow_host_import_call_count_for_test,
-        reset_arrow_host_interop_observation_for_test,
+    testing::{
+        arrow::{
+            arrow_host_export_call_count_for_test, arrow_host_import_call_count_for_test,
+            reset_arrow_host_interop_observation_for_test,
+        },
+        stream_submissions::{self, StreamSubmission, StreamSubmissionKind},
     },
 };
 #[cfg(feature = "cugraph")]
@@ -1675,6 +1678,24 @@ fn write_index_vectors(path: &std::path::Path, rows: i64, offset: f32, row_group
     writer.close().expect("finish vectors");
 }
 
+/// Streams that own storage which a thread read on another stream between two
+/// events, instead of under a read grant.
+fn fenced_streams(log: &[StreamSubmission]) -> Vec<usize> {
+    log.windows(4)
+        .filter(|steps| {
+            let (owner, reader) = (steps[0].stream, steps[1].stream);
+            let fence = [
+                (StreamSubmissionKind::EventRecord, owner),
+                (StreamSubmissionKind::EventWait, reader),
+                (StreamSubmissionKind::EventRecord, reader),
+                (StreamSubmissionKind::EventWait, owner),
+            ];
+            owner != reader && steps.iter().map(|step| (step.kind, step.stream)).eq(fence)
+        })
+        .map(|steps| steps[0].stream)
+        .collect()
+}
+
 // The cache share raises the device limit, which one process installs once.
 #[tokio::test]
 async fn repeated_index_searches_reuse_one_index_until_its_key_changes() {
@@ -1707,10 +1728,18 @@ async fn repeated_index_searches_reuse_one_index_until_its_key_changes() {
             let separator = if search.is_empty() { "" } else { ", " };
             format!("{function}({relations}, k => {k}, metric => '{metric}', {build}{separator}{search})")
         };
+        stream_submissions::start();
         let built = run_knn(&backend, &ctx, &call(5, "sqeuclidean", "")).await;
+        let build_log = stream_submissions::finish();
         assert_eq!(built.outcomes, ["built"], "{function}");
+        stream_submissions::start();
         let hit = run_knn(&backend, &ctx, &call(5, "sqeuclidean", "")).await;
+        let hit_log = stream_submissions::finish();
         assert_eq!(hit.outcomes, ["hit"], "{function}");
+        for (outcome, log) in [("built", build_log), ("hit", hit_log)] {
+            let fenced = fenced_streams(&log);
+            assert!(fenced.is_empty(), "{function}, {outcome}: these streams were read without a grant: {fenced:?}");
+        }
         assert_eq!(hit.neighbors, built.neighbors, "{function}");
         assert!(hit.parquet_files < built.parquet_files, "{function}: a hit reads only the query relation");
         if function != "cuvs_ivf_pq" {

@@ -152,10 +152,10 @@ impl DataFrameProjectedCrossJoinPlan {
     fn resolve_selected_execution(&self, ctx: Exec<'_>, operation: &'static str) -> Result<ResolvedExecution> {
         match (self.left_indices.is_empty(), self.right_indices.is_empty()) {
             (false, false) => {
-                ResolvedExecution::binary(self.left.execution_domain(), self.right.execution_domain(), ctx, operation)
+                ResolvedExecution::binary(&self.left.read_domain(), &self.right.read_domain(), ctx, operation)
             },
-            (false, true) => ResolvedExecution::unary(self.left.execution_domain(), ctx, operation),
-            (true, false) => ResolvedExecution::unary(self.right.execution_domain(), ctx, operation),
+            (false, true) => ResolvedExecution::unary(&self.left.read_domain(), ctx, operation),
+            (true, false) => ResolvedExecution::unary(&self.right.read_domain(), ctx, operation),
             (true, true) => Err(merge_validation_error(
                 operation,
                 "projected cross join requires at least one selected output column",

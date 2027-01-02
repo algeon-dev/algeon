@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use arrow::datatypes::SchemaRef as ArrowSchemaRef;
-use cudf::Series;
+use cudf::{ReadPublicationBuilder, Series};
 use query_planning::{
     dynamic_filter::{
         DynamicFilter, DynamicFilterConsumerLowering, DynamicFilterExecutionOptions, DynamicFilterId,
@@ -255,6 +255,20 @@ impl BoundedJoinLeafLocalParquetSourceStream {
 
     pub(in crate::exec::bounded) fn has_stages(&self) -> bool {
         !self.stages.is_empty()
+    }
+
+    /// Adds the retained keys of this stream's dynamic filters to a read
+    /// publication, for lanes that run the stream's stages.
+    pub(in crate::exec::bounded) fn cover_reads<'a>(
+        &self,
+        publication: ReadPublicationBuilder<'a>,
+    ) -> ReadPublicationBuilder<'a> {
+        self.stages.iter().fold(publication, |publication, stage| match stage {
+            BoundedJoinLeafSourceStreamStage::Filter { node, .. } => node.cover_reads(publication),
+            BoundedJoinLeafSourceStreamStage::Projection { .. } | BoundedJoinLeafSourceStreamStage::Rename { .. } => {
+                publication
+            },
+        })
     }
 
     pub(in crate::exec::bounded) fn with_filter_stage(mut self, node_id: NodeId, node: FilterNode) -> Self {

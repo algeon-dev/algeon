@@ -65,7 +65,8 @@ impl DataFrame {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let execution = ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.domain], operation)?;
+        let execution =
+            ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.read_domain()], operation)?;
         let by: SmallVec<[String; PARTITION_KEY_INLINE_CAPACITY]> =
             by.into_iter().map(|name| name.as_ref().to_string()).collect();
         let by_refs: SmallVec<[&str; PARTITION_KEY_INLINE_CAPACITY]> = by.iter().map(String::as_str).collect();

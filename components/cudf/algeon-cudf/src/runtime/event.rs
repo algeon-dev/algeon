@@ -76,6 +76,8 @@ impl CudaEvent {
             .with_detail("reason", "cross_device_event_stream"));
         }
         let _entry = DeviceEntryGuard::enter(self.device(), "event::record")?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        super::stream_submissions::record(super::stream_submissions::StreamSubmissionKind::EventRecord, stream);
         check_device_status_in(
             unsafe { cudf_sys::cudf_event_record(self.handle.raw(), stream.as_raw()) },
             self.device(),

@@ -7,7 +7,8 @@ use query_planning::error::{QueryError, QueryErrorCode, Result};
 
 use super::{
     super::{AttemptWorkLease, StreamLease},
-    AttemptAuxiliaryPermit, ExecutionContext, QueryScope, StreamBinding, validate_service_stream_pool_device,
+    AttemptAuxiliaryPermit, ExecutionContext, HeldReads, QueryScope, StreamBinding,
+    validate_service_stream_pool_device,
 };
 use crate::observability::{RuntimeTaskId, RuntimeWorkerId};
 
@@ -149,6 +150,13 @@ impl ExecutionContext {
         let route = self.stream.route().expect("an admitted stream owns its attempt route");
         let member = attempt.allocation_domain.create_member(runtime.stream())?;
         let alias = Arc::new(route.attach(runtime.stream())?);
-        Ok(StreamBinding::AttemptWork { runtime, alias, member, route: Arc::clone(route), owned })
+        Ok(StreamBinding::AttemptWork {
+            reads: HeldReads::default(),
+            runtime,
+            alias,
+            member,
+            route: Arc::clone(route),
+            owned,
+        })
     }
 }

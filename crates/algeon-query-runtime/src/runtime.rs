@@ -74,7 +74,7 @@ pub use cache::{
 pub(crate) use cache_fill::CacheFillByteBudget;
 pub use cache_fill::{CacheFillBytePermit, LakehouseCacheFillConfig};
 #[doc(hidden)]
-pub use context::{AttemptJob, AttemptJobsEnded, PendingDeviceAllocation, ReadAheadRelease};
+pub use context::{AttemptJob, AttemptJobsEnded, PendingDeviceAllocation, ReadAheadRelease, RoomWindow};
 pub use context::{ExecutionCancellation, ExecutionContext};
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]

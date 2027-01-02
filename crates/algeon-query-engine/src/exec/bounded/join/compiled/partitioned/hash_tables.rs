@@ -44,6 +44,7 @@
 
 use std::sync::Arc;
 
+use cudf::ReadPublicationBuilder;
 use query_runtime::runtime::{HoldCharge, PendingDeviceAllocation, resident::GpuHashJoinBuildHandle};
 
 use super::{
@@ -79,6 +80,11 @@ pub(super) struct RetainedPartitionHashTables(Arc<[Option<GpuHashJoinBuildHandle
 impl RetainedPartitionHashTables {
     pub(super) fn table(&self, partition: usize) -> Option<&GpuHashJoinBuildHandle> {
         self.0.get(partition).and_then(Option::as_ref)
+    }
+
+    /// Adds every kept table to a read publication.
+    pub(super) fn cover_reads<'a>(&self, publication: ReadPublicationBuilder<'a>) -> ReadPublicationBuilder<'a> {
+        self.0.iter().flatten().fold(publication, |publication, table| table.cover_reads(publication))
     }
 }
 

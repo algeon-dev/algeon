@@ -11,6 +11,8 @@
 
 use std::time::Instant;
 
+#[cfg(test)]
+use cudf::runtime::CudaStream;
 use query_runtime::runtime::StoredBatch;
 
 use super::{AggregateTarget, InputTreatment, PartitionCounts, SourceFacts, key_sample::sample_shows_reduction};
@@ -22,7 +24,7 @@ use crate::exec::{
             sizing::{aggregate_input_upper_bound_bytes, partial_aggregate_work_reservation_upper_bound_bytes},
             start_aggregate_chunk_stage,
         },
-        compiled::lanes::{LaneHandoff, LaneOutput},
+        compiled::lanes::{LaneDispatchHandoff, LaneHandoff, LaneInput, LaneOutput},
         cudf_query_error, execution_budget_token_for_boundary, observe_device_memory_bytes,
     },
     operators::{PartialAggregateInputEvidence, execute_partial_aggregate_with_budget},
@@ -89,14 +91,62 @@ pub(super) enum StagedRows {
     },
 }
 
-/// One input partition handed out of the accumulation for its partial aggregate. Its slices stay
-/// in the attempt's batch store until they are concatenated.
-pub(in crate::exec::bounded::aggregate) struct InputPartition {
+/// One input partition handed out of the accumulation, with its slices still in the attempt's
+/// batch store.
+pub(in crate::exec::bounded::aggregate) struct WaitingInputPartition {
     pub(super) partition: usize,
     pub(super) slices: Vec<StoredBatch>,
     pub(super) source: Option<SourceFacts>,
     pub(super) counts: PartitionCounts,
     pub(super) non_empty_partitions: usize,
+}
+
+impl WaitingInputPartition {
+    /// Takes the slices out of the store in one step, for the partial aggregate of the partition.
+    ///
+    /// This runs on the coordinator. A slice that moved to host memory is copied back on the
+    /// stream it is bound to, which is the coordinator's, and the frames it returns are the only
+    /// owners of their columns, so a lane can take them over without a copy.
+    pub(in crate::exec::bounded::aggregate) fn take_out(
+        self,
+        execution: &mut BoundedExecutionAttempt<'_>,
+    ) -> Result<InputPartition> {
+        let Self { partition, slices, source, counts, non_empty_partitions } = self;
+        let frames = run_step(execution, TAKE_OUT_STAGE, |execution| {
+            let pins = slices.iter().map(|slice| slice.pin(execution.metrics())).collect::<Result<Vec<_>>>()?;
+            let frames = pins
+                .iter()
+                .zip(&slices)
+                .map(|(pin, slice)| ResidentGpuFrame::with_device_bytes(pin.frame().clone(), slice.device_bytes()));
+            Ok(frames.collect::<Vec<_>>())
+        })
+        .map_err(|error| error.with_fact("partition", partition))?;
+        Ok(InputPartition { partition, slices: frames, source, counts, non_empty_partitions })
+    }
+}
+
+/// One input partition on its way to its partial aggregate. Its slices have left the attempt's
+/// batch store and belong to the work that aggregates them.
+pub(in crate::exec::bounded::aggregate) struct InputPartition {
+    partition: usize,
+    slices: Vec<ResidentGpuFrame>,
+    source: Option<SourceFacts>,
+    counts: PartitionCounts,
+    non_empty_partitions: usize,
+}
+
+#[cfg(test)]
+impl InputPartition {
+    /// Whether every slice orders its work and its release on `stream`.
+    pub(super) fn uses_stream(&self, stream: &CudaStream) -> bool {
+        self.slices.iter().all(|slice| slice.frame.frame().uses_stream(stream))
+    }
+}
+
+impl LaneInput for InputPartition {
+    fn move_to_lane(self, handoff: &LaneDispatchHandoff<'_>) -> Result<Self> {
+        Ok(Self { slices: self.slices.move_to_lane(handoff)?, ..self })
+    }
 }
 
 impl LaneOutput for PartitionSlices {
@@ -208,7 +258,7 @@ pub(in crate::exec::bounded::aggregate) fn reduce_partition(
 ) -> Result<ReducedPartition> {
     let InputPartition { partition, slices, source, counts, non_empty_partitions } = input;
     let fan_in = slices.len();
-    let input_rows = slices.iter().map(|slice| slice.num_rows() as u64).sum();
+    let input_rows = slices.iter().map(|slice| slice.frame.num_rows() as u64).sum();
     let rows = concatenate_slices(execution, target, partition, slices)?;
     let evidence = PartialAggregateInputEvidence {
         source_adjacent_partition_strategy: "group_key",
@@ -367,6 +417,7 @@ fn reduce_rows(
 /// Operations of the waits between runs of a step.
 const PARTIAL_AGGREGATE_STAGE: &str = "query_engine.exec.bounded.aggregate_partial_step";
 const CONCATENATE_STAGE: &str = "query_engine.exec.bounded.aggregate_partition_concat_step";
+const TAKE_OUT_STAGE: &str = "query_engine.exec.bounded.aggregate_partition_take_out_step";
 
 fn execute_partial_aggregate(
     execution: &mut BoundedExecutionAttempt<'_>,
@@ -449,20 +500,19 @@ fn halve_rows(
     Ok((slice(0, split_at)?, slice(split_at, frame.num_rows() - split_at)?))
 }
 
-/// Joins the slices of one input partition in one step. The slices leave the store when this
+/// Joins the slices of one input partition in one step. The slices are released when this
 /// returns, before the partial aggregate allocates.
 fn concatenate_slices(
     execution: &mut BoundedExecutionAttempt<'_>,
     target: &AggregateTarget,
     partition: usize,
-    slices: Vec<StoredBatch>,
+    mut slices: Vec<ResidentGpuFrame>,
 ) -> Result<ResidentGpuFrame> {
-    if let [slice] = slices.as_slice() {
-        return execution.stored_frame(slice, CONCATENATE_STAGE);
+    if slices.len() == 1 {
+        return Ok(slices.remove(0));
     }
+    let slices = slices.into_iter().map(|slice| slice.frame).collect::<Vec<_>>();
     run_step(execution, CONCATENATE_STAGE, |execution| {
-        let pins = slices.iter().map(|slice| slice.pin(execution.metrics())).collect::<Result<Vec<_>>>()?;
-        let slices = pins.iter().map(|pin| pin.frame().clone()).collect::<Vec<_>>();
         concatenate_rows(execution, target.node_id, "source_adjacent_aggregate_partition_concat", &slices)
     })
     .map_err(|error| error.with_fact("partition", partition))

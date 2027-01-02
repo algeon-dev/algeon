@@ -43,6 +43,7 @@
 
 use std::{sync::Arc, vec};
 
+use cudf::ReadPublicationBuilder;
 use query_runtime::runtime::{HoldCharge, resident::GpuHashJoinBuildHandle};
 
 use super::{
@@ -68,7 +69,7 @@ use super::{
     streamed_probe_join_partition_count, validate_partitioned_hash_equi_join, with_partition_side,
 };
 use crate::exec::bounded::{
-    compiled::lanes::{AggregateLaneDispatch, LaneHandoff, LaneOutput},
+    compiled::lanes::{AggregateLaneDispatch, LaneHandoff, LaneOutput, SharedReadWork, SharedReads},
     join::hash::{RootHashJoinOutputBound, build_bounded_hash_join},
 };
 
@@ -1550,6 +1551,17 @@ impl SharedPartitionedBuild {
         }
     }
 
+    /// Adds the build partitions and the kept tables to a read publication.
+    fn cover_reads<'a>(&self, publication: ReadPublicationBuilder<'a>) -> ReadPublicationBuilder<'a> {
+        let publication = match &self.partitioned {
+            PartitionedJoinSide::Contiguous { frame, .. } => publication.frame(frame),
+            PartitionedJoinSide::Split { partitions, .. } => {
+                partitions.iter().fold(publication, |publication, partition| publication.frame(partition))
+            },
+        };
+        self.tables.cover_reads(publication)
+    }
+
     /// A one-chunk probe state for a lane. The partitions and the tables are clones that share the
     /// coordinator's device buffers.
     fn lane_probe(&self, chunk: ResidentGpuFrame) -> PartitionedHashEquiJoinFrameStreamProbeState {
@@ -1632,6 +1644,15 @@ pub(in crate::exec::bounded) fn parallel_partitioned_lazy_drain(
     let build_bytes = probe.build_bytes;
     let deferred = DeferredProbePartitions::new(execution, probe.partition_count);
     let shared = Arc::new(SharedPartitionedBuild::from_state(&probe, tables, deferred.is_some()));
+    // Every lane reads the build partitions and the kept tables in place. They stay on this
+    // stream and are published here, after the last table was built.
+    let reads = match SharedReads::publish(execution, |publication| shared.cover_reads(publication)) {
+        Ok(reads) => reads,
+        Err(error) => {
+            release_partitioned_hash_equi_join_frame_stream_probe_state(execution, probe);
+            return Err(error);
+        },
+    };
     let plan = PartitionedJoinDriverPlan {
         node_id,
         node,
@@ -1656,12 +1677,12 @@ pub(in crate::exec::bounded) fn parallel_partitioned_lazy_drain(
         dispatch.execute_work(
             execution,
             &mut state,
-            |state, _| Ok(state.pending.pop_front()),
+            |state, _| Ok(state.pending.pop_front().map(|chunk| reads.with(chunk))),
             {
                 let shared = Arc::clone(&shared);
                 let node_owned = node_owned.clone();
-                move |lane_execution, chunk| {
-                    partitioned_probe_one_chunk(lane_execution, node_id, &node_owned, &shared, chunk)
+                move |lane_execution, chunk: SharedReadWork<ResidentGpuFrame>| {
+                    partitioned_probe_one_chunk(lane_execution, node_id, &node_owned, &shared, chunk.work)
                 }
             },
             |state, execution, (mut chunk_outputs, lane_summary, exported)| {

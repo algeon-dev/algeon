@@ -11,6 +11,20 @@
 //! returns, which keeps source retry correct: a chunk whose
 //! partials were committed can never be replayed.
 //!
+//! One thread at a time submits to a stream. The coordinator moves the frames
+//! a chunk owns onto an idle lane before it submits the chunk's job, and the
+//! lane's worker alone submits to the lane's stream until the job returns.
+//! The worker never submits to the coordinator's stream: a job that needs
+//! stored batches moved to host memory asks the coordinator, which moves them
+//! between two of its own steps.
+//!
+//! A lane stays with its chunk from dispatch until that chunk's commit
+//! returns. While the output waits for a smaller ordinal, nothing else may
+//! submit to the lane's stream: the coordinator still has to move the output
+//! onto its own stream, and that handoff records an event and releases
+//! buffers on the lane stream. A lane that took new work at completion would
+//! have a worker submitting to the stream at the same time.
+//!
 //! On cancellation, a commit failure, a saturated pool or a lane panic the
 //! window aborts: completed outputs still have their events synchronized (for
 //! attribution) and are dropped, and `ChunkFlights::drop` joins every job
@@ -20,22 +34,23 @@
 //! fences are recorded as cleanup failures.
 
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     sync::{Arc, mpsc},
 };
 
 use cudf::{
-    Error as CudfError,
+    Error as CudfError, ReadGrant,
     runtime::{CudaStream, event::CudaEvent},
 };
 use query_planning::error::{QueryError, QueryErrorCode, Result};
 use query_runtime::{
     native_error::cudf_query_error,
     observability::{CleanupFailurePhase, RuntimeExecutionObservationScope},
-    runtime::{ExecutionContext, GpuExecutionJobKind, PoolBlockingWork},
+    runtime::{ExecutionContext, GpuExecutionJobKind, PoolBlockingWork, RoomWindow},
 };
 
-use super::{LaneDispatchSupport, LaneHandoff, LaneOutput, LaneWorkLease, OPERATION};
+use super::{LaneDispatchHandoff, LaneDispatchSupport, LaneHandoff, LaneInput, LaneOutput, LaneWorkLease, OPERATION};
 use crate::exec::{
     ExecutionMetrics,
     bounded::{BoundedExecutionAttempt, compiled::scheduler::record_cleanup_failure},
@@ -60,6 +75,10 @@ pub(in crate::exec::bounded) struct AggregateLaneDispatch {
     metrics: Arc<ExecutionMetrics>,
     #[cfg(test)]
     completion_gate: Option<super::AggregateChunkCompletionGate>,
+    /// Called on the coordinator with a chunk's ordinal once its job is
+    /// joined and its output waits for commit.
+    #[cfg(test)]
+    joined_observer: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     /// Upper bound on lanes acquired inside `execute_work`; fewer than two
     /// executes inline on the coordinator.
     requested_lanes: usize,
@@ -70,13 +89,23 @@ pub(in crate::exec::bounded) struct AggregateLaneDispatch {
     observation_scope: Option<RuntimeExecutionObservationScope>,
 }
 
+/// What a lane job tells the coordinator that dispatched it.
+enum LaneEvent {
+    /// The job of this ordinal returned, or the pool discarded it.
+    Completed(usize),
+    /// A running job queued a room request in the window.
+    RoomRequested,
+}
+
 /// Jobs dispatched and not yet joined, keyed by chunk ordinal. Dropping it
 /// joins every remaining job, so no lane job can outlive the window that
 /// submitted it.
-#[derive(Default)]
 struct ChunkFlights<O> {
     observation_scope: Option<RuntimeExecutionObservationScope>,
     jobs: BTreeMap<usize, ChunkFlight<O>>,
+    events: mpsc::Receiver<LaneEvent>,
+    /// Where the window's jobs ask for stored batches to move to host memory.
+    room: RoomWindow,
 }
 
 /// One dispatched lane job: its lane and fork facts travel with the handle so the
@@ -85,6 +114,19 @@ struct ChunkFlight<O> {
     lane: usize,
     fork: Option<usize>,
     handle: PoolBlockingWork<Result<LaneWorkOutput<O>>>,
+    /// The job's grants to read shared data. They stay with the coordinator
+    /// and end once it has seen the job's work complete.
+    reads: Vec<ReadGrant>,
+}
+
+/// Ends the read grants of one lane job. With `observed`, the coordinator has
+/// synchronized the readiness event the job recorded after its last read.
+/// Without it, each grant waits for the lane's stream as it drops; the job has
+/// returned by then, so the coordinator is the only thread submitting there.
+fn end_reads(reads: Vec<ReadGrant>, observed: bool) {
+    if observed {
+        reads.into_iter().for_each(ReadGrant::complete);
+    }
 }
 
 /// One lane worker's private output with its device-side readiness.
@@ -99,11 +141,14 @@ struct LaneWorkOutput<O> {
     readiness: Option<CudaEvent>,
 }
 
-/// A completed lane output waiting for its stable ordinal commit.
+/// A completed lane output waiting for its stable ordinal commit. It keeps
+/// its lane: `lane` returns to the free list only after the commit, or is
+/// never reused by this window when the run aborts.
 struct ReadyLaneOutput<O> {
     lane: usize,
     fork: Option<usize>,
     output: LaneWorkOutput<O>,
+    reads: Vec<ReadGrant>,
 }
 
 impl<O> Drop for ChunkFlights<O> {
@@ -112,8 +157,15 @@ impl<O> Drop for ChunkFlights<O> {
         // its lane leases. Joined outputs are completion-observed before release.
         // A late lane failure is then attributed to its own chunk and does not
         // surface at an unrelated later fence. Uncommitted outputs are released
-        // after each join. `join` blocks the coordinator but holds no pool permit,
+        // after each join, when the lane's worker has returned and no other job
+        // holds that lane. `join` blocks the coordinator but holds no pool permit,
         // so the workers it waits for can always finish.
+        //
+        // A job that waits for the coordinator to make room would never return
+        // to be joined. Closing the window first answers every waiting and
+        // later request with "nothing moved", so the job fails or finishes on
+        // its own.
+        self.room.close();
         while let Some((ordinal, flight)) = self.jobs.pop_first() {
             // A failed job is secondary to the error the run already returns.
             // A job that returned an error fenced its stream and recorded any
@@ -121,17 +173,40 @@ impl<O> Drop for ChunkFlights<O> {
             // job's stream is fenced by the lease's stream cleanup before
             // reuse. Only the readiness fence of a completed output is a
             // cleanup step here.
-            let Ok(completed) = flight.handle.join().and_then(|result| result) else {
+            //
+            // The job's read grants end after the join, and only a synchronized
+            // readiness event counts as having seen its reads complete.
+            let ChunkFlight { lane, fork, handle, reads } = flight;
+            let Ok(completed) = handle.join().and_then(|result| result) else {
+                end_reads(reads, false);
                 continue;
             };
-            if let Some(readiness) = completed.readiness
-                && let Err(sync_error) = readiness.synchronize()
-            {
-                record_cleanup_failure(
-                    self.observation_scope.as_ref(),
-                    CleanupFailurePhase::TaskExecution,
-                    &chunk_readiness_error(ordinal, flight.lane, flight.fork, sync_error),
-                );
+            let observed = match completed.readiness.map(|readiness| readiness.synchronize()) {
+                Some(Ok(())) => true,
+                Some(Err(sync_error)) => {
+                    record_cleanup_failure(
+                        self.observation_scope.as_ref(),
+                        CleanupFailurePhase::TaskExecution,
+                        &chunk_readiness_error(ordinal, lane, fork, sync_error),
+                    );
+                    false
+                },
+                None => false,
+            };
+            end_reads(reads, observed);
+        }
+    }
+}
+
+impl<O> ChunkFlights<O> {
+    /// Waits for the next job to complete and returns its ordinal. While it
+    /// waits, the coordinator runs no step of its own, so it answers the room
+    /// requests of running jobs on `execution`. `None` when the events ended.
+    fn next_completion(&self, execution: &BoundedExecutionAttempt<'_>) -> Option<usize> {
+        loop {
+            match self.events.recv().ok()? {
+                LaneEvent::Completed(ordinal) => return Some(ordinal),
+                LaneEvent::RoomRequested => execution.context().answer_room_requests(execution.metrics()),
             }
         }
     }
@@ -156,21 +231,26 @@ fn chunk_readiness_error(ordinal: usize, lane: usize, fork: Option<usize>, sync_
 ///
 /// Cancellation and commit failures drop the reorder buffer; each entry's readiness is still
 /// synchronized first. Late lane failures are then attributed to their ordinal and do not
-/// leak to an unrelated later fence. Outputs release with their entries.
+/// leak to an unrelated later fence. Outputs release with their entries, each on a lane
+/// stream that no job has used since the output's own job returned.
 fn drain_ready_on_abort<O>(
     ready: BTreeMap<usize, ReadyLaneOutput<O>>,
     observation_scope: Option<&RuntimeExecutionObservationScope>,
 ) {
     for (ordinal, entry) in ready {
-        if let Some(readiness) = entry.output.readiness
-            && let Err(sync_error) = readiness.synchronize()
-        {
-            record_cleanup_failure(
-                observation_scope,
-                CleanupFailurePhase::TaskExecution,
-                &chunk_readiness_error(ordinal, entry.lane, entry.fork, sync_error),
-            );
-        }
+        let observed = match entry.output.readiness.map(|readiness| readiness.synchronize()) {
+            Some(Ok(())) => true,
+            Some(Err(sync_error)) => {
+                record_cleanup_failure(
+                    observation_scope,
+                    CleanupFailurePhase::TaskExecution,
+                    &chunk_readiness_error(ordinal, entry.lane, entry.fork, sync_error),
+                );
+                false
+            },
+            None => false,
+        };
+        end_reads(entry.reads, observed);
     }
 }
 
@@ -217,7 +297,17 @@ impl AggregateLaneDispatch {
             observation_scope: observation_scope.cloned(),
             #[cfg(test)]
             completion_gate: support.aggregate_chunk_completion_gate.clone(),
+            #[cfg(test)]
+            joined_observer: None,
         }
+    }
+
+    /// This dispatch reporting every joined chunk to `observer`, so a test can
+    /// order a later completion after the coordinator holds an earlier one.
+    #[cfg(test)]
+    pub(super) fn with_joined_observer(mut self, observer: Arc<dyn Fn(usize) + Send + Sync>) -> Self {
+        self.joined_observer = Some(observer);
+        self
     }
 
     /// Runs legacy aggregate subplans through the same work protocol. A
@@ -251,6 +341,8 @@ impl AggregateLaneDispatch {
             observation_scope,
             #[cfg(test)]
             completion_gate: None,
+            #[cfg(test)]
+            joined_observer: None,
         };
         run(&dispatcher, execution)
     }
@@ -262,10 +354,12 @@ impl AggregateLaneDispatch {
     ///
     /// `next` and `commit` run on the coordinator with `state`; `work` runs on
     /// a lane (or inline) with a `BoundedExecutionAttempt` built on the lane's
-    /// context, and must not touch coordinator state. Commit order equals
+    /// context, and must not touch coordinator state. Before a job is
+    /// submitted, the coordinator moves the frames its input owns onto the
+    /// lane ([`LaneInput`]); an inline run leaves them in place. Commit order equals
     /// dispatch order. Blocks until every dispatched job has been joined, on
     /// every exit path; the returned error is the first failure observed.
-    pub(in crate::exec::bounded) fn execute_work<S, W: Send + 'static, O: LaneOutput + Send + 'static>(
+    pub(in crate::exec::bounded) fn execute_work<S, W: LaneInput + Send + 'static, O: LaneOutput + Send + 'static>(
         &self,
         execution: &mut BoundedExecutionAttempt<'_>,
         state: &mut S,
@@ -313,11 +407,16 @@ impl AggregateLaneDispatch {
 
         let pool = self.context.gpu_executor()?;
         let work = Arc::new(work);
-        // `completed` outlives the loop, so `recv` below can only return once
-        // a job's completion callback fires; the pool fires it for every
-        // accepted handle, including work discarded by shutdown.
-        let (completed, completions) = mpsc::channel();
-        let mut flights = ChunkFlights { observation_scope: self.observation_scope.clone(), jobs: BTreeMap::new() };
+        // `lane_events` outlives the loop, so `next_completion` below can only
+        // return once a job's completion callback fires; the pool fires it for
+        // every accepted handle, including work discarded by shutdown.
+        let (lane_events, events) = mpsc::channel();
+        let mut flights = ChunkFlights {
+            observation_scope: self.observation_scope.clone(),
+            jobs: BTreeMap::new(),
+            events,
+            room: self.context.open_room_window(),
+        };
         let mut ready: BTreeMap<usize, ReadyLaneOutput<O>> = BTreeMap::new();
         let mut free_lanes = (0..lanes.len()).collect::<Vec<_>>();
         let mut dispatched = 0;
@@ -329,9 +428,8 @@ impl AggregateLaneDispatch {
                 return Err(error);
             }
             // Running jobs plus outputs awaiting commit never exceed the
-            // lane count. A lane returns to `free_lanes` when its job is
-            // joined, before the output enters `ready`, so inside this loop
-            // at least one lane is always free.
+            // lane count, and each of them holds exactly one lane, so inside
+            // this loop at least one lane is always free.
             while !exhausted && flights.jobs.len() + ready.len() < lanes.len() {
                 // Before a pull failure aborts the run, every completed,
                 // uncommitted output has its readiness observed so that a
@@ -350,6 +448,16 @@ impl AggregateLaneDispatch {
                     break;
                 };
                 let lane = free_lanes.pop().expect("an available window slot owns a free lane");
+                // The lane is idle, so the coordinator may submit to its
+                // stream as well as to its own. A failed move releases the
+                // input here, on the coordinator.
+                let (input, reads) = match self.move_to_lane(execution, &lanes[lane], input) {
+                    Ok(moved) => moved,
+                    Err(error) => {
+                        drain_ready_on_abort(ready, self.observation_scope.as_ref());
+                        return Err(error);
+                    },
+                };
                 let ordinal = dispatched;
                 // The job owns an `Arc` to its lane lease, so the lease, its
                 // stream and its permit outlive the job even if the window
@@ -359,7 +467,13 @@ impl AggregateLaneDispatch {
                 let work = Arc::clone(&work);
                 let metrics = Arc::clone(&self.metrics);
                 let observation_scope = self.observation_scope.clone();
-                let notification = completed.clone();
+                let notification = lane_events.clone();
+                let room = flights.room.clone();
+                let room_requested = lane_events.clone();
+                // Counted from here and not from the worker's start: the job already
+                // holds its input, and the coordinator's next step may need to wait
+                // for the memory it frees.
+                let job = lease.context().begin_attempt_job();
                 #[cfg(test)]
                 let gate = self.completion_gate.clone();
                 // A saturated pool submission fails without dispatching: the
@@ -370,8 +484,19 @@ impl AggregateLaneDispatch {
                     self.context.runtime_observation().clone(),
                     move || {
                         let context = lease.context();
-                        let mut execution =
-                            BoundedExecutionAttempt::for_lane(context, context.device_budget_bytes(), &metrics);
+                        let room_service = |bytes, spare| {
+                            room.request(bytes, spare, || {
+                                // Wakes the coordinator when it waits for a completion.
+                                let _ = room_requested.send(LaneEvent::RoomRequested);
+                            })
+                        };
+                        let mut execution = BoundedExecutionAttempt::for_lane(
+                            context,
+                            context.device_budget_bytes(),
+                            &metrics,
+                            &room_service,
+                            job,
+                        );
                         let result = work(&mut execution, input);
                         let output = finish_lane_work(&execution, result, observation_scope.as_ref())?;
                         #[cfg(test)]
@@ -381,7 +506,7 @@ impl AggregateLaneDispatch {
                         Ok(output)
                     },
                     move || {
-                        let _ = notification.send(ordinal);
+                        let _ = notification.send(LaneEvent::Completed(ordinal));
                     },
                 ) {
                     Ok(handle) => handle,
@@ -390,7 +515,7 @@ impl AggregateLaneDispatch {
                         return Err(error);
                     },
                 };
-                flights.jobs.insert(ordinal, ChunkFlight { lane, fork, handle });
+                flights.jobs.insert(ordinal, ChunkFlight { lane, fork, handle, reads });
                 dispatched += 1;
             }
             if flights.jobs.is_empty() {
@@ -400,9 +525,9 @@ impl AggregateLaneDispatch {
             }
             // Runtime guarantees one notification for every accepted handle,
             // including work discarded before starting during pool shutdown.
-            let ordinal = match completions.recv() {
-                Ok(ordinal) => ordinal,
-                Err(_) => {
+            let ordinal = match flights.next_completion(execution) {
+                Some(ordinal) => ordinal,
+                None => {
                     drain_ready_on_abort(ready, self.observation_scope.as_ref());
                     return Err(QueryError::new(
                         QueryErrorCode::Cancelled,
@@ -411,20 +536,27 @@ impl AggregateLaneDispatch {
                     ));
                 },
             };
-            let flight = flights.jobs.remove(&ordinal).expect("completion belongs to in-flight chunk");
-            free_lanes.push(flight.lane);
+            let ChunkFlight { lane, fork, handle, reads } =
+                flights.jobs.remove(&ordinal).expect("completion belongs to in-flight chunk");
             // The outer `Err` is the pool's: a worker panic or a worker lost
             // to shutdown, both already typed. Either one aborts the run like
             // a work failure; the remaining flights drain in `ChunkFlights`'
             // `Drop`.
-            let completed = match flight.handle.join() {
+            let completed = match handle.join() {
                 Ok(Ok(completed)) => completed,
                 Ok(Err(error)) | Err(error) => {
+                    // Nothing shows this job's reads complete, so its grants
+                    // wait for the lane's stream.
+                    end_reads(reads, false);
                     drain_ready_on_abort(ready, self.observation_scope.as_ref());
                     return Err(error);
                 },
             };
-            ready.insert(ordinal, ReadyLaneOutput { lane: flight.lane, fork: flight.fork, output: completed });
+            ready.insert(ordinal, ReadyLaneOutput { lane, fork, output: completed, reads });
+            #[cfg(test)]
+            if let Some(observer) = &self.joined_observer {
+                observer(ordinal);
+            }
             if let Err(error) = execution.context().check_cancellation(OPERATION) {
                 drain_ready_on_abort(ready, self.observation_scope.as_ref());
                 return Err(error);
@@ -435,22 +567,49 @@ impl AggregateLaneDispatch {
                 // its ordinal facts, and the run aborts without committing this or any later
                 // ordinal. Source retry cannot replay input after any of its partials entered
                 // coordinator state.
-                if let Some(readiness) = ready_output.output.readiness
-                    && let Err(sync_error) = readiness.synchronize()
-                {
-                    let error = chunk_readiness_error(committed, ready_output.lane, ready_output.fork, sync_error);
-                    drain_ready_on_abort(ready, self.observation_scope.as_ref());
-                    return Err(error);
-                }
-                let output =
-                    self.move_to_coordinator(execution, &lanes[ready_output.lane].stream, ready_output.output.output);
+                let ReadyLaneOutput { lane, fork, output, reads } = ready_output;
+                let observed = match output.readiness.map(|readiness| readiness.synchronize()) {
+                    Some(Ok(())) => true,
+                    Some(Err(sync_error)) => {
+                        end_reads(reads, false);
+                        let error = chunk_readiness_error(committed, lane, fork, sync_error);
+                        drain_ready_on_abort(ready, self.observation_scope.as_ref());
+                        return Err(error);
+                    },
+                    None => false,
+                };
+                // The readiness event follows the job's last read of shared
+                // data, so the coordinator may free that data from here on.
+                end_reads(reads, observed);
+                let output = self.move_to_coordinator(execution, &lanes[lane].stream, output.output);
                 if let Err(error) = output.and_then(|output| commit(state, execution, output)) {
                     drain_ready_on_abort(ready, self.observation_scope.as_ref());
                     return Err(error);
                 }
+                // The coordinator made its last submission to the lane's
+                // stream in the handoff above, so the lane can take new work.
+                free_lanes.push(lane);
                 committed += 1;
             }
         }
+    }
+
+    /// Moves the frames `input` owns from the coordinator's stream onto
+    /// `lane`, which runs no job, and returns the grants the lane received to
+    /// read shared data.
+    fn move_to_lane<W: LaneInput>(
+        &self,
+        execution: &BoundedExecutionAttempt<'_>,
+        lane: &LaneWorkLease,
+        input: W,
+    ) -> Result<(W, Vec<ReadGrant>)> {
+        let coordinator = execution.context().runtime()?;
+        let lane = lane.lease.context().runtime()?;
+        let handoff =
+            LaneDispatchHandoff { coordinator: coordinator.stream(), lane: &lane, reads: RefCell::new(Vec::new()) };
+        // A failed move drops the grants taken so far, here on the coordinator.
+        let input = input.move_to_lane(&handoff)?;
+        Ok((input, handoff.reads.into_inner()))
     }
 
     /// Moves a completed lane output's lane frames onto the coordinator's

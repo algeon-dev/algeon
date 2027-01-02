@@ -31,7 +31,10 @@ use super::{
     compiled::stateless_streaming_probe_supported,
     hash::{BoundedRootHashJoinBuildState, execute_bounded_root_hash_join_probe_chunk_stream_from_resident_frame},
 };
-use crate::exec::bounded::compiled::{ResidentFrameStreamPayload, lanes::AggregateLaneDispatch};
+use crate::exec::bounded::compiled::{
+    ResidentFrameStreamPayload,
+    lanes::{AggregateLaneDispatch, SharedReadWork, SharedReads},
+};
 
 /// Whether a hash join probe may run chunks in parallel with concatenation.
 ///
@@ -103,6 +106,11 @@ pub(in crate::exec::bounded) fn parallel_hash_probe_frame_stream(
     state.chunk_count = state.pending.len();
     let chunk_count = state.chunk_count;
     let shared = Arc::new(SharedHashBuild::from_build(build));
+    // Every lane probes the one build in place. It stays on this stream and is
+    // published here, after its last write.
+    let reads = SharedReads::publish(execution, |publication| {
+        shared.hash_join.cover_reads(publication.frame(&shared.build_frame))
+    })?;
     let node_owned = node.clone();
     let mut run_on = |dispatch: &AggregateLaneDispatch, execution: &mut BoundedExecutionAttempt<'_>| {
         let width = dispatch.width();
@@ -117,18 +125,18 @@ pub(in crate::exec::bounded) fn parallel_hash_probe_frame_stream(
         dispatch.execute_work(
             execution,
             &mut state,
-            |state, _| Ok(state.pending.pop_front()),
+            |state, _| Ok(state.pending.pop_front().map(|chunk| reads.with(chunk))),
             {
                 let shared = Arc::clone(&shared);
                 let node_owned = node_owned.clone();
-                move |lane_execution, chunk| {
+                move |lane_execution, chunk: SharedReadWork<ResidentGpuFrame>| {
                     let build_ref = shared.as_build_ref();
                     execute_bounded_root_hash_join_probe_chunk_stream_from_resident_frame(
                         lane_execution,
                         node_id,
                         &node_owned,
                         &build_ref,
-                        chunk,
+                        chunk.work,
                     )
                 }
             },

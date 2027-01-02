@@ -855,7 +855,7 @@ mod tests {
         assert_eq!(row.fields().len(), NATIVE_TPCDS_PARITY_TSV_HEADER.split('\t').count());
         assert_eq!(
             row.to_tsv_line(),
-            "q01\tsucceeded\tsucceeded\tnot_supported\tunsupported_operator\toperator_join\tdatafusion\t0\t0\tfalse\tnot_started\tnative_rejected\tnone\t0\tnone\t0\tnone\tnone\tnone\tnot_applicable\tnot_configured\tnot_compared\tnone\tnone\tnone\tnone\tnone\tnone"
+            "q01\tsucceeded\tsucceeded\tnot_supported\tunsupported_operator\toperator_join\tdatafusion\t0\t0\tfalse\tnot_started\tnative_rejected\tnone\t0\tnone\t0\tnone\tnone\tnone\tnot_applicable\tnot_configured\tnot_compared\tnone\tnot_compared\tnone\tnone\tnone\tnone\tnone\tnone"
         );
     }
 }

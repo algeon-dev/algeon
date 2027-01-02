@@ -249,6 +249,9 @@ impl<'a> TableView<'a> {
         } else {
             return Err(Self::empty_requires_authoritative_source_error(operation));
         };
+        // A view of published columns is read under their leases, and only
+        // when every column it covers is published.
+        let domain = ExecutionDomain::reading(&domain, views.iter().map(ColumnView::execution_domain));
 
         if let Some(expected_rows) = explicit_num_rows {
             for (index, view) in views.iter().enumerate() {

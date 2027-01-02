@@ -207,11 +207,9 @@ impl DataFrame {
             return self.in_domain(&output_domain, operation);
         }
 
-        let execution = ResolvedExecution::with_output_domain(
-            Arc::clone(&output_domain),
-            std::iter::once(&self.domain).chain(others.iter().map(|other| &other.domain)),
-            operation,
-        )?;
+        let inputs =
+            std::iter::once(self).chain(others.iter().copied()).map(DataFrame::read_domain).collect::<Vec<_>>();
+        let execution = ResolvedExecution::with_output_domain(Arc::clone(&output_domain), &inputs, operation)?;
         let output_domain = Arc::clone(execution.output_domain());
 
         for other in others {

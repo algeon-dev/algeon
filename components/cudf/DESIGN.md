@@ -176,7 +176,7 @@ owner and borrowed-token rows at compile time.
 | `Column`, `Table`, `Scalar`, `DeviceBuffer` | yes | yes | immutable after construction; observers create their own view handles |
 | `Series`, `DataFrame`, `Runtime` | yes | yes | reference-counted owners over the types above |
 | `HostDataFrame`, `PinnedSlabPool` | yes | yes | pinned host memory has no thread affinity; a host frame's slabs are only read once its move has completed |
-| `CudaStream`, `CudaEvent`, `DeviceMemoryResource` | yes | yes | CUDA handles and RMM resources accept concurrent use |
+| `CudaStream`, `CudaEvent`, `DeviceMemoryResource` | yes | yes | the handles may be named from any thread; one thread at a time submits to a stream, arranged through [the submit right](#the-submit-right) or a read grant |
 | `ColumnView`, `TableView` | no | no | hold a raw native view handle bound to the owner's lifetime |
 | `RoaringBitmap64` | yes | yes | immutable after construction; destroy enters the creation device |
 | `DataFrameMixedLeftJoinState`, `DataFrameHashLeftMatchState` | yes | no | mutation requires exclusive access |
@@ -227,6 +227,86 @@ release on the target stream, stay allocated from the resource that allocated
 them, and keep that resource alive. A column shared with another owner is
 deep-copied, as `try_into_table` does, because rebinding it would change the
 release stream under that owner.
+
+A stream takes submissions from one host thread at a time. Recording an event
+on a stream while another thread queues a wait on the same stream can make the
+CUDA pool hand out a block that is still in use, so the shim and libcudf
+serialize those two calls with one mutex, and callers arrange a single
+submitter per stream. The two-way fence above submits to the input's stream
+from the reader's thread, which breaks that rule when several threads read one
+owner's columns at once.
+
+`ReadPublication` covers that case. The owner names the frames, series and
+join builds it shares and records one ready event after their last write.
+While a reader's stream is idle, the owner calls `grant`: the reader's stream
+waits for the ready event and is registered as a reader of each named column
+and table. A read of such a column on a registered stream inserts no event.
+Other inputs of the same operation are fenced as before.
+
+```
+  owner stream    ==[writes]==* ready ============================[free]==
+                               \                                  ^
+  reader stream 1  ............*==[reads]==* done  --- complete --+
+  reader stream 2  ............*====[reads]====* done - complete -+
+                  grant: wait ready         owner observes done
+```
+
+The lease belongs to the column or table, not to the stream. A column the
+owner creates after publication, or a frame that mixes published and new
+columns, is fenced normally: only the thread that submits to the owner's
+stream can hold one. New objects are always labelled with the owner's own
+domain, so an output never inherits a lease.
+
+No reader submits to the stream of published columns, with or without a
+grant. A read on a stream that holds no grant is ordered on the host: the
+owner's stream is drained before the operation and the reader's stream after
+it. That read is correct and slow, so a reader that comes back takes a grant.
+
+The publication and each `ReadGrant` keep the named columns alive. The owner
+calls `ReadGrant::complete` once it has observed the reader's work complete,
+or `complete_after` with an event recorded on the reader's stream after its
+last read. A grant dropped without either drains the reader's stream. If that
+fails, the columns are leaked and the device is marked unhealthy.
+
+`publish` records the ready event. `publish_synchronized` records none, for
+an owner that has already drained its stream: a grant then waits for nothing
+and submits nothing that names the owner's stream. A cache uses it, because
+its readers arrive on threads that hold no right to the cache's stream.
+
+An interop export follows the same rule. When the consumer's stream holds a
+grant on every exported column, activating the read lease submits nothing to
+the producer's stream. Published columns exported to a stream without a
+grant, and any read that starts `SynchronousByReturn`, wait on the host for
+the producer's stream. Columns that were never published belong to the
+thread that submits to their stream: their export records an event on that
+stream and the consumer's stream waits for it. The activation enters the
+producer's stream through the submit right for that record, so it waits
+while another caller is inside.
+
+Work on a granted column runs on the reader's stream only where the call
+names the reader's execution: `GpuRecordBatch::new_on` and the
+`try_prepare_*_list_export_on` methods do. The variants without an
+execution run on the column's own stream and are for its owner.
+
+A publication can own what it shares. `keep` gives it the owner of the
+columns, and the publication drops that owner after every grant has ended
+and every `complete_after` event has been waited for. With `outlives_lease`
+the drop runs as one submission to the owner's stream (see below), and the
+stream reports `is_retained_past_lease` until then.
+
+### The submit right
+
+`CudaStream` carries the state that says who is inside the stream:
+
+| Call | Caller | Effect |
+| --- | --- | --- |
+| `lease` | A pool that gives the stream to one query | Waits until no lease and no submission owns the stream. During the lease the lessee decides which of its threads submits. |
+| `enter_submission` | A thread outside the lessee, such as the reader of a finished result | One caller at a time. During a lease it enters as the lease's guest, and the lease ends only after it has left. |
+| `release_when_free` | The last owner of memory bound to the stream, on any thread | Runs the release now if nobody is inside, otherwise hands it to the caller that is inside, which runs it as it leaves. It never waits. |
+| `retain_past_lease` | An owner whose memory outlives the lease | The pool checks `is_retained_past_lease` when the lease ends and doesn't lease a retained stream again. |
+
+A lessee hands a result to another thread only after its own last
+submission. The state doesn't check a lessee's own threads.
 
 `DeviceEntryGuard` is `!Send` and `!Sync` because the current CUDA device
 belongs to the host thread. The guard enters the owner device; the shim's own

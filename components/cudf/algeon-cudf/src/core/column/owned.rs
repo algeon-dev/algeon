@@ -5,12 +5,15 @@
 use std::{
     any::Any,
     marker::PhantomData,
+    ops::Deref,
     os::raw::{c_char, c_void},
     ptr::{self, NonNull},
     sync::Arc,
 };
 
 use super::{device_slice::DeviceSlice, view::ColumnView};
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::runtime::stream_submissions::{self, StreamSubmissionKind};
 use crate::{
     core::{
         error::{
@@ -26,8 +29,9 @@ use crate::{
     },
     ops::unary,
     runtime::{
-        CompleteReport, ExecutionBudgetReport, Runtime,
+        CompleteReport, Exec, ExecutionBudgetReport, Runtime,
         execution_domain::{ConsumerCompletionFence, ExecutionDomain},
+        read_publication::{ReadLeaseSlot, ReadSlot},
     },
 };
 
@@ -127,6 +131,21 @@ fn null_count_exceeds_row_count_error(operation: &'static str, null_count: usize
         .with_detail("remedy", "ensure null_count does not exceed row_count")
 }
 
+/// A view made by [`Column::view_on`]. Keep it until the last operation that
+/// reads the column has been submitted: dropping it ends the read.
+pub(crate) struct ReaderView<'a> {
+    view: ColumnView<'a>,
+    _fence: ConsumerCompletionFence,
+}
+
+impl<'a> Deref for ReaderView<'a> {
+    type Target = ColumnView<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.view
+    }
+}
+
 /// An owned GPU column backed by a `cudf::column`.
 ///
 /// The underlying device memory is freed when this value is dropped.
@@ -134,6 +153,7 @@ pub struct Column {
     handle: NonNull<cudf_sys::cudf_column_handle_state>,
     domain: Arc<ExecutionDomain>,
     retained_owner: Option<Arc<dyn Any + Send + Sync>>,
+    read_slot: ReadLeaseSlot,
 }
 
 // SAFETY: Column owns a GPU device buffer via an opaque C++ handle. The handle
@@ -142,6 +162,16 @@ pub struct Column {
 // create independent FFI view handles internally.
 unsafe impl Send for Column {}
 unsafe impl Sync for Column {}
+
+impl ReadSlot for Column {
+    fn base_domain(&self) -> &Arc<ExecutionDomain> {
+        &self.domain
+    }
+
+    fn read_slot(&self) -> &ReadLeaseSlot {
+        &self.read_slot
+    }
+}
 
 impl Column {
     /// Largest element count of one column at any level: its row count and,
@@ -238,8 +268,9 @@ impl Column {
     ) -> Result<Self> {
         Ok(Self {
             handle: error::require_non_null(handle, "column::from_handle_with_domain_and_owner", "column")?,
-            domain,
+            domain: domain.into_base(),
             retained_owner,
+            read_slot: ReadLeaseSlot::default(),
         })
     }
 
@@ -248,7 +279,7 @@ impl Column {
         // reads this column on the target stream, and the fence (dropped after
         // the FFI call) keeps the source stream from reusing its buffers under
         // the in-flight copy.
-        let _consumer_fence = ExecutionDomain::insert_stream_dependency(&self.domain, &domain, operation)?;
+        let _consumer_fence = ExecutionDomain::insert_stream_dependency(self.execution_domain(), &domain, operation)?;
         let mut handle = ptr::null_mut();
         let exec_options = domain.enter_execution()?;
         error::check_status_in(
@@ -293,6 +324,9 @@ impl Column {
         // `target`'s stream.
         self.domain.memory_resource().register_stream_for_retirement(target.stream());
         self.domain = rebound;
+        // The storage has a new owner stream. No reader holds a lease: a
+        // publication shares the column, and this call had the only reference.
+        self.read_slot = ReadLeaseSlot::default();
         Ok(())
     }
 
@@ -583,7 +617,20 @@ impl Column {
             unsafe { cudf_sys::cudf_column_view(self.handle.as_ptr(), &mut view_handle) },
             "column::view",
         )?;
-        unsafe { ColumnView::from_raw_with_domain(view_handle, Arc::clone(&self.domain)) }
+        unsafe { ColumnView::from_raw_with_domain(view_handle, Arc::clone(self.execution_domain())) }
+    }
+
+    /// A view of this column for a reader that runs on `exec`. Every
+    /// operation on the view, and on the views derived from it, uses that
+    /// execution instead of the column's own stream.
+    pub(crate) fn view_on(&self, exec: Exec<'_>, operation: &'static str) -> Result<ReaderView<'_>> {
+        let input = self.execution_domain();
+        let output = exec.resolve_output_domain(input)?;
+        let mut fence = ConsumerCompletionFence::for_output(&output, operation);
+        fence.order_input(input)?;
+        let mut view = self.view().map_err(|error| error.reanchor_if_needed(operation))?;
+        view.domain = output;
+        Ok(ReaderView { view, _fence: fence })
     }
 
     pub(crate) fn payload_size_bytes(&self) -> Result<usize> {
@@ -613,10 +660,11 @@ impl Column {
 
     pub(crate) fn into_raw_parts(self) -> (cudf_sys::cudf_column_handle, Option<Arc<dyn Any + Send + Sync>>) {
         let this = std::mem::ManuallyDrop::new(self);
-        let Self { handle: _, domain: _, retained_owner: _ } = &*this;
+        let Self { handle: _, domain: _, retained_owner: _, read_slot: _ } = &*this;
         let handle = this.handle.as_ptr();
         let retained_owner = unsafe { std::ptr::read(&this.retained_owner) };
         let _domain = unsafe { std::ptr::read(&this.domain) };
+        let _read_slot = unsafe { std::ptr::read(&this.read_slot) };
         (handle, retained_owner)
     }
 
@@ -919,8 +967,10 @@ impl Column {
         Self::from_handle_with_domain(handle, Arc::clone(&scalar.domain))
     }
 
+    /// The label reads of this column go by: its owner's, or the read label
+    /// once the column has been published.
     pub(crate) fn execution_domain(&self) -> &Arc<ExecutionDomain> {
-        &self.domain
+        self.read_slot.read_domain(&self.domain)
     }
 
     pub(crate) fn __debug_execution_domain_kind(&self) -> &'static str {
@@ -944,6 +994,7 @@ impl Column {
             "column::__debug_rebind_execution_domain_explicit",
         )?;
         self.domain = target;
+        self.read_slot = ReadLeaseSlot::default();
         Ok(self)
     }
 }
@@ -1194,6 +1245,8 @@ impl Column {
 
 impl Drop for Column {
     fn drop(&mut self) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        stream_submissions::record(StreamSubmissionKind::Free, self.domain.stream());
         drop_device_owned_handle(self.handle.as_ptr(), self.domain.device_id(), "Column::drop", |owned| unsafe {
             cudf_sys::cudf_column_destroy(owned)
         });

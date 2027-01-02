@@ -51,7 +51,14 @@ impl TableView<'_> {
     ) -> Result<PreparedTableExport<'a>, InteropError> {
         let operation = "interop::TableView::try_prepare_device_table_export_with_event";
         let (default_device, readiness) = prepared_device_event_readiness(operation, self.execution_domain(), event)?;
-        prepare_table_export_from_view_with_readiness(self, None, operation, default_device, readiness)
+        prepare_table_export_from_view_with_readiness(
+            self,
+            self.execution_domain(),
+            None,
+            operation,
+            default_device,
+            readiness,
+        )
     }
 }
 
@@ -129,7 +136,14 @@ impl Table {
         let operation = "interop::Table::try_prepare_device_table_export_with_event";
         let view = self.view().map_err(|error| map_cudf_error(InteropErrorKind::InvalidView, operation, error))?;
         let (default_device, readiness) = prepared_device_event_readiness(operation, self.execution_domain(), event)?;
-        prepare_table_export_from_view_with_readiness(&view, None, operation, default_device, readiness)
+        prepare_table_export_from_view_with_readiness(
+            &view,
+            self.execution_domain(),
+            None,
+            operation,
+            default_device,
+            readiness,
+        )
     }
 
     /// Move this owned low-level table into a producer-rooted shared prepared

@@ -27,11 +27,26 @@ a permit, its own stream and an execution context. The coordinator uses
 lanes when at least two are available and there's enough work.
 `source_work_per_attempt` defaults to one.
 
-1. A lane records a CUDA event after submitting its work.
-2. The main stream waits on that event before using the output. It takes
+Only one thread submits work to a stream at a time. The coordinator submits
+to the main stream. A lane's worker submits to the lane's stream while its
+chunk runs.
+
+1. Before a chunk starts, the coordinator moves the frames that chunk owns
+   onto the lane's stream. Columns with no other owner keep their buffers.
+2. The lane records a CUDA event after submitting its work.
+3. The main stream waits on that event before using the output. It takes
    ownership of the columns, copying any that another owner still shares.
-3. The coordinator accepts results in dispatch order, even if a later
-   chunk finishes first.
+4. The coordinator accepts results in dispatch order, even if a later
+   chunk finishes first. A lane gets its next chunk only after the
+   coordinator has taken its output.
+
+Some data is read by every chunk: a join's build table, the keys of a
+[dynamic filter](#runtime-dynamic-filters), the frame a sort cuts its
+candidates from. The coordinator publishes such data once, after its last
+write. Before a chunk that reads the data starts, its lane's stream waits
+for the publication. The lane then reads without submitting anything to the
+main stream. The read ends when the coordinator takes the chunk's output,
+and the data is freed only after every read has ended.
 
 All [lanes](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-engine/src/exec/bounded/compiled/lanes.rs)
 share one [memory grant](./memory-and-query-lifetime.mdx). More simultaneous chunks leave

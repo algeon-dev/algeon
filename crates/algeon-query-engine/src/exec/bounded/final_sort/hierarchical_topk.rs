@@ -8,7 +8,11 @@ use super::{
     sort_lane_fan_out, sort_lane_params, sort_topk_candidate_with_budget, split_sort_candidate_ranges,
     stream_candidate_chunk_hint, topk_candidate_rows,
 };
-use crate::exec::{operators::attach_budget_token_failure_facts, retry::RetryWork};
+use crate::exec::{
+    bounded::compiled::lanes::{SharedReadWork, SharedReads},
+    operators::attach_budget_token_failure_facts,
+    retry::RetryWork,
+};
 
 /// What a sorted candidate keeps.
 #[derive(Clone, Copy)]
@@ -223,8 +227,8 @@ impl FinalSortExecutor<'_, '_, '_> {
 
     /// Sorts and truncates one frame's row ranges on execution lanes.
     ///
-    /// Each lane slices its range on its own stream from the shared parent
-    /// clone, so no cross-stream edge leaves the coordinator. Commit order is
+    /// Each lane slices its range on its own stream from the shared parent,
+    /// which the coordinator publishes for reading. Commit order is
     /// the stable chunk order, and every uncommitted output drains through
     /// release accounting when the fan-out fails.
     fn lane_frame_candidates(
@@ -238,19 +242,26 @@ impl FinalSortExecutor<'_, '_, '_> {
         let params = sort_lane_params(self.sort, self.node_id, keep_rows, attempt, self.max_attempts);
         let parent = input.frame.clone();
         let parent_bytes = input.device_bytes();
+        // Every lane slices its range out of the one parent, which stays on
+        // this stream and is published here.
+        let reads = SharedReads::publish(self.execution, |publication| publication.frame(parent.frame()))?;
         let mut state =
             FrameCandidateState { ranges: ranges.into_iter(), parent, parent_bytes, candidates: Vec::new() };
         dispatch.execute_work(
             self.execution,
             &mut state,
             |state, _| {
-                Ok(state.ranges.next().map(|(offset, length)| SortLaneCandidate {
-                    input: ResidentGpuFrame::with_device_bytes(state.parent.clone(), state.parent_bytes),
-                    slice: Some((offset, length)),
-                    boundary: "final_sort_topk_chunk",
+                Ok(state.ranges.next().map(|(offset, length)| {
+                    reads.with(SortLaneCandidate {
+                        input: ResidentGpuFrame::with_device_bytes(state.parent.clone(), state.parent_bytes),
+                        slice: Some((offset, length)),
+                        boundary: "final_sort_topk_chunk",
+                    })
                 }))
             },
-            move |execution, candidate| execute_sort_lane_candidate(execution, &params, candidate),
+            move |execution, candidate: SharedReadWork<SortLaneCandidate>| {
+                execute_sort_lane_candidate(execution, &params, candidate.work)
+            },
             |state, _, candidate| {
                 state.candidates.push(candidate);
                 Ok(())

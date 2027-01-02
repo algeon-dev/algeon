@@ -6,6 +6,9 @@ const STREAM_POOL_HEADER: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../cudf/cpp/include/cudf/detail/utilities/stream_pool.hpp"));
 const STREAM_POOL_SOURCE: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../cudf/cpp/src/utilities/stream_pool.cpp"));
+const STREAM_EVENT_HEADER: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../cudf/cpp/include/cudf/detail/utilities/stream_event.hpp"));
+const SHIM_EVENT_SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/native/src/event.cpp"));
 const DATASOURCE_SOURCE: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../cudf/cpp/src/io/utilities/datasource.cpp"));
 const HOST_MEMORY_SOURCE: &str =
@@ -17,9 +20,59 @@ fn fork_stream_provider_contract_has_upstream_fallback_and_ordering_boundary() {
     assert!(STREAM_POOL_HEADER.contains("void install_stream_provider"));
     assert!(STREAM_POOL_SOURCE.contains("provider != nullptr ? provider(stream, count)"));
     assert!(STREAM_POOL_SOURCE.contains("current_cuda_stream_pool().get_streams(count)"));
-    assert!(STREAM_POOL_SOURCE.contains("cudaEventRecord(event, stream.get())"));
-    assert!(STREAM_POOL_SOURCE.contains("cudaStreamWaitEvent(strm.get(), event, 0)"));
     assert!(STREAM_POOL_SOURCE.contains("void join_streams"));
+}
+
+/// Number of calls to `function` in `source`: its name followed by `(`, not
+/// preceded by an identifier character.
+fn call_count(source: &str, function: &str) -> usize {
+    let call = format!("{function}(");
+    source
+        .match_indices(&call)
+        .filter(|(at, _)| !source[..*at].ends_with(|before: char| before.is_alphanumeric() || before == '_'))
+        .count()
+}
+
+/// The fork and the shim order streams through one pair of functions that
+/// share a mutex, so an event record on a stream never overlaps a wait on the
+/// same stream from another thread. Each CUDA call appears once, inside that
+/// pair; forks wait for the parent's record and the join records each fork
+/// before the parent waits.
+#[test]
+fn event_records_and_stream_waits_share_one_lock() {
+    assert!(STREAM_EVENT_HEADER.contains("cudaError_t record_event(cudaEvent_t event, cudaStream_t stream) noexcept;"));
+    assert!(STREAM_EVENT_HEADER.contains("cudaError_t wait_event(cudaStream_t stream, cudaEvent_t event) noexcept;"));
+
+    assert_eq!(call_count(STREAM_POOL_SOURCE, "cudaEventRecord"), 1);
+    assert_eq!(call_count(STREAM_POOL_SOURCE, "cudaStreamWaitEvent"), 1);
+    let locked = |signature: &str, call: &str| {
+        let body = STREAM_POOL_SOURCE.split_once(signature).expect("the function is defined").1;
+        let body = &body[..body.find("\n}").expect("the function body ends")];
+        body.contains("std::lock_guard const lock{stream_event_mutex};") && body.contains(call)
+    };
+    assert!(locked(
+        "cudaError_t record_event(cudaEvent_t event, cudaStream_t stream) noexcept",
+        "return cudaEventRecord(event, stream);"
+    ));
+    assert!(locked(
+        "cudaError_t wait_event(cudaStream_t stream, cudaEvent_t event) noexcept",
+        "return cudaStreamWaitEvent(stream, event, 0);"
+    ));
+
+    let fork = STREAM_POOL_SOURCE.split_once("std::vector<cuda::stream_ref> fork_streams").expect("fork_streams").1;
+    let (fork, join) = fork.split_once("void join_streams").expect("join_streams follows fork_streams");
+    let parent_record = fork.find("record_event(event, stream.get())").expect("the fork records the parent");
+    let fork_wait = fork.find("wait_event(strm.get(), event)").expect("each fork waits for the parent");
+    assert!(parent_record < fork_wait);
+    let fork_record = join.find("record_event(event, strm.get())").expect("the join records each fork");
+    let parent_wait = join.find("wait_event(stream.get(), event)").expect("the parent waits for each fork");
+    assert!(fork_record < parent_wait);
+
+    // The shim's four entry points reach CUDA only through the same pair.
+    assert_eq!(call_count(SHIM_EVENT_SOURCE, "cudaEventRecord"), 0);
+    assert_eq!(call_count(SHIM_EVENT_SOURCE, "cudaStreamWaitEvent"), 0);
+    assert_eq!(call_count(SHIM_EVENT_SOURCE, "cudf::detail::record_event"), 2);
+    assert_eq!(call_count(SHIM_EVENT_SOURCE, "cudf::detail::wait_event"), 2);
 }
 
 #[test]

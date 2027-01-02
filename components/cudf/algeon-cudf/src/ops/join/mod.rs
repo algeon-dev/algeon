@@ -74,6 +74,8 @@ use domain::{
 pub(crate) use options::{FilteredJoinOptions, HashJoinOptions};
 pub use options::{JoinType, MergeOptions, NullEquality, NullableJoin};
 
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::runtime::stream_submissions::{self, StreamSubmissionKind};
 use crate::{
     core::{
         column::{Column, ColumnView},
@@ -85,7 +87,10 @@ use crate::{
         types::TypeId,
     },
     ops::ast::AstExpression,
-    runtime::{execution_context::Exec, execution_domain::ExecutionDomain, execution_resolver::ResolvedExecution},
+    runtime::{
+        execution_context::Exec, execution_domain::ExecutionDomain, execution_resolver::ResolvedExecution,
+        read_publication::ReadParts,
+    },
 };
 
 /// Device-side gather maps produced by an equality join.
@@ -300,6 +305,22 @@ impl fmt::Debug for MixedJoinSizeDataHandle {
 unsafe impl Send for HashJoinHandle {}
 unsafe impl Sync for HashJoinHandle {}
 
+impl HashJoin {
+    /// Adds the key table and the hash table to a publication.
+    pub(crate) fn add_read_parts(&self, parts: &mut ReadParts<'_>) {
+        parts.table(&self.build);
+        parts.keep(Arc::clone(&self.handle) as _);
+    }
+}
+
+impl FilteredJoin {
+    /// Adds the key table and the hash table to a publication.
+    pub(crate) fn add_read_parts(&self, parts: &mut ReadParts<'_>) {
+        parts.table(&self.build);
+        parts.keep(Arc::clone(&self.handle) as _);
+    }
+}
+
 // SAFETY: libcudf `filtered_join` is documented as reusable for repeated
 // probes. The safe wrapper retains the build table so the borrowed build-side
 // device memory outlives the handle.
@@ -326,6 +347,8 @@ unsafe impl Sync for MixedJoinSizeDataHandle {}
 
 impl Drop for HashJoinHandle {
     fn drop(&mut self) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        stream_submissions::record(StreamSubmissionKind::Free, self._domain.stream());
         drop_device_owned_handle(
             self.handle.as_ptr(),
             self._domain.device_id(),
@@ -337,6 +360,8 @@ impl Drop for HashJoinHandle {
 
 impl Drop for FilteredJoinHandle {
     fn drop(&mut self) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        stream_submissions::record(StreamSubmissionKind::Free, self._domain.stream());
         drop_device_owned_handle(
             self.handle.as_ptr(),
             self._domain.device_id(),

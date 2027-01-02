@@ -144,6 +144,9 @@ pub(super) fn order_consumer_stream_after_producer_readiness_raw(
     }
 }
 
+/// Waits on the host until the producer's stream has finished what it held
+/// when the read asked to start. The wait submits nothing to that stream, so
+/// the thread that owns the stream may keep submitting to it.
 pub(super) fn synchronize_producer_stream_readiness_raw(
     producer_stream_raw: *mut c_void,
     producer_device: DeviceId,
@@ -151,13 +154,8 @@ pub(super) fn synchronize_producer_stream_readiness_raw(
 ) -> std::result::Result<(), InteropError> {
     let _guard = DeviceGuard::new(producer_device)
         .map_err(|error| map_cudf_error(InteropErrorKind::ReadinessUnavailable, operation, error))?;
-    let barrier = CudaEvent::new_on(producer_device)
-        .map_err(|error| map_cudf_error(InteropErrorKind::ReadinessUnavailable, operation, error))?;
-    let barrier_raw = barrier
-        .interop_raw_handle()
-        .map_err(|error| map_cudf_error(InteropErrorKind::ReadinessUnavailable, operation, error))?;
     error::check_status_in_with_details(
-        unsafe { cudf_sys::cudf_raw_cuda_event_record(barrier_raw, producer_stream_raw) },
+        unsafe { cudf_sys::cudf_raw_cuda_stream_synchronize(producer_stream_raw) },
         operation,
         [
             ("readiness", "device_stream_ordered".to_string()),
@@ -165,8 +163,7 @@ pub(super) fn synchronize_producer_stream_readiness_raw(
             ("producer_device", producer_device.ordinal().to_string()),
         ],
     )
-    .map_err(|error| map_cudf_error(InteropErrorKind::ReadinessUnavailable, operation, error))?;
-    barrier.synchronize().map_err(|error| map_cudf_error(InteropErrorKind::ReadinessUnavailable, operation, error))
+    .map_err(|error| map_cudf_error(InteropErrorKind::ReadinessUnavailable, operation, error))
 }
 
 pub(super) fn synchronize_producer_event_readiness_raw(

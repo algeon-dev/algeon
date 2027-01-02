@@ -69,7 +69,8 @@ impl DataFrame {
             },
             Err(err) => return Err(err),
         };
-        let _consumer_fence = ExecutionDomain::insert_stream_dependency(&self.domain, &output_domain, operation)?;
+        let _consumer_fence =
+            ExecutionDomain::insert_stream_dependency(&self.read_domain(), &output_domain, operation)?;
         let exec_options = output_domain.enter_execution()?;
         let tv = self.build_table_view()?;
         let output = filter::apply_row_predicate_impl(
@@ -95,7 +96,7 @@ impl DataFrame {
         filter::validate_boolean_mask(&mask_view, self.num_rows(), "DataFrame row count", operation)?;
         let execution = ResolvedExecution::with_output_domain(
             Arc::clone(&output_domain),
-            [&self.domain, mask_view.execution_domain()],
+            [&self.read_domain(), mask_view.execution_domain()],
             operation,
         )?;
         let output_domain = Arc::clone(execution.output_domain());

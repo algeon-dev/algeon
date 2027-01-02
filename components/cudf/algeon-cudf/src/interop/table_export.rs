@@ -24,12 +24,13 @@ pub(super) struct DeviceTableExportContext<'a> {
     operation: &'static str,
     default_device: i32,
     readiness: ProducerReadiness<'a>,
+    domain: Arc<ExecutionDomain>,
 }
 
 impl<'a> DeviceTableExportContext<'a> {
     fn from_domain(operation: &'static str, domain: &Arc<ExecutionDomain>) -> Result<Self, InteropError> {
         let (default_device, readiness) = prepared_device_readiness(operation, domain)?;
-        Ok(Self { operation, default_device, readiness })
+        Ok(Self { operation, default_device, readiness, domain: Arc::clone(domain) })
     }
 
     pub(super) fn from_event(
@@ -38,7 +39,7 @@ impl<'a> DeviceTableExportContext<'a> {
         event: &'a CudaEvent,
     ) -> Result<Self, InteropError> {
         let (default_device, readiness) = prepared_device_event_readiness(operation, domain, event)?;
-        Ok(Self { operation, default_device, readiness })
+        Ok(Self { operation, default_device, readiness, domain: Arc::clone(domain) })
     }
 }
 
@@ -178,11 +179,12 @@ pub(super) fn prepare_table_export_from_view<'a>(
     operation: &'static str,
 ) -> Result<PreparedTableExport<'a>, InteropError> {
     let (default_device, readiness) = prepared_device_readiness(operation, domain)?;
-    prepare_table_export_from_view_with_readiness(view, names, operation, default_device, readiness)
+    prepare_table_export_from_view_with_readiness(view, domain, names, operation, default_device, readiness)
 }
 
 pub(super) fn prepare_table_export_from_view_with_readiness<'a>(
     view: &TableView<'a>,
+    domain: &Arc<ExecutionDomain>,
     names: Option<Vec<String>>,
     operation: &'static str,
     default_device: i32,
@@ -197,7 +199,7 @@ pub(super) fn prepare_table_export_from_view_with_readiness<'a>(
             table,
             projection.semantic_columns,
             projection.bindings,
-            PreparedAccess::Device { readiness, backend: runtime_lease::shared_cuda_lease_backend() },
+            PreparedAccess::Device { readiness, backend: runtime_lease::shared_cuda_lease_backend(domain) },
         )
     }
     .map_err(|error| error.with_context("operation", operation))
@@ -252,7 +254,7 @@ where
             table,
             projection.semantic_columns,
             projection.bindings,
-            PreparedAccess::Device { readiness, backend: runtime_lease::shared_cuda_lease_backend() },
+            PreparedAccess::Device { readiness, backend: runtime_lease::shared_cuda_lease_backend(&context.domain) },
         )
     }
     .map_err(|error| error.with_context("operation", operation))
@@ -281,7 +283,7 @@ pub(super) fn prepare_into_owned_table_root_with_readiness(
             to_static_bindings(operation, projection.bindings)?,
             PreparedAccess::Device {
                 readiness: to_static_readiness(operation, readiness)?,
-                backend: runtime_lease::shared_cuda_lease_backend(),
+                backend: runtime_lease::shared_cuda_lease_backend(retained_table.execution_domain()),
             },
         )
     }

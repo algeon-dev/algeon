@@ -8,13 +8,18 @@ use std::{
 };
 
 use arrow::{
-    array::{Int32Array, Int64Array, StringArray},
+    array::{Float64Array, Int32Array, Int64Array, StringArray},
     datatypes::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema},
     record_batch::RecordBatch,
 };
 use cudf::{
-    DataFrame as CudfDataFrame,
-    testing::event::{event_synchronize_count_for_test, reset_event_observation_for_test},
+    DataFrame as CudfDataFrame, DeviceId,
+    runtime::{DeviceHealthStatus, device_health_snapshot},
+    testing::{
+        stream::StreamSynchronizeFault,
+        stream_gate::HeldStream,
+        stream_submissions::{self, StreamSubmissionKind},
+    },
 };
 use parquet::{arrow as parquet_arrow, file::properties as parquet_properties};
 use query_engine::exec;
@@ -22,26 +27,38 @@ use query_planning::{admission, error, plan, source};
 use query_runtime::{
     attempt, native_error, observability, runtime,
     runtime::{
-        ExecutionContext, GpuBackendDeviceConfig, GpuBackendDeviceInstallationBounds, GpuBackendDeviceProfile,
-        GpuDeviceMemoryLimit, GpuMemoryOwnership, QueryAdmissionRequest, QueryExecutionConfig, QueueBounds,
+        AdmittedQueryContext, DeviceLedgerReport, ExecutionContext, GpuBackendDeviceConfig,
+        GpuBackendDeviceInstallationBounds, GpuBackendDeviceProfile, GpuDeviceMemoryLimit, GpuMemoryOwnership,
+        QueryAdmissionRequest, QueryExecutionConfig, QueryHandle, QueryService, QueueBounds,
+        resident::{GpuDataFrame, GpuResidentInputMap, GpuResultHandle},
     },
 };
 
 use super::resident_support::*;
 
-fn pagerank_plan(edge_schema: Arc<ArrowSchema>) -> plan::QueryPlan {
-    let params = plan::GraphAlgorithmParams::PageRank(plan::GraphPageRankParams::default());
+/// The algorithm over the resident relation `edges`, with one resident side
+/// input per entry of `side_inputs`.
+fn graph_plan(
+    edge_schema: Arc<ArrowSchema>,
+    side_inputs: &[(&str, Arc<ArrowSchema>)],
+    algorithm: plan::GraphAlgorithm,
+    params: plan::GraphAlgorithmParams,
+) -> plan::QueryPlan {
     let vertex_type = edge_schema.field_with_name("src").unwrap().data_type().clone();
+    let weight = edge_schema.field_with_name("weight").ok().map(ArrowField::name);
+    let bindings = plan::GraphEdgeColumnBindings::new("src", "dst", weight);
     let mut builder = plan::QueryPlanBuilder::new();
-    let edges = builder
-        .add_source(source::SourceNode::GpuResident(source::GpuResidentSource::new("edges", Arc::clone(&edge_schema))));
-    let output_schema =
-        plan::graph_result_schema_for_vertex_type(plan::GraphAlgorithm::PageRank, &params, &vertex_type);
+    let mut resident = |id: &str, schema: &Arc<ArrowSchema>| {
+        builder.add_source(source::SourceNode::GpuResident(source::GpuResidentSource::new(id, Arc::clone(schema))))
+    };
+    let edges = resident("edges", &edge_schema);
+    let side_inputs = side_inputs.iter().map(|(id, schema)| resident(id, schema)).collect();
+    let output_schema = plan::graph_result_schema_for_vertex_type(algorithm, &params, &vertex_type);
     let spec = plan::GraphAlgorithmSpec::new(
-        plan::GraphAlgorithm::PageRank,
-        plan::GraphEdgeColumnBindings::new("src", "dst", None::<&str>),
+        algorithm,
+        bindings,
         plan::GraphConstructionOptions {
-            directed: true,
+            directed: !algorithm.is_similarity(),
             renumber: true,
             policy: plan::GraphConstructionPolicy::RawLibcugraph,
             ..Default::default()
@@ -49,36 +66,37 @@ fn pagerank_plan(edge_schema: Arc<ArrowSchema>) -> plan::QueryPlan {
         params,
         Arc::clone(&output_schema),
     );
-    let graph = builder.add_graph_algorithm(edges, Vec::new(), spec).unwrap();
+    let graph = builder.add_graph_algorithm(edges, side_inputs, spec).unwrap();
     builder.finish_with_host_sink_schema(graph, output_schema).unwrap()
+}
+
+fn pagerank_plan(edge_schema: Arc<ArrowSchema>) -> plan::QueryPlan {
+    let params = plan::GraphAlgorithmParams::PageRank(plan::GraphPageRankParams::default());
+    graph_plan(edge_schema, &[], plan::GraphAlgorithm::PageRank, params)
 }
 
 fn bfs_plan(edge_schema: Arc<ArrowSchema>) -> plan::QueryPlan {
     let params = plan::GraphAlgorithmParams::Bfs(Box::new(plan::GraphBfsParams::new(0, None)));
-    let vertex_type = edge_schema.field_with_name("src").unwrap().data_type().clone();
-    let mut builder = plan::QueryPlanBuilder::new();
-    let edges = builder
-        .add_source(source::SourceNode::GpuResident(source::GpuResidentSource::new("edges", Arc::clone(&edge_schema))));
-    let output_schema = plan::graph_result_schema_for_vertex_type(plan::GraphAlgorithm::Bfs, &params, &vertex_type);
-    let graph = builder
-        .add_graph_algorithm(
-            edges,
-            Vec::new(),
-            plan::GraphAlgorithmSpec::new(
-                plan::GraphAlgorithm::Bfs,
-                plan::GraphEdgeColumnBindings::new("src", "dst", None::<&str>),
-                plan::GraphConstructionOptions {
-                    directed: true,
-                    renumber: true,
-                    policy: plan::GraphConstructionPolicy::RawLibcugraph,
-                    ..Default::default()
-                },
-                params,
-                Arc::clone(&output_schema),
-            ),
-        )
-        .unwrap();
-    builder.finish_with_host_sink_schema(graph, output_schema).unwrap()
+    graph_plan(edge_schema, &[], plan::GraphAlgorithm::Bfs, params)
+}
+
+/// A service with a cache share of `cache_cap_bytes`.
+fn cache_enabled_service(cache_cap_bytes: u64) -> QueryService {
+    runtime_test_service_with_profiles(
+        QueryExecutionConfig::default(),
+        QueueBounds::default(),
+        vec![GpuBackendDeviceConfig::new(
+            GpuBackendDeviceProfile::new(0)
+                .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 128 * 1024 * 1024 })
+                .with_default_query_limit_bytes(8 * 1024 * 1024)
+                .with_source_work_per_attempt(2)
+                .with_max_active_attempts(8)
+                .with_installation_bounds(GpuBackendDeviceInstallationBounds::new(24, 9, 8))
+                .with_cache_cap_bytes(cache_cap_bytes),
+            GpuMemoryOwnership::WholeDeviceExclusive,
+        )],
+    )
+    .expect("cache-enabled runtime service")
 }
 
 #[test]
@@ -239,101 +257,492 @@ fn context_stream_identity(context: &ExecutionContext) -> usize {
     context.shared_runtime().expect("context runtime").stream().identity()
 }
 
-/// A frozen resident output read by another attempt on its own stream is
-/// released only after that stream's reads complete: the final release waits
-/// on the reader stream's completion event as well as the producer's.
-#[test]
-fn frozen_resident_release_waits_for_a_reader_on_another_stream() {
-    let service = try_guaranteed_runtime_test_service_with_concurrency(2)
-        .expect("runtime-backed service with two same-device attempt lanes");
-    let edge_schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("src", ArrowDataType::Int32, false),
-        ArrowField::new("dst", ArrowDataType::Int32, false),
-    ]));
-    let plan = pagerank_plan(Arc::clone(&edge_schema));
-    let mut evidence = admission::AttemptCapabilityEvidence::for_query_plan(&plan);
-    evidence.attest_cugraph_graph_execution_scope(&plan);
-    let admit = || {
-        service
-            .admit_query_with_request(
-                QueryAdmissionRequest::test_attempt().with_query_plan_capability_evidence(evidence.clone()),
-            )
-            .expect("attempt admission")
-    };
+/// A service with two attempt slots, and the graph plan whose `edges` input
+/// its attempts read from a resident output.
+struct ResidentEdges {
+    service: QueryService,
+    schema: Arc<ArrowSchema>,
+    plan: plan::QueryPlan,
+}
 
-    let producer = admit();
-    let producer_context = producer.acquire_context().expect("producer context");
-    let producer_stream = context_stream_identity(producer_context.context());
-    let producer_runtime = producer_context.context().shared_runtime().expect("producer runtime");
-    let batch = RecordBatch::try_new(
-        Arc::clone(&edge_schema),
-        vec![Arc::new(Int32Array::from(vec![0, 1, 2, 2])), Arc::new(Int32Array::from(vec![1, 2, 0, 3]))],
-    )
-    .unwrap();
-    let edges = runtime::resident::GpuDataFrame::new(
-        CudfDataFrame::from_record_batch(producer_runtime.as_ref(), &batch).expect("edge upload"),
-    );
-    let resident_lease = producer_context
-        .context()
+/// An attempt with the context that holds its root stream.
+struct RunningAttempt {
+    context: AdmittedQueryContext,
+    handle: QueryHandle,
+}
+
+impl RunningAttempt {
+    fn context(&self) -> &ExecutionContext {
+        self.context.context()
+    }
+
+    fn stream(&self) -> usize {
+        context_stream_identity(self.context())
+    }
+
+    /// How the attempt's root stream was leased: `Created` or `Reused`. The
+    /// type is private to the runtime crate.
+    fn acquisition(&self) -> String {
+        let snapshot = self.context().runtime_observation().live_snapshot().expect("observation is live");
+        snapshot
+            .events()
+            .iter()
+            .find_map(|event| match &event.payload {
+                observability::RuntimeObservationPayload::StreamLease(lease) => match lease.lifecycle {
+                    observability::StreamLeaseLifecycleState::Acquired { acquisition, .. } => {
+                        Some(format!("{acquisition:?}"))
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the attempt observed its root stream lease")
+    }
+
+    /// Ends the attempt. Its stream cleanup runs in the background.
+    fn end(self) {
+        let Self { context, handle } = self;
+        drop(context);
+        handle.end_test_attempt();
+    }
+}
+
+impl ResidentEdges {
+    fn new() -> Self {
+        let service = try_guaranteed_runtime_test_service_with_concurrency(2)
+            .expect("runtime-backed service with two same-device attempt lanes");
+        Self::on(service)
+    }
+
+    fn on(service: QueryService) -> Self {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("src", ArrowDataType::Int32, false),
+            ArrowField::new("dst", ArrowDataType::Int32, false),
+        ]));
+        let plan = pagerank_plan(Arc::clone(&schema));
+        Self { service, schema, plan }
+    }
+
+    fn try_admit(&self, plan: &plan::QueryPlan) -> error::Result<QueryHandle> {
+        let mut evidence = admission::AttemptCapabilityEvidence::for_query_plan(plan);
+        evidence.attest_cugraph_graph_execution_scope(plan);
+        self.service.admit_query_with_request(
+            QueryAdmissionRequest::test_attempt().with_query_plan_capability_evidence(evidence),
+        )
+    }
+
+    /// An attempt that runs the service's own plan.
+    fn admit(&self) -> RunningAttempt {
+        self.admit_for(&self.plan)
+    }
+
+    fn admit_for(&self, plan: &plan::QueryPlan) -> RunningAttempt {
+        let handle = self.try_admit(plan).expect("attempt admission");
+        RunningAttempt { context: handle.acquire_context().expect("attempt context"), handle }
+    }
+
+    fn ledger(&self) -> DeviceLedgerReport {
+        self.service.diagnostics().unwrap().ledgers.remove(0)
+    }
+
+    fn wait_for_ledger(&self, what: &str, reached: impl Fn(&DeviceLedgerReport) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !reached(&self.ledger()) {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}: {:?}", self.ledger());
+            thread::yield_now();
+        }
+    }
+
+    /// The edge list as a resident output that `producer` owns.
+    fn output_of(&self, producer: &RunningAttempt) -> GpuResultHandle {
+        let batch = RecordBatch::try_new(
+            Arc::clone(&self.schema),
+            vec![Arc::new(Int32Array::from(vec![0, 1, 2, 2])), Arc::new(Int32Array::from(vec![1, 2, 0, 3]))],
+        )
+        .unwrap();
+        resident_output(producer, &batch, |edges| edges)
+    }
+
+    /// The edge list as the frozen output of an attempt that has ended, and
+    /// the identity of the stream that produced it.
+    fn freeze(&self) -> (GpuResultHandle, usize) {
+        let producer = self.admit();
+        let stream = producer.stream();
+        let output = self.output_of(&producer);
+        let RunningAttempt { context, handle } = producer;
+        drop(context);
+        handle.commit_test_attempt(observability::AttemptOutcome::Succeeded);
+        drop(handle);
+        self.wait_for_ledger("the output freezes", |ledger| {
+            ledger.active_attempts == 0 && ledger.frozen_resident_bytes > 0
+        });
+        (output, stream)
+    }
+
+    fn wait_for_release(&self) {
+        self.wait_for_ledger("the output is released", |ledger| {
+            ledger.active_attempts == 0 && ledger.frozen_resident_bytes == 0
+        });
+    }
+
+    fn close(self) {
+        self.service.close_and_wait_for_quiescence(Duration::from_secs(10)).unwrap();
+    }
+}
+
+/// Uploads `batch` as a resident output that `producer` owns. `describe` adds
+/// provenance to its frame.
+fn resident_output(
+    producer: &RunningAttempt,
+    batch: &RecordBatch,
+    describe: impl FnOnce(GpuDataFrame) -> GpuDataFrame,
+) -> GpuResultHandle {
+    let context = producer.context();
+    let runtime = context.shared_runtime().expect("producer runtime");
+    let frame = describe(GpuDataFrame::new(CudfDataFrame::from_record_batch(&runtime, batch).expect("upload")));
+    let lease = context
         .memory_grant()
         .expect("producer grant access")
         .expect("producer grant")
-        .retain_resident_owner_for_test(edges.device_allocated_size_bytes().expect("resident edge bytes"))
-        .expect("resident edges fit the producer cap");
-    let resident = runtime::resident::GpuResultHandle::new_with_resident_owner(
-        producer_context.context(),
-        edges,
-        Arc::clone(&edge_schema),
-        resident_lease,
-    )
-    .expect("resident edge owner");
-    let mut inputs = runtime::resident::GpuResidentInputMap::new();
-    inputs.insert("edges".to_string(), resident);
-    drop(producer_runtime);
-    drop(producer_context);
-    producer.commit_test_attempt(observability::AttemptOutcome::Succeeded);
-    drop(producer);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let snapshot = service.diagnostics().unwrap().ledgers.remove(0);
-        if snapshot.active_attempts == 0 && snapshot.frozen_resident_bytes > 0 {
-            break;
-        }
-        assert!(Instant::now() < deadline, "the producer's resident output freezes");
-        thread::yield_now();
-    }
+        .retain_resident_owner_for_test(frame.device_allocated_size_bytes().expect("resident bytes"))
+        .expect("the output fits the producer cap");
+    GpuResultHandle::new_with_resident_owner(context, frame, batch.schema(), lease).expect("resident owner")
+}
 
-    // The pool issues its most recently returned stream first, so the
-    // holder takes the producer's stream and the reader runs on another one.
-    let holder = admit();
-    let holder_context = holder.acquire_context().expect("holder context");
-    assert_eq!(context_stream_identity(holder_context.context()), producer_stream);
-    let reader = admit();
-    let reader_context = reader.acquire_context().expect("reader context");
-    assert_ne!(context_stream_identity(reader_context.context()), producer_stream);
-    let result = execute_plan(reader_context.context(), &plan, Some(&inputs)).expect("the reader borrows the edges");
+fn vertex_batch(vertices: Vec<i32>) -> RecordBatch {
+    let schema = ArrowSchema::new(vec![ArrowField::new("vertex", ArrowDataType::Int32, false)]);
+    RecordBatch::try_new(Arc::new(schema), vec![Arc::new(Int32Array::from(vertices))]).unwrap()
+}
+
+fn host_output(attempt: &RunningAttempt, plan: &plan::QueryPlan, inputs: &GpuResidentInputMap) -> RecordBatch {
+    let result = execute_plan(attempt.context(), plan, Some(inputs)).expect("the graph query runs");
+    let exec::output::QueryOutput::HostArrow(output) = result.output() else {
+        panic!("the plan has a host sink");
+    };
+    output.clone()
+}
+
+/// Reads `frame` on `reader`'s stream.
+fn copy_on(reader: &RunningAttempt, frame: &GpuDataFrame) -> CudfDataFrame {
+    let runtime = reader.context().runtime().expect("reader runtime");
+    frame.frame().on(runtime.exec()).slice(0, frame.num_rows()).expect("the reader copies the output")
+}
+
+/// A frozen resident output keeps its producer's stream out of the pool, and
+/// another attempt reads it on its own stream. The output's bytes return only
+/// after that attempt has ended, even when every handle to the output is
+/// gone before.
+#[test]
+fn frozen_resident_release_waits_for_a_reader_on_another_stream() {
+    let edges = ResidentEdges::new();
+    let (output, producer_stream) = edges.freeze();
+    let mut inputs = GpuResidentInputMap::new();
+    inputs.insert("edges".to_string(), output);
+
+    // The producer's output still frees its columns on the producer's stream,
+    // so no later attempt is given that stream.
+    let bystander = edges.admit();
+    assert_ne!(bystander.stream(), producer_stream);
+    let reader = edges.admit();
+    assert_ne!(reader.stream(), producer_stream);
+    let result = execute_plan(reader.context(), &edges.plan, Some(&inputs)).expect("the reader borrows the edges");
     assert_eq!(result.metrics().boundary.gpu_resident_input_handoffs, 1);
     drop(result);
-    for (context, attempt) in [(reader_context, reader), (holder_context, holder)] {
-        drop(context);
-        attempt.end_test_attempt();
-        drop(attempt);
+
+    // The reader's stream has not been synchronized yet, so the owner cannot
+    // know its reads are over: the last handle goes, and the bytes stay.
+    drop(inputs);
+    assert!(
+        edges.ledger().frozen_resident_bytes > 0,
+        "the output outlives its handles while a reader's attempt is alive"
+    );
+
+    reader.end();
+    bystander.end();
+    edges.wait_for_release();
+
+    edges.close();
+}
+
+/// Two attempts read one frozen output, and its bytes return only after both
+/// have ended. From the freeze to the release, no thread records or waits for
+/// an event on the producer's stream.
+#[test]
+fn frozen_resident_release_waits_for_every_reader_attempt() {
+    let edges = ResidentEdges::new();
+    let (output, producer_stream) = edges.freeze();
+    stream_submissions::start();
+    let (first, second) = (edges.admit(), edges.admit());
+    let reader_streams = [first.stream(), second.stream()];
+    for reader in [&first, &second] {
+        let frame = output.read_on(reader.context()).expect("the attempt reads the output");
+        drop(copy_on(reader, &frame));
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while service.diagnostics().unwrap().ledgers.remove(0).active_attempts != 0 {
-        assert!(Instant::now() < deadline, "the reader and holder attempts end");
-        thread::yield_now();
+    drop(output);
+    assert!(edges.ledger().frozen_resident_bytes > 0);
+
+    first.end();
+    edges.wait_for_ledger("the first reader has ended", |ledger| ledger.active_attempts == 1);
+    assert!(edges.ledger().frozen_resident_bytes > 0, "the second reader's stream may still read the output");
+
+    second.end();
+    edges.wait_for_release();
+
+    let log = stream_submissions::finish();
+    for stream in reader_streams {
+        assert!(log.iter().any(|entry| entry.stream == stream), "each reader waits for the output to be ready");
+    }
+    // The release of the output after both readers ended is the one submission its stream takes.
+    let on_producer_stream = log
+        .iter()
+        .filter(|entry| entry.stream == producer_stream && entry.kind != StreamSubmissionKind::Free)
+        .collect::<Vec<_>>();
+    assert!(on_producer_stream.is_empty(), "a reader submitted to the producer's stream: {on_producer_stream:?}");
+    edges.close();
+}
+
+/// A reader keeps one column of the output. The whole output stays until both
+/// that frame and the reader's attempt are gone, in either order.
+#[test]
+fn a_projection_keeps_the_frozen_resident_until_it_and_its_attempt_are_gone() {
+    let edges = ResidentEdges::new();
+    for attempt_ends_first in [false, true] {
+        let (output, _) = edges.freeze();
+        let frozen = edges.ledger().frozen_resident_bytes;
+        let reader = edges.admit();
+        let projection = {
+            let frame = output.read_on(reader.context()).expect("the attempt reads the output");
+            let column = frame.frame().select(["dst"]).expect("the output has the column");
+            GpuDataFrame::try_new_with_source_residency(column, &frame).expect("the projection keeps the owner")
+        };
+        drop(output);
+        let values = copy_on(&reader, &projection).series("dst").unwrap().to_vec_strict::<i32>().unwrap();
+        assert_eq!(values, [1, 2, 0, 3]);
+        assert_eq!(edges.ledger().frozen_resident_bytes, frozen, "the projection keeps the whole output");
+
+        if attempt_ends_first {
+            reader.end();
+            edges.wait_for_ledger("the reader has ended", |ledger| ledger.active_attempts == 0);
+            assert_eq!(edges.ledger().frozen_resident_bytes, frozen, "the projection outlives its attempt");
+            drop(projection);
+        } else {
+            drop(projection);
+            assert_eq!(edges.ledger().frozen_resident_bytes, frozen, "the reader's stream may still read the output");
+            reader.end();
+        }
+        edges.wait_for_release();
+    }
+    edges.close();
+}
+
+#[test]
+fn the_producer_stream_is_not_leased_again_while_its_output_is_alive() {
+    let edges = ResidentEdges::new();
+    let (output, producer_stream) = edges.freeze();
+    let run = || {
+        let attempt = edges.admit();
+        let lease = (attempt.stream(), attempt.acquisition());
+        attempt.end();
+        edges.wait_for_ledger("the attempt has ended", |ledger| ledger.active_attempts == 0);
+        lease
+    };
+
+    // The pool has no stream to offer until the first attempt returns one.
+    let (stream, acquisition) = run();
+    assert_eq!(acquisition, "Created", "the producer's stream did not go back to the pool");
+    assert_ne!(stream, producer_stream);
+    let reused = (stream, "Reused".to_string());
+    for _ in 0..3 {
+        assert_eq!(run(), reused);
     }
 
-    reset_event_observation_for_test();
+    drop(output);
+    edges.wait_for_release();
+    assert_eq!(run(), reused);
+
+    // An output that is gone before its producer ends retains nothing.
+    let producer = edges.admit();
+    drop(edges.output_of(&producer));
+    producer.end();
+    edges.wait_for_ledger("the producer has ended", |ledger| ledger.active_attempts == 0);
+    assert_eq!(run(), reused);
+    edges.close();
+}
+
+/// Nothing shows that the reads of an attempt whose stream cannot be drained
+/// have finished, so the output is never freed and the device takes no more
+/// work.
+#[test]
+fn a_reader_that_cannot_be_drained_keeps_the_frozen_resident_and_closes_the_device() {
+    let edges = ResidentEdges::new();
+    let (output, _) = edges.freeze();
+    let frozen = edges.ledger().frozen_resident_bytes;
+    let reader = edges.admit();
+    let frame = output.read_on(reader.context()).expect("the attempt reads the output");
+    drop(copy_on(&reader, &frame));
+    drop((frame, output));
+
+    let fault = StreamSynchronizeFault::inject();
+    reader.end();
+    edges.wait_for_ledger("the failed cleanup closes admission", |ledger| ledger.health == "closed");
+    drop(fault);
+
+    assert_eq!(edges.ledger().frozen_resident_bytes, frozen, "the output may still be read, so it stays charged");
+    let health = device_health_snapshot(DeviceId::DEFAULT);
+    assert_eq!(health.status(), DeviceHealthStatus::Unhealthy);
+    assert!(health.quarantined_teardown_count() > 0);
+    edges.try_admit(&edges.plan).expect_err("the device admits no further attempt");
+}
+
+/// The seeds of a betweenness query and the source of a shortest-path query
+/// come from resident inputs, and the host waits for them. The reader finds
+/// them while the producer's stream is blocked.
+#[test]
+fn graph_seeds_in_resident_inputs_do_not_need_the_producer_stream() {
+    let edges = ResidentEdges::new();
+    let producer = edges.admit();
+    let edge_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("src", ArrowDataType::Int32, false),
+        ArrowField::new("dst", ArrowDataType::Int32, false),
+        ArrowField::new("weight", ArrowDataType::Float64, false),
+    ]));
+    let edge_batch = RecordBatch::try_new(
+        Arc::clone(&edge_schema),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 2])),
+            Arc::new(Int32Array::from(vec![1, 2, 0, 3])),
+            Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0, 4.0])),
+        ],
+    )
+    .unwrap();
+    let seed = vertex_batch(vec![1]);
+    let inputs = GpuResidentInputMap::from_iter([
+        ("edges".to_string(), resident_output(&producer, &edge_batch, |edges| edges)),
+        ("seed".to_string(), resident_output(&producer, &seed, |seed| seed)),
+    ]);
+
+    let betweenness = |seeds, k| {
+        plan::GraphAlgorithmParams::BetweennessCentrality(plan::GraphBetweennessCentralityParams {
+            seeds,
+            k,
+            ..Default::default()
+        })
+    };
+    let seed_input = plan::GraphPredicateInput::new(1, "vertex");
+    let named_seed = plan::GraphBetweennessSeeds::Input { input: seed_input.clone(), row_count_upper_bound: 1 };
+    let shortest_paths = plan::GraphAlgorithmParams::Sssp(plan::GraphSsspParams {
+        source_vertex: plan::GraphSsspSource::Input(seed_input),
+        cutoff: None,
+    });
+    let seed_source = [("seed", seed.schema())];
+    let plans = [
+        ("chosen seeds", &[][..], plan::GraphAlgorithm::BetweennessCentrality, betweenness(None, Some(2))),
+        ("named seed", &seed_source, plan::GraphAlgorithm::BetweennessCentrality, betweenness(Some(named_seed), None)),
+        ("named source", &seed_source, plan::GraphAlgorithm::Sssp, shortest_paths),
+    ]
+    .map(|(name, side_inputs, algorithm, params)| {
+        (name, graph_plan(Arc::clone(&edge_schema), side_inputs, algorithm, params))
+    });
+
+    let producer_stream = producer.stream();
+    for (name, plan) in &plans {
+        let reader = edges.admit_for(plan);
+        // The first launch of a kernel loads its code, which can wait for
+        // every stream of the context.
+        let expected = host_output(&reader, plan, &inputs);
+        let held = HeldStream::new(&producer.context().shared_runtime().expect("producer runtime"));
+        stream_submissions::start();
+        assert_eq!(host_output(&reader, plan, &inputs), expected, "{name}");
+        let log = stream_submissions::finish();
+        held.release();
+        let on_producer_stream = log.iter().filter(|entry| entry.stream == producer_stream).collect::<Vec<_>>();
+        assert!(on_producer_stream.is_empty(), "{name}: {on_producer_stream:?}");
+        reader.end();
+        edges.wait_for_ledger("the reader has ended", |ledger| ledger.active_attempts == 1);
+    }
+
     drop(inputs);
-    assert_eq!(service.diagnostics().unwrap().ledgers.remove(0).frozen_resident_bytes, 0);
-    assert_eq!(
-        event_synchronize_count_for_test(),
-        2,
-        "the final release waits on the producer's and the reader's completion events"
+    producer.end();
+    edges.close();
+}
+
+/// A cache build reads the edges and the side inputs of its query on the
+/// stream of the cache scope, which also leaves the producer's stream alone.
+#[test]
+fn graph_cache_builds_from_a_frozen_resident_leave_its_producer_stream_alone() {
+    let edges = ResidentEdges::on(cache_enabled_service(16 * 1024 * 1024));
+    let producer = edges.admit();
+    let producer_stream = producer.stream();
+    let descriptor =
+        plan::GraphResidencyDescriptor::for_content_identity("frozen-edges-v1", ArrowDataType::Int32, None, None)
+            .expect("stable graph source identity");
+    let edge_batch = RecordBatch::try_new(
+        Arc::clone(&edges.schema),
+        vec![Arc::new(Int32Array::from(vec![0, 1, 1, 2, 2, 3])), Arc::new(Int32Array::from(vec![1, 0, 2, 1, 3, 2]))],
+    )
+    .unwrap();
+    let pairs = ["first", "second"].map(|name| ArrowField::new(name, ArrowDataType::Int32, false));
+    let pairs = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(pairs.to_vec())),
+        vec![Arc::new(Int32Array::from(vec![0, 1])), Arc::new(Int32Array::from(vec![2, 3]))],
+    )
+    .unwrap();
+    let (target, excluded) = (vertex_batch(vec![2]), vertex_batch(vec![3]));
+    let inputs = GpuResidentInputMap::from_iter([
+        ("edges".to_string(), resident_output(&producer, &edge_batch, |edges| edges.with_graph_residency(descriptor))),
+        ("pairs".to_string(), resident_output(&producer, &pairs, |pairs| pairs)),
+        ("target".to_string(), resident_output(&producer, &target, |target| target)),
+        ("excluded".to_string(), resident_output(&producer, &excluded, |excluded| excluded)),
+    ]);
+    let RunningAttempt { context, handle } = producer;
+    drop(context);
+    handle.commit_test_attempt(observability::AttemptOutcome::Succeeded);
+    drop(handle);
+    edges.wait_for_ledger("the outputs freeze", |ledger| {
+        ledger.active_attempts == 0 && ledger.frozen_resident_bytes > 0
+    });
+
+    let jaccard = graph_plan(
+        Arc::clone(&edges.schema),
+        &[("pairs", pairs.schema())],
+        plan::GraphAlgorithm::Jaccard,
+        plan::GraphAlgorithmParams::Similarity(plan::GraphSimilarityParams::new(plan::GraphVertexPairInput::new(
+            1, "first", "second",
+        ))),
     );
-    service.close_and_wait_for_quiescence(Duration::from_secs(10)).unwrap();
+    // cuGraph reads both predicate columns through device views, which order nothing themselves.
+    // The path frame then repeats the target with cuDF, which fences a column read without a grant.
+    let mut path = plan::GraphBfsParams::new(0, Some(3));
+    path.predicates.target_vertices = Some(plan::GraphPredicateInput::new(1, "vertex"));
+    path.predicates.exclude_vertices = Some(plan::GraphPredicateInput::new(2, "vertex"));
+    path.path_output = Some(plan::GraphBfsPathOutput::new(4));
+    let path = graph_plan(
+        Arc::clone(&edges.schema),
+        &[("target", target.schema()), ("excluded", excluded.schema())],
+        plan::GraphAlgorithm::Bfs,
+        plan::GraphAlgorithmParams::Bfs(Box::new(path)),
+    );
+    let mut cached_bytes = 0;
+    for (name, plan, rows) in [("pagerank", &edges.plan, 4), ("jaccard", &jaccard, 2), ("bfs path", &path, 3)] {
+        let reader = edges.admit_for(plan);
+        let leased = stream_submissions::leased_read_count();
+        stream_submissions::start();
+        let output = host_output(&reader, plan, &inputs);
+        let log = stream_submissions::finish();
+
+        assert_eq!(output.num_rows(), rows, "{name}");
+        let cached = edges.ledger().cache_evictable_resident_bytes;
+        assert!(cached > cached_bytes, "{name} parks its graph");
+        cached_bytes = cached;
+        assert!(stream_submissions::leased_read_count() > leased, "{name} reads the frozen outputs under a grant");
+        let on_producer_stream = log.iter().filter(|entry| entry.stream == producer_stream).collect::<Vec<_>>();
+        assert!(on_producer_stream.is_empty(), "{name}: {on_producer_stream:?}");
+        reader.end();
+    }
+
+    drop(inputs);
+    edges.wait_for_release();
+    edges.close();
 }
 
 #[test]
@@ -453,21 +862,7 @@ fn graph_gpu_input_from_another_admitted_attempt_borrows_the_resident_domain_wit
 fn cache_enabled_pagerank_promotes_one_graph_into_the_ledger_owned_domain() {
     const CACHE_CAP_BYTES: u64 = 16 * 1024 * 1024;
 
-    let service = runtime_test_service_with_profiles(
-        QueryExecutionConfig::default(),
-        QueueBounds::default(),
-        vec![GpuBackendDeviceConfig::new(
-            GpuBackendDeviceProfile::new(0)
-                .with_memory_limit(GpuDeviceMemoryLimit::Explicit { limit_bytes: 128 * 1024 * 1024 })
-                .with_default_query_limit_bytes(8 * 1024 * 1024)
-                .with_source_work_per_attempt(2)
-                .with_max_active_attempts(8)
-                .with_installation_bounds(GpuBackendDeviceInstallationBounds::new(24, 9, 8))
-                .with_cache_cap_bytes(CACHE_CAP_BYTES),
-            GpuMemoryOwnership::WholeDeviceExclusive,
-        )],
-    )
-    .expect("cache-enabled runtime service");
+    let service = cache_enabled_service(CACHE_CAP_BYTES);
     let edge_schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("src", ArrowDataType::Int32, false),
         ArrowField::new("dst", ArrowDataType::Int32, false),

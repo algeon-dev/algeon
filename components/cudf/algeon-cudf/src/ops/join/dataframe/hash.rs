@@ -304,7 +304,7 @@ impl DataFrame {
         let output_domain = call.forced_output_domain.unwrap_or_else(|| Arc::clone(self.execution_domain()));
         let execution = ResolvedExecution::with_output_domain(
             Arc::clone(&output_domain),
-            [self.execution_domain(), right.execution_domain()],
+            [&self.read_domain(), &right.read_domain()],
             operation,
         )?;
         let output_domain = Arc::clone(execution.output_domain());

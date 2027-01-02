@@ -547,7 +547,7 @@ impl<'a> GroupBy<'a> {
         F: FnOnce(Error) -> Error,
     {
         let execution =
-            ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [self.df.execution_domain()], operation)?;
+            ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.df.read_domain()], operation)?;
         let output_domain = Arc::clone(execution.output_domain());
 
         require_non_empty_group_keys(self.keys.len(), operation)?;
@@ -610,9 +610,9 @@ impl<'a> GroupBy<'a> {
         // scalars on the output stream with no same-device check or stream
         // dependency, matching the contract that `copying::shift` and the
         // low-level `groupby_shift` already enforce.
-        let secondaries: Vec<&Arc<ExecutionDomain>> = std::iter::once(self.df.execution_domain())
-            .chain(specs.iter().map(|spec| spec.fill_value.execution_domain()))
-            .collect();
+        let frame_domain = self.df.read_domain();
+        let secondaries: Vec<&Arc<ExecutionDomain>> =
+            std::iter::once(&frame_domain).chain(specs.iter().map(|spec| spec.fill_value.execution_domain())).collect();
         let execution = ResolvedExecution::with_output_domain(Arc::clone(&output_domain), secondaries, operation)?;
         let output_domain = Arc::clone(execution.output_domain());
 
