@@ -243,8 +243,10 @@ impl FinalSortExecutor<'_, '_, '_> {
         let parent = input.frame.clone();
         let parent_bytes = input.device_bytes();
         // Every lane slices its range out of the one parent, which stays on
-        // this stream and is published here.
-        let reads = SharedReads::publish(self.execution, |publication| publication.frame(parent.frame()))?;
+        // its stream: published here when that is this stream, and read under
+        // the grants of its owner when it is another query's resident output.
+        let reads = SharedReads::publish(self.execution, |publication| publication.frame(parent.frame()))?
+            .with_resident_frame(parent.clone());
         let mut state =
             FrameCandidateState { ranges: ranges.into_iter(), parent, parent_bytes, candidates: Vec::new() };
         dispatch.execute_work(

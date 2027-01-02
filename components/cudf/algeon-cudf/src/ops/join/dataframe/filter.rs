@@ -42,7 +42,7 @@ impl DataFrame {
 
         let build_key_refs = build_keys.iter().map(|key| key.as_str()).collect::<Vec<_>>();
         resolve_column_names(self.columns_map(), &build_key_refs, operation)?;
-        let build_key_table = copy_build_key_table(self, &build_keys, operation)?;
+        let build_key_table = copy_build_key_table(self, &build_keys, ctx, operation)?;
         let join = join::FilteredJoin::new_in(build_key_table, options.to_filtered_join_options(), ctx)
             .map_err(|error| error.reanchor(operation))?;
 

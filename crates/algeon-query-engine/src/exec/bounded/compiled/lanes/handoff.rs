@@ -104,6 +104,8 @@ impl LaneDispatchHandoff<'_> {
 
     /// Lets the lane read `shared` in place: its stream waits for the data
     /// to be ready, and its reads of that data insert no event after that.
+    /// The lane also takes the grants of [`frame`](Self::frame) on the
+    /// resident outputs `shared` holds columns of.
     pub(in crate::exec::bounded) fn read(&self, shared: &SharedReads) -> Result<()> {
         let grant = shared.publication.grant(self.lane).map_err(|error| {
             cudf_query_error(
@@ -112,24 +114,33 @@ impl LaneDispatchHandoff<'_> {
                 error,
             )
         })?;
-        self.reads.borrow_mut().push(grant);
+        let mut reads = self.reads.borrow_mut();
+        reads.push(grant);
+        for frame in &shared.resident_frames {
+            reads.extend(frame.read_grants(self.lane)?);
+        }
         Ok(())
     }
 }
 
-/// Data on the coordinator's stream that the lanes of one dispatch read in
-/// place. The coordinator keeps this value until the dispatch has returned;
-/// it holds the data alive, and dropping it last frees the data on the
-/// coordinator's stream.
+/// Data that the lanes of one dispatch read in place: what the coordinator
+/// publishes on its own stream, and columns of resident outputs that other
+/// queries published on theirs. The coordinator keeps this value until the
+/// dispatch has returned; it holds the data alive, and dropping it last frees
+/// the coordinator's data on the coordinator's stream.
 #[derive(Clone)]
 pub(in crate::exec::bounded) struct SharedReads {
     publication: ReadPublication,
+    /// Frames whose resident owners each lane takes a grant on.
+    resident_frames: Vec<GpuDataFrame>,
 }
 
 impl SharedReads {
     /// Publishes what `cover` names, after the coordinator's last write to
-    /// it. Columns on another stream, such as a resident input of another
-    /// query, stay out and are read with the usual ordering.
+    /// it. Columns on another stream stay out. A frame that can hold columns
+    /// of another query's resident output is also passed to
+    /// [`with_resident_frame`](Self::with_resident_frame), or each lane would
+    /// order its reads of them on that query's stream.
     pub(in crate::exec::bounded) fn publish(
         execution: &BoundedExecutionAttempt<'_>,
         cover: impl for<'a> FnOnce(ReadPublicationBuilder<'a>) -> ReadPublicationBuilder<'a>,
@@ -142,7 +153,14 @@ impl SharedReads {
                 error,
             )
         })?;
-        Ok(Self { publication })
+        Ok(Self { publication, resident_frames: Vec::new() })
+    }
+
+    /// Lets the lanes also read the columns of `frame` that belong to other
+    /// queries' resident outputs, under a grant from each of those outputs.
+    pub(in crate::exec::bounded) fn with_resident_frame(mut self, frame: GpuDataFrame) -> Self {
+        self.resident_frames.push(frame);
+        self
     }
 
     /// `work` for one lane, which reads this data while it runs.

@@ -892,8 +892,7 @@ impl ServiceStreamPool {
             },
         };
         if !registered {
-            let synchronized = runtime.synchronize().is_ok();
-            tail.end(synchronized);
+            let synchronized = tail.end(|| runtime.synchronize().is_ok());
             // The runtime is destroyed before the epoch releases the service
             // generation its memory manager belongs to.
             drop(runtime);
@@ -953,16 +952,16 @@ impl ServiceStreamPool {
 
 /// What a stream lease leaves for its cleanup besides the runtime.
 ///
-/// The fields drop in order when a cleanup path cannot run `end`: each read
-/// grant then waits for the stream by itself, and the lease of the stream
-/// ends last.
+/// The fields drop in order when a cleanup path cannot run `end`: the lease
+/// of the stream ends, and each read grant then waits for the stream by
+/// itself.
 #[derive(Default)]
 pub(super) struct LeaseTail {
-    /// Grants under which the lease's stream read data of other streams.
-    reads: Vec<ReadGrant>,
     /// The lease of the stream itself; empty for a runtime that was never
     /// handed to a lessee.
     right: Option<StreamLeaseRight>,
+    /// Grants under which the lease's stream read data of other streams.
+    reads: Vec<ReadGrant>,
 }
 
 impl LeaseTail {
@@ -974,20 +973,25 @@ impl LeaseTail {
         self.reads.extend(grants);
     }
 
-    /// Ends the lease after its stream was synchronized. A synchronized
-    /// stream has finished every read, so the grants end without a wait of
-    /// their own.
-    fn end(self, synchronized: bool) {
-        let Self { reads, right } = self;
+    /// Ends the lease, then runs `synchronize`, then ends the read grants,
+    /// and returns what `synchronize` returned.
+    ///
+    /// The lease ends first because that waits for a guest that is still
+    /// inside the stream. No guest enters after it, so a synchronize that
+    /// succeeds has seen everything submitted under the lease, and the
+    /// grants end without a wait of their own.
+    fn end(self, synchronize: impl FnOnce() -> bool) -> bool {
+        let Self { right, reads } = self;
+        // Ended here, not at scope exit: the synchronize below has to come after it.
+        drop(right);
+        let synchronized = synchronize();
         if synchronized {
             reads.into_iter().for_each(ReadGrant::complete);
         } else {
-            // Each grant waits for the stream here, while the lease still holds it.
+            // Each grant waits for the stream by itself.
             drop(reads);
         }
-        // The lease ends after its grants and before the caller decides
-        // whether the stream can go idle.
-        drop(right);
+        synchronized
     }
 }
 
@@ -1045,9 +1049,9 @@ impl DeferredStreamCleanup {
             return;
         }
 
-        let synchronized = self.synchronize_runtime();
-        // The read grants and the lease end before the stream can go idle.
-        mem::take(&mut self.tail).end(synchronized);
+        // The lease and the read grants end before the stream can go idle.
+        let tail = mem::take(&mut self.tail);
+        let synchronized = tail.end(|| self.synchronize_runtime());
         self.finish_runtime_accounting(synchronized);
         if let Some(completion) = self.completion.as_mut() {
             // This callback releases GPU-side/query admission ownership while
@@ -1169,10 +1173,12 @@ impl DeferredStreamCleanup {
     /// completion is told the synchronization failed.
     fn discard_after_accounting_failure(&mut self) {
         if let Some(runtime) = self.runtime.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| runtime.synchronize()));
-            // Nothing was learned from the synchronize, so each read grant
+            // Nothing is learned from the synchronize, so each read grant
             // waits for the stream itself.
-            mem::take(&mut self.tail).end(false);
+            mem::take(&mut self.tail).end(|| {
+                let _ = catch_unwind(AssertUnwindSafe(|| runtime.synchronize()));
+                false
+            });
             // Destroyed before the epoch releases the service generation.
             drop(runtime);
         }
@@ -1193,11 +1199,15 @@ impl DeferredStreamCleanup {
     fn recover_after_abandonment(&mut self) {
         let had_runtime = self.runtime.is_some();
         if let Some(runtime) = self.runtime.take() {
-            let _ = catch_unwind(AssertUnwindSafe(|| runtime.synchronize()));
-            // Nothing was learned from the synchronize, so each read grant
+            // Nothing is learned from the synchronize, so each read grant
             // waits for the stream itself.
             let tail = mem::take(&mut self.tail);
-            let _ = catch_unwind(AssertUnwindSafe(|| tail.end(false)));
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                tail.end(|| {
+                    let _ = runtime.synchronize();
+                    false
+                })
+            }));
             // Destroyed before the epoch releases the service generation.
             drop(runtime);
         }

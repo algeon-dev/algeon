@@ -217,8 +217,9 @@ deadline stops work at the same checks as a cancellation, and the report
 records `deadline_expired`.
 
 The [runtime releases the grant](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/attempt/owner.rs)
-once the attempt ends and its last fragment stops. Cleanup synchronizes
-streams before reuse. A failed synchronization or leftover allocation closes
+once the attempt ends and its last fragment stops. Cleanup waits for a reader
+that is still copying a result off the stream, then synchronizes the stream
+before reuse. A failed synchronization or leftover allocation closes
 admission on that GPU. If the runtime can't isolate the fault, the backend
 stops accepting GPU work.
 
@@ -226,7 +227,10 @@ A result that stays on the GPU for a later query keeps the stream that made
 it. No other query gets that stream while the result lives. A query that
 reads the result works on its own stream and submits nothing to the
 result's stream. That also holds when the result feeds a graph or index
-build, or is handed to cuGraph, cuVS or cuML. The result's memory is freed after its last holder is gone
+build, is copied to the host by a query that passes its columns on, or is
+handed to cuGraph, cuVS or cuML. An empty result, and a result made outside
+a query service, has no owner to lend it: the reading query gets its own
+columns, by copy when the result has rows. The result's memory is freed after its last holder is gone
 and the stream of every query that read it has been synchronized. If one of
 those streams can't be synchronized, the result's memory stays charged and
 the GPU closes admission.

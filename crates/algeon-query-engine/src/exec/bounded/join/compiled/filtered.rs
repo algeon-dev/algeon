@@ -168,10 +168,11 @@ fn concatenate_filtered_join_build_frames(
     node_id: NodeId,
     frames: Vec<BoundedJoinSideFrame>,
 ) -> Result<BoundedJoinSideFrame> {
-    let frame = concatenate_join_build_input_frames(execution, node_id, JoinSide::Right, frames)?;
-    let bytes = frame.device_bytes();
-    let frame = frame.frame.into_frame();
-    Ok(BoundedJoinSideFrame { rows: frame.num_rows() as u64, bytes, frame })
+    let frames = frames
+        .into_iter()
+        .map(|frame| ResidentGpuFrame::with_device_bytes(GpuDataFrame::new(frame.frame), frame.bytes))
+        .collect();
+    concatenate_join_build_input_frames(execution, node_id, JoinSide::Right, frames).map(BoundedJoinSideFrame::from)
 }
 
 struct FilteredJoinBuildSetup {

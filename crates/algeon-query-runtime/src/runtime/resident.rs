@@ -655,15 +655,25 @@ impl GpuResultHandle {
             producer_execution_scope,
         } = frame.into_frame_and_residency();
         let resident_owner = resident_owner.or(frame_resident_owner);
+        let runtime = context.runtime()?;
+        // The schema check reads list offsets. It runs on this context's
+        // stream, also for a column the frame aliases from another query,
+        // and before the output is published.
+        let batch = GpuRecordBatch::new_on(frame, schema, runtime.exec()).map_err(|error| {
+            cudf_query_error(
+                "query_engine.gpu_result_handle",
+                "failed to bind native GPU result to its Arrow schema contract",
+                error,
+            )
+        })?;
         // Binding is where the producer's stream is known. Its fence makes
         // the owner's final release wait for the work that produced the
         // output, and the backing pointers let the report commit attest that
         // the frozen charge matches the registry's live allocations.
         if let Some(owner) = &resident_owner {
-            let runtime = context.runtime()?;
             owner.record_completion(runtime.stream())?;
-            owner.publish(&runtime, &frame)?;
-            owner.set_backing_allocation_pointers(frame.backing_allocation_pointers().map_err(|error| {
+            owner.publish(&runtime, batch.frame())?;
+            owner.set_backing_allocation_pointers(batch.frame().backing_allocation_pointers().map_err(|error| {
                 cudf_query_error(
                     "query_engine.gpu_result_handle",
                     "failed to identify the resident output's backing allocations",
@@ -671,13 +681,6 @@ impl GpuResultHandle {
                 )
             })?);
         }
-        let batch = GpuRecordBatch::new(frame, schema).map_err(|error| {
-            cudf_query_error(
-                "query_engine.gpu_result_handle",
-                "failed to bind native GPU result to its Arrow schema contract",
-                error,
-            )
-        })?;
         Ok(Self {
             batch,
             runtime: context.shared_runtime()?,
@@ -707,10 +710,45 @@ impl GpuResultHandle {
     /// result to be ready and then reads it in place, and nothing is
     /// submitted to the stream that produced it. The result's owner keeps
     /// it until `context`'s stream has finished its work.
+    ///
+    /// A result without a resident owner, such as an empty one or one made
+    /// outside a query service, has nobody to lend its columns to another
+    /// stream. `context` then gets columns of its own: new empty columns for
+    /// an empty result, and otherwise a copy, which this call orders on the
+    /// producing stream as the one caller inside it.
     pub fn read_on(&self, context: &ExecutionContext) -> Result<GpuDataFrame> {
         let frame = self.clone().into_gpu_frame();
-        context.hold_read_grants(frame.read_grants(&context.runtime()?)?);
-        Ok(frame)
+        let reader = context.runtime()?;
+        let producer = self.runtime.stream();
+        let lent = self.resident_owner.is_some()
+            || !self.retained_source_owners.is_empty()
+            || self.source_cache_pin.is_some()
+            || !frame.frame().uses_stream(producer);
+        if lent || frame.frame().uses_stream(reader.stream()) {
+            context.hold_read_grants(frame.read_grants(&reader)?);
+            return Ok(frame);
+        }
+        if frame.num_rows() == 0 {
+            // The producing stream may already serve another query, so it
+            // gets no submission at all.
+            let empty = reader.empty_dataframe_from_arrow_schema(self.schema()).map_err(|error| {
+                cudf_query_error(
+                    "query_engine.gpu_result_handle.read_on",
+                    "failed to create the reader's columns for an empty GPU result",
+                    error,
+                )
+            })?;
+            let empty = GpuDataFrame::new(empty);
+            return Ok(match frame.graph_residency() {
+                Some(residency) => empty.with_graph_residency(residency.clone()),
+                None => empty,
+            });
+        }
+        // This result keeps its columns, so the move copies them. The copy
+        // records an event on the producing stream and makes that stream
+        // wait for the copy. Both are submissions to it.
+        let _submission = producer.enter_submission();
+        frame.move_into_runtime(&reader)
     }
 
     /// Consume the handle and return its GPU frame wrapper.
@@ -867,21 +905,24 @@ impl GpuResultHandle {
     }
 
     /// Materialize this GPU result to host Arrow. The copy runs on the
-    /// result's stream as one submission.
+    /// result's stream as one submission, also for a column the result
+    /// aliases from another output.
     pub fn to_host_record_batch(&self) -> Result<RecordBatch> {
         let stream = self.runtime.stream();
         let _submission = stream.enter_submission();
         let reads = read_grants(self.resident_owner.as_ref(), &self.retained_source_owners, &self.runtime)?;
-        let batch = self.batch.to_host_record_batch().map_err(|error| {
+        // A copy that fails can leave a read queued on the stream. The
+        // grants then drop with this scope, and each waits for the stream.
+        let batch = self.batch.to_host_record_batch_on(self.runtime.exec()).map_err(|error| {
             cudf_query_error(
                 "query_engine.host_arrow.materialize",
                 "failed to materialize algeon native output to host Arrow",
                 error,
             )
-        });
+        })?;
         // The batch is on the host, so every read under the grants is over.
         reads.into_iter().for_each(ReadGrant::complete);
-        batch
+        Ok(batch)
     }
 
     /// Consume this result into a bounded incremental host materializer.
@@ -927,7 +968,7 @@ impl GpuResultHandle {
             let _submission = runtime.stream().enter_submission();
             read_grants(resident_owner.as_ref(), &retained_source_owners, &runtime)?
         };
-        let cursor = batch.into_host_batch_cursor(config).map_err(|error| {
+        let cursor = batch.into_host_batch_cursor_on(config, &runtime).map_err(|error| {
             cudf_query_error(
                 "query_engine.host_batch_cursor.create",
                 "failed to create bounded native host-output cursor",
@@ -1315,11 +1356,20 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     use arrow::{
-        array::{Array, Int32Array, StringArray, UInt64Array},
+        array::{Array, FixedSizeListArray, Float32Array, Int32Array, StringArray, UInt64Array},
         datatypes::{DataType, Field, Schema},
         record_batch::RecordBatch,
     };
-    use cudf::{DataFrame, Exec, ops::expr::col, testing::run_named_cases};
+    use cudf::{
+        DataFrame, Exec,
+        ops::expr::col,
+        testing::{
+            run_named_cases,
+            stream::stream_synchronize_count_for_test,
+            stream_submissions::{self, StreamSubmissionKind},
+        },
+    };
+    use cudf_sys::test_support::cudf_test_fail_next_column_view_metadata_read;
     use query_planning::error::{QueryErrorCode, QueryErrorKind, QueryErrorStatus};
 
     use super::*;
@@ -1367,6 +1417,182 @@ mod tests {
         assert_eq!(frame.resident_owner_bytes_for(None), 0);
     }
 
+    /// A resident output of one query and the result of a second query that
+    /// returns the output's columns untouched. The second result is bound to
+    /// its own stream and owns no column.
+    struct AliasedResult {
+        producer: Arc<cudf::Runtime>,
+        reader: Arc<cudf::Runtime>,
+        source: GpuResultHandle,
+        result: GpuResultHandle,
+        /// Reads of the output's columns that binding `result` to its schema
+        /// made under a read grant of `reader`'s stream.
+        leased_reads_of_the_schema_check: usize,
+        _grant: MemoryGrant,
+        _contexts: [ExecutionContext; 2],
+    }
+
+    fn aliased_result(request: u64) -> AliasedResult {
+        let producer = Arc::new(cudf::Runtime::new().unwrap());
+        let reader = Arc::new(cudf::Runtime::new().unwrap());
+        let governor = DeviceLedger::for_test(producer.device().ordinal(), 128 * 1024 * 1024, 4);
+        let grant = governor
+            .admit_with_configured_floor_and_soft_working_set_hint_for_test(
+                AdmissionRequestId::new(request),
+                64 * 1024 * 1024,
+                64 * 1024 * 1024,
+            )
+            .unwrap()
+            .unwrap();
+        let context_on = |runtime: &Arc<cudf::Runtime>| {
+            ExecutionContext::standalone(StandaloneConfig {
+                runtime: Some(Arc::clone(runtime)),
+                ..StandaloneConfig::default()
+            })
+            .unwrap()
+        };
+        let (producer_context, reader_context) = (context_on(&producer), context_on(&reader));
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, false),
+            Field::new(
+                "point",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, false)), 2),
+                false,
+            ),
+        ]));
+        let points = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Float32, false)),
+            2,
+            Arc::new(Float32Array::from(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0])),
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "bb", "ccc"])),
+                Arc::new(points),
+            ],
+        )
+        .unwrap();
+        let frame = DataFrame::from_record_batch(&producer, &batch).unwrap();
+        let bytes = GpuDataFrame::new(frame.clone()).device_allocated_size_bytes().unwrap();
+        let owner = grant.retain_resident_owner(bytes).expect("the output's owner is recorded");
+        let source = GpuResultHandle::new(
+            &producer_context,
+            GpuDataFrame::new_with_resident_owner(frame, owner),
+            Arc::clone(&schema),
+        )
+        .unwrap();
+
+        let input = source.read_on(&reader_context).unwrap();
+        let selected = input.frame().select(["id", "name", "point"]).unwrap();
+        let output = GpuDataFrame::try_new_with_source_residency(selected, &input).unwrap();
+        let leased_reads = stream_submissions::leased_read_count();
+        let result = GpuResultHandle::new(&reader_context, output, schema).unwrap();
+        AliasedResult {
+            producer,
+            reader,
+            source,
+            result,
+            leased_reads_of_the_schema_check: stream_submissions::leased_read_count() - leased_reads,
+            _grant: grant,
+            _contexts: [producer_context, reader_context],
+        }
+    }
+
+    fn a_result_that_aliases_another_output_is_copied_to_host_on_its_own_stream() {
+        // The source stays, so the log below holds no release of its columns.
+        let AliasedResult { producer, reader, result, source: _source, leased_reads_of_the_schema_check, .. } =
+            aliased_result(20);
+        assert!(leased_reads_of_the_schema_check > 0, "the list offsets are checked on the result's stream");
+        let (owner_stream, result_stream) = (producer.stream().identity(), reader.stream().identity());
+        let copies_on = |stream: usize, log: &[stream_submissions::StreamSubmission]| {
+            log.iter().filter(|entry| entry.kind == StreamSubmissionKind::HostCopy && entry.stream == stream).count()
+        };
+
+        stream_submissions::start();
+        let batch = result.to_host_record_batch().unwrap();
+        let log = stream_submissions::finish();
+        assert_eq!(batch.column(0).as_any().downcast_ref::<Int32Array>().unwrap().values(), &[1, 2, 3]);
+        assert!(copies_on(result_stream, &log) > 0, "{log:?}");
+        assert!(log.iter().all(|entry| entry.stream != owner_stream), "nothing is submitted to the owner: {log:?}");
+
+        // The cursor also sizes its chunks from the string offsets.
+        stream_submissions::start();
+        let mut cursor = result
+            .into_host_batch_cursor(
+                ExecutionCancellation::new(),
+                HostBatchCursorConfig { target_materialization_bytes: 1024, max_rows: 2, ..Default::default() },
+            )
+            .unwrap();
+        let mut names = Vec::new();
+        while let Some(batch) = cursor.next_batch().unwrap() {
+            let column = batch.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+            names.extend(column.iter().map(|name| name.unwrap().to_string()));
+        }
+        drop(cursor);
+        let log = stream_submissions::finish();
+        assert_eq!(names, ["a", "bb", "ccc"]);
+        assert!(copies_on(result_stream, &log) > 0, "{log:?}");
+        assert!(log.iter().all(|entry| entry.stream != owner_stream), "nothing is submitted to the owner: {log:?}");
+    }
+
+    /// Nobody lends the columns of a result without a resident owner to
+    /// another stream. The reader gets its own, and its later reads submit
+    /// nothing to the stream that produced the result.
+    fn a_reader_of_a_result_without_an_owner_gets_columns_of_its_own() {
+        let producer = Arc::new(cudf::Runtime::new().unwrap());
+        let reader = Arc::new(cudf::Runtime::new().unwrap());
+        let context_on = |runtime: &Arc<cudf::Runtime>| {
+            ExecutionContext::standalone(StandaloneConfig {
+                runtime: Some(Arc::clone(runtime)),
+                ..StandaloneConfig::default()
+            })
+            .unwrap()
+        };
+        let (producer_context, reader_context) = (context_on(&producer), context_on(&reader));
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let result_of = |values: Vec<i32>| {
+            let frame = GpuDataFrame::new(single_i32_frame(&producer, "id", values));
+            GpuResultHandle::new(&producer_context, frame, Arc::clone(&schema)).unwrap()
+        };
+        let producer_stream = producer.stream().identity();
+
+        for (result, rows) in [(result_of(vec![1, 2, 3]), 3), (result_of(Vec::new()), 0)] {
+            // An empty result gets no submission at all: its stream may serve another query.
+            stream_submissions::start();
+            let frame = result.read_on(&reader_context).unwrap();
+            let log = stream_submissions::finish();
+            assert_eq!(frame.num_rows(), rows);
+            assert!(frame.frame().uses_stream(reader.stream()), "{rows} rows");
+            assert!(rows > 0 || log.iter().all(|entry| entry.stream != producer_stream), "{rows} rows: {log:?}");
+
+            stream_submissions::start();
+            let read = frame.frame().on(reader.exec()).slice(0, rows).unwrap();
+            let log = stream_submissions::finish();
+            assert_eq!(read.num_rows(), rows);
+            assert!(log.iter().all(|entry| entry.stream != producer_stream), "{rows} rows: {log:?}");
+        }
+    }
+
+    /// A copy that fails has not shown that the reads queued for it are
+    /// over, so its grant is not ended as if they were: it waits for the
+    /// result's stream first.
+    fn a_failed_host_copy_waits_for_its_stream_before_its_read_of_an_aliased_output_ends() {
+        let AliasedResult { result, source: _source, .. } = aliased_result(21);
+        let waits = stream_synchronize_count_for_test();
+
+        // SAFETY: the hook only arms a process-wide test fault.
+        unsafe { cudf_test_fail_next_column_view_metadata_read() };
+        result.to_host_record_batch().expect_err("the copy fails before it starts");
+
+        assert!(stream_synchronize_count_for_test() > waits);
+    }
+
     #[test]
     fn resident_cases() {
         run_named_cases(&[
@@ -1401,6 +1627,18 @@ mod tests {
             (
                 "runtime::resident::tests::host_batch_cursor_prepare_reports_cancellation_before_any_copy",
                 host_batch_cursor_prepare_reports_cancellation_before_any_copy,
+            ),
+            (
+                "runtime::resident::tests::a_result_that_aliases_another_output_is_copied_to_host_on_its_own_stream",
+                a_result_that_aliases_another_output_is_copied_to_host_on_its_own_stream,
+            ),
+            (
+                "runtime::resident::tests::a_failed_host_copy_waits_for_its_stream_before_its_read_of_an_aliased_output_ends",
+                a_failed_host_copy_waits_for_its_stream_before_its_read_of_an_aliased_output_ends,
+            ),
+            (
+                "runtime::resident::tests::a_reader_of_a_result_without_an_owner_gets_columns_of_its_own",
+                a_reader_of_a_result_without_an_owner_gets_columns_of_its_own,
             ),
             (
                 "runtime::resident::tests::source_residency_clones_owner_for_pure_alias_output",

@@ -284,9 +284,14 @@ producer's stream through the submit right for that record, so it waits
 while another caller is inside.
 
 Work on a granted column runs on the reader's stream only where the call
-names the reader's execution: `GpuRecordBatch::new_on` and the
+names the reader's execution: `GpuRecordBatch::new_on`,
+`to_host_record_batch_on`, `into_host_batch_cursor_on` and the
 `try_prepare_*_list_export_on` methods do. The variants without an
 execution run on the column's own stream and are for its owner.
+
+A reusable hash or filtered join copies its build keys on the execution the
+join is built on. A build frame can alias columns of another stream, and a
+key table left on that stream would have every probe submit to it.
 
 A publication can own what it shares. `keep` gives it the owner of the
 columns, and the publication drops that owner after every grant has ended
@@ -307,6 +312,10 @@ stream reports `is_retained_past_lease` until then.
 
 A lessee hands a result to another thread only after its own last
 submission. The state doesn't check a lessee's own threads.
+
+A release that panics still gives its entry back, so later callers and the
+end of the lease don't wait for it. The releases queued behind it are
+dropped, which frees what they own.
 
 `DeviceEntryGuard` is `!Send` and `!Sync` because the current CUDA device
 belongs to the host thread. The guard enters the owner device; the shim's own

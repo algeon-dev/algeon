@@ -24,11 +24,19 @@ use super::{
 ///
 /// Built from a consumed `ResidentGpuFrame`. The holder owns the device allocations, which
 /// free when the value drops. `rows` and `bytes` are read once when the side is prepared
-/// and never updated.
+/// and never updated. The side names no resident owner; a stage whose lanes read the side
+/// keeps the `ResidentGpuFrame` it came from.
 pub(in crate::exec::bounded) struct BoundedJoinSideFrame {
     pub(in crate::exec::bounded) frame: DataFrame,
     pub(in crate::exec::bounded) rows: u64,
     pub(in crate::exec::bounded) bytes: u64,
+}
+
+impl From<ResidentGpuFrame> for BoundedJoinSideFrame {
+    fn from(input: ResidentGpuFrame) -> Self {
+        let (rows, bytes) = (input.frame.num_rows() as u64, input.device_bytes());
+        Self { frame: input.frame.into_frame(), rows, bytes }
+    }
 }
 
 pub(in crate::exec::bounded) fn release_bounded_join_side_frame(side: BoundedJoinSideFrame) {
@@ -47,30 +55,23 @@ pub(in crate::exec::bounded) fn prepare_bounded_join_side_input_from_resident_fr
     columns: &[String],
     input_side: JoinSide,
 ) -> Result<BoundedJoinSideFrame> {
-    prepare_bounded_join_side_input(execution, input.frame, columns, input_side)
+    narrow_join_input(execution, input, columns, input_side).map(BoundedJoinSideFrame::from)
 }
-fn prepare_bounded_join_side_input(
+
+/// [`prepare_bounded_join_side_input_from_resident_frame`] for a stage that keeps the
+/// resident owners of the columns, such as another query's output the input aliases.
+pub(in crate::exec::bounded) fn narrow_join_input(
     execution: &mut BoundedExecutionAttempt<'_>,
-    input: GpuDataFrame,
+    input: ResidentGpuFrame,
     columns: &[String],
     input_side: JoinSide,
-) -> Result<BoundedJoinSideFrame> {
-    let input_frame = input.into_frame();
-    let columns = join_input_columns_with_order(&input_frame, columns);
-    let selected = match select_join_input(input_frame, &columns, join_side_label(input_side)) {
-        Ok(frame) => frame,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    let rows = selected.num_rows() as u64;
-    let bytes = match observe_device_memory_bytes(&GpuDataFrame::new(selected.clone()), execution.metrics()) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            return Err(error);
-        },
-    };
-    Ok(BoundedJoinSideFrame { frame: selected, rows, bytes })
+) -> Result<ResidentGpuFrame> {
+    let input = input.frame;
+    let columns = join_input_columns_with_order(input.frame(), columns);
+    let selected = select_join_input(input.frame().clone(), &columns, join_side_label(input_side))?;
+    let frame = GpuDataFrame::try_new_with_source_residency(selected, &input)?;
+    let bytes = observe_device_memory_bytes(&frame, execution.metrics())?;
+    Ok(ResidentGpuFrame::with_device_bytes(frame, bytes))
 }
 
 fn join_side_label(side: JoinSide) -> &'static str {

@@ -2,9 +2,9 @@
 //!
 //! A stream takes submissions from one thread at a time. Tests start the log,
 //! run the work under test and assert which thread recorded an event on,
-//! queued a wait on, published or freed storage of which stream. Kernel
-//! launches and copies of an operation are not logged: they run on the
-//! stream the caller names.
+//! queued a wait on, published or freed storage of, or copied to host on
+//! which stream. Kernel launches and device copies of an operation are not
+//! logged: they run on the stream the caller names.
 
 use std::{
     sync::{
@@ -35,6 +35,8 @@ pub enum StreamSubmissionKind {
     /// A column, a table or a join build that releases its memory on the
     /// stream was destroyed.
     Free,
+    /// Column data was copied to host memory on the stream.
+    HostCopy,
 }
 
 /// One logged call.

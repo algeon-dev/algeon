@@ -1745,12 +1745,14 @@ pub fn cudf::frame::dataframe::GpuRecordBatch::pack_list_nulls_as_nan(&self, &cu
 pub fn cudf::frame::dataframe::GpuRecordBatch::placement(&self) -> cudf::ExecutionPlacement
 pub fn cudf::frame::dataframe::GpuRecordBatch::schema(&self) -> &arrow_schema::schema::SchemaRef
 pub fn cudf::frame::dataframe::GpuRecordBatch::to_host_record_batch(&self) -> cudf::core::error::Result<arrow_array::record_batch::RecordBatch>
+pub fn cudf::frame::dataframe::GpuRecordBatch::to_host_record_batch_on(&self, cudf::runtime::execution_context::Exec<'_>) -> cudf::core::error::Result<arrow_array::record_batch::RecordBatch>
 pub fn cudf::frame::dataframe::GpuRecordBatch::try_prepare_fixed_size_list_export(&self, usize) -> cudf::core::error::Result<cudf::frame::dataframe::ValidatedFixedSizeListExport<'_>>
 pub fn cudf::frame::dataframe::GpuRecordBatch::try_prepare_fixed_size_list_export_on(&self, usize, cudf::runtime::execution_context::Exec<'_>) -> cudf::core::error::Result<cudf::frame::dataframe::ValidatedFixedSizeListExport<'_>>
 pub fn cudf::frame::dataframe::GpuRecordBatch::try_prepare_uniform_list_export(&self, usize) -> cudf::core::error::Result<cudf::frame::dataframe::ValidatedUniformListExport<'_>>
 pub fn cudf::frame::dataframe::GpuRecordBatch::try_prepare_uniform_list_export_on(&self, usize, cudf::runtime::execution_context::Exec<'_>) -> cudf::core::error::Result<cudf::frame::dataframe::ValidatedUniformListExport<'_>>
 impl cudf::frame::dataframe::GpuRecordBatch
 pub fn cudf::frame::dataframe::GpuRecordBatch::into_host_batch_cursor(self, cudf::frame::dataframe::HostBatchCursorConfig) -> cudf::core::error::Result<cudf::frame::dataframe::HostBatchCursor>
+pub fn cudf::frame::dataframe::GpuRecordBatch::into_host_batch_cursor_on(self, cudf::frame::dataframe::HostBatchCursorConfig, &cudf::Runtime) -> cudf::core::error::Result<cudf::frame::dataframe::HostBatchCursor>
 impl core::fmt::Debug for cudf::frame::dataframe::GpuRecordBatch
 pub fn cudf::frame::dataframe::GpuRecordBatch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct cudf::frame::dataframe::HashPartitionedDataFrame
@@ -1763,6 +1765,7 @@ impl cudf::frame::dataframe::HostBatchCursor
 pub fn cudf::frame::dataframe::HostBatchCursor::has_next_batch(&self) -> bool
 pub fn cudf::frame::dataframe::HostBatchCursor::materialize_prepared_batch(&mut self, cudf::frame::dataframe::PreparedHostBatch) -> cudf::core::error::Result<arrow_array::record_batch::RecordBatch>
 pub fn cudf::frame::dataframe::HostBatchCursor::new(cudf::frame::dataframe::GpuRecordBatch, cudf::frame::dataframe::HostBatchCursorConfig) -> cudf::core::error::Result<Self>
+pub fn cudf::frame::dataframe::HostBatchCursor::new_on(cudf::frame::dataframe::GpuRecordBatch, cudf::frame::dataframe::HostBatchCursorConfig, &cudf::Runtime) -> cudf::core::error::Result<Self>
 pub fn cudf::frame::dataframe::HostBatchCursor::next_batch(&mut self) -> cudf::core::error::Result<core::option::Option<arrow_array::record_batch::RecordBatch>>
 pub fn cudf::frame::dataframe::HostBatchCursor::prepare_next_batch(&self) -> cudf::core::error::Result<core::option::Option<cudf::frame::dataframe::PreparedHostBatch>>
 pub fn cudf::frame::dataframe::HostBatchCursor::remaining_rows(&self) -> usize

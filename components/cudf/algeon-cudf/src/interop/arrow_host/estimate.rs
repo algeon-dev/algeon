@@ -16,12 +16,13 @@ use super::schema::{
 };
 use crate::{
     core::{
-        column::{Column, ColumnView},
+        column::{Column, ColumnView, ReaderView},
         error::{self, Error, ErrorCode, Result},
         types::{TypeId, cudf_null_mask_allocation_size_bytes},
     },
     frame::dataframe::DataFrame,
     internal::resolve::missing_column_error,
+    runtime::Exec,
 };
 
 /// Returns the device bytes retained when Arrow list arrays are concatenated
@@ -373,6 +374,9 @@ struct RowRangeColumn<'a> {
     arrow_type: &'a ArrowDataType,
     nullable: bool,
     shape: RowRangeShape<'a>,
+    /// Orders the offset copies of a column that lives on another stream,
+    /// for as long as the sizer reads it.
+    _reader: ReaderView<'a>,
 }
 
 enum RowRangeShape<'a> {
@@ -425,7 +429,14 @@ fn string_offset_at(view: &ColumnView<'_>, row: i64) -> Result<i64> {
 }
 
 impl<'a> ArrowHostRowRangeSizer<'a> {
-    pub(crate) fn new(frame: &'a DataFrame, schema: &'a ArrowHostSchema, offset: usize) -> Result<Self> {
+    /// A sizer whose offset copies run on `exec`. [`Exec::RETAINED`] copies
+    /// on each column's own stream.
+    pub(crate) fn new(
+        frame: &'a DataFrame,
+        schema: &'a ArrowHostSchema,
+        offset: usize,
+        exec: Exec<'_>,
+    ) -> Result<Self> {
         let operation = ESTIMATE_OPERATION;
         if frame.num_columns() != schema.len() {
             return Err(Error::new_with(
@@ -443,7 +454,7 @@ impl<'a> ArrowHostRowRangeSizer<'a> {
             .map(|field| {
                 let name = field.name();
                 let column = columns.get(name).ok_or_else(|| missing_column_error(operation, name))?;
-                RowRangeColumn::new(column, field.arrow_data_type(), name)
+                RowRangeColumn::new(column, field.arrow_data_type(), name, exec)
                     .map_err(|error| error.with_column(name.to_string()))
             })
             .collect::<Result<_>>()?;
@@ -491,9 +502,9 @@ impl<'a> ArrowHostRowRangeSizer<'a> {
 }
 
 impl<'a> RowRangeColumn<'a> {
-    fn new(column: &'a Column, arrow_type: &'a ArrowDataType, name: &'a str) -> Result<Self> {
+    fn new(column: &'a Column, arrow_type: &'a ArrowDataType, name: &'a str, exec: Exec<'_>) -> Result<Self> {
         let operation = ESTIMATE_OPERATION;
-        let view = column.view().map_err(|error| error.reanchor(operation))?;
+        let view = column.view_on(exec, operation)?;
         let nullable = view.nullable().map_err(|error| error.reanchor(operation))?;
         let shape = match arrow_type {
             ArrowDataType::Utf8 | ArrowDataType::LargeUtf8 | ArrowDataType::Utf8View => {
@@ -507,7 +518,7 @@ impl<'a> RowRangeColumn<'a> {
             },
             _ => RowRangeShape::FixedWidth,
         };
-        Ok(Self { name, arrow_type, nullable, shape })
+        Ok(Self { name, arrow_type, nullable, shape, _reader: view })
     }
 
     fn capacity(&self, rows: usize, child_rows: usize, chars_bytes: usize) -> Result<usize> {

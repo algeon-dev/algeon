@@ -26,12 +26,13 @@ use cudf::{
         memory::PhysicalAllocationFault,
         stream::StreamSynchronizeBlock,
         stream_gate::HeldStream,
-        stream_submissions::{self, StreamSubmissionKind},
+        stream_submissions::{self, StreamSubmission, StreamSubmissionKind},
     },
 };
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 use query_planning::{
     admission::{AttemptCapabilityEvidence, admit},
+    capability::JoinStrategy,
     chunk::{SourceChunk, SourceChunkBatch, plan_source_chunk_batches},
     error::{QueryError, QueryErrorCode, Result},
     execution_contracts::SourceChunkPlanningMode,
@@ -39,11 +40,11 @@ use query_planning::{
     mode::StatisticalAggregateExecutionMode,
     pipeline::{CompiledPipeline, PipelineTaskKind, ResidentDataForm},
     plan::{
-        FilterNode, JoinKey, JoinOutputColumn, JoinSide, JoinSpec, JoinType, ProjectionOutput, QueryPlan,
-        QueryPlanBuilder,
+        FilterNode, JoinKey, JoinNode, JoinOutputColumn, JoinSide, JoinSpec, JoinType, NodeId, ProjectionOutput,
+        QueryPlan, QueryPlanBuilder,
     },
     policy::PlanningPolicy,
-    source::{LiteralBatchSource, LocalParquetFile, LocalParquetSource, SourceNode},
+    source::{GpuResidentSource, LiteralBatchSource, LocalParquetFile, LocalParquetSource, SourceNode},
 };
 use query_runtime::{
     attempt::{AttemptOwner, BeginAttemptRequest},
@@ -72,8 +73,12 @@ use crate::{
     exec::{
         ExecutionMetrics, QueryExecutionRequest, admit_query_plan,
         bounded::{
-            BoundedExecutionAttempt, GpuDataFrame, ResidentGpuFrame,
-            compiled::{CompiledGpuTaskExecutor, CompiledPipelineScheduler},
+            BoundedExecutionAttempt, BoundedJoinBuildInputStream, BoundedJoinBuildStreamOutcome, GpuDataFrame,
+            JoinBuildInputMode, JoinOutputConsumer, ResidentGpuFrame,
+            compiled::{CompiledGpuTaskExecutor, CompiledPipelineScheduler, ResidentFrameStreamPayload},
+            consume_bounded_join_build_input_stream, execute_bounded_compiled_join_build_from_resident_frame,
+            execute_bounded_compiled_join_materialize, execute_bounded_compiled_join_probe_from_frame_stream,
+            execute_bounded_gpu_resident_source,
         },
         execute_query_plan, materialize_gpu_result_to_host,
         output::QueryOutput,
@@ -2738,6 +2743,35 @@ fn frozen_resident_bytes(backend: &GpuBackendSession) -> u64 {
     backend.diagnostics().expect("backend diagnostics").ledgers[0].frozen_resident_bytes
 }
 
+/// The output of an attempt that has ended, as a later query receives it, and the stream that
+/// produced it.
+fn other_querys_output(
+    guard: &LaneBackendGuard,
+    output: impl FnOnce(&Runtime) -> GpuDataFrame,
+) -> (GpuResultHandle, usize) {
+    let producer = guard.admit(&literal_union_plan(), None).expect("producer attempt admits");
+    let context = producer.context.context();
+    let runtime = context.runtime().expect("producer runtime");
+    let output = resident_output(context, output(&runtime));
+    producer._handle.commit_test_attempt(AttemptOutcome::Succeeded);
+    (output, runtime.stream().identity())
+}
+
+/// Binds `frame` of int64 columns as an output of `context`'s attempt, the way the compiled
+/// executor does.
+fn resident_output(context: &ExecutionContext, frame: GpuDataFrame) -> GpuResultHandle {
+    let owner = context
+        .memory_grant()
+        .expect("producer grant access")
+        .expect("producer grant")
+        .retain_resident_owner_for_test(frame.device_allocated_size_bytes().expect("output bytes"))
+        .expect("the output fits the producer cap");
+    let names = frame.frame().column_names();
+    let fields = names.iter().map(|name| Field::new(*name, DataType::Int64, false)).collect::<Vec<_>>();
+    let schema = Arc::new(Schema::new(fields));
+    GpuResultHandle::new_with_resident_owner(context, frame, schema, owner).expect("resident output owner")
+}
+
 /// A lane reads another query's resident output in place. Neither the lane nor the coordinator
 /// submits an event to the producer's stream, and the output stays charged until the coordinator
 /// has seen the lane's reads complete, although every handle is gone while they still run.
@@ -2745,26 +2779,13 @@ fn frozen_resident_bytes(backend: &GpuBackendSession) -> u64 {
 fn a_lane_reads_another_querys_resident_output_without_its_stream() {
     let guard = LaneBackendGuard::acquire().expect("lane backend lock acquires");
     let plan = literal_union_plan();
-    let (output, producer_stream) = {
-        let producer = guard.admit(&plan, None).expect("producer attempt admits");
-        let context = producer.context.context();
-        let runtime = context.runtime().expect("producer runtime");
-        let frame = lane_input(&[("v", &series(&runtime, 0..1_000))]).frame;
+    let (output, producer_stream) = other_querys_output(&guard, |runtime| {
+        let frame = lane_input(&[("v", &series(runtime, 0..1_000))]).frame;
         // The first launch of a kernel can wait for every stream, so the slice the lane makes on
         // a held stream runs once before.
         drop(frame.frame().on(runtime.exec()).slice(0, 10).expect("the producer slices its output"));
-        let lease = context
-            .memory_grant()
-            .expect("producer grant access")
-            .expect("producer grant")
-            .retain_resident_owner_for_test(frame.device_allocated_size_bytes().expect("output bytes"))
-            .expect("the output fits the producer cap");
-        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
-        let output =
-            GpuResultHandle::new_with_resident_owner(context, frame, schema, lease).expect("resident output owner");
-        producer._handle.commit_test_attempt(AttemptOutcome::Succeeded);
-        (output, runtime.stream().identity())
-    };
+        frame
+    });
     // One attempt is active at a time, so this admission follows the producer's release.
     let admitted = guard.admit(&plan, None).expect("reader attempt admits");
     let backend = guard.backend.borrow().as_ref().expect("lane backend is installed").1.session_capability();
@@ -2834,6 +2855,194 @@ fn a_lane_reads_another_querys_resident_output_without_its_stream() {
         .filter(|entry| entry.stream == producer_stream && entry.kind != StreamSubmissionKind::Free)
         .collect::<Vec<_>>();
     assert!(on_producer_stream.is_empty(), "the dispatch used the producer's stream: {on_producer_stream:?}");
+}
+
+/// Reads `output` as the input of `execution`'s query, the way a resident source does.
+fn read_as_input(execution: &mut BoundedExecutionAttempt<'_>, output: GpuResultHandle) -> ResidentGpuFrame {
+    let source = GpuResidentSource::new("input", Arc::clone(output.schema()));
+    let inputs = GpuResidentInputMap::from_iter([("input".to_string(), output)]);
+    execute_bounded_gpu_resident_source(execution, &source, &inputs).expect("the query reads its resident input")
+}
+
+/// What the streams saw while lanes ran. Host waits are not compared: the
+/// count is process-wide, and the cleanup of an earlier attempt's stream adds
+/// to it from its own thread.
+struct LaneReads {
+    /// Reads of another stream's storage that a grant covered.
+    leased: usize,
+    log: Vec<StreamSubmission>,
+}
+
+impl LaneReads {
+    fn observe<T>(work: impl FnOnce() -> T) -> (T, Self) {
+        let leased = stream_submissions::leased_read_count();
+        stream_submissions::start();
+        let output = work();
+        let log = stream_submissions::finish();
+        let leased = stream_submissions::leased_read_count() - leased;
+        (output, Self { leased, log })
+    }
+
+    /// Everything submitted to `stream` except the release of its storage.
+    fn submissions_to(&self, stream: usize) -> Vec<&StreamSubmission> {
+        self.log.iter().filter(|entry| entry.stream == stream && entry.kind != StreamSubmissionKind::Free).collect()
+    }
+}
+
+/// How the build input of a hash join reaches the build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HashBuildInput {
+    Frame,
+    /// A stream of one frame, which the build keeps whole.
+    FrameStream,
+}
+
+/// Joins four probe chunks on lanes with one hash build over `build`. Returns the joined rows,
+/// what the build did and what the probe did.
+fn probe_hash_build_on_lanes(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    build: ResidentGpuFrame,
+    input: HashBuildInput,
+) -> (Vec<Vec<i64>>, LaneReads, LaneReads) {
+    const CHUNKS: i64 = 4;
+    const CHUNK_ROWS: i64 = 100;
+    let node_id = NodeId::from_index_for_test(2);
+    let node = JoinNode {
+        inputs: [NodeId::from_index_for_test(0), NodeId::from_index_for_test(1)],
+        spec: JoinSpec::new(
+            JoinType::Inner,
+            vec![JoinKey::new(ColumnRef::input(0, "k", "k"), ColumnRef::input(1, "k", "k"))],
+        )
+        .with_build_side(JoinSide::Right)
+        .with_output_projection(vec![
+            JoinOutputColumn::left(ColumnRef::input(0, "k", "k"), "k"),
+            JoinOutputColumn::right(ColumnRef::input(1, "v", "v"), "v"),
+        ]),
+    };
+    let build = match input {
+        HashBuildInput::Frame => build,
+        HashBuildInput::FrameStream => {
+            let outcome = consume_bounded_join_build_input_stream(
+                execution,
+                node_id,
+                &node,
+                BoundedJoinBuildInputStream::Frames(ResidentFrameStreamPayload::new(vec![build])),
+                JoinBuildInputMode::KeyedHash,
+                &mut |_, _| Ok(None),
+            );
+            let Ok(BoundedJoinBuildStreamOutcome::Materialized(build)) = outcome else {
+                panic!("an undecided build stays one frame");
+            };
+            build
+        },
+    };
+    let (build, build_reads) = LaneReads::observe(|| {
+        execute_bounded_compiled_join_build_from_resident_frame(
+            execution,
+            node_id,
+            &node,
+            None,
+            JoinStrategy::ReusableHashEqui,
+            PlanningPolicy::default().keyed_hash_join,
+            build,
+        )
+        .expect("the hash build runs")
+    });
+    let runtime = execution.context().runtime().expect("coordinator runtime");
+    let chunks = (0..CHUNKS)
+        .map(|chunk| lane_input(&[("k", &series(&runtime, chunk * CHUNK_ROWS..(chunk + 1) * CHUNK_ROWS))]))
+        .collect();
+    let (probe, reads) = LaneReads::observe(|| {
+        AggregateLaneDispatch::with_available_lanes(execution, |dispatch, execution| {
+            assert!(dispatch.width() >= 2, "the chunks run on lanes");
+            execute_bounded_compiled_join_probe_from_frame_stream(
+                execution,
+                node_id,
+                &node,
+                build,
+                ResidentFrameStreamPayload::new(chunks),
+                JoinOutputConsumer::Frame,
+                Some(dispatch),
+            )
+        })
+        .expect("the probe runs on lanes")
+    });
+    let joined = execute_bounded_compiled_join_materialize(execution, node_id, &node, probe, None)
+        .expect("the join output materializes");
+    (int64_columns(joined.frame.frame()), build_reads, reads)
+}
+
+/// The build input of the hash joins below: keys `0..rows` and values from 5,000 up.
+fn hash_build_columns(runtime: &Runtime, rows: i64) -> ResidentGpuFrame {
+    lane_input(&[
+        ("k", &series(runtime, 0..rows)),
+        ("unused", &series(runtime, 0..rows)),
+        ("v", &series(runtime, 5_000..5_000 + rows)),
+    ])
+}
+
+/// Joins with a build of `rows` rows that the coordinator produced, then with the same build as
+/// `output` of another query. The two joins agree in rows and leased reads, and nothing
+/// but the release of the output is submitted to the stream that produced it.
+fn assert_hash_join_leaves_the_producers_stream_alone(
+    guard: &LaneBackendGuard,
+    input: HashBuildInput,
+    rows: i64,
+    (output, producer_stream): (GpuResultHandle, usize),
+) {
+    let joined = rows.min(400);
+    let expected = [(0..joined).collect::<Vec<_>>(), (5_000..5_000 + joined).collect()];
+    let admitted = guard.admit(&literal_union_plan(), None).expect("reader attempt admits");
+    let context: &ExecutionContext = admitted.context.context();
+    let metrics = ExecutionMetrics::detached("lane-hash-build");
+    let mut execution = BoundedExecutionAttempt::new(context, context.device_budget_bytes(), &metrics);
+    let coordinator = context.runtime().expect("coordinator runtime");
+    assert_ne!(coordinator.stream().identity(), producer_stream, "the output keeps its stream out of the pool");
+
+    let (own_rows, _, own) = probe_hash_build_on_lanes(&mut execution, hash_build_columns(&coordinator, rows), input);
+    assert_eq!(own_rows, expected);
+    let build = read_as_input(&mut execution, output);
+    let (foreign_rows, build_reads, foreign) = probe_hash_build_on_lanes(&mut execution, build, input);
+    assert_eq!(foreign_rows, expected);
+
+    let submitted = foreign.submissions_to(producer_stream);
+    assert!(submitted.is_empty(), "{input:?}: the probe used the producer's stream: {submitted:?}");
+    let submitted = build_reads.submissions_to(producer_stream);
+    assert!(submitted.is_empty(), "{input:?}: the build used the producer's stream: {submitted:?}");
+    assert!(own.leased > 0, "{input:?}: the lanes read the coordinator's build under a grant");
+    assert_eq!(
+        foreign.leased, own.leased,
+        "{input:?}: as many reads are leased as over the coordinator's own build, so none fell back to a host wait"
+    );
+}
+
+/// The build of a hash join can hold columns of another query's resident output. The lanes that
+/// probe it read those columns under grants, as they read a build the coordinator produced.
+#[test]
+fn hash_probe_lanes_read_another_querys_build_without_its_stream() {
+    let guard = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    for input in [HashBuildInput::Frame, HashBuildInput::FrameStream] {
+        let output = other_querys_output(&guard, |runtime| hash_build_columns(runtime, 1_000).frame);
+        assert_hash_join_leaves_the_producers_stream_alone(&guard, input, 1_000, output);
+    }
+}
+
+/// An empty output holds no device memory, so no resident owner publishes it or could grant a read,
+/// and its stream can serve another query. The reader takes empty columns of its own.
+#[test]
+fn hash_probe_lanes_read_another_querys_empty_build_without_its_stream() {
+    let guard = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    let (empty, _stream_holder, producer_stream) = {
+        let producer = guard.admit(&literal_union_plan(), None).expect("producer attempt admits");
+        let context = producer.context.context();
+        let runtime = context.runtime().expect("producer runtime");
+        let empty = resident_output(context, hash_build_columns(&runtime, 0).frame);
+        // A second output keeps the stream out of the pool, so the reader gets another one.
+        let holder = resident_output(context, hash_build_columns(&runtime, 1).frame);
+        producer._handle.commit_test_attempt(AttemptOutcome::Succeeded);
+        (empty, holder, runtime.stream().identity())
+    };
+    assert_hash_join_leaves_the_producers_stream_alone(&guard, HashBuildInput::Frame, 0, (empty, producer_stream));
 }
 
 /// What the work of a lane saw of its input.
@@ -3150,60 +3359,79 @@ fn an_aborting_coordinator_releases_a_lane_that_asks_for_room() {
 /// A top-k whose input leaves no room to sort it whole splits it into ranges,
 /// and each lane sorts its range out of the one parent. The coordinator
 /// publishes the parent once, and no lane records an event on its stream,
-/// makes it wait or frees its storage.
+/// makes it wait or frees its storage. A parent that is another query's
+/// resident output is read the same way, and nothing but its release is
+/// submitted to the stream that produced it.
 #[test]
 fn the_lanes_of_a_topk_slice_one_published_parent() {
     use query_planning::{
         expr::{SortExpr, SortSpec},
-        plan::{LimitNode, NodeId, SortNode},
+        plan::{LimitNode, SortNode},
     };
 
     use crate::exec::bounded::final_sort::execute_final_sort_node_with_retry;
 
     const ROWS: i64 = 60_000;
     let backend = LaneBackendGuard::acquire_with_lanes(WINDOW_LANES).expect("lane backend lock acquires");
+    // Descending keys put the rows the top-k keeps into the last range.
+    let keys = |runtime: &Runtime| {
+        let keys = runtime.series(&(0..ROWS).rev().collect::<Vec<_>>()).expect("top-k keys");
+        lane_input(&[("k", &keys)])
+    };
+    let (output, producer_stream) = other_querys_output(&backend, |runtime| keys(runtime).frame);
     let plan = literal_union_plan();
     let admitted = backend.admit(&plan, None).expect("lane attempt admits");
     let context = admitted.context.context();
     let runtime = context.runtime().expect("coordinator runtime");
-    // Descending keys put the rows the top-k keeps into the last range.
-    let keys = runtime.series(&(0..ROWS).rev().collect::<Vec<_>>()).expect("top-k keys");
-    let input = lane_input(&[("k", &keys)]);
-    // Two inputs' worth of room holds two thirds of the rows in one sort, so the top-k must split.
-    let budget = input.device_bytes() * 3;
+    let coordinator = (runtime.stream().identity(), std::thread::current().id());
+    assert_ne!(coordinator.0, producer_stream, "the output keeps its stream out of the pool");
     let sort = SortNode {
         input: NodeId::from_index_for_test(0),
         spec: SortSpec::new(vec![SortExpr::new(Expr::column("k"), false, false)]),
     };
     let limit = LimitNode { input: NodeId::from_index_for_test(1), spec: LimitSpec::fetch(5) };
-
     let metrics = ExecutionMetrics::detached("topk-lane-parent");
-    let mut execution = BoundedExecutionAttempt::new(context, budget, &metrics);
-    let coordinator = (runtime.stream().identity(), std::thread::current().id());
-    let leased_reads = stream_submissions::leased_read_count();
-    stream_submissions::start();
-    let output = AggregateLaneDispatch::with_available_lanes(&mut execution, |dispatch, execution| {
-        execute_final_sort_node_with_retry(
-            execution,
-            NodeId::from_index_for_test(1),
-            &sort,
-            Some(&limit),
-            input,
-            Some(dispatch),
-        )
-    })
-    .expect("the top-k runs on lanes");
-    let log = stream_submissions::finish();
+    let topk = |input: ResidentGpuFrame| {
+        // Two inputs' worth of room holds two thirds of the rows in one sort, so the top-k must split.
+        let mut execution = BoundedExecutionAttempt::new(context, input.device_bytes() * 3, &metrics);
+        let (output, reads) = LaneReads::observe(|| {
+            AggregateLaneDispatch::with_available_lanes(&mut execution, |dispatch, execution| {
+                execute_final_sort_node_with_retry(
+                    execution,
+                    NodeId::from_index_for_test(1),
+                    &sort,
+                    Some(&limit),
+                    input,
+                    Some(dispatch),
+                )
+            })
+            .expect("the top-k runs on lanes")
+        });
+        assert_eq!(int64_columns(output.frame.frame()), [vec![0, 1, 2, 3, 4]]);
+        let foreign = reads
+            .log
+            .iter()
+            .filter(|entry| entry.stream == coordinator.0 && entry.thread != coordinator.1)
+            .collect::<Vec<_>>();
+        assert!(foreign.is_empty(), "a lane submitted to the coordinator's stream: {foreign:?}");
+        let publications = reads
+            .log
+            .iter()
+            .filter(|entry| entry.stream == coordinator.0 && entry.kind == StreamSubmissionKind::Publish)
+            .count();
+        assert_eq!(publications, 1, "every range reads one publication of the parent");
+        reads
+    };
 
-    assert_eq!(int64_columns(output.frame.frame()), [vec![0, 1, 2, 3, 4]]);
-    assert!(
-        stream_submissions::leased_read_count() >= leased_reads + 2,
-        "at least two lanes slice the parent under its publication"
+    let own = topk(keys(&runtime));
+    assert!(own.leased >= 2, "at least two lanes slice the parent under its publication");
+
+    let mut execution = BoundedExecutionAttempt::new(context, context.device_budget_bytes(), &metrics);
+    let foreign = topk(read_as_input(&mut execution, output));
+    let submitted = foreign.submissions_to(producer_stream);
+    assert!(submitted.is_empty(), "the top-k used the producer's stream: {submitted:?}");
+    assert_eq!(
+        foreign.leased, own.leased,
+        "as many reads are leased as over the coordinator's own parent, so none fell back to a host wait"
     );
-    let foreign =
-        log.iter().filter(|entry| entry.stream == coordinator.0 && entry.thread != coordinator.1).collect::<Vec<_>>();
-    assert!(foreign.is_empty(), "a lane submitted to the coordinator's stream: {foreign:?}");
-    let publications =
-        log.iter().filter(|entry| entry.stream == coordinator.0 && entry.kind == StreamSubmissionKind::Publish).count();
-    assert_eq!(publications, 1, "every range reads one publication of the parent");
 }

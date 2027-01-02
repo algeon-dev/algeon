@@ -1403,7 +1403,7 @@ mod tests {
 
     use cudf::{
         runtime::{DeviceFaultKind, DeviceFaultNativeStatus, report_device_fault},
-        testing::device_safety::DeviceSafetyTestScope,
+        testing::{device_safety::DeviceSafetyTestScope, stream::stream_synchronize_count_for_test},
     };
     use query_planning::error::QueryErrorStatus;
 
@@ -1849,6 +1849,36 @@ mod tests {
             pool.close_and_wait_until(deadline, "query_engine.service_stream_pool.test_join_panic").unwrap_err();
         assert_eq!(repeated.fact_value("reason"), Some("stream_cleanup_supervisor_panicked"));
         assert_eq!(repeated.fact_value("supervisor_stage"), Some("thread_join"));
+    }
+
+    #[test]
+    fn cleanup_synchronizes_the_stream_only_after_a_guest_of_the_lease_has_left() {
+        /// How long something that must not happen is watched.
+        const WATCH: Duration = Duration::from_millis(50);
+        let pool = ServiceStreamPool::new(cudf::DeviceId::DEFAULT, 1).unwrap();
+        let lease = pool.acquire().unwrap();
+        let stream = lease.runtime().unwrap().stream().clone();
+        let guest = stream.enter_submission();
+        let synchronized = stream_synchronize_count_for_test();
+
+        drop(lease);
+        let cleaning = Instant::now() + Duration::from_secs(5);
+        while pool.inner.state.lock().unwrap().active_cleanups == 0 {
+            assert!(Instant::now() < cleaning, "the cleanup starts");
+            thread::yield_now();
+        }
+        // What the guest submits from here on must still be covered.
+        let watched = Instant::now() + WATCH;
+        while Instant::now() < watched {
+            assert_eq!(stream_synchronize_count_for_test(), synchronized, "the guest is still inside the stream");
+            thread::yield_now();
+        }
+
+        drop(guest);
+        pool.wait_until_idle(Instant::now() + Duration::from_secs(5), "query_engine.service_stream_pool.test_guest")
+            .unwrap();
+        assert!(stream_synchronize_count_for_test() > synchronized);
+        assert_eq!(pool.inner.state.lock().unwrap().idle.len(), 1, "the stream is reused");
     }
 
     #[test]

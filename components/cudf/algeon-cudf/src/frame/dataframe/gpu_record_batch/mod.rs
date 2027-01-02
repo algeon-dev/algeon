@@ -107,8 +107,8 @@ pub struct GpuRecordBatch {
 }
 
 impl GpuRecordBatch {
-    pub(super) fn host_row_range_sizer(&self, offset: usize) -> Result<ArrowHostRowRangeSizer<'_>> {
-        ArrowHostRowRangeSizer::new(&self.frame, &self.mapped_schema, offset)
+    pub(super) fn host_row_range_sizer(&self, offset: usize, exec: Exec<'_>) -> Result<ArrowHostRowRangeSizer<'_>> {
+        ArrowHostRowRangeSizer::new(&self.frame, &self.mapped_schema, offset, exec)
     }
 
     pub(super) fn estimated_empty_materialization_bytes(&self) -> Result<usize> {
@@ -116,15 +116,25 @@ impl GpuRecordBatch {
     }
 
     /// Host-copy export of rows `[offset, offset + rows)` through zero-copy
-    /// column views of the retained frame.
-    pub(super) fn to_host_record_batch_rows(&self, offset: usize, rows: usize) -> Result<RecordBatch> {
-        let batch = self.frame.to_record_batch_rows_with_arrow_schema(&self.mapped_schema, offset, rows)?;
+    /// column views of the retained frame, with the copies on `exec`.
+    pub(super) fn to_host_record_batch_rows(&self, offset: usize, rows: usize, exec: Exec<'_>) -> Result<RecordBatch> {
+        let batch = self.frame.to_record_batch_rows_with_arrow_schema(&self.mapped_schema, offset, rows, exec)?;
         record_batch_with_schema_contract(batch, &self.schema)
     }
 
     /// Consume this GPU batch into a bounded incremental host materializer.
+    /// It copies each column on the column's own stream, which is for the
+    /// owner of the batch.
     pub fn into_host_batch_cursor(self, config: HostBatchCursorConfig) -> Result<HostBatchCursor> {
         HostBatchCursor::new(self, config)
+    }
+
+    /// [`Self::into_host_batch_cursor`] with the cursor's sizing and copies
+    /// on `reader`'s stream. A thread that only reads the batch passes its
+    /// own runtime, so it submits nothing to the streams that own the
+    /// columns.
+    pub fn into_host_batch_cursor_on(self, config: HostBatchCursorConfig, reader: &Runtime) -> Result<HostBatchCursor> {
+        HostBatchCursor::new_on(self, config, reader)
     }
 }
 
@@ -470,8 +480,19 @@ impl GpuRecordBatch {
     /// cudf's host export type of another column is a supported physical
     /// equivalent of the stored Arrow field type, the host array is converted
     /// before the final `RecordBatch` is built.
+    ///
+    /// Each column is copied on its own stream, which is for the owner of
+    /// the batch.
     pub fn to_host_record_batch(&self) -> Result<RecordBatch> {
-        let batch = self.frame.to_record_batch_with_arrow_schema(&self.mapped_schema)?;
+        self.to_host_record_batch_on(Exec::RETAINED)
+    }
+
+    /// [`Self::to_host_record_batch`] with the copies on `exec`. A thread
+    /// that only reads the batch passes its own
+    /// [`Runtime::exec`](crate::Runtime::exec), so it submits nothing to the
+    /// streams that own the columns.
+    pub fn to_host_record_batch_on(&self, exec: Exec<'_>) -> Result<RecordBatch> {
+        let batch = self.frame.to_record_batch_with_arrow_schema(&self.mapped_schema, exec)?;
         record_batch_with_schema_contract(batch, &self.schema)
     }
 

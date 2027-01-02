@@ -21,6 +21,8 @@ pub(crate) use testing_hooks::{
 };
 
 use super::{device_slice::DeviceSlice, owned::Column};
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::runtime::stream_submissions::{self, StreamSubmissionKind};
 use crate::{
     core::{
         error::{
@@ -417,6 +419,8 @@ impl<'a> ColumnView<'a> {
         })?;
         let mut buf = Vec::<T>::with_capacity(len);
 
+        #[cfg(any(test, feature = "test-hooks"))]
+        stream_submissions::record(StreamSubmissionKind::HostCopy, self.domain.stream());
         let exec_options = self.domain.enter_execution()?;
         // SAFETY: buf owns capacity for `len` elements, `buf_size` bytes, and
         // the native copy writes exactly `len` elements of the checked element
@@ -488,6 +492,8 @@ impl<'a> ColumnView<'a> {
         let size = self.len()?;
         let mut buf = vec![0u8; size];
 
+        #[cfg(any(test, feature = "test-hooks"))]
+        stream_submissions::record(StreamSubmissionKind::HostCopy, self.domain.stream());
         let exec_options = self.domain.enter_execution()?;
         error::check_status_in(
             unsafe {
@@ -554,6 +560,8 @@ impl<'a> ColumnView<'a> {
         })?;
         let mut buf = vec![0u8; buf_size];
 
+        #[cfg(any(test, feature = "test-hooks"))]
+        stream_submissions::record(StreamSubmissionKind::HostCopy, self.domain.stream());
         let exec_options = self.domain.enter_execution()?;
         error::check_status_in(
             unsafe {
@@ -583,6 +591,8 @@ impl<'a> ColumnView<'a> {
 
         // SAFETY: mask buffer is large enough (padded to 64-byte boundaries).
         // self.handle is valid and nullable (checked above).
+        #[cfg(any(test, feature = "test-hooks"))]
+        stream_submissions::record(StreamSubmissionKind::HostCopy, self.domain.stream());
         let exec_options = self.domain.enter_execution()?;
         error::check_status_in(
             unsafe {
@@ -688,6 +698,8 @@ impl<'a> ColumnView<'a> {
                 .with_detail("chars_size", chars_size.to_string())
         })?;
         let mut chars = vec![0u8; chars_size];
+        #[cfg(any(test, feature = "test-hooks"))]
+        stream_submissions::record(StreamSubmissionKind::HostCopy, self.domain.stream());
         let exec_options = self.domain.enter_execution()?;
         let chars_buf = if chars.is_empty() { ptr::null_mut() } else { chars.as_mut_ptr() as *mut c_char };
         let mut total_chars_bytes = 0;

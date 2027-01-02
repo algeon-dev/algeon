@@ -38,7 +38,7 @@ use super::{
     VecDeque, bounded_invariant_violation, compiled_hash_join_probe_size, compiled_join_input_columns,
     compiled_keyed_equality_hash_join_options, concatenate_streamed_hash_join_output_copies,
     concatenate_streamed_hash_join_outputs, cudf_query_error, equal_row_ranges, gather_map_fitting_pairs,
-    materialize_bounded_join_leaf_local_parquet_source_stream, observe_device_memory_bytes,
+    materialize_bounded_join_leaf_local_parquet_source_stream, narrow_join_input, observe_device_memory_bytes,
     prepare_bounded_join_side_input_from_resident_frame, probe_compiled_keyed_equality_join_indices, probe_side,
     record_streamed_partitioned_hash_join_metrics, release_bounded_join_side_frame, replacement_range_count,
     side_metric, stream_bounded_join_leaf_local_parquet_source, stream_bounded_join_leaf_local_parquet_source_serial,

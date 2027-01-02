@@ -12,6 +12,10 @@
 //! release is left for that caller, which runs it as it leaves. Nothing is
 //! left for the lease itself: what a release frees can hold resources the
 //! end of the lease waits for.
+//!
+//! A release that panics still gives its entry back. The stream would
+//! otherwise stay entered, and every later lease and caller would wait for
+//! good.
 
 use std::{
     mem,
@@ -47,6 +51,19 @@ pub(crate) enum Submitter {
     Guest,
     /// Outside a lease, holding the right.
     Holder,
+}
+
+/// An entry that leaves when it drops, which includes the unwind of a
+/// release that panicked.
+struct Entered<'a> {
+    right: &'a SubmitRight,
+    submitter: Submitter,
+}
+
+impl Drop for Entered<'_> {
+    fn drop(&mut self) {
+        self.right.leave(self.submitter);
+    }
 }
 
 impl SubmitState {
@@ -110,23 +127,26 @@ impl SubmitRight {
     /// it. A release that arrives while others run is picked up by this
     /// call, so none is left behind.
     pub(crate) fn leave(&self, submitter: Submitter) {
-        loop {
-            let mut state = self.lock();
-            if state.deferred.is_empty() {
-                match submitter {
-                    Submitter::Guest => state.guest = false,
-                    Submitter::Holder => state.held = false,
-                }
-                // Released before the wake-up so a waiter can take the lock at once.
-                drop(state);
-                self.changed.notify_all();
-                return;
+        let mut state = self.lock();
+        if state.deferred.is_empty() {
+            match submitter {
+                Submitter::Guest => state.guest = false,
+                Submitter::Holder => state.held = false,
             }
-            let deferred = mem::take(&mut state.deferred);
-            // A release can reach this stream's state again, so it runs unlocked.
+            // Released before the wake-up so a waiter can take the lock at once.
             drop(state);
-            deferred.into_iter().for_each(|release| release());
+            self.changed.notify_all();
+            return;
         }
+        let deferred = mem::take(&mut state.deferred);
+        // A release can reach this stream's state again, so it runs unlocked.
+        drop(state);
+        // Leaves again after this batch, for the releases that arrived
+        // meanwhile. It does so as well when a release panics. The releases
+        // behind that one are then dropped without being called, which frees
+        // what they own while this caller is still inside.
+        let _entered = Entered { right: self, submitter };
+        deferred.into_iter().for_each(|release| release());
     }
 
     /// Runs `release` now as one submission, or leaves it for the caller
@@ -139,8 +159,8 @@ impl SubmitRight {
         };
         // A release can reach this stream's state again, so it runs unlocked.
         drop(state);
+        let _entered = Entered { right: self, submitter };
         release();
-        self.leave(submitter);
     }
 
     pub(crate) fn retain(&self) {
@@ -160,6 +180,7 @@ impl SubmitRight {
 #[cfg(test)]
 mod tests {
     use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -205,6 +226,40 @@ mod tests {
         assert!(!released.load(Ordering::SeqCst));
         right.leave(holder);
         assert!(released.load(Ordering::SeqCst));
+    }
+
+    /// Sets its flag when it is dropped, like an owner that frees on drop.
+    struct Owned(Arc<AtomicBool>);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_release_that_panics_gives_its_entry_back() {
+        let right = SubmitRight::default();
+        let failing = || -> Box<dyn FnOnce() + Send> { Box::new(|| panic!("the release failed")) };
+
+        // Run at once, as the holder.
+        assert!(catch_unwind(AssertUnwindSafe(|| right.release(failing()))).is_err());
+        assert!(!right.lock().held, "the next caller can enter");
+
+        // Left for the guest of a lease, ahead of another release.
+        right.begin_lease();
+        let guest = right.enter();
+        let freed = Arc::new(AtomicBool::new(false));
+        right.release(failing());
+        right.release({
+            let owned = Owned(Arc::clone(&freed));
+            Box::new(move || drop(owned))
+        });
+        assert!(catch_unwind(AssertUnwindSafe(|| right.leave(guest))).is_err());
+        assert!(!right.lock().guest, "the lease can end");
+        assert!(right.lock().deferred.is_empty());
+        assert!(freed.load(Ordering::SeqCst), "the release behind the failed one still freed what it owned");
+        right.end_lease();
     }
 
     #[test]

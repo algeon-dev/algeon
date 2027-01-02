@@ -27,7 +27,7 @@ use super::{
     GpuDataFrame, GpuHashJoinBuildHandle, Instant, JoinNode, JoinSide, JoinType, NodeId, ResidentGpuFrame, Result,
     RetryFacts, attach_budget_token_failure_facts,
     common::{
-        BoundedJoinSideFrame, JoinSideOutputBound, equal_row_ranges, gather_map_fitting_pairs,
+        BoundedJoinSideFrame, JoinSideOutputBound, equal_row_ranges, gather_map_fitting_pairs, narrow_join_input,
         prepare_bounded_join_side_input_from_resident_frame, projected_output_columns_for_retained_sizing,
         release_bounded_join_side_frame, replacement_range_count, sum_bounds,
     },

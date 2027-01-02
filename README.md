@@ -3,10 +3,8 @@
   <br>
   <em>Graph algorithms, vector search and machine learning in SQL</em><br><br>
   <a href="https://algeon.dev">Website</a> ·
-  <a href="#quickstart">Quickstart</a> ·
   <a href="https://algeon.dev/reference/algorithms">Supported Algorithms</a> ·
   <a href="https://algeon.dev/reference/benchmarks">Benchmarks</a> ·
-  <a href="https://algeon.dev/build">Build</a>
 </p>
 
 ---

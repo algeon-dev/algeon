@@ -218,12 +218,14 @@ fn validate_hash_join_keys(keys: &[String], operation: &'static str) -> Result<(
 }
 
 /// A copy of the key columns of `build`, one column per key, that a reusable
-/// join retains.
-fn copy_build_key_table(build: &DataFrame, keys: &[String], operation: &'static str) -> Result<Table> {
+/// join retains. The copy is made on `ctx`, where the join is built and
+/// probed: a build frame can alias columns of another stream, and a key table
+/// left there would have every probe submit to that stream.
+fn copy_build_key_table(build: &DataFrame, keys: &[String], ctx: Exec<'_>, operation: &'static str) -> Result<Table> {
     // A frame needs distinct names, so each key is named by its position.
     let positioned = keys.iter().enumerate().map(|(position, key)| (key.as_str(), position.to_string()));
     let keys = build.select_as(positioned).map_err(|error| error.reanchor(operation))?;
-    keys.on(Exec::RETAINED).to_table_copy().map_err(|error| error.reanchor(operation))
+    keys.on(ctx).to_table_copy().map_err(|error| error.reanchor(operation))
 }
 
 fn resolve_probe_key_table<'a, I, S>(
