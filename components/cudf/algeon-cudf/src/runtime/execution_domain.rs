@@ -34,16 +34,16 @@
 //! operations execute on the correct GPU regardless of the calling thread's
 //! current CUDA device.
 
-use std::sync::Arc;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::{
     collections::HashMap,
     sync::{Mutex, OnceLock},
 };
+use std::{ffi::c_void, sync::Arc};
 
 use super::{
     binding_extension::BindingExtensions, binding_id::ExecutionBindingId, device::DeviceId, device_guard::DeviceGuard,
-    device_health, event::CudaEvent, placement::ExecutionPlacement, stream::CudaStream,
+    device_health, event::CudaEvent, placement::ExecutionPlacement, read_publication::ReadLeases, stream::CudaStream,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 use crate::core::error;
@@ -64,10 +64,20 @@ pub(crate) struct ExecutionDomain {
     mr: Arc<DeviceMemoryResource>,
     binding_id: ExecutionBindingId,
     retained_lifetimes: RetainedLifetimes,
+    /// Set on the label that readers of published storage go by. Owned
+    /// objects never carry it: they are labelled with [`Self::base`].
+    published: Option<PublishedReads>,
     /// Identity that test helpers report for this domain: the explicit
     /// identity of a test domain, or the binding identity otherwise.
     #[cfg(any(test, feature = "test-hooks"))]
     debug_identity: u64,
+}
+
+/// The owner's own label and the lease registries of the storage a read label
+/// stands for. A view over several published columns carries all of theirs.
+struct PublishedReads {
+    base: Arc<ExecutionDomain>,
+    leases: Box<[Arc<ReadLeases>]>,
 }
 
 /// Scoped execution options whose lifetime proves owner-device entry.
@@ -174,6 +184,7 @@ impl ExecutionDomain {
             mr: Arc::new(mr),
             binding_id,
             retained_lifetimes: RetainedLifetimes::default(),
+            published: None,
             #[cfg(any(test, feature = "test-hooks"))]
             debug_identity: binding_id.get(),
         }))
@@ -203,6 +214,7 @@ impl ExecutionDomain {
             mr,
             binding_id: ExecutionBindingId::next()?,
             retained_lifetimes: RetainedLifetimes::default(),
+            published: None,
             debug_identity: identity,
         });
         cache.insert(identity, Arc::clone(&domain));
@@ -350,6 +362,7 @@ impl ExecutionDomain {
         override_mr: Option<&DeviceMemoryResource>,
         operation: &'static str,
     ) -> Result<Arc<Self>> {
+        let input = input.base();
         if let Some(os) = override_stream
             && os.device() != input.device
         {
@@ -389,6 +402,7 @@ impl ExecutionDomain {
             mr,
             binding_id: ExecutionBindingId::next()?,
             retained_lifetimes: input.retained_lifetimes.clone(),
+            published: None,
             #[cfg(any(test, feature = "test-hooks"))]
             debug_identity: input.debug_identity,
         }))
@@ -398,6 +412,7 @@ impl ExecutionDomain {
         input: &Arc<Self>,
         retained_lifetime: Arc<dyn Send + Sync>,
     ) -> Result<Arc<Self>> {
+        let input = input.base();
         let Some(retained_lifetimes) = input.retained_lifetimes.with_added(retained_lifetime) else {
             return Ok(Arc::clone(input));
         };
@@ -408,12 +423,14 @@ impl ExecutionDomain {
             mr: Arc::clone(&input.mr),
             binding_id: input.binding_id,
             retained_lifetimes,
+            published: None,
             #[cfg(any(test, feature = "test-hooks"))]
             debug_identity: input.debug_identity,
         }))
     }
 
     pub(crate) fn inherit_retained_lifetime(input: &Arc<Self>, source: &Arc<Self>) -> Result<Arc<Self>> {
+        let input = input.base();
         let Some(retained_lifetimes) = input.retained_lifetimes.union(&source.retained_lifetimes) else {
             return Ok(Arc::clone(input));
         };
@@ -424,9 +441,103 @@ impl ExecutionDomain {
             mr: Arc::clone(&input.mr),
             binding_id: input.binding_id,
             retained_lifetimes,
+            published: None,
             #[cfg(any(test, feature = "test-hooks"))]
             debug_identity: input.debug_identity,
         }))
+    }
+
+    /// The label of the stream's own objects: this domain, or the domain a
+    /// read label was made from. New objects are always labelled with it, so
+    /// a lease on published storage never covers what was created later.
+    pub(crate) fn base(self: &Arc<Self>) -> &Arc<Self> {
+        self.published.as_ref().map_or(self, |published| &published.base)
+    }
+
+    /// [`Self::base`] of an owned label.
+    pub(crate) fn into_base(self: Arc<Self>) -> Arc<Self> {
+        match &self.published {
+            Some(published) => Arc::clone(&published.base),
+            None => self,
+        }
+    }
+
+    /// The label readers of published storage go by: `base` with the lease
+    /// registries of that storage.
+    pub(crate) fn with_read_leases(base: &Arc<Self>, leases: impl Into<Box<[Arc<ReadLeases>]>>) -> Arc<Self> {
+        let base = base.base();
+        Arc::new(Self {
+            device: base.device,
+            binding_extensions: Arc::clone(&base.binding_extensions),
+            stream: Arc::clone(&base.stream),
+            mr: Arc::clone(&base.mr),
+            binding_id: base.binding_id,
+            retained_lifetimes: base.retained_lifetimes.clone(),
+            published: Some(PublishedReads { base: Arc::clone(base), leases: leases.into() }),
+            #[cfg(any(test, feature = "test-hooks"))]
+            debug_identity: base.debug_identity,
+        })
+    }
+
+    /// The lease registries of the storage this label stands for. Empty for a
+    /// label that is not a read label.
+    pub(crate) fn read_leases(&self) -> &[Arc<ReadLeases>] {
+        self.published.as_ref().map_or(&[], |published| &published.leases)
+    }
+
+    /// The label for a read of all of `parts` at once, which share `label`'s
+    /// provenance. It is a read label only when every part is published, and
+    /// then a lease must hold on each part.
+    pub(crate) fn reading<'a>(label: &Arc<Self>, parts: impl IntoIterator<Item = &'a Arc<Self>>) -> Arc<Self> {
+        let base = label.base();
+        let mut parts = parts.into_iter();
+        let Some(first) = parts.next() else {
+            return Arc::clone(base);
+        };
+        if first.published.is_none() {
+            return Arc::clone(base);
+        }
+        let mut leases: Option<Vec<Arc<ReadLeases>>> = None;
+        for part in parts {
+            if part.published.is_none() {
+                return Arc::clone(base);
+            }
+            if Arc::ptr_eq(part, first) {
+                continue;
+            }
+            let leases = leases.get_or_insert_with(|| first.read_leases().to_vec());
+            for lease in part.read_leases() {
+                if !leases.iter().any(|known| Arc::ptr_eq(known, lease)) {
+                    leases.push(Arc::clone(lease));
+                }
+            }
+        }
+        match leases {
+            Some(leases) => Self::with_read_leases(base, leases),
+            None => Arc::clone(first),
+        }
+    }
+
+    /// Whether this label stands for published storage, which streams other
+    /// than its owner's read.
+    pub(crate) fn is_published(&self) -> bool {
+        self.published.is_some()
+    }
+
+    /// Whether a read of this label's storage on `reader` needs no ordering:
+    /// the storage is published and `reader` holds a lease on all of it.
+    fn read_is_leased_to(&self, reader: &CudaStream) -> bool {
+        self.published.as_ref().is_some_and(|published| published.leases.iter().all(|leases| leases.covers(reader)))
+    }
+
+    /// [`Self::read_is_leased_to`] for a reader on `device` that is known by
+    /// its `cudaStream_t`.
+    pub(crate) fn read_is_leased_to_cuda_stream(&self, device: DeviceId, reader: *mut c_void) -> bool {
+        self.device == device
+            && self
+                .published
+                .as_ref()
+                .is_some_and(|published| published.leases.iter().all(|leases| leases.covers_cuda_stream(reader)))
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -507,6 +618,11 @@ impl ExecutionDomain {
 ///
 /// Inputs that already share the output stream need no fencing and are not
 /// registered, so the same-provenance fast path stays free of CUDA calls.
+/// Neither does a published input that the output stream holds a read lease
+/// on (see [`ReadPublication`](super::read_publication::ReadPublication)).
+/// A published input read without a lease is ordered on the host instead of
+/// with events, because an event would be a submission to a stream that other
+/// threads read from.
 ///
 /// Failure policy: if the device-side fence cannot be recorded at drop time
 /// (event creation, record, or wait fails; in practice only after a sticky
@@ -518,11 +634,15 @@ pub(crate) struct ConsumerCompletionFence {
     output: Arc<ExecutionDomain>,
     inputs: Vec<Arc<ExecutionDomain>>,
     operation: &'static str,
+    /// A published input was read without a lease. The output stream is
+    /// drained on the host at drop, so the read is over before its owner can
+    /// free the input.
+    drains_output: bool,
 }
 
 impl ConsumerCompletionFence {
     pub(crate) fn for_output(output: &Arc<ExecutionDomain>, operation: &'static str) -> Self {
-        Self { output: Arc::clone(output), inputs: Vec::new(), operation }
+        Self { output: Arc::clone(output.base()), inputs: Vec::new(), operation, drains_output: false }
     }
 
     /// Order `input` into the output domain (forward fence) and register it
@@ -531,6 +651,23 @@ impl ConsumerCompletionFence {
         let operation = self.operation;
         ExecutionDomain::require_same_device_for_mixed_inputs(input, &self.output, operation)?;
         if ExecutionDomain::same_provenance(input, &self.output) {
+            return Ok(());
+        }
+        // A leased read is ordered by its publication: the output stream
+        // already waits for the ready event, and the owner keeps the storage
+        // until the reader's work is complete. Neither side submits to the
+        // owner's stream here.
+        if input.read_is_leased_to(self.output.stream()) {
+            #[cfg(any(test, feature = "test-hooks"))]
+            super::stream_submissions::record_leased_read();
+            return Ok(());
+        }
+        // Published storage is read from other threads, so no reader submits
+        // to its stream. A reader without a lease is ordered on the host: the
+        // owner's stream is drained before the read and the reader's after it.
+        if input.is_published() {
+            input.synchronize_for_host_visibility(operation)?;
+            self.drains_output = true;
             return Ok(());
         }
 
@@ -563,6 +700,12 @@ impl ConsumerCompletionFence {
 
 impl Drop for ConsumerCompletionFence {
     fn drop(&mut self) {
+        if self.drains_output
+            && let Err(error) = self.output.synchronize_for_host_visibility(self.operation)
+        {
+            // The read may still run, and its owner does not know of it.
+            device_health::quarantine_device_resource(self.output.device, self.operation, &error);
+        }
         if self.inputs.is_empty() {
             return;
         }

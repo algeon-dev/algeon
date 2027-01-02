@@ -207,13 +207,20 @@ pub(crate) mod lease_contracts {
 
     fn shared_synchronous_completion_falls_back_by_return() {
         let _observation_lock = lock_event_observation();
-        let runtime = Runtime::builder().build().unwrap();
+        let producer_stream = CudaStream::new().unwrap();
+        let runtime = Runtime::builder().with_stream(producer_stream.clone()).build().unwrap();
         let series = runtime.series(&[1i32, 2, 3]).unwrap();
+        let producer_stream_raw = producer_stream.testing_raw_handle_value();
 
         let export = series.try_prepare_device_column_export().unwrap();
+        reset_event_observation();
+        let baseline_producer_record = observed_raw_record_call_count_for_stream_raw(producer_stream_raw);
         let lease = export
             .try_activate_read_lease(ReadStartAuthority::SynchronousByReturn, CompletionAuthority::SynchronousByReturn)
             .unwrap();
+        // The caller names no stream of its own, so it waits on the host and
+        // leaves the producer's stream to the thread that submits to it.
+        assert_eq!(observed_raw_record_call_count_for_stream_raw(producer_stream_raw), baseline_producer_record);
 
         assert!(lease.complete().unwrap().is_ready().unwrap());
     }

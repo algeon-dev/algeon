@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use super::{
-    BoundedJoinSideFrame, GpuHashJoinBuildHandle, Instant, JoinNode, JoinSide, Result,
+    BoundedJoinSideFrame, GpuDataFrame, GpuHashJoinBuildHandle, Instant, JoinNode, JoinSide, Result,
     probe::RootHashJoinOutputBound,
     release_bounded_join_side_frame,
     stream::{proportional_join_stream_bytes, reusable_hash_join_stream_chunk_rows},
@@ -27,6 +29,9 @@ pub(in crate::exec::bounded) struct BoundedRootHashJoinBuildState {
     pub(in crate::exec::bounded) left_columns: Vec<String>,
     pub(in crate::exec::bounded) right_columns: Vec<String>,
     pub(in crate::exec::bounded) build: BoundedJoinSideFrame,
+    /// The frame `build` was taken from. It shares the columns of `build` and keeps the
+    /// resident owners of those that belong to another query's output.
+    pub(in crate::exec::bounded) resident_build: Arc<GpuDataFrame>,
     pub(in crate::exec::bounded) hash_join: GpuHashJoinBuildHandle,
     /// Device bytes of the hash table, read from the handle when it was built.
     pub(in crate::exec::bounded) hash_table_bytes: u64,

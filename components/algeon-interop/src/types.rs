@@ -227,7 +227,9 @@ impl CudaStreamHandle<'_> {
 
 // SAFETY: raw construction requires a live stream usable from any host thread.
 // Borrowed accessors preserve its owner lifetime. Copying the opaque handle
-// does not mutate host storage, and CUDA synchronizes concurrent stream calls.
+// does not mutate host storage. Two threads must not submit to the stream at
+// the same time, and the code that shares the handle arranges that: it is not
+// a property of the handle.
 unsafe impl Send for CudaStreamHandle<'_> {}
 unsafe impl Sync for CudaStreamHandle<'_> {}
 

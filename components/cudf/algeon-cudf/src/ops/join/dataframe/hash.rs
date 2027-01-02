@@ -31,7 +31,7 @@ impl DataFrame {
                 if join::is_hash_join_retained_preprocessing_reservation_gap(&error)
                     && join::hash_join_retained_preprocessing_fallback_supported(&build_key_table)? =>
             {
-                let build_key_table = copy_build_key_table(self, &build_keys, operation)?;
+                let build_key_table = copy_build_key_table(self, &build_keys, ctx, operation)?;
                 join::HashJoin::pre_build_reservation_size_bytes_in(
                     &build_key_table,
                     options.to_hash_join_options(),
@@ -59,7 +59,7 @@ impl DataFrame {
 
         let build_key_refs = build_keys.iter().map(|key| key.as_str()).collect::<Vec<_>>();
         resolve_column_names(self.columns_map(), &build_key_refs, operation)?;
-        let build_key_table = copy_build_key_table(self, &build_keys, operation)?;
+        let build_key_table = copy_build_key_table(self, &build_keys, ctx, operation)?;
         let join = join::HashJoin::new_in(build_key_table, options.to_hash_join_options(), ctx)
             .map_err(|error| error.reanchor(operation))?;
 
@@ -304,7 +304,7 @@ impl DataFrame {
         let output_domain = call.forced_output_domain.unwrap_or_else(|| Arc::clone(self.execution_domain()));
         let execution = ResolvedExecution::with_output_domain(
             Arc::clone(&output_domain),
-            [self.execution_domain(), right.execution_domain()],
+            [&self.read_domain(), &right.read_domain()],
             operation,
         )?;
         let output_domain = Arc::clone(execution.output_domain());

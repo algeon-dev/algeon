@@ -1268,11 +1268,13 @@ fn execute_forest_predict(
         let sliced = if len == rows {
             None
         } else {
-            Some(GpuDataFrame::new(input.frame().on(Exec::RETAINED).slice(offset, len).map_err(|error| {
-                cudf_query_error(EXECUTE, "failed to slice the forest input batch", error)
-                    .with_fact("offset", offset)
-                    .with_fact("rows", len)
-            })?))
+            Some(GpuDataFrame::new(input.frame().on(resources.runtime().exec()).slice(offset, len).map_err(
+                |error| {
+                    cudf_query_error(EXECUTE, "failed to slice the forest input batch", error)
+                        .with_fact("offset", offset)
+                        .with_fact("rows", len)
+                },
+            )?))
         };
         let batch = sliced.as_ref().unwrap_or(input);
         let packed = pack_relation_nulls_as_nan_for(

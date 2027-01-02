@@ -341,7 +341,7 @@ impl DataFrame {
             Arc::clone(&self.domain)
         };
         let _consumer_fence =
-            prepare_write_domain(&self.domain, &write_domain, "dataframe::write_parquet_with_options")?;
+            prepare_write_domain(&self.read_domain(), &write_domain, "dataframe::write_parquet_with_options")?;
         let tv = self.build_table_view()?;
         let exec_options = write_domain.enter_execution()?;
         parquet::write_parquet_with_exec(&tv, &table_options, exec_options.options())?;

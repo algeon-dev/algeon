@@ -1621,6 +1621,8 @@ pub struct query_runtime::runtime::resident::GpuHostBatchCursor
 impl query_runtime::runtime::resident::GpuHostBatchCursor
 pub fn query_runtime::runtime::resident::GpuHostBatchCursor::materialize_prepared_batch(&mut self, query_runtime::runtime::resident::GpuPreparedHostBatch) -> query_planning::error::Result<arrow_array::record_batch::RecordBatch>
 pub fn query_runtime::runtime::resident::GpuHostBatchCursor::prepare_next_batch(&self) -> query_planning::error::Result<core::option::Option<query_runtime::runtime::resident::GpuPreparedHostBatch>>
+impl core::ops::drop::Drop for query_runtime::runtime::resident::GpuHostBatchCursor
+pub fn query_runtime::runtime::resident::GpuHostBatchCursor::drop(&mut self)
 pub struct query_runtime::runtime::resident::GpuPreparedHostBatch
 impl query_runtime::runtime::resident::GpuPreparedHostBatch
 pub fn query_runtime::runtime::resident::GpuPreparedHostBatch::estimated_materialization_bytes(&self) -> usize

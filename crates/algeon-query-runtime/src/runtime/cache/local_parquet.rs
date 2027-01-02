@@ -9,7 +9,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fmt, mem,
-    sync::{Arc, Condvar, Mutex, MutexGuard, Weak},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
 
@@ -17,18 +17,21 @@ use arrow::datatypes::SchemaRef;
 use query_planning::error::{QueryError, QueryErrorCode, Result};
 
 pub(crate) use crate::runtime::source_identity::GpuLocalParquetSourceCacheKey;
-use crate::runtime::{
-    ExecutionContext,
-    cache::{
-        CacheResidency, CacheResidencyChargeTransaction, CacheResidencyDestruction, CacheResidencyPin,
-        CacheResidencyState, CacheSourceActivity, CacheSourceEventSnapshot, cache_observation_fingerprint,
-        reclaim::{
-            CacheAccess, CacheEntryClass, CacheReclaimer, CacheReservationRequest, ReclaimableCache,
-            ReservedCacheMemory,
+use crate::{
+    native_error::cudf_query_error,
+    runtime::{
+        ExecutionContext,
+        cache::{
+            CacheResidency, CacheResidencyChargeTransaction, CacheResidencyDestruction, CacheResidencyPin,
+            CacheResidencyState, CacheSourceActivity, CacheSourceEventSnapshot, cache_observation_fingerprint,
+            reclaim::{
+                CacheAccess, CacheEntryClass, CacheReclaimer, CacheReservationRequest, ReclaimableCache,
+                ReservedCacheMemory,
+            },
         },
+        gpu::DeviceLedger,
+        resident::{GpuLocalParquetCacheCopy, GpuLocalParquetCachedResult, GpuResultHandle},
     },
-    gpu::DeviceLedger,
-    resident::{GpuLocalParquetCachedResult, GpuResultHandle},
 };
 
 const OPERATION: &str = "query_engine.gpu_local_parquet_source_cache";
@@ -135,6 +138,10 @@ struct GpuLocalParquetSourceCacheState {
     next_event_sequence: u64,
     recent_events: VecDeque<CacheSourceEventSnapshot>,
     closed: bool,
+    /// The cache could not free a value: an entry at eviction or close, or
+    /// the copy of a promotion. That memory stays allocated and charged, and
+    /// every close from then on reports it.
+    unfreed: bool,
 }
 
 impl GpuLocalParquetSourceCacheState {
@@ -182,6 +189,12 @@ struct GpuLocalParquetSourceCacheInner {
     reclaimer: CacheReclaimer,
     state: Mutex<GpuLocalParquetSourceCacheState>,
     load_complete: Condvar,
+    /// The right to submit to the lease's stream, which every entry shares.
+    /// A promotion holds it while it copies and waits for the copy; an
+    /// eviction, a close and a discarded promotion hold it while they free
+    /// columns. A checkout never needs it. It is never taken while `state`
+    /// is held, and never held while waiting for a checkout.
+    stream_lock: Mutex<()>,
 }
 
 impl ReclaimableCache for GpuLocalParquetSourceCacheInner {
@@ -346,6 +359,7 @@ impl GpuLocalParquetSourceCache {
             reclaimer,
             state: Mutex::new(GpuLocalParquetSourceCacheState::default()),
             load_complete: Condvar::new(),
+            stream_lock: Mutex::new(()),
         });
         let cache: Weak<GpuLocalParquetSourceCacheInner> = Arc::downgrade(&inner);
         inner.reclaimer.register(cache)?;
@@ -473,8 +487,12 @@ impl GpuLocalParquetSourceCache {
                 // Release the state mutex before checkout so a cache-copy or
                 // cancellation callback cannot extend this ownership window.
                 drop(state);
-                let handle = value.checkout(context, pin)?;
-                return Ok(GpuLocalParquetSourceCacheLoad::Hit(handle));
+                let checked_out = value.checkout(context);
+                // The entry reference goes back while the pin still holds off
+                // eviction, also after a failed checkout, so the evicting
+                // thread and not this one drops the last reference.
+                drop(value);
+                return Ok(GpuLocalParquetSourceCacheLoad::Hit(checked_out?.with_source_cache_pin(pin)));
             }
 
             if !counted_lookup {
@@ -595,10 +613,12 @@ impl GpuLocalParquetSourceCache {
             state.lookup_hits = state.lookup_hits.saturating_add(1);
             (GpuLocalParquetSourceCachePin::new(lookup.0), lookup.1, lookup.2)
         };
-        match value.checkout(context, pin) {
-            Ok(handle) => Ok(Some((handle, retained_device_bytes))),
-            Err(error) => Err(error),
-        }
+        let checked_out = value.checkout(context);
+        // The entry reference goes back while the pin still holds off eviction,
+        // also after a failed checkout, so the evicting thread and not this one
+        // drops the last reference.
+        drop(value);
+        Ok(Some((checked_out?.with_source_cache_pin(pin), retained_device_bytes)))
     }
 
     fn complete_load(&self, claim: &GpuLocalParquetSourceCacheLoadClaim) -> Result<()> {
@@ -766,7 +786,7 @@ impl GpuLocalParquetSourceCache {
         key: GpuLocalParquetSourceCacheKey,
         context: &ExecutionContext,
         reservation_bytes: u64,
-        copy: impl FnOnce() -> Result<GpuLocalParquetCachedResult>,
+        copy: impl FnOnce() -> Result<GpuLocalParquetCacheCopy>,
     ) -> Result<GpuLocalParquetSourceCachePromotionResult> {
         const PROMOTION_OPERATION: &str = "query_engine.gpu_local_parquet_source_cache.promote";
         let request = CacheReservationRequest {
@@ -784,9 +804,35 @@ impl GpuLocalParquetSourceCache {
             self.clear_promotion(&key)?;
             return Err(error);
         }
-        let value = match copy() {
+        let copied = {
+            // This thread submits to the cache's stream until the copy is
+            // complete, or until the columns of a failed copy are released.
+            let _stream = self.lock_stream();
+            match copy() {
+                Ok(copy) => match copy.synchronize() {
+                    Ok(()) => Ok(copy.publish()),
+                    Err(error) => {
+                        // The copy may still be running, so it stays allocated.
+                        mem::forget(copy);
+                        Err(CacheCopyFailure::Unproven(error))
+                    },
+                },
+                // A failed copy released the columns it had made on the cache's
+                // stream. The charge goes back once those releases have run.
+                Err(error) => match self.synchronize_stream() {
+                    Ok(()) => Err(CacheCopyFailure::Released(error)),
+                    Err(sync_error) => Err(CacheCopyFailure::Unproven(sync_error)),
+                },
+            }
+        };
+        let value = match copied {
             Ok(value) => value,
-            Err(error)
+            Err(CacheCopyFailure::Unproven(error)) => {
+                let error = self.seal_failed_uncommitted_destruction(transaction, error);
+                self.clear_promotion(&key)?;
+                return Err(error);
+            },
+            Err(CacheCopyFailure::Released(error))
                 if matches!(
                     error.code(),
                     QueryErrorCode::QueryMemoryLimitExceeded
@@ -800,7 +846,7 @@ impl GpuLocalParquetSourceCache {
                     Some(error.code()),
                 ));
             },
-            Err(error) => return Err(error),
+            Err(CacheCopyFailure::Released(error)) => return Err(error),
         };
         if let Err(error) = context.check_cancellation(PROMOTION_OPERATION) {
             self.discard_uncommitted_value(value, transaction)?;
@@ -871,7 +917,7 @@ impl GpuLocalParquetSourceCache {
         let entries = {
             let mut state = self.lock("close_and_drain")?;
             if state.closed {
-                return Ok(());
+                return if state.unfreed { Err(source_cache_unfreed_memory()) } else { Ok(()) };
             }
             for entry in state.entries.values() {
                 if entry.residency.state()? != CacheResidencyState::Evictable {
@@ -889,18 +935,37 @@ impl GpuLocalParquetSourceCache {
             mem::take(&mut state.entries)
         };
         self.inner.load_complete.notify_all();
+        // Every entry is destroyed or kept on its own. An entry that cannot be
+        // destroyed stays allocated with its charge, and the first failure is
+        // returned after the rest have been handled.
+        let mut failure = None;
         for (_key, entry) in entries {
-            let Some(destruction) = entry.residency.begin_eviction()? else {
-                return Err(QueryError::new(
-                    QueryErrorCode::Internal,
-                    "query_engine.gpu_local_parquet_source_cache.close_and_drain",
-                    "source-cache entry changed while closing",
-                )
-                .with_fact("reason", "source_cache_close_entry_state_changed"));
+            let destroyed = match entry.residency.begin_eviction() {
+                Ok(Some(destruction)) => self.destroy_entry(entry.value, destruction),
+                unexpected => {
+                    // Nothing says the entry is unused, so it is never freed.
+                    mem::forget(entry.value);
+                    self.mark_unfreed();
+                    unexpected.and_then(|_| {
+                        Err(QueryError::new(
+                            QueryErrorCode::Internal,
+                            "query_engine.gpu_local_parquet_source_cache.close_and_drain",
+                            "source-cache entry changed while closing",
+                        )
+                        .with_fact("reason", "source_cache_close_entry_state_changed"))
+                    })
+                },
             };
-            self.destroy_entry(entry.value, destruction)?;
+            if let Err(error) = destroyed {
+                failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        match failure {
+            Some(error) => Err(error),
+            // An earlier eviction or promotion left memory behind.
+            None if self.lock("close_and_drain.unfreed")?.unfreed => Err(source_cache_unfreed_memory()),
+            None => Ok(()),
+        }
     }
 
     fn evict_one_lru(&self) -> Result<Option<u64>> {
@@ -941,12 +1006,10 @@ impl GpuLocalParquetSourceCache {
         value: GpuLocalParquetCachedResult,
         transaction: CacheResidencyChargeTransaction,
     ) -> Result<()> {
-        let destroy = value.synchronize_for_destruction();
-        // Drop the uncommitted value before the charge transaction is rolled back or sealed.
-        drop(value);
-        match destroy {
+        // The value is freed before the charge transaction is rolled back or sealed.
+        match self.free_value(Arc::new(value)) {
             Ok(()) => transaction.rollback(),
-            Err(error) => self.seal_failed_uncommitted_destruction(transaction, error),
+            Err(error) => Err(self.seal_failed_uncommitted_destruction(transaction, error)),
         }
     }
 
@@ -955,12 +1018,11 @@ impl GpuLocalParquetSourceCache {
         value: Arc<GpuLocalParquetCachedResult>,
         destruction: CacheResidencyDestruction,
     ) -> Result<()> {
-        let destroy = value.synchronize_for_destruction();
-        // Drop the cached value before the destruction token releases or retains its charge.
-        drop(value);
-        match destroy {
+        // The value is freed before the destruction token releases or retains its charge.
+        match self.free_value(value) {
             Ok(()) => destruction.commit_after_destroy(),
             Err(error) => {
+                self.mark_unfreed();
                 destruction.retain_charge_after_failed_destruction()?;
                 self.inner.ledger.close_admission_if_open("source_cache_destruction_sync_failed")?;
                 Err(error)
@@ -968,14 +1030,75 @@ impl GpuLocalParquetSourceCache {
         }
     }
 
+    /// Frees a value that the cache state no longer names and that no pin
+    /// protects. It first waits for the checkouts that copied out of the
+    /// value, then takes the stream lock and frees the columns on the cache's
+    /// stream. After an error the value stays allocated for the life of the
+    /// process: nothing shows that its readers or its own work finished.
+    fn free_value(&self, value: Arc<GpuLocalParquetCachedResult>) -> Result<()> {
+        let waited = value.wait_for_checkouts();
+        let _stream = self.lock_stream();
+        let proven = waited.and_then(|()| value.synchronize_for_destruction());
+        match (proven, Arc::try_unwrap(value)) {
+            (Ok(()), Ok(value)) => {
+                // Dropped here and not at scope exit, so the columns are
+                // released while this thread still holds the stream lock.
+                drop(value);
+                Ok(())
+            },
+            (Ok(()), Err(shared)) => {
+                mem::forget(shared);
+                Err(QueryError::new(
+                    QueryErrorCode::Internal,
+                    OPERATION,
+                    "a source-cache entry was still referenced when it was destroyed",
+                )
+                .with_fact("reason", "source_cache_entry_still_referenced"))
+            },
+            (Err(error), value) => {
+                mem::forget(value);
+                Err(error)
+            },
+        }
+    }
+
+    /// Keeps the charge of a value that could not be proven free, closes
+    /// admission on the device and returns the error to report.
     fn seal_failed_uncommitted_destruction(
         &self,
         transaction: CacheResidencyChargeTransaction,
         error: QueryError,
-    ) -> Result<()> {
+    ) -> QueryError {
+        self.mark_unfreed();
         transaction.retain_charge_after_unsafe_teardown();
-        self.inner.ledger.close_admission_if_open("source_cache_destruction_sync_failed")?;
-        Err(error)
+        match self.inner.ledger.close_admission_if_open("source_cache_destruction_sync_failed") {
+            Ok(_) => error,
+            Err(close_error) => close_error,
+        }
+    }
+
+    /// Records that a value stays allocated. A poisoned state already fails
+    /// every close.
+    fn mark_unfreed(&self) {
+        if let Ok(mut state) = self.lock("mark_unfreed") {
+            state.unfreed = true;
+        }
+    }
+
+    /// The right to submit to the cache's stream. The lock guards no data, so
+    /// a holder that panicked leaves nothing to repair.
+    fn lock_stream(&self) -> MutexGuard<'_, ()> {
+        self.inner.stream_lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Waits for the work queued on the cache's stream. The caller holds the
+    /// stream lock.
+    fn synchronize_stream(&self) -> Result<()> {
+        self.inner
+            .allocation_lease
+            .runtime()
+            .synchronize()
+            .map_err(|error| cudf_query_error(OPERATION, "failed to wait for the source cache's stream", error))
     }
 
     fn clear_promotion(&self, key: &GpuLocalParquetSourceCacheKey) -> Result<()> {
@@ -992,6 +1115,24 @@ impl GpuLocalParquetSourceCache {
     }
 }
 
+/// How a promotion's copy into the cache failed.
+enum CacheCopyFailure {
+    /// The copy failed and everything it allocated has been released.
+    Released(QueryError),
+    /// Nothing shows that the copy's work finished. Its memory stays allocated
+    /// and charged.
+    Unproven(QueryError),
+}
+
+fn source_cache_unfreed_memory() -> QueryError {
+    QueryError::new(
+        QueryErrorCode::Internal,
+        "query_engine.gpu_local_parquet_source_cache.close_and_drain",
+        "the GPU local-Parquet source cache holds memory that it could not free",
+    )
+    .with_fact("reason", "source_cache_unfreed_memory")
+}
+
 fn source_cache_closed(operation: &'static str) -> QueryError {
     QueryError::new(QueryErrorCode::Cancelled, operation, "GPU local-Parquet source cache is closed")
         .with_fact("reason", "local_parquet_source_cache_closed")
@@ -1000,8 +1141,13 @@ fn source_cache_closed(operation: &'static str) -> QueryError {
 #[cfg(test)]
 pub(super) mod tests {
     use std::{
-        sync::{Arc, Barrier},
+        sync::{
+            Arc, Barrier, TryLockError,
+            atomic::{AtomicUsize, Ordering},
+            mpsc::{self, RecvTimeoutError},
+        },
         thread,
+        time::Instant,
     };
 
     use arrow::{
@@ -1009,16 +1155,30 @@ pub(super) mod tests {
         datatypes::{DataType, Field, Schema, SchemaRef},
         record_batch::RecordBatch,
     };
-    use cudf::{CacheAllocationDomain, DataFrame};
-    use query_planning::source::LocalParquetSource;
+    use cudf::{
+        CacheAllocationDomain, DataFrame,
+        runtime::{DeviceHealthStatus, device_health_snapshot},
+        testing::{
+            event::{EventSynchronizeFault, event_synchronize_count_for_test, reset_event_observation_for_test},
+            stream::{StreamSynchronizeFault, stream_synchronize_count_for_test},
+            stream_gate::HeldStream,
+            stream_submissions::{self, StreamSubmission},
+        },
+    };
+    use query_planning::{execution_contracts::MemoryControlPolicy, source::LocalParquetSource};
 
     use super::*;
     use crate::runtime::{
         ExecutionContext, StandaloneConfig,
         backend_metrics::BackendMetricsStore,
-        gpu::{DeviceCapabilities, DeviceResourceEnvelope, DeviceResourceProfile},
+        gpu::{DeviceAdmissionHealth, DeviceCapabilities, DeviceResourceEnvelope, DeviceResourceProfile},
         resident::GpuDataFrame,
     };
+
+    /// Bound on a wait for something that must happen.
+    const LIMIT: Duration = Duration::from_secs(20);
+    /// How long something that must not happen is watched.
+    const WATCH: Duration = Duration::from_millis(50);
 
     pub(in crate::runtime::cache) fn source_fixture()
     -> (Arc<ExecutionContext>, GpuResultHandle, SchemaRef, GpuLocalParquetSourceCacheKey, u64) {
@@ -1300,6 +1460,330 @@ pub(super) mod tests {
             "the attempt keeps the only live source frame"
         );
         assert!(cache.lock("test promotion claim").unwrap().promotions.is_empty());
+    }
+
+    /// A cache with room for `entries` copies of one source.
+    struct CacheFixture {
+        context: Arc<ExecutionContext>,
+        source: GpuResultHandle,
+        schema: SchemaRef,
+        bytes: u64,
+        ledger: DeviceLedger,
+        cache: GpuLocalParquetSourceCache,
+    }
+
+    impl CacheFixture {
+        fn new(entries: u64) -> Self {
+            let (context, source, schema, _key, bytes) = source_fixture();
+            let cache_cap_bytes = bytes * entries + 1024;
+            let domain = CacheAllocationDomain::new(source.runtime().device(), cache_cap_bytes).expect("cache domain");
+            let ledger = ledger(source.runtime().device().ordinal(), cache_cap_bytes);
+            let cache = GpuLocalParquetSourceCache::new(
+                domain.lease_runtime().expect("source lease"),
+                ledger.clone(),
+                CacheReclaimer::default(),
+            )
+            .unwrap();
+            Self { context, source, schema, bytes, ledger, cache }
+        }
+
+        fn key(&self, name: &str) -> GpuLocalParquetSourceCacheKey {
+            let path = format!("/tmp/algeon-source-cache-{name}.parquet");
+            let source = LocalParquetSource::new(path, Arc::clone(&self.schema), vec!["value".into()]);
+            GpuLocalParquetSourceCacheKey::from_source(&source)
+        }
+
+        fn insert(&self, name: &str) -> GpuLocalParquetSourceCacheKey {
+            let key = self.key(name);
+            let promotion = self.cache.promote(key.clone(), &self.context, &self.source).expect("promotion");
+            assert_eq!(promotion.outcome, GpuLocalParquetSourceCachePromotion::Inserted);
+            key
+        }
+
+        fn checkout(&self, key: &GpuLocalParquetSourceCacheKey, context: &ExecutionContext) -> GpuResultHandle {
+            self.cache.get(key, context, &self.schema).expect("checkout").expect("cache hit").0
+        }
+
+        fn stream(&self) -> usize {
+            self.cache.inner.allocation_lease.runtime().stream().identity()
+        }
+
+        /// Evictable and pinned or reserved bytes of the cache's ledger.
+        fn charges(&self) -> (u64, u64) {
+            let snapshot = self.ledger.snapshot().expect("ledger snapshot");
+            (snapshot.cache_evictable_resident_bytes, snapshot.cache_pinned_in_use_bytes)
+        }
+
+        fn assert_admission_closed(&self) {
+            let health = self.ledger.snapshot().expect("ledger snapshot").health;
+            assert!(matches!(health, DeviceAdmissionHealth::Closed { .. }), "admission is {health:?}");
+        }
+    }
+
+    /// A query context on a stream of its own.
+    fn reader_context() -> ExecutionContext {
+        ExecutionContext::standalone(StandaloneConfig::default()).expect("reader context")
+    }
+
+    fn values(frame: &DataFrame) -> Vec<i64> {
+        frame.series("value").and_then(|series| series.to_vec_strict::<i64>()).expect("frame downloads")
+    }
+
+    fn source_values() -> Vec<i64> {
+        (0..4096).collect()
+    }
+
+    fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + LIMIT;
+        while !condition() {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn concurrent_checkouts_submit_nothing_to_the_cache_stream() {
+        const READERS: usize = 4;
+        let fixture = CacheFixture::new(1);
+        let key = fixture.insert("shared");
+        let contexts = (0..READERS).map(|_| reader_context()).collect::<Vec<_>>();
+        let start = Barrier::new(READERS);
+
+        stream_submissions::start();
+        let checkouts = thread::scope(|scope| {
+            let workers = contexts
+                .iter()
+                .map(|context| {
+                    let (fixture, key, start) = (&fixture, &key, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        fixture.checkout(key, context)
+                    })
+                })
+                .collect::<Vec<_>>();
+            workers.into_iter().map(|worker| worker.join().expect("checkout worker")).collect::<Vec<_>>()
+        });
+        let log = stream_submissions::finish();
+
+        let on_cache_stream = log.iter().filter(|entry| entry.stream == fixture.stream()).collect::<Vec<_>>();
+        assert!(on_cache_stream.is_empty(), "a checkout submitted to the cache's stream: {on_cache_stream:?}");
+        for (context, checkout) in contexts.iter().zip(&checkouts) {
+            let reader = context.runtime().unwrap().stream().identity();
+            assert!(log.iter().any(|entry| entry.stream == reader), "each checkout leaves an event on its own stream");
+            assert_eq!(values(checkout.frame()), source_values());
+        }
+        drop(checkouts);
+        fixture.cache.close_and_drain().unwrap();
+        assert_eq!(fixture.charges(), (0, 0));
+    }
+
+    #[test]
+    fn a_promotion_submits_to_the_cache_stream_only_after_the_running_one_finished() {
+        let fixture = CacheFixture::new(2);
+        let (other_context, other_source, ..) = source_fixture();
+        let (first, second) = (fixture.key("first"), fixture.key("second"));
+        let on_cache_stream = |log: &[StreamSubmission], thread| {
+            log.iter().filter(|entry| entry.stream == fixture.stream() && entry.thread == thread).count()
+        };
+
+        thread::scope(|scope| {
+            let held = HeldStream::new(fixture.cache.inner.allocation_lease.runtime());
+            stream_submissions::start();
+            let synchronized = stream_synchronize_count_for_test();
+            let leader = scope.spawn(|| fixture.cache.promote(first.clone(), &fixture.context, &fixture.source));
+            wait_until("the first promotion waits for its copy", || stream_synchronize_count_for_test() > synchronized);
+            assert!(
+                matches!(fixture.cache.inner.stream_lock.try_lock(), Err(TryLockError::WouldBlock)),
+                "a promotion keeps the submit right until its copy is complete"
+            );
+
+            let (done, finished) = mpsc::channel();
+            let follower = scope.spawn({
+                let (fixture, second) = (&fixture, second.clone());
+                move || {
+                    let promotion = fixture.cache.promote(second, &other_context, &other_source);
+                    done.send(()).unwrap();
+                    promotion
+                }
+            });
+            wait_until("the second promotion has reserved its bytes", || fixture.charges() == (0, 2 * fixture.bytes));
+            assert_eq!(finished.recv_timeout(WATCH), Err(RecvTimeoutError::Timeout));
+            let during = stream_submissions::finish();
+            let (leader_thread, follower_thread) = (leader.thread().id(), follower.thread().id());
+            assert!(on_cache_stream(&during, leader_thread) > 0, "the first promotion has queued its copy");
+            assert_eq!(on_cache_stream(&during, follower_thread), 0, "the second promotion waits for the stream");
+
+            stream_submissions::start();
+            held.release();
+            for promotion in [leader, follower] {
+                let promotion = promotion.join().expect("promotion worker").expect("promotion");
+                assert_eq!(promotion.outcome, GpuLocalParquetSourceCachePromotion::Inserted);
+            }
+            let after = stream_submissions::finish();
+            assert_eq!(on_cache_stream(&after, leader_thread), 0);
+            assert!(on_cache_stream(&after, follower_thread) > 0);
+        });
+
+        assert_eq!((fixture.cache.len().unwrap(), fixture.charges()), (2, (2 * fixture.bytes, 0)));
+        for key in [&first, &second] {
+            assert_eq!(values(fixture.checkout(key, &fixture.context).frame()), source_values());
+        }
+        fixture.cache.close_and_drain().unwrap();
+        assert_eq!(fixture.charges(), (0, 0));
+    }
+
+    /// Frees an entry with `free` while a reader's copy out of it is queued
+    /// behind a held stream. `during` runs while `free` waits for that copy.
+    fn free_behind_a_queued_checkout(
+        fixture: &CacheFixture,
+        free: impl FnOnce(&GpuLocalParquetSourceCache) -> Result<()> + Send,
+        during: impl FnOnce(&[usize]),
+    ) {
+        let key = fixture.insert("queued");
+        let entry_buffers = {
+            let state = fixture.cache.lock("test entry buffers").unwrap();
+            state.entries[&key].value.frame().backing_allocation_pointers().unwrap()
+        };
+        let reader = reader_context();
+
+        let copied = thread::scope(|scope| {
+            let held = HeldStream::new(&reader.runtime().unwrap());
+            let checkout = fixture.checkout(&key, &reader);
+            let copied = checkout.frame().clone();
+            // Returns the pin. The copy has not run.
+            drop(checkout);
+
+            reset_event_observation_for_test();
+            let (done, freed) = mpsc::channel();
+            scope.spawn(move || done.send(free(&fixture.cache)).unwrap());
+            wait_until("the cache waits for the checkout", || event_synchronize_count_for_test() > 0);
+            assert!(
+                fixture.cache.inner.stream_lock.try_lock().is_ok(),
+                "the wait for a checkout leaves the cache's stream to others"
+            );
+            assert!(
+                matches!(freed.recv_timeout(WATCH), Err(RecvTimeoutError::Timeout)),
+                "the entry is freed only after the queued copy"
+            );
+            assert_eq!(fixture.charges(), (fixture.bytes, 0), "the entry stays charged until it is freed");
+            during(&entry_buffers);
+
+            held.release();
+            freed.recv_timeout(LIMIT).expect("the cache frees the entry").expect("the entry is freed");
+            copied
+        });
+        assert_eq!(values(&copied), source_values(), "the copy read the entry before it was freed");
+    }
+
+    #[test]
+    fn an_eviction_waits_for_a_queued_checkout_before_it_frees_the_entry() {
+        let fixture = CacheFixture::new(2);
+        free_behind_a_queued_checkout(
+            &fixture,
+            |cache| cache.evict_one_lru().map(|evicted| assert!(evicted.is_some())),
+            |entry_buffers| {
+                let key = fixture.insert("meanwhile");
+                let state = fixture.cache.lock("test new buffers").unwrap();
+                let buffers = state.entries[&key].value.frame().backing_allocation_pointers().unwrap();
+                assert!(buffers.iter().all(|buffer| !entry_buffers.contains(buffer)), "a read buffer was reused");
+            },
+        );
+        assert_eq!(fixture.charges(), (fixture.bytes, 0), "only the entry promoted meanwhile stays");
+        fixture.cache.close_and_drain().unwrap();
+        assert_eq!(fixture.charges(), (0, 0));
+    }
+
+    #[test]
+    fn a_close_waits_for_a_queued_checkout_before_it_frees_the_entry() {
+        let fixture = CacheFixture::new(1);
+        free_behind_a_queued_checkout(&fixture, GpuLocalParquetSourceCache::close_and_drain, |_| ());
+        assert_eq!(fixture.charges(), (0, 0));
+    }
+
+    /// The reader's memory cap rejects the copy. The entry reference the
+    /// checkout took is already back when its pin is released, which is when
+    /// another thread may evict the entry.
+    #[test]
+    fn a_failed_checkout_returns_its_entry_before_its_pin() {
+        let fixture = CacheFixture::new(1);
+        let key = fixture.insert("capped");
+        let config = StandaloneConfig::default();
+        let capped = ExecutionContext::standalone(StandaloneConfig {
+            memory_control_policy: MemoryControlPolicy { device_budget_bytes: 1024, ..config.memory_control_policy },
+            ..config
+        })
+        .expect("capped context");
+        let entry = Arc::downgrade(&fixture.cache.lock("test entry").unwrap().entries[&key].value);
+        let references = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::clone(&references);
+        fixture
+            .ledger
+            .register_transition_observer(Arc::new(move |transition| {
+                if transition.snapshot.cache_pinned_in_use_bytes == 0 {
+                    observed.store(entry.strong_count(), Ordering::SeqCst);
+                }
+            }))
+            .expect("register the unpin observer");
+
+        let lookups: [&dyn Fn() -> Result<()>; 2] =
+            [&|| fixture.cache.get(&key, &capped, &fixture.schema).map(|_| ()), &|| {
+                fixture.cache.checkout_or_claim(key.clone(), &capped, &fixture.schema).map(|_| ())
+            }];
+        for lookup in lookups {
+            references.store(0, Ordering::SeqCst);
+            let error = lookup().expect_err("the copy exceeds the reader's memory cap");
+            assert_eq!(error.operation(), "query_engine.gpu_local_parquet_source_cache.checkout");
+            assert_eq!(references.load(Ordering::SeqCst), 1, "only the cache names the entry once it is unpinned");
+            assert_eq!(fixture.charges(), (fixture.bytes, 0));
+        }
+
+        assert_eq!(fixture.cache.evict_one_lru().unwrap(), Some(fixture.bytes));
+        assert_eq!((fixture.cache.len().unwrap(), fixture.charges()), (0, (0, 0)));
+    }
+
+    #[test]
+    fn a_close_that_cannot_wait_for_a_checkout_keeps_that_entry_and_frees_the_rest() {
+        let fixture = CacheFixture::new(2);
+        fixture.insert("one");
+        fixture.insert("two");
+        // The close visits this entry first, so the other one is freed after the failure.
+        let key = fixture.cache.lock("test close order").unwrap().entries.keys().next().unwrap().clone();
+        drop(fixture.checkout(&key, &reader_context()));
+        assert_eq!(fixture.charges(), (2 * fixture.bytes, 0));
+
+        let fault = EventSynchronizeFault::inject();
+        let error = fixture.cache.close_and_drain().expect_err("the checkout cannot be proven complete");
+        drop(fault);
+        assert_eq!(error.operation(), "query_engine.gpu_local_parquet_source_cache.destroy");
+        assert_eq!(fixture.charges(), (fixture.bytes, 0), "the entry that could not be freed stays charged");
+        // Dropping columns that a checkout may still read quarantines the device.
+        let health = device_health_snapshot(fixture.source.runtime().device());
+        assert_eq!(health.status(), DeviceHealthStatus::Healthy, "the entry is kept before any column is dropped");
+        fixture.assert_admission_closed();
+
+        let again = fixture.cache.close_and_drain().expect_err("a later close reports the failure again");
+        assert_eq!(again.fact_value("reason"), Some("source_cache_unfreed_memory"));
+        assert_eq!(fixture.charges(), (fixture.bytes, 0));
+    }
+
+    #[test]
+    fn a_promotion_that_cannot_be_proven_complete_keeps_its_charge_and_closes_admission() {
+        let fixture = CacheFixture::new(1);
+        let key = fixture.key("unproven");
+
+        let fault = StreamSynchronizeFault::inject();
+        let error = fixture.cache.promote(key, &fixture.context, &fixture.source).expect_err("the copy is unproven");
+        drop(fault);
+        assert_eq!(error.operation(), "query_engine.gpu_local_parquet_source_cache.copy_for_cache");
+        assert_eq!(fixture.charges(), (0, fixture.bytes), "the copy stays allocated and charged");
+        fixture.assert_admission_closed();
+        assert!(fixture.cache.lock("test promotion claim").unwrap().promotions.is_empty());
+        assert_eq!(fixture.cache.len().unwrap(), 0);
+        assert_eq!(values(fixture.source.frame()), source_values(), "the attempt keeps its source frame");
+
+        let closed = fixture.cache.close_and_drain().expect_err("the close reports the copy it cannot free");
+        assert_eq!(closed.fact_value("reason"), Some("source_cache_unfreed_memory"));
+        assert_eq!(fixture.charges(), (0, fixture.bytes));
     }
 
     #[test]

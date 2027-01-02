@@ -18,7 +18,7 @@ use super::{
 use crate::{
     core::{
         DeviceBuffer,
-        column::Column,
+        column::{Column, ColumnView},
         error::{self, Error, ErrorCode, Result},
         types::TypeId,
     },
@@ -26,7 +26,7 @@ use crate::{
     hash::fast_index_map,
     internal::resolve::missing_column_error,
     runtime::{
-        CudaEvent, Runtime,
+        CudaEvent, Exec, Runtime,
         device_guard::DeviceGuard,
         device_health::quarantine_device_resource,
         host_staging::{PinnedSlabLease, pinned_staging_pool},
@@ -68,24 +68,32 @@ impl DataFrame {
     /// Returns an error if any column has an unsupported type, or if the
     /// underlying GPU-to-host copy fails.
     pub fn to_record_batch(&self) -> Result<RecordBatch> {
-        self.to_record_batch_with_optional_schema(None, None, self.num_rows())
+        self.to_record_batch_with_optional_schema(None, None, self.num_rows(), Exec::RETAINED)
     }
 
-    pub(crate) fn to_record_batch_with_arrow_schema(&self, schema: &ArrowHostSchema) -> Result<RecordBatch> {
-        self.to_record_batch_with_optional_schema(Some(schema), None, self.num_rows())
+    /// Host-copy export with the copies on `exec`. [`Exec::RETAINED`] copies
+    /// each column on its own stream.
+    pub(crate) fn to_record_batch_with_arrow_schema(
+        &self,
+        schema: &ArrowHostSchema,
+        exec: Exec<'_>,
+    ) -> Result<RecordBatch> {
+        self.to_record_batch_with_optional_schema(Some(schema), None, self.num_rows(), exec)
     }
 
-    /// Host-copy export of rows `[offset, offset + rows)`. Each column is read
-    /// through a zero-copy view of that range; no device copy is made.
+    /// Host-copy export of rows `[offset, offset + rows)` with the copies on
+    /// `exec`. Each column is read through a zero-copy view of that range; no
+    /// device copy is made.
     pub(crate) fn to_record_batch_rows_with_arrow_schema(
         &self,
         schema: &ArrowHostSchema,
         offset: usize,
         rows: usize,
+        exec: Exec<'_>,
     ) -> Result<RecordBatch> {
         let operation = "dataframe::to_record_batch";
         if offset == 0 && rows == self.num_rows() {
-            return self.to_record_batch_with_optional_schema(Some(schema), None, rows);
+            return self.to_record_batch_with_optional_schema(Some(schema), None, rows, exec);
         }
         let in_bounds = offset.checked_add(rows).is_some_and(|end| end <= self.num_rows());
         if !in_bounds {
@@ -97,7 +105,7 @@ impl DataFrame {
         let offset =
             i32::try_from(offset).map_err(|_| error::range_limit_error(operation, "offset", "i32::MAX", offset))?;
         let length = i32::try_from(rows).map_err(|_| error::range_limit_error(operation, "rows", "i32::MAX", rows))?;
-        self.to_record_batch_with_optional_schema(Some(schema), Some((offset, length)), rows)
+        self.to_record_batch_with_optional_schema(Some(schema), Some((offset, length)), rows, exec)
     }
 
     fn to_record_batch_with_optional_schema(
@@ -105,6 +113,7 @@ impl DataFrame {
         schema: Option<&ArrowHostSchema>,
         row_range: Option<(i32, i32)>,
         rows: usize,
+        exec: Exec<'_>,
     ) -> Result<RecordBatch> {
         record_host_export_call();
         let names = self.column_names();
@@ -124,15 +133,20 @@ impl DataFrame {
             .enumerate()
             .map(|(index, &name)| {
                 let col = col_map.get(name).ok_or_else(|| missing_column_error("dataframe::to_record_batch", name))?;
-                let cv = col.view()?;
-                let cv = match row_range {
-                    Some((offset, length)) => cv.slice_with_operation(offset, length, "dataframe::to_record_batch")?,
-                    None => cv,
+                // Held until the copy below has returned: it is what orders
+                // the read of a column that lives on another stream.
+                let reader = col.view_on(exec, "dataframe::to_record_batch")?;
+                let range = match row_range {
+                    Some((offset, length)) => {
+                        Some(reader.slice_with_operation(offset, length, "dataframe::to_record_batch")?)
+                    },
+                    None => None,
                 };
+                let cv: &ColumnView<'_> = range.as_ref().unwrap_or(&reader);
                 let dtype = cv.data_type()?;
                 let nullable = cv.nullable()?;
                 let requested_type = schema.and_then(|schema| schema.field(index)).map(ArrowHostField::arrow_data_type);
-                let arr = column_view_to_arrow_with_requested_type(&cv, dtype, requested_type)?;
+                let arr = column_view_to_arrow_with_requested_type(cv, dtype, requested_type)?;
                 Ok((name.to_string(), arr, nullable))
             })
             .collect::<Result<_>>()?;

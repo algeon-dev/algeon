@@ -332,7 +332,7 @@ fn infinite_count(
 ) -> Option<String> {
     let (field_index, field) = schema.column_with_name(column)?;
     let packed = if field.data_type().is_list() {
-        GpuRecordBatch::new(input.frame().clone(), Arc::clone(schema))
+        GpuRecordBatch::new_on(input.frame().clone(), Arc::clone(schema), runtime.exec())
             .and_then(|batch| batch.pack_list_nulls_as_nan(runtime, field_index, element))
     } else {
         input
@@ -647,18 +647,19 @@ pub(super) fn pack_dense_relation_for(
     if uniform {
         context.check_cancellation(ops.before_pack)?;
         let column = column.expect("uniform binding is a vector column");
-        let batch = GpuRecordBatch::new(input.frame().clone(), Arc::clone(schema)).map_err(|error| {
-            cudf_query_error(
-                pack_operation,
-                "failed to bind the vector relation to its variable-width List schema",
-                error,
-            )
-            .with_fact("node_id", node_id)
-            .with_fact("relation_role", role)
-            .with_fact("column", column)
-        })?;
+        let batch =
+            GpuRecordBatch::new_on(input.frame().clone(), Arc::clone(schema), runtime.exec()).map_err(|error| {
+                cudf_query_error(
+                    pack_operation,
+                    "failed to bind the vector relation to its variable-width List schema",
+                    error,
+                )
+                .with_fact("node_id", node_id)
+                .with_fact("relation_role", role)
+                .with_fact("column", column)
+            })?;
         let field_index = field_index(schema, column, node_id, role, pack_operation)?;
-        let validated = batch.try_prepare_uniform_list_export(field_index).map_err(|error| {
+        let validated = batch.try_prepare_uniform_list_export_on(field_index, runtime.exec()).map_err(|error| {
             list_export_error(
                 ops,
                 "failed to prove uniform List vector offsets and finite values",
@@ -735,27 +736,29 @@ pub(super) fn pack_dense_relation_for(
             })
         },
         DenseVectorBinding::VectorColumn(column) => (|| {
-            let batch = GpuRecordBatch::new(input.frame().clone(), Arc::clone(schema)).map_err(|error| {
-                cudf_query_error(
-                    pack_operation,
-                    "failed to bind the vector relation to its FixedSizeList schema",
-                    error,
-                )
-                .with_fact("node_id", node_id)
-                .with_fact("relation_role", role)
-                .with_fact("column", column)
-            })?;
+            let batch =
+                GpuRecordBatch::new_on(input.frame().clone(), Arc::clone(schema), runtime.exec()).map_err(|error| {
+                    cudf_query_error(
+                        pack_operation,
+                        "failed to bind the vector relation to its FixedSizeList schema",
+                        error,
+                    )
+                    .with_fact("node_id", node_id)
+                    .with_fact("relation_role", role)
+                    .with_fact("column", column)
+                })?;
             let field_index = field_index(schema, column, node_id, role, pack_operation)?;
-            let validated = batch.try_prepare_fixed_size_list_export(field_index).map_err(|error| {
-                list_export_error(
-                    ops,
-                    "failed to prove the FixedSizeList vector child range and finite values",
-                    error,
-                    node_id,
-                    algorithm,
-                    (role, column),
-                )
-            })?;
+            let validated =
+                batch.try_prepare_fixed_size_list_export_on(field_index, runtime.exec()).map_err(|error| {
+                    list_export_error(
+                        ops,
+                        "failed to prove the FixedSizeList vector child range and finite values",
+                        error,
+                        node_id,
+                        algorithm,
+                        (role, column),
+                    )
+                })?;
             let narrow = requires_narrowing(validated.element(), element, node_id, algorithm, role, pack_operation)?;
             let packed = validated.pack_active_child_into_runtime(runtime, layout).map_err(|error| {
                 cudf_query_error(
@@ -817,7 +820,7 @@ pub(super) fn pack_relation_nulls_as_nan_for(
             }),
         DenseVectorBinding::VectorColumn(column) => {
             let field_index = field_index(schema, column, node_id, role, ops.pack)?;
-            GpuRecordBatch::new(input.frame().clone(), Arc::clone(schema))
+            GpuRecordBatch::new_on(input.frame().clone(), Arc::clone(schema), runtime.exec())
                 .and_then(|batch| batch.pack_list_nulls_as_nan(runtime, field_index, element))
                 .map_err(|error| {
                     list_export_error(

@@ -1,7 +1,9 @@
 use std::time::Instant;
 
 use arrow::datatypes::Schema;
-use cudf::{Exec, ExecutionBudgetToken, Series, interop::arrow_host::cudf_dtype_from_arrow_type};
+use cudf::{
+    Exec, ExecutionBudgetToken, ReadPublicationBuilder, Series, interop::arrow_host::cudf_dtype_from_arrow_type,
+};
 use query_planning::{
     dynamic_filter::{DynamicFilter, dynamic_filter_predicate_for_schema},
     error::{QueryError, QueryErrorCode, Result},
@@ -13,7 +15,8 @@ use super::{attach_budget_token_failure_facts, execute_filter_with_budget};
 use crate::exec::{ExecutionMetrics, cudf_query_error};
 
 /// A route bound once at its consumer boundary. Series clones retain the same
-/// query-domain allocation; cuDF orders each consumer stream against its producer.
+/// query-domain allocation. A consumer on another stream either holds a read
+/// grant on the keys or is ordered against their producer by cuDF.
 #[derive(Clone)]
 pub(in crate::exec) enum PreparedDynamicFilter {
     Expression(FilterNode),
@@ -21,6 +24,17 @@ pub(in crate::exec) enum PreparedDynamicFilter {
 }
 
 impl PreparedDynamicFilter {
+    /// Adds the retained keys, if the filter has any, to a read publication.
+    pub(in crate::exec) fn cover_reads<'a>(
+        &self,
+        publication: ReadPublicationBuilder<'a>,
+    ) -> ReadPublicationBuilder<'a> {
+        match self {
+            Self::Expression(_) => publication,
+            Self::Membership { values, .. } => publication.series(values),
+        }
+    }
+
     pub(in crate::exec) fn bind(
         schema: &Schema,
         column: &str,

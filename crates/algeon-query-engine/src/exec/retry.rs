@@ -543,7 +543,16 @@ mod work_tests {
         let (read, bytes) = store_batch(&context, NextUse::new(1, 0));
         let waiting = (0..4).map(|_| store_batch(&context, NextUse::new(0, 0)).0).collect::<Vec<_>>();
         let lease = context.try_acquire_attempt_work_lease(|| None).expect("work lease").expect("lease");
-        let mut lane = BoundedExecutionAttempt::for_lane(lease.context(), context.device_budget_bytes(), &metrics);
+        // The test thread stands for the coordinator, which answers between its own steps.
+        let coordinator = BoundedExecutionAttempt::new(&context, context.device_budget_bytes(), &metrics);
+        let room_service = |bytes, spare| coordinator.evict(bytes, spare);
+        let mut lane = BoundedExecutionAttempt::for_lane(
+            lease.context(),
+            context.device_budget_bytes(),
+            &metrics,
+            &room_service,
+            lease.context().begin_attempt_job(),
+        );
         let mut device_bytes = Vec::new();
         let outputs = RetryWork::new(STAGE, [2])
             .run_to_end(

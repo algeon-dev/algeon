@@ -4,7 +4,10 @@ use std::sync::Arc;
 use arrow::{datatypes::SchemaRef, record_batch::RecordBatch};
 
 use super::GpuRecordBatch;
-use crate::core::error::{Error, ErrorCode, Result};
+use crate::{
+    core::error::{Error, ErrorCode, Result},
+    runtime::{Exec, Runtime},
+};
 
 /// Bounds one GPU-to-host materialization step by estimated final Arrow buffer
 /// capacity and row count.
@@ -81,10 +84,28 @@ pub struct HostBatchCursor {
     offset: usize,
     emitted_batches: usize,
     identity: Arc<()>,
+    /// The runtime whose stream sizes and copies the chunks; `None` copies
+    /// each column on its own stream.
+    reader: Option<Runtime>,
 }
 
 impl HostBatchCursor {
+    /// A cursor that copies each column on the column's own stream, which is
+    /// for the owner of the batch.
     pub fn new(batch: GpuRecordBatch, config: HostBatchCursorConfig) -> Result<Self> {
+        Self::bound(batch, config, None)
+    }
+
+    /// [`Self::new`] with the sizing and the copies on `reader`'s stream.
+    pub fn new_on(batch: GpuRecordBatch, config: HostBatchCursorConfig, reader: &Runtime) -> Result<Self> {
+        Self::bound(batch, config, Some(reader.clone()))
+    }
+
+    fn exec(&self) -> Exec<'_> {
+        self.reader.as_ref().map_or(Exec::RETAINED, Runtime::exec)
+    }
+
+    fn bound(batch: GpuRecordBatch, config: HostBatchCursorConfig, reader: Option<Runtime>) -> Result<Self> {
         if config.target_materialization_bytes == 0 || config.max_materialization_bytes == 0 || config.max_rows == 0 {
             return Err(Error::new_with(
                 ErrorCode::ValueOutOfRange,
@@ -104,7 +125,7 @@ impl HostBatchCursor {
             .with_detail("target_materialization_bytes", config.target_materialization_bytes.to_string())
             .with_detail("max_materialization_bytes", config.max_materialization_bytes.to_string()));
         }
-        Ok(Self { batch, config, offset: 0, emitted_batches: 0, identity: Arc::new(()) })
+        Ok(Self { batch, config, offset: 0, emitted_batches: 0, identity: Arc::new(()), reader })
     }
 
     pub fn schema(&self) -> &SchemaRef {
@@ -162,7 +183,7 @@ impl HostBatchCursor {
     fn size_next_range(&self) -> Result<(usize, usize)> {
         let candidate_rows = self.remaining_rows().min(self.config.max_rows);
         let target = self.config.target_materialization_bytes;
-        let sizer = self.batch.host_row_range_sizer(self.offset)?;
+        let sizer = self.batch.host_row_range_sizer(self.offset, self.exec())?;
         // Rows past the lower-bound fit exceed the target whatever their
         // strings and lists hold, so their offsets are never copied to host.
         let bound = largest_rows_within(candidate_rows, target, |rows| sizer.lower_bound_bytes(rows))?.max(1);
@@ -207,7 +228,7 @@ impl HostBatchCursor {
             )
             .with_detail("batch_index", self.emitted_batches.to_string())
         })?;
-        let batch = self.batch.to_host_record_batch_rows(self.offset, rows)?;
+        let batch = self.batch.to_host_record_batch_rows(self.offset, rows, self.exec())?;
         self.offset = next_offset;
         self.emitted_batches = next_batch_index;
         Ok(batch)

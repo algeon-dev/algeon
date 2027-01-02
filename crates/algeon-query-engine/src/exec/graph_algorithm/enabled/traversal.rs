@@ -1,3 +1,5 @@
+use std::iter;
+
 use cudf::{
     DataFrameJoinOptions, NullEquality, ScalarValue, Series, TypeId, core::DeviceSlice,
     frame::dataframe::DataFrameFilteredJoinOptions,
@@ -15,6 +17,7 @@ use query_planning::{
         GraphPredicateInput, GraphSsspSource, planned_resident_graph_key,
     },
 };
+use query_runtime::runtime::resident::ResidentReads;
 
 use super::{
     DataFrame, ExecutionContext, GpuDataFrame, GraphAlgorithmExecutionInputs, GraphAlgorithmExecutionResult,
@@ -40,6 +43,7 @@ pub(super) fn execute_bfs(
     };
 
     let resident_key = input.graph_residency().and_then(|descriptor| planned_resident_graph_key(descriptor, spec));
+    let reads = ResidentReads::of(iter::once(&input).chain(side_inputs.values()));
     let input = input.into_frame();
     let (mut edges, vertex_type) = project_edge_list(input, spec)?;
     let options = table_graph_options(spec);
@@ -298,6 +302,7 @@ pub(super) fn execute_bfs(
     };
     run_with_accounted_resident_cugraph_graph::<cugraph::Forward, _>(
         context,
+        &reads,
         edges,
         options,
         resident_key,
@@ -1392,7 +1397,8 @@ pub(super) fn execute_sssp(
 
     let input = input.into_frame();
     let (edges, vertex_type) = project_edge_list(input, spec)?;
-    let source_vertex = sssp_source_vertex(&params.source_vertex, &inputs.side_inputs, vertex_type)?;
+    let source_vertex =
+        sssp_source_vertex(&context.runtime()?, &params.source_vertex, &inputs.side_inputs, vertex_type)?;
     let options = table_graph_options(spec);
     let weights = SsspWeights::read(context, spec, &edges, params.cutoff)?;
 
@@ -1494,6 +1500,7 @@ where
 }
 
 fn sssp_source_vertex(
+    runtime: &cudf::Runtime,
     source: &GraphSsspSource,
     side_inputs: &std::collections::BTreeMap<usize, GpuDataFrame>,
     vertex_type: cudf::TypeId,
@@ -1539,6 +1546,15 @@ fn sssp_source_vertex(
         .with_fact("side_input_rows", series.len())
         .with_fact("side_input_null_rows", series.null_count()));
     }
+    // The host copy below runs on the series' own stream, and only the thread
+    // that owns the side input submits to that one.
+    let series = series.copy_into_runtime(runtime).map_err(|error| {
+        cudf_query_error(
+            "query_engine.graph_algorithm.sssp_source",
+            "failed to copy the SSSP source side input into the query runtime",
+            error,
+        )
+    })?;
     match vertex_type {
         TypeId::Int32 => series.to_vec_strict::<i32>().map(|values| i64::from(values[0])).map_err(|error| {
             cudf_query_error(

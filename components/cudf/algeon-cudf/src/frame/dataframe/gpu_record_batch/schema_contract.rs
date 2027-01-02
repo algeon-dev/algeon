@@ -27,6 +27,7 @@ use crate::{
     },
     internal::resolve::missing_column_error,
     interop::arrow_host::{ArrowHostSchema, cudf_dtype_can_export_to_arrow_type, validate_arrow_schema},
+    runtime::Exec,
 };
 
 pub(super) struct ValidatedFrameSchema {
@@ -34,7 +35,12 @@ pub(super) struct ValidatedFrameSchema {
     pub(super) fixed_size_list_proofs: Arc<[FixedSizeListStructuralProof]>,
 }
 
-pub(super) fn validate_frame_schema(frame: &DataFrame, schema_ref: &SchemaRef) -> Result<ValidatedFrameSchema> {
+/// Validates `schema_ref` against `frame`, with the list scans on `exec`.
+pub(super) fn validate_frame_schema(
+    frame: &DataFrame,
+    schema_ref: &SchemaRef,
+    exec: Exec<'_>,
+) -> Result<ValidatedFrameSchema> {
     let operation = "dataframe::GpuRecordBatch::new";
     let schema = schema_ref.as_ref();
     if schema.fields().len() != frame.num_columns() {
@@ -67,7 +73,7 @@ pub(super) fn validate_frame_schema(frame: &DataFrame, schema_ref: &SchemaRef) -
         let can_export = match field.arrow_data_type() {
             ArrowDataType::List(child) | ArrowDataType::LargeList(child) if frame_dtype.id() == TypeId::List => {
                 validate_list_schema_contract(
-                    &series.as_column().view().map_err(|error| error.reanchor_if_needed(operation))?,
+                    &*series.as_column().view_on(exec, operation)?,
                     child,
                     field.name(),
                     index,
@@ -77,7 +83,7 @@ pub(super) fn validate_frame_schema(frame: &DataFrame, schema_ref: &SchemaRef) -
             },
             ArrowDataType::FixedSizeList(child, dimension) if frame_dtype.id() == TypeId::List => {
                 let producer = series.arc();
-                let view = producer.view().map_err(|error| error.reanchor_if_needed(operation))?;
+                let view = producer.view_on(exec, operation)?;
                 validate_list_schema_contract(&view, child, field.name(), index, operation)?;
                 let proof =
                     validate_fixed_size_list_offsets(&view, &producer, *dimension, field.name(), index, operation)?;

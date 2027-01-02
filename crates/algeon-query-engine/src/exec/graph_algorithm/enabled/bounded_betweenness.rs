@@ -1,7 +1,7 @@
 //! Runtime betweenness seed policy and validation.
 
 #[cfg(feature = "cugraph")]
-use cudf::{Exec, Series, TypeId};
+use cudf::{Exec, Runtime, Series, TypeId};
 #[cfg(feature = "cugraph")]
 use query_planning::plan::GraphAlgorithm;
 #[cfg(feature = "cugraph")]
@@ -41,13 +41,14 @@ impl RuntimeGraphSpecResolution {
 
 #[cfg(feature = "cugraph")]
 pub(super) fn resolve_runtime_graph_spec_for_execution(
+    runtime: &Runtime,
     input: &DataFrame,
     spec: &GraphAlgorithmSpec,
 ) -> Result<RuntimeGraphSpecResolution> {
     if betweenness_seed_policy_operation(spec).is_none() {
         return Ok(RuntimeGraphSpecResolution::CheckedNoRewrite);
     }
-    graph_spec_with_runtime_betweenness_seeds(input, spec).map(RuntimeGraphSpecResolution::from_optional)
+    graph_spec_with_runtime_betweenness_seeds(runtime, input, spec).map(RuntimeGraphSpecResolution::from_optional)
 }
 
 #[cfg(feature = "cugraph")]
@@ -63,6 +64,7 @@ fn betweenness_seed_policy_operation(spec: &GraphAlgorithmSpec) -> Option<&'stat
 
 #[cfg(feature = "cugraph")]
 fn graph_spec_with_runtime_betweenness_seeds(
+    runtime: &Runtime,
     input: &DataFrame,
     spec: &GraphAlgorithmSpec,
 ) -> Result<Option<GraphAlgorithmSpec>> {
@@ -81,7 +83,7 @@ fn graph_spec_with_runtime_betweenness_seeds(
         return Ok(None);
     }
 
-    let vertices = sorted_graph_vertices(input, spec, operation)?;
+    let vertices = sorted_graph_vertices(runtime.exec(), input, spec, operation)?;
     let vertex_count = vertices.len() as u64;
     validate_betweenness_seed_policy_for_vertex_count(spec, vertex_count)?;
     if let Some(k) = k {
@@ -91,7 +93,7 @@ fn graph_spec_with_runtime_betweenness_seeds(
                 .with_fact("k", k)
         })?;
         let seeds = vertices
-            .on(Exec::RETAINED)
+            .on(runtime.exec())
             .head(k_usize)
             .map_err(|error| cudf_query_error(operation, "failed to select betweenness seed vertices", error))?;
         let seeds = match seeds
@@ -248,8 +250,12 @@ fn bounded_betweenness_runtime_resolution(
 }
 
 #[cfg(feature = "cugraph")]
-fn sorted_graph_vertices(input: &DataFrame, spec: &GraphAlgorithmSpec, operation: &'static str) -> Result<Series> {
-    let ctx = Exec::RETAINED;
+fn sorted_graph_vertices(
+    ctx: Exec<'_>,
+    input: &DataFrame,
+    spec: &GraphAlgorithmSpec,
+    operation: &'static str,
+) -> Result<Series> {
     let (source, destination) = distinct_graph_endpoints(input, spec, ctx, operation)?;
     let source_dtype =
         source.dtype().map_err(|error| cudf_query_error(operation, "failed to inspect graph source dtype", error))?;

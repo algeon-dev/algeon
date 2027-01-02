@@ -24,6 +24,10 @@ pub(in crate::exec::bounded) fn cancel_at_checkpoint(operation: &'static str) {
     CANCEL_AT_CHECKPOINT.set(Some(operation));
 }
 
+/// Carries a lane job's eviction to a coordinator of its attempt and returns the answer. The
+/// stored batches are bound to coordinator streams, which a lane's worker does not submit to.
+pub(in crate::exec) type RoomService<'a> = &'a dyn Fn(u64, Spare) -> Result<Eviction>;
+
 /// One admitted bounded execution attempt.
 ///
 /// The immutable cap is a batching input. Allocation enforcement and resident
@@ -43,6 +47,8 @@ pub(in crate::exec) struct BoundedExecutionAttempt<'a> {
     /// The lane job this attempt runs, counted as running until the attempt
     /// drops. `None` on a coordinator, which is not a job.
     job: Option<AttemptJob>,
+    /// Where a lane job asks its coordinator for device memory.
+    room_service: Option<RoomService<'a>>,
 }
 
 impl<'a> BoundedExecutionAttempt<'a> {
@@ -53,18 +59,23 @@ impl<'a> BoundedExecutionAttempt<'a> {
         device_budget_bytes: u64,
         metrics: &'a ExecutionMetrics,
     ) -> Self {
-        Self { context, device_budget_bytes, metrics, job: None }
+        Self { context, device_budget_bytes, metrics, job: None, room_service: None }
     }
 
-    /// The attempt of one lane job. It reports into the coordinator's metrics, pins the stored
-    /// batches its work names and inserts none, and cannot retain partitioned join hash tables,
-    /// deferred probe slices or aggregate holds. The job counts as running until the attempt drops.
+    /// The attempt of one lane job. It reports into the coordinator's metrics, reaches no stored
+    /// batch, and cannot retain partitioned join hash tables, deferred probe slices or aggregate
+    /// holds. `room_service` carries its evictions to the coordinator that dispatched it. `job`
+    /// is the job's entry in the attempt's record, begun when the job was submitted, so a
+    /// coordinator that runs out of memory right after a dispatch waits for a job that has not
+    /// started yet. The job counts as running until the attempt drops.
     pub(in crate::exec) fn for_lane(
         context: &'a ExecutionContext,
         device_budget_bytes: u64,
         metrics: &'a ExecutionMetrics,
+        room_service: RoomService<'a>,
+        job: AttemptJob,
     ) -> Self {
-        Self { context, device_budget_bytes, metrics, job: Some(context.begin_attempt_job()) }
+        Self { context, device_budget_bytes, metrics, job: Some(job), room_service: Some(room_service) }
     }
 
     pub(in crate::exec) const fn context(&self) -> &'a ExecutionContext {
@@ -104,13 +115,14 @@ impl<'a> BoundedExecutionAttempt<'a> {
 
     /// Returns whether another lane or source-read job of the attempt ended after `since`, or after
     /// the call began without `since`: at once when one already did or when none is running, and
-    /// otherwise when a running one ends. A lane job does not wait for itself.
+    /// otherwise when a running one ends. A lane job does not wait for itself. A coordinator
+    /// answers the room requests of lane jobs while it waits.
     pub(in crate::exec) fn wait_for_attempt_job_end(
         &self,
         since: Option<AttemptJobsEnded>,
         operation: &'static str,
     ) -> Result<bool> {
-        self.context.wait_for_attempt_job_end(self.job.as_ref(), since, operation)
+        self.context.wait_for_attempt_job_end(self.job.as_ref(), since, operation, self.metrics)
     }
 
     /// Returns whether another lane or source-read job of the attempt ended after `since` or is
@@ -149,10 +161,17 @@ impl<'a> BoundedExecutionAttempt<'a> {
     }
 
     /// Moves stored batches of the attempt to host memory until `bytes` of device memory are free
-    /// or nothing more can move, sparing the batches that `spare` names. Lanes may evict, and the
-    /// moves count in this attempt's metrics.
+    /// or nothing more can move, sparing the batches that `spare` names.
+    ///
+    /// A move copies and releases a batch on the stream the batch is bound to. A coordinator
+    /// moves the batches on its own stream. A lane job asks through its room service and waits
+    /// for a coordinator of the attempt to answer between two of its own steps. Once the window
+    /// the job was dispatched in aborts, nothing moves.
     pub(in crate::exec) fn evict(&self, bytes: u64, spare: Spare) -> Result<Eviction> {
-        self.context.attempt_batches().evict(bytes, spare, self.metrics)
+        match &self.room_service {
+            Some(room_service) => room_service(bytes, spare),
+            None => self.context.evict_attempt_batches(bytes, spare, self.metrics),
+        }
     }
 
     /// An empty charge for the probe slices that one partitioned hash join

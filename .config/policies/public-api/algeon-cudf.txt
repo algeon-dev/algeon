@@ -1738,16 +1738,21 @@ pub fn cudf::frame::dataframe::GpuRecordBatch::into_frame(self) -> cudf::DataFra
 pub fn cudf::frame::dataframe::GpuRecordBatch::into_parts(self) -> (cudf::DataFrame, arrow_schema::schema::SchemaRef, cudf::interop::arrow_host::ArrowHostSchema)
 pub fn cudf::frame::dataframe::GpuRecordBatch::mapped_schema(&self) -> &cudf::interop::arrow_host::ArrowHostSchema
 pub fn cudf::frame::dataframe::GpuRecordBatch::new(cudf::DataFrame, arrow_schema::schema::SchemaRef) -> cudf::core::error::Result<Self>
+pub fn cudf::frame::dataframe::GpuRecordBatch::new_on(cudf::DataFrame, arrow_schema::schema::SchemaRef, cudf::runtime::execution_context::Exec<'_>) -> cudf::core::error::Result<Self>
 pub fn cudf::frame::dataframe::GpuRecordBatch::num_columns(&self) -> usize
 pub fn cudf::frame::dataframe::GpuRecordBatch::num_rows(&self) -> usize
 pub fn cudf::frame::dataframe::GpuRecordBatch::pack_list_nulls_as_nan(&self, &cudf::Runtime, usize, cudf::core::types::TypeId) -> cudf::core::error::Result<cudf::PackedMatrix>
 pub fn cudf::frame::dataframe::GpuRecordBatch::placement(&self) -> cudf::ExecutionPlacement
 pub fn cudf::frame::dataframe::GpuRecordBatch::schema(&self) -> &arrow_schema::schema::SchemaRef
 pub fn cudf::frame::dataframe::GpuRecordBatch::to_host_record_batch(&self) -> cudf::core::error::Result<arrow_array::record_batch::RecordBatch>
+pub fn cudf::frame::dataframe::GpuRecordBatch::to_host_record_batch_on(&self, cudf::runtime::execution_context::Exec<'_>) -> cudf::core::error::Result<arrow_array::record_batch::RecordBatch>
 pub fn cudf::frame::dataframe::GpuRecordBatch::try_prepare_fixed_size_list_export(&self, usize) -> cudf::core::error::Result<cudf::frame::dataframe::ValidatedFixedSizeListExport<'_>>
+pub fn cudf::frame::dataframe::GpuRecordBatch::try_prepare_fixed_size_list_export_on(&self, usize, cudf::runtime::execution_context::Exec<'_>) -> cudf::core::error::Result<cudf::frame::dataframe::ValidatedFixedSizeListExport<'_>>
 pub fn cudf::frame::dataframe::GpuRecordBatch::try_prepare_uniform_list_export(&self, usize) -> cudf::core::error::Result<cudf::frame::dataframe::ValidatedUniformListExport<'_>>
+pub fn cudf::frame::dataframe::GpuRecordBatch::try_prepare_uniform_list_export_on(&self, usize, cudf::runtime::execution_context::Exec<'_>) -> cudf::core::error::Result<cudf::frame::dataframe::ValidatedUniformListExport<'_>>
 impl cudf::frame::dataframe::GpuRecordBatch
 pub fn cudf::frame::dataframe::GpuRecordBatch::into_host_batch_cursor(self, cudf::frame::dataframe::HostBatchCursorConfig) -> cudf::core::error::Result<cudf::frame::dataframe::HostBatchCursor>
+pub fn cudf::frame::dataframe::GpuRecordBatch::into_host_batch_cursor_on(self, cudf::frame::dataframe::HostBatchCursorConfig, &cudf::Runtime) -> cudf::core::error::Result<cudf::frame::dataframe::HostBatchCursor>
 impl core::fmt::Debug for cudf::frame::dataframe::GpuRecordBatch
 pub fn cudf::frame::dataframe::GpuRecordBatch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
 pub struct cudf::frame::dataframe::HashPartitionedDataFrame
@@ -1760,6 +1765,7 @@ impl cudf::frame::dataframe::HostBatchCursor
 pub fn cudf::frame::dataframe::HostBatchCursor::has_next_batch(&self) -> bool
 pub fn cudf::frame::dataframe::HostBatchCursor::materialize_prepared_batch(&mut self, cudf::frame::dataframe::PreparedHostBatch) -> cudf::core::error::Result<arrow_array::record_batch::RecordBatch>
 pub fn cudf::frame::dataframe::HostBatchCursor::new(cudf::frame::dataframe::GpuRecordBatch, cudf::frame::dataframe::HostBatchCursorConfig) -> cudf::core::error::Result<Self>
+pub fn cudf::frame::dataframe::HostBatchCursor::new_on(cudf::frame::dataframe::GpuRecordBatch, cudf::frame::dataframe::HostBatchCursorConfig, &cudf::Runtime) -> cudf::core::error::Result<Self>
 pub fn cudf::frame::dataframe::HostBatchCursor::next_batch(&mut self) -> cudf::core::error::Result<core::option::Option<arrow_array::record_batch::RecordBatch>>
 pub fn cudf::frame::dataframe::HostBatchCursor::prepare_next_batch(&self) -> cudf::core::error::Result<core::option::Option<cudf::frame::dataframe::PreparedHostBatch>>
 pub fn cudf::frame::dataframe::HostBatchCursor::remaining_rows(&self) -> usize
@@ -4049,15 +4055,29 @@ pub struct cudf::runtime::stream::CudaStream
 impl cudf::runtime::stream::CudaStream
 pub fn cudf::runtime::stream::CudaStream::as_borrowed_sys(&self) -> cudf_sys::execution::BorrowedStream<'_>
 pub fn cudf::runtime::stream::CudaStream::device(&self) -> cudf::runtime::device::DeviceId
+pub fn cudf::runtime::stream::CudaStream::enter_submission(&self) -> cudf::runtime::stream::StreamSubmission
 pub fn cudf::runtime::stream::CudaStream::identity(&self) -> usize
 pub fn cudf::runtime::stream::CudaStream::is_ready(&self) -> cudf::core::error::Result<bool>
+pub fn cudf::runtime::stream::CudaStream::is_retained_past_lease(&self) -> bool
+pub fn cudf::runtime::stream::CudaStream::lease(&self) -> cudf::runtime::stream::StreamLeaseRight
 pub fn cudf::runtime::stream::CudaStream::new() -> cudf::core::error::Result<Self>
 pub fn cudf::runtime::stream::CudaStream::new_on(cudf::runtime::device::DeviceId) -> cudf::core::error::Result<Self>
 pub fn cudf::runtime::stream::CudaStream::record_completion_event(&self) -> cudf::core::error::Result<cudf::runtime::event::CudaEvent>
+pub fn cudf::runtime::stream::CudaStream::release_when_free(&self, impl core::ops::function::FnOnce() + core::marker::Send + 'static)
+pub fn cudf::runtime::stream::CudaStream::retain_past_lease(&self) -> cudf::runtime::stream::StreamRetention
 pub fn cudf::runtime::stream::CudaStream::synchronize(&self) -> cudf::core::error::Result<()>
 pub fn cudf::runtime::stream::CudaStream::wait_event(&self, &cudf::runtime::event::CudaEvent) -> cudf::core::error::Result<()>
 impl core::fmt::Debug for cudf::runtime::stream::CudaStream
 pub fn cudf::runtime::stream::CudaStream::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct cudf::runtime::stream::StreamLeaseRight
+impl core::ops::drop::Drop for cudf::runtime::stream::StreamLeaseRight
+pub fn cudf::runtime::stream::StreamLeaseRight::drop(&mut self)
+pub struct cudf::runtime::stream::StreamRetention
+impl core::ops::drop::Drop for cudf::runtime::stream::StreamRetention
+pub fn cudf::runtime::stream::StreamRetention::drop(&mut self)
+pub struct cudf::runtime::stream::StreamSubmission
+impl core::ops::drop::Drop for cudf::runtime::stream::StreamSubmission
+pub fn cudf::runtime::stream::StreamSubmission::drop(&mut self)
 pub enum cudf::runtime::BindingExtensionInitError<E>
 pub cudf::runtime::BindingExtensionInitError::Factory(E)
 pub cudf::runtime::BindingExtensionInitError::Lifecycle(cudf::core::error::Error)
@@ -4189,11 +4209,16 @@ pub struct cudf::runtime::CudaStream
 impl cudf::runtime::stream::CudaStream
 pub fn cudf::runtime::stream::CudaStream::as_borrowed_sys(&self) -> cudf_sys::execution::BorrowedStream<'_>
 pub fn cudf::runtime::stream::CudaStream::device(&self) -> cudf::runtime::device::DeviceId
+pub fn cudf::runtime::stream::CudaStream::enter_submission(&self) -> cudf::runtime::stream::StreamSubmission
 pub fn cudf::runtime::stream::CudaStream::identity(&self) -> usize
 pub fn cudf::runtime::stream::CudaStream::is_ready(&self) -> cudf::core::error::Result<bool>
+pub fn cudf::runtime::stream::CudaStream::is_retained_past_lease(&self) -> bool
+pub fn cudf::runtime::stream::CudaStream::lease(&self) -> cudf::runtime::stream::StreamLeaseRight
 pub fn cudf::runtime::stream::CudaStream::new() -> cudf::core::error::Result<Self>
 pub fn cudf::runtime::stream::CudaStream::new_on(cudf::runtime::device::DeviceId) -> cudf::core::error::Result<Self>
 pub fn cudf::runtime::stream::CudaStream::record_completion_event(&self) -> cudf::core::error::Result<cudf::runtime::event::CudaEvent>
+pub fn cudf::runtime::stream::CudaStream::release_when_free(&self, impl core::ops::function::FnOnce() + core::marker::Send + 'static)
+pub fn cudf::runtime::stream::CudaStream::retain_past_lease(&self) -> cudf::runtime::stream::StreamRetention
 pub fn cudf::runtime::stream::CudaStream::synchronize(&self) -> cudf::core::error::Result<()>
 pub fn cudf::runtime::stream::CudaStream::wait_event(&self, &cudf::runtime::event::CudaEvent) -> cudf::core::error::Result<()>
 impl core::fmt::Debug for cudf::runtime::stream::CudaStream
@@ -4322,6 +4347,27 @@ pub cudf::runtime::PinnedSlabPoolUsage::capacity_bytes: usize
 pub cudf::runtime::PinnedSlabPoolUsage::leased_bytes: usize
 pub cudf::runtime::PinnedSlabPoolUsage::pinned_bytes: usize
 pub cudf::runtime::PinnedSlabPoolUsage::quarantined_bytes: usize
+pub struct cudf::runtime::ReadGrant
+impl cudf::ReadGrant
+pub fn cudf::ReadGrant::complete(self)
+pub fn cudf::ReadGrant::complete_after(self, cudf::runtime::event::CudaEvent)
+impl core::ops::drop::Drop for cudf::ReadGrant
+pub fn cudf::ReadGrant::drop(&mut self)
+pub struct cudf::runtime::ReadPublication
+impl cudf::ReadPublication
+pub fn cudf::ReadPublication::builder(&cudf::Runtime) -> cudf::ReadPublicationBuilder<'_>
+pub fn cudf::ReadPublication::grant(&self, &cudf::Runtime) -> cudf::core::error::Result<cudf::ReadGrant>
+pub fn cudf::ReadPublication::wait_for_readers(&self) -> cudf::core::error::Result<()>
+pub struct cudf::runtime::ReadPublicationBuilder<'a>
+impl cudf::ReadPublicationBuilder<'_>
+pub fn cudf::ReadPublicationBuilder<'_>::filtered_join(self, &cudf::DataFrameFilteredJoin) -> Self
+pub fn cudf::ReadPublicationBuilder<'_>::frame(self, &cudf::DataFrame) -> Self
+pub fn cudf::ReadPublicationBuilder<'_>::hash_join(self, &cudf::DataFrameHashJoin) -> Self
+pub fn cudf::ReadPublicationBuilder<'_>::keep(self, alloc::sync::Arc<(dyn core::any::Any + core::marker::Send + core::marker::Sync)>) -> Self
+pub fn cudf::ReadPublicationBuilder<'_>::outlives_lease(self) -> Self
+pub fn cudf::ReadPublicationBuilder<'_>::publish(self) -> cudf::core::error::Result<cudf::ReadPublication>
+pub fn cudf::ReadPublicationBuilder<'_>::publish_synchronized(self) -> cudf::ReadPublication
+pub fn cudf::ReadPublicationBuilder<'_>::series(self, &cudf::Series) -> Self
 pub struct cudf::runtime::Runtime
 impl cudf::Runtime
 pub fn cudf::Runtime::binding_id(&self) -> cudf::runtime::ExecutionBindingId
@@ -4391,6 +4437,15 @@ pub fn cudf::RuntimeBuilder::with_pool_memory_resource(self, usize, core::option
 pub fn cudf::RuntimeBuilder::with_stream(self, cudf::runtime::stream::CudaStream) -> Self
 impl core::default::Default for cudf::RuntimeBuilder
 pub fn cudf::RuntimeBuilder::default() -> Self
+pub struct cudf::runtime::StreamLeaseRight
+impl core::ops::drop::Drop for cudf::runtime::stream::StreamLeaseRight
+pub fn cudf::runtime::stream::StreamLeaseRight::drop(&mut self)
+pub struct cudf::runtime::StreamRetention
+impl core::ops::drop::Drop for cudf::runtime::stream::StreamRetention
+pub fn cudf::runtime::stream::StreamRetention::drop(&mut self)
+pub struct cudf::runtime::StreamSubmission
+impl core::ops::drop::Drop for cudf::runtime::stream::StreamSubmission
+pub fn cudf::runtime::stream::StreamSubmission::drop(&mut self)
 pub struct cudf::runtime::ValidatedPackedMatrix<'a>
 impl cudf::ValidatedPackedMatrix<'_>
 pub fn cudf::ValidatedPackedMatrix<'_>::as_ptr(&self) -> cudf::core::error::Result<*const core::ffi::c_void>
@@ -5926,6 +5981,27 @@ impl cudf::RawStreamReservationLease
 pub fn cudf::RawStreamReservationLease::memory_resource(&self) -> &cudf::DeviceMemoryResource
 pub fn cudf::RawStreamReservationLease::raw_stream(&self) -> *mut core::ffi::c_void
 pub fn cudf::RawStreamReservationLease::usage(&self) -> cudf::core::error::Result<cudf::ReservationUsage>
+pub struct cudf::ReadGrant
+impl cudf::ReadGrant
+pub fn cudf::ReadGrant::complete(self)
+pub fn cudf::ReadGrant::complete_after(self, cudf::runtime::event::CudaEvent)
+impl core::ops::drop::Drop for cudf::ReadGrant
+pub fn cudf::ReadGrant::drop(&mut self)
+pub struct cudf::ReadPublication
+impl cudf::ReadPublication
+pub fn cudf::ReadPublication::builder(&cudf::Runtime) -> cudf::ReadPublicationBuilder<'_>
+pub fn cudf::ReadPublication::grant(&self, &cudf::Runtime) -> cudf::core::error::Result<cudf::ReadGrant>
+pub fn cudf::ReadPublication::wait_for_readers(&self) -> cudf::core::error::Result<()>
+pub struct cudf::ReadPublicationBuilder<'a>
+impl cudf::ReadPublicationBuilder<'_>
+pub fn cudf::ReadPublicationBuilder<'_>::filtered_join(self, &cudf::DataFrameFilteredJoin) -> Self
+pub fn cudf::ReadPublicationBuilder<'_>::frame(self, &cudf::DataFrame) -> Self
+pub fn cudf::ReadPublicationBuilder<'_>::hash_join(self, &cudf::DataFrameHashJoin) -> Self
+pub fn cudf::ReadPublicationBuilder<'_>::keep(self, alloc::sync::Arc<(dyn core::any::Any + core::marker::Send + core::marker::Sync)>) -> Self
+pub fn cudf::ReadPublicationBuilder<'_>::outlives_lease(self) -> Self
+pub fn cudf::ReadPublicationBuilder<'_>::publish(self) -> cudf::core::error::Result<cudf::ReadPublication>
+pub fn cudf::ReadPublicationBuilder<'_>::publish_synchronized(self) -> cudf::ReadPublication
+pub fn cudf::ReadPublicationBuilder<'_>::series(self, &cudf::Series) -> Self
 pub struct cudf::ReplaceWithBackrefsOutputSizePreflight
 impl cudf::ops::strings::ReplaceWithBackrefsOutputSizePreflight
 pub fn cudf::ops::strings::ReplaceWithBackrefsOutputSizePreflight::requested_bytes_upper_bound(self) -> usize

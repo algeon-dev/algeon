@@ -54,7 +54,7 @@ pub(super) use staging::{
     CountSource, InputPartition, InputPiece, InputShare, PartitionSlices, ReducedPartition, StagedPiece,
     reduce_partition, stage_piece,
 };
-use staging::{StagedRows, cut_input_rows};
+use staging::{StagedRows, WaitingInputPartition, cut_input_rows};
 use states::PartitionStates;
 
 /// One aggregate node as its accumulation and lane work read it.
@@ -426,7 +426,7 @@ impl AggregateAccumulation {
 
     /// An input partition to aggregate now: one that filled its batch, or the largest one while the
     /// waiting slices exceed what the attempt may hold.
-    pub(super) fn take_ready_partition(&mut self) -> Option<InputPartition> {
+    pub(super) fn take_ready_partition(&mut self) -> Option<WaitingInputPartition> {
         let full = self.inputs.iter().position(|waiting| {
             // A lone slice gains nothing from a batch of its own, so only its count could fill it.
             let bytes = if waiting.slices.len() > 1 { waiting.bytes } else { 0 };
@@ -442,7 +442,7 @@ impl AggregateAccumulation {
 
     /// An input partition to aggregate after the last piece committed, largest first so that lanes
     /// finish together.
-    pub(super) fn take_waiting_partition(&mut self) -> Option<InputPartition> {
+    pub(super) fn take_waiting_partition(&mut self) -> Option<WaitingInputPartition> {
         self.largest_waiting_partition().map(|partition| self.take_partition(partition))
     }
 
@@ -458,11 +458,11 @@ impl AggregateAccumulation {
         self.input_hold.try_resize(if bytes > self.uncharged_input_bytes() { bytes } else { 0 })
     }
 
-    fn take_partition(&mut self, partition: usize) -> InputPartition {
+    fn take_partition(&mut self, partition: usize) -> WaitingInputPartition {
         let counts = self.counts().expect("a waiting slice follows the piece that fixed the partition counts");
         let non_empty_partitions = self.inputs.iter().filter(|waiting| !waiting.slices.is_empty()).count();
         let WaitingPartition { slices, source, .. } = std::mem::take(&mut self.inputs[partition]);
-        InputPartition { partition, slices, source, counts, non_empty_partitions }
+        WaitingInputPartition { partition, slices, source, counts, non_empty_partitions }
     }
 
     /// Stages a resident frame on the calling thread, commits it, and aggregates the input
@@ -483,6 +483,7 @@ impl AggregateAccumulation {
         };
         self.commit_piece(execution, piece)?;
         while let Some(partition) = self.take_ready_partition() {
+            let partition = partition.take_out(execution)?;
             let states = reduce_partition(execution, &target, partition)?;
             self.commit_partition(execution, states)?;
         }
@@ -499,6 +500,7 @@ impl AggregateAccumulation {
         preserve_output_stream: bool,
     ) -> Result<CompiledGpuResource> {
         while let Some(partition) = self.take_waiting_partition() {
+            let partition = partition.take_out(execution)?;
             let states = reduce_partition(execution, &self.target, partition)?;
             self.commit_partition(execution, states)?;
         }

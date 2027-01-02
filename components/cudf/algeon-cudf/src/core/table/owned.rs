@@ -7,13 +7,18 @@ use std::{
 use smallvec::SmallVec;
 
 use super::{TABLE_HANDLE_INLINE_CAPACITY, table_column_count_limit_error, view::TableView};
+#[cfg(any(test, feature = "test-hooks"))]
+use crate::runtime::stream_submissions::{self, StreamSubmissionKind};
 use crate::{
     core::{
         column::Column,
         error::{self, Error, ErrorCode, FACT_COLUMN_INDEX, Result},
         native_teardown::drop_device_owned_handle,
     },
-    runtime::execution_domain::ExecutionDomain,
+    runtime::{
+        execution_domain::ExecutionDomain,
+        read_publication::{ReadLeaseSlot, ReadSlot},
+    },
 };
 
 /// An owned GPU table backed by a `cudf::table`.
@@ -24,6 +29,7 @@ pub struct Table {
     handle: NonNull<cudf_sys::cudf_table_handle_state>,
     domain: Arc<ExecutionDomain>,
     retained_owners: Option<Vec<Option<Arc<dyn Any + Send + Sync>>>>,
+    read_slot: ReadLeaseSlot,
 }
 
 // SAFETY: Table owns a GPU table via an opaque C++ handle. The handle is not
@@ -32,6 +38,16 @@ pub struct Table {
 // state create independent FFI view handles internally.
 unsafe impl Send for Table {}
 unsafe impl Sync for Table {}
+
+impl ReadSlot for Table {
+    fn base_domain(&self) -> &Arc<ExecutionDomain> {
+        &self.domain
+    }
+
+    fn read_slot(&self) -> &ReadLeaseSlot {
+        &self.read_slot
+    }
+}
 
 impl Table {
     fn empty_requires_runtime_error(operation: &'static str) -> Error {
@@ -79,8 +95,9 @@ impl Table {
     ) -> Result<Self> {
         Ok(Self {
             handle: error::require_non_null(handle, "table::from_handle_with_domain_and_owners", "table")?,
-            domain,
+            domain: domain.into_base(),
             retained_owners,
+            read_slot: ReadLeaseSlot::default(),
         })
     }
 
@@ -232,7 +249,7 @@ impl Table {
             unsafe { cudf_sys::cudf_table_view(self.handle.as_ptr(), &mut view_handle) },
             "table::view",
         )?;
-        TableView::from_raw_handle(view_handle, Arc::clone(&self.domain))
+        TableView::from_raw_handle(view_handle, Arc::clone(self.execution_domain()))
     }
 
     pub(crate) unsafe fn from_raw_with_domain(
@@ -242,8 +259,10 @@ impl Table {
         Self::from_handle_with_domain(handle, domain)
     }
 
+    /// The label reads of this table go by: its owner's, or the read label
+    /// once the table has been published.
     pub(crate) fn execution_domain(&self) -> &Arc<ExecutionDomain> {
-        &self.domain
+        self.read_slot.read_domain(&self.domain)
     }
 
     /// Consume this table and return its columns as owned [`Column`] values.
@@ -255,9 +274,10 @@ impl Table {
     /// transferred without being copied.
     pub fn into_columns(self) -> Result<Vec<Column>> {
         let this = std::mem::ManuallyDrop::new(self);
-        let Self { handle: _, domain: _, retained_owners: _ } = &*this;
+        let Self { handle: _, domain: _, retained_owners: _, read_slot: _ } = &*this;
         let raw_handle = this.handle.as_ptr();
         let domain = unsafe { std::ptr::read(&this.domain) };
+        let _read_slot = unsafe { std::ptr::read(&this.read_slot) };
         let retained_owners = unsafe { std::ptr::read(&this.retained_owners) };
 
         let mut out_columns: *mut cudf_sys::cudf_column_handle = ptr::null_mut();
@@ -325,6 +345,8 @@ impl Table {
 
 impl Drop for Table {
     fn drop(&mut self) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        stream_submissions::record(StreamSubmissionKind::Free, self.domain.stream());
         drop_device_owned_handle(self.handle.as_ptr(), self.domain.device_id(), "Table::drop", |owned| unsafe {
             cudf_sys::cudf_table_destroy(owned)
         });

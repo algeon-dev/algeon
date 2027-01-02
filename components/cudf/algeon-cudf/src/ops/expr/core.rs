@@ -476,6 +476,9 @@ impl Expr {
     }
 
     pub(super) fn eval_with_context(&self, ctx: &ExprEvalContext<'_>) -> Result<Series> {
+        // Nested arithmetic recurses through this function once per level.
+        // Its frame holds no intermediate of the other arms, so the depth an
+        // expression can reach does not depend on their number or size.
         match self {
             Expr::Column(name) => ctx.column(name),
 
@@ -490,6 +493,23 @@ impl Expr {
             Expr::PowChecked { base, exponent } => eval_pow_checked(base, exponent, ctx),
 
             Expr::IsDistinctFrom { lhs, rhs, negated } => eval_is_distinct_from(lhs, rhs, *negated, ctx),
+
+            _ => self.eval_operation_with_context(ctx),
+        }
+    }
+
+    /// The arms of [`Self::eval_with_context`] that keep intermediates on the
+    /// stack. Never inlined, so those intermediates stay out of the frame
+    /// that nested arithmetic recurses through.
+    #[inline(never)]
+    fn eval_operation_with_context(&self, ctx: &ExprEvalContext<'_>) -> Result<Series> {
+        match self {
+            Expr::Column(_)
+            | Expr::Literal(_)
+            | Expr::BinaryOp { .. }
+            | Expr::BinaryOpWithType { .. }
+            | Expr::PowChecked { .. }
+            | Expr::IsDistinctFrom { .. } => self.eval_with_context(ctx),
 
             Expr::UnaryOp { op, input } => {
                 let series = input.eval_with_context(ctx)?;

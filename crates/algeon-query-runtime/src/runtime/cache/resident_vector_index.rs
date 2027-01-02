@@ -28,7 +28,10 @@ use std::{
     time::Instant,
 };
 
-use cudf::runtime::{DeviceHealthStatus, device_health_snapshot, quarantine_device_resource};
+use cudf::{
+    ReadGrant,
+    runtime::{DeviceHealthStatus, device_health_snapshot, quarantine_device_resource},
+};
 use query_planning::{
     error::{QueryError, QueryErrorCode, Result},
     plan::{PlanFingerprint, ResidentVectorIndexKey, VectorIndexCacheBypass},
@@ -67,6 +70,11 @@ enum BuildOutcome {
 /// An index that the cache can retain and write to the index directory.
 #[doc(hidden)]
 pub trait RetainedVectorIndex: Any + Send + Sync {
+    /// Lets `reader`'s stream read the cuDF columns of the index, or returns
+    /// `None` for an index without any. The index has published them, so a
+    /// search submits nothing to the stream of the cache scope.
+    fn read_grant(&self, reader: &cudf::Runtime) -> Result<Option<ReadGrant>>;
+
     /// Writes the index files and describes them. Device reads use `reader`,
     /// on which the call allocates at most 16 MiB.
     fn write(&self, reader: &Arc<cudf::Runtime>, files: &IndexFiles<'_>) -> Result<StoredIndexContents>;
@@ -869,17 +877,26 @@ impl ResidentVectorIndexInsertTransaction {
 /// Shared pin on one resident index.
 ///
 /// The drop waits for the reader's stream before it releases the pin, so
-/// eviction never frees an index that submitted work still reads.
+/// eviction never frees an index that submitted work still reads. No reader
+/// submits to the stream of the cache scope: the thread that writes the index
+/// to disk does while it holds a pin, and the thread that destroys the entry
+/// does once no pin is left.
 #[doc(hidden)]
 pub struct ResidentVectorIndexLease {
     cache: Arc<Inner>,
     /// Weak, because the entry must be able to end when the pin is released.
     entry: Weak<Entry>,
     index: Option<Arc<dyn RetainedVectorIndex>>,
-    reader: Mutex<Option<Arc<cudf::Runtime>>>,
+    reader: Mutex<Option<IndexReader>>,
     pin: Option<CacheResidencyPin>,
     /// Bytes of other entries that were evicted to insert this one.
     evicted_bytes: u64,
+}
+
+/// The runtime that reads a leased index, with its right to read the columns.
+struct IndexReader {
+    runtime: Arc<cudf::Runtime>,
+    grant: Option<ReadGrant>,
 }
 
 impl ResidentVectorIndexLease {
@@ -916,11 +933,17 @@ impl ResidentVectorIndexLease {
 
     fn begin_read(&self, reader: &Arc<cudf::Runtime>) -> Result<()> {
         let mut current = self.reader.lock().map_err(|_error| poisoned("read"))?;
-        if current.as_ref().is_some_and(|current| current.binding_id() != reader.binding_id()) {
-            return Err(invariant("a vector-index lease was read from two runtimes", "vector_index_reader_changed"));
+        match &*current {
+            Some(current) if current.runtime.binding_id() != reader.binding_id() => {
+                Err(invariant("a vector-index lease was read from two runtimes", "vector_index_reader_changed"))
+            },
+            Some(_) => Ok(()),
+            None => {
+                let grant = self.index()?.read_grant(reader)?;
+                *current = Some(IndexReader { runtime: Arc::clone(reader), grant });
+                Ok(())
+            },
         }
-        *current = Some(Arc::clone(reader));
-        Ok(())
     }
 
     fn index(&self) -> Result<&dyn RetainedVectorIndex> {
@@ -942,15 +965,20 @@ impl Drop for ResidentVectorIndexLease {
             Ok(reader) => reader.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         };
-        if let Some(reader) = reader
-            && let Err(error) = reader.synchronize()
-        {
-            // Submitted work may still read the index, so the entry must stay pinned and charged.
-            mem::forget(self.index.take());
-            mem::forget(self.pin.take());
-            let _ = self.cache.ledger.close_admission("vector-index reader could not be synchronized");
-            eprintln!("[query-engine] warning: failed to synchronize a vector-index reader: {error}");
-            return;
+        if let Some(IndexReader { runtime, grant }) = reader {
+            if let Err(error) = runtime.synchronize() {
+                // Submitted work may still read the index, so the entry must stay pinned and charged.
+                mem::forget(grant);
+                mem::forget(self.index.take());
+                mem::forget(self.pin.take());
+                let _ = self.cache.ledger.close_admission("vector-index reader could not be synchronized");
+                eprintln!("[query-engine] warning: failed to synchronize a vector-index reader: {error}");
+                return;
+            }
+            // The grant keeps the columns alive, so it ends before the index can be destroyed.
+            if let Some(grant) = grant {
+                grant.complete();
+            }
         }
         if let Some(entry) = self.entry.upgrade() {
             entry.record_access(&self.cache.reclaimer);
@@ -991,6 +1019,7 @@ pub(super) mod tests {
     };
 
     use arrow::datatypes::{DataType, Field, Schema};
+    use cudf::{ReadPublication, testing::stream_submissions};
     use query_planning::{
         plan::{
             QueryPlan, QueryPlanBuilder, VectorAlgorithmParams, VectorDistanceMetric, VectorIvfFlatParams,
@@ -1021,13 +1050,28 @@ pub(super) mod tests {
     const WRITING_CACHE_CAP_BYTES: u64 = INDEX_WRITE_DEVICE_BYTES + CACHE_CAP_BYTES;
 
     /// A device buffer in place of a native index.
-    struct StandInIndex(cudf::Series);
+    struct StandInIndex {
+        bytes: cudf::Series,
+        reads: ReadPublication,
+    }
+
+    impl StandInIndex {
+        fn new(scope: &cudf::Runtime, bytes: cudf::Series) -> Arc<Self> {
+            scope.synchronize().expect("the index is complete");
+            let reads = ReadPublication::builder(scope).series(&bytes).publish_synchronized();
+            Arc::new(Self { bytes, reads })
+        }
+    }
 
     impl RetainedVectorIndex for StandInIndex {
+        fn read_grant(&self, reader: &cudf::Runtime) -> Result<Option<ReadGrant>> {
+            Ok(Some(self.reads.grant(reader).expect("read grant")))
+        }
+
         fn write(&self, _reader: &Arc<cudf::Runtime>, files: &IndexFiles<'_>) -> Result<StoredIndexContents> {
-            fs::write(files.index_path(), self.0.to_vec_strict::<u8>().expect("index bytes")).expect("index file");
+            fs::write(files.index_path(), self.bytes.to_vec_strict::<u8>().expect("index bytes")).expect("index file");
             fs::write(files.row_ids_path(), b"row ids").expect("row id file");
-            Ok(StoredIndexContents { element: "UInt8".into(), rows: self.0.len(), columns: 1 })
+            Ok(StoredIndexContents { element: "UInt8".into(), rows: self.bytes.len(), columns: 1 })
         }
     }
 
@@ -1105,12 +1149,9 @@ pub(super) mod tests {
     /// Publishes a stand-in index of `bytes` device bytes.
     fn publish(claim: ResidentVectorIndexBuildClaim, bytes: u64) -> ResidentVectorIndexLease {
         let transaction = reserve(claim, 2 * bytes);
-        let index = transaction
-            .runtime()
-            .expect("cache runtime")
-            .series(&vec![1_u8; usize::try_from(bytes).expect("test size")])
-            .expect("stand-in index");
-        transaction.commit(Arc::new(StandInIndex(index))).expect("publish")
+        let runtime = transaction.runtime().expect("cache runtime");
+        let index = runtime.series(&vec![1_u8; usize::try_from(bytes).expect("test size")]).expect("stand-in index");
+        transaction.commit(StandInIndex::new(&runtime, index)).expect("publish")
     }
 
     async fn wait_for_coalesced(cache: &GpuResidentVectorIndexCache, builds: u64) {
@@ -1145,6 +1186,46 @@ pub(super) mod tests {
             assert_eq!(unpinned.cache_pinned_in_use_bytes, 0);
             assert_eq!(unpinned.cache_evictable_resident_bytes, pinned.cache_pinned_in_use_bytes);
         });
+        cache.close_and_drain_until(Instant::now() + Duration::from_secs(10)).expect("drain");
+        assert_eq!(factory.report().expect("report").physical_current_bytes, 0);
+        assert_eq!(ledger.snapshot().expect("ledger").cache_evictable_resident_bytes, 0);
+    }
+
+    /// Searches on two attempts read the columns of one index at once.
+    #[test]
+    fn readers_of_one_index_submit_nothing_to_the_cache_stream() {
+        let (factory, ledger) = factory();
+        let cache = factory.vector_index_cache(None).expect("index cache");
+        let key = key(16);
+        run(async {
+            let transaction = reserve(claim(&cache, &key).await, 2 * MIB);
+            let scope = transaction.runtime().expect("cache runtime");
+            let cache_stream = scope.stream().identity();
+            let bytes = scope.series(&[7_u8; 1024]).expect("stand-in index");
+            let leases =
+                [transaction.commit(StandInIndex::new(&scope, bytes)).expect("publish"), hit(&cache, &key).await];
+            drop(scope);
+
+            let leased = stream_submissions::leased_read_count();
+            stream_submissions::start();
+            thread::scope(|threads| {
+                for lease in leases {
+                    threads.spawn(move || {
+                        let reader = Arc::new(cudf::Runtime::builder().build().expect("reader runtime"));
+                        let index = lease.read(&reader).expect("read").downcast_ref::<StandInIndex>().expect("index");
+                        for offset in 0..10 {
+                            let read = index.bytes.on(reader.exec()).slice(offset, 2).expect("slice");
+                            assert_eq!(read.to_vec_strict::<u8>().expect("values"), [7, 7]);
+                        }
+                    });
+                }
+            });
+            let log = stream_submissions::finish();
+            assert_eq!(stream_submissions::leased_read_count() - leased, 20);
+            let on_cache_stream = log.iter().filter(|entry| entry.stream == cache_stream).collect::<Vec<_>>();
+            assert!(on_cache_stream.is_empty(), "a reader submitted to the cache stream: {on_cache_stream:?}");
+        });
+        // A grant that outlived its lease would keep the column allocated.
         cache.close_and_drain_until(Instant::now() + Duration::from_secs(10)).expect("drain");
         assert_eq!(factory.report().expect("report").physical_current_bytes, 0);
         assert_eq!(ledger.snapshot().expect("ledger").cache_evictable_resident_bytes, 0);
@@ -1451,9 +1532,10 @@ pub(super) mod tests {
             // The recorded size is what the index held on the device.
             let runtime = transaction.runtime().expect("cache runtime");
             let index = runtime.series(&vec![1_u8; MIB as usize]).expect("the recorded size covers the index");
+            let index = StandInIndex::new(&runtime, index);
             drop(runtime);
             stored.discard(&cache_closed());
-            drop(transaction.commit_loaded(Arc::new(StandInIndex(index))).expect("publish"));
+            drop(transaction.commit_loaded(index).expect("publish"));
         });
         let activity = cache.activity().expect("activity");
         assert_eq!((activity.entries, activity.insertions, activity.loads), (1, 1, 1));
@@ -1470,6 +1552,10 @@ pub(super) mod tests {
     }
 
     impl RetainedVectorIndex for GatedIndex {
+        fn read_grant(&self, _reader: &cudf::Runtime) -> Result<Option<ReadGrant>> {
+            Ok(None)
+        }
+
         fn write(&self, _reader: &Arc<cudf::Runtime>, files: &IndexFiles<'_>) -> Result<StoredIndexContents> {
             self.started.send(()).expect("started");
             self.finish.lock().expect("gate").recv().expect("finish");

@@ -123,6 +123,11 @@ can move idle, unshared aggregate batches into pinned RAM. Each attempt gets
 an equal share based on the configured slot count. A batch must fit back on
 the GPU when needed.
 
+A batch moves on the [stream](./gpu-execution.mdx#cuda-streams-and-dependencies)
+it belongs to, and only the coordinator submits to that stream. An execution
+lane that needs room asks its coordinator, which moves batches between its
+own steps and copies them back before it hands them to a lane.
+
 Spill is off by default. Join tables, cached data and resident results stay
 on the device. Nothing spills to disk.
 
@@ -152,6 +157,19 @@ decides for all three caches:
 - A decoded column evicts a graph or an index only after five minutes without a
   use. The time starts when the last user ends.
 - A graph build reserves free memory only and evicts nothing.
+
+Decoded Parquet columns live on one stream that belongs to the
+[cache](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/runtime/cache/local_parquet.rs).
+One thread at a time copies an entry in or frees one. A query copies a pinned
+entry to its own stream and submits nothing to the cache's stream. An entry
+is freed after the copies that read it have finished. If the cache can't
+prove that, it keeps the entry's memory and charge, and the GPU closes
+admission.
+
+A cached graph or vector index is built on a stream of its own. One query
+at a time holds a cached graph. Several queries can search one vector index:
+each reads the index and its row IDs from its own stream, and the index is
+freed after those streams have been synchronized.
 
 A search over [shards](./gpu-table-functions.mdx#dataset-shards) pins every
 cached index of the dataset before it builds a missing one, and each new index
@@ -199,10 +217,23 @@ deadline stops work at the same checks as a cancellation, and the report
 records `deadline_expired`.
 
 The [runtime releases the grant](https://github.com/algeon-dev/algeon/blob/main/crates/algeon-query-runtime/src/attempt/owner.rs)
-once the attempt ends and its last fragment stops. Shared columns stay alive
-through their last reader. Cleanup synchronizes streams before reuse. A
-failed synchronization or leftover allocation closes admission on that GPU.
-If the runtime can't isolate the fault, the backend stops accepting GPU work.
+once the attempt ends and its last fragment stops. Cleanup waits for a reader
+that is still copying a result off the stream, then synchronizes the stream
+before reuse. A failed synchronization or leftover allocation closes
+admission on that GPU. If the runtime can't isolate the fault, the backend
+stops accepting GPU work.
+
+A result that stays on the GPU for a later query keeps the stream that made
+it. No other query gets that stream while the result lives. A query that
+reads the result works on its own stream and submits nothing to the
+result's stream. That also holds when the result feeds a graph or index
+build, is copied to the host by a query that passes its columns on, or is
+handed to cuGraph, cuVS or cuML. An empty result, and a result made outside
+a query service, has no owner to lend it: the reading query gets its own
+columns, by copy when the result has rows. The result's memory is freed after its last holder is gone
+and the stream of every query that read it has been synchronized. If one of
+those streams can't be synchronized, the result's memory stays charged and
+the GPU closes admission.
 
 A closed GPU never reopens in the same process. Once every GPU is closed, the
 backend reports the fault to its owner through

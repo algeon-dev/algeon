@@ -17,7 +17,7 @@ use arrow::{
     datatypes::{DataType as ArrowDataType, Field, Schema},
     record_batch::RecordBatch,
 };
-use cudf::testing::run_named_cases;
+use cudf::testing::{device_copy::device_to_device_copy_count_for_test, run_named_cases};
 use parquet::{
     arrow::ArrowWriter,
     file::properties::{EnabledStatistics, WriterProperties},
@@ -39,7 +39,7 @@ use crate::exec::bounded::{
     },
     compiled::{
         ResidentFrameStreamPayload, ResidentFrameStreamSource,
-        execution_tests::fixtures_parquet::fixture_local_parquet_file,
+        execution_tests::fixtures_parquet::fixture_local_parquet_file, lanes::AggregateLaneDispatch,
     },
     observe_device_memory_bytes, plan_bounded_aggregate_input_local_parquet_source_stream,
 };
@@ -716,6 +716,152 @@ fn an_abandoned_accumulation_leaves_the_store_empty() {
     assert_eq!((usage.batches, usage.stored_bytes, usage.retained_state_bytes), (0, 0, 0));
 }
 
+/// Where the slices of the input partitions wait before the coordinator takes them out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SliceHome {
+    /// On the device, with no HOST share.
+    Device,
+    Host,
+    /// In host memory, while another stored batch fills the grant, so that the query cap rejects the
+    /// first restore.
+    HostUnderFullGrant,
+}
+
+/// Commits `pieces` frames of the same pairs, cut for two input partitions, and moves the slices to
+/// `home`. Returns the accumulation with the batch that fills the grant, if any.
+fn waiting_partitions(
+    case: &Case,
+    fixture: &Fixture,
+    pieces: usize,
+    home: SliceHome,
+) -> (AggregateAccumulation, Option<StoredBatch>) {
+    let mut execution = fixture.attempt();
+    let target = case.target();
+    let mut accumulation = AggregateAccumulation::new(&execution, &target).expect("accumulation");
+    for _ in 0..pieces {
+        let piece = InputPiece { rows: fixture.upload(&pair_frame(case)), source: None };
+        let counts = match accumulation.counts() {
+            Some(counts) => CountSource::Fixed(counts),
+            None => CountSource::Open(InputShare { part: 1, whole: 20 }),
+        };
+        let piece = stage_piece(&mut execution, &target, piece, InputTreatment::Partition, counts);
+        accumulation
+            .commit_piece(&mut execution, piece.expect("staged piece").expect("rows"))
+            .expect("committed piece");
+    }
+    assert_eq!(accumulation.counts(), Some(PartitionCounts { inputs: 2, states: 2 }));
+    if home == SliceHome::Device {
+        return (accumulation, None);
+    }
+    execution.evict(u64::MAX, Spare::UsedBefore(NextUse::new(0, 0))).expect("the slices move");
+    let store = execution.batches().expect("coordinator attempt");
+    let usage = store.usage();
+    assert!(usage.stored_bytes == 0 && usage.host_bytes > 0, "{usage:?}");
+    let filler = (home == SliceHome::HostUnderFullGrant).then(|| {
+        let rows = (fixture.device_budget_bytes - 2 * MIB) / 8;
+        let filler = fixture.upload(&RecordBatch::try_from_iter([("v", int64(0..rows as i64))]).expect("filler"));
+        let bytes = filler.device_bytes();
+        store.insert(filler.frame, bytes, next_use(BatchKind::OutputState, 0))
+    });
+    (accumulation, filler)
+}
+
+/// Aggregates the waiting partitions on lanes, as the source driver does after its last batch. With
+/// `fail_after_first` the coordinator fails once it handed out the first partition. Returns the
+/// query-cap rejections during each take-out.
+fn aggregate_waiting_partitions(
+    case: &Case,
+    fixture: &Fixture,
+    accumulation: &mut AggregateAccumulation,
+    fail_after_first: bool,
+) -> Result<Vec<u64>> {
+    let target = case.target();
+    let coordinator = fixture.context.runtime()?.stream().identity();
+    let rejections = || fixture.metrics.snapshot().retry_resource_exhausted_count;
+    let mut take_outs = Vec::new();
+    AggregateLaneDispatch::with_available_lanes(&mut fixture.attempt(), |dispatch, execution| {
+        dispatch.execute_work(
+            execution,
+            accumulation,
+            |accumulation, execution| {
+                if fail_after_first && take_outs.len() == 1 {
+                    let operation = "query_engine.aggregate.accumulation_test_take_out";
+                    return Err(QueryError::new(QueryErrorCode::InvalidPlan, operation, "the next input failed"));
+                }
+                let Some(partition) = accumulation.take_waiting_partition() else { return Ok(None) };
+                let before = rejections();
+                let partition = partition.take_out(execution)?;
+                take_outs.push(rejections() - before);
+                Ok(Some(partition))
+            },
+            move |execution, partition| {
+                let lane = execution.context().runtime()?;
+                assert_ne!(lane.stream().identity(), coordinator, "the partition runs on a lane");
+                assert!(partition.uses_stream(lane.stream()), "the coordinator moved the slices to the lane");
+                reduce_partition(execution, &target, partition)
+            },
+            |accumulation, execution, states| accumulation.commit_partition(execution, states),
+        )
+    })?;
+    Ok(take_outs)
+}
+
+/// The coordinator takes the slices of an input partition out of the store, from either memory, and a
+/// lane aggregates them in the buffers they came in, whether the partition has one slice or several. A
+/// restore that the query cap rejects runs again once another stored batch moved to host memory.
+fn input_partitions_leave_the_store_for_their_lanes() {
+    let case = Case::distinct_pairs();
+    for pieces in [1, 3] {
+        for (home, host_spill_limit) in
+            [(SliceHome::Device, 0), (SliceHome::Host, 1024 * MIB), (SliceHome::HostUnderFullGrant, 1024 * MIB)]
+        {
+            let name = format!("{pieces} pieces, {home:?}");
+            let fixture = Fixture::with_host_spill_limit(256 * MIB, host_spill_limit);
+            let (mut accumulation, filler) = waiting_partitions(&case, &fixture, pieces, home);
+            let copies_before = device_to_device_copy_count_for_test();
+            let take_outs = aggregate_waiting_partitions(&case, &fixture, &mut accumulation, false)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(device_to_device_copy_count_for_test(), copies_before, "{name}: no lane copies its input");
+            let rejected_first = u64::from(home == SliceHome::HostUnderFullGrant);
+            assert_eq!(take_outs, [rejected_first, 0], "{name}");
+            let fan_in = pieces.to_string();
+            let fan_ins = fixture.partial_facts("group_key", "source_adjacent_max_partition_fan_in");
+            assert_eq!(fan_ins, [fan_in.as_str(); 2], "{name}");
+            let metrics = fixture.metrics.snapshot();
+            let slices = 2 * pieces as u64;
+            let spilled = if home == SliceHome::Device { 0 } else { slices + rejected_first };
+            assert_eq!(metrics.host_spilled_batches, spilled, "{name}");
+
+            drop(filler);
+            let mut execution = fixture.attempt();
+            let output = accumulation.finish(&mut execution, None, false).expect("aggregate");
+            assert_each_pair_once(&download(&mut execution, output));
+            let usage = fixture.context.attempt_batches().usage();
+            let left = (usage.batches, usage.stored_bytes, usage.host_bytes, usage.retained_state_bytes);
+            assert_eq!(left, (0, 0, 0, 0), "{name}");
+        }
+    }
+}
+
+/// A dispatch that fails while a lane owns the first partition leaves the store to the accumulation,
+/// and dropping that leaves nothing on the device or in host memory.
+fn a_dispatch_that_fails_after_a_take_out_leaves_the_store_empty() {
+    let case = Case::distinct_pairs();
+    for (home, host_spill_limit) in [(SliceHome::Device, 0), (SliceHome::Host, 1024 * MIB)] {
+        let fixture = Fixture::with_host_spill_limit(256 * MIB, host_spill_limit);
+        let (mut accumulation, _) = waiting_partitions(&case, &fixture, 3, home);
+        let error =
+            aggregate_waiting_partitions(&case, &fixture, &mut accumulation, true).expect_err("the second input fails");
+        assert_eq!(error.code(), QueryErrorCode::InvalidPlan, "{home:?}");
+        let store = fixture.context.attempt_batches();
+        assert_eq!(store.usage().batches, 3, "{home:?}: the slices of the first partition left the store");
+        drop(accumulation);
+        let usage = store.usage();
+        let left = (usage.batches, usage.stored_bytes, usage.host_bytes, usage.retained_state_bytes);
+        assert_eq!(left, (0, 0, 0, 0), "{home:?}");
+    }
+}
+
 /// How an input stream ends after its frames.
 #[derive(Debug, Clone, Copy)]
 enum InputEnd {
@@ -736,8 +882,7 @@ impl ResidentFrameStreamSource for FailingFrames {
             return Some(upload(execution.context(), execution.metrics(), &batch));
         }
         let operation = "query_engine.aggregate.accumulation_test_input";
-        let store = execution.context().attempt_batches();
-        if let Err(error) = store.evict(u64::MAX, Spare::UsedBefore(NextUse::new(0, 0)), execution.metrics()) {
+        if let Err(error) = execution.evict(u64::MAX, Spare::UsedBefore(NextUse::new(0, 0))) {
             return Some(Err(error));
         }
         Some(match self.end {
@@ -850,6 +995,14 @@ fn accumulation_cases() {
         (
             "exec::bounded::aggregate::accumulation::tests::an_abandoned_accumulation_leaves_the_store_empty",
             an_abandoned_accumulation_leaves_the_store_empty,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::input_partitions_leave_the_store_for_their_lanes",
+            input_partitions_leave_the_store_for_their_lanes,
+        ),
+        (
+            "exec::bounded::aggregate::accumulation::tests::a_dispatch_that_fails_after_a_take_out_leaves_the_store_empty",
+            a_dispatch_that_fails_after_a_take_out_leaves_the_store_empty,
         ),
         (
             "exec::bounded::aggregate::accumulation::tests::the_states_of_partitions_that_fold_again_stay_on_the_device",

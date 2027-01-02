@@ -83,6 +83,7 @@ impl ResolvedExecution {
     }
 
     fn new(output_domain: Arc<ExecutionDomain>, operation: &'static str) -> Result<Self> {
+        let output_domain = output_domain.into_base();
         let exec_options = output_domain.enter_execution()?;
         let consumer_fence = ConsumerCompletionFence::for_output(&output_domain, operation);
         Ok(Self { output_domain, exec_options, consumer_fence })

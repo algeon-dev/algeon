@@ -5,6 +5,7 @@ use query_planning::{
     error::RAPIDS_LIBRARY_FACT,
     plan::{GraphAlgorithm, GraphAlgorithmParams, GraphAlgorithmSpec, planned_resident_graph_key},
 };
+use query_runtime::runtime::resident::ResidentReads;
 
 use super::{
     ExecutionContext, GraphAlgorithmExecutionInputs, GraphAlgorithmExecutionResult, NvtxRange, QueryError,
@@ -45,6 +46,7 @@ pub(super) fn execute_similarity(
         .with_fact("input_role", "vertex_pairs")
         .with_fact("side_input_ordinal", params.vertex_pairs.input)
     })?;
+    let reads = ResidentReads::of([&pair_input, &inputs.edge_list]);
     let pair_frame = pair_input.into_frame();
     let pair_rows = pair_frame.num_rows();
     if pair_rows == 0 {
@@ -240,6 +242,7 @@ pub(super) fn execute_similarity(
     {
         run_with_accounted_resident_cugraph_graph::<cugraph::Forward, _>(
             context,
+            &reads,
             edges,
             graph_options,
             resident_key,

@@ -149,7 +149,7 @@ impl Series {
 
     /// Borrows the shared `Arc<Column>` so `DataFrame` can clone it into its
     /// column map.
-    pub(in crate::frame) fn column_arc(&self) -> &Arc<Column> {
+    pub(crate) fn column_arc(&self) -> &Arc<Column> {
         &self.column
     }
 

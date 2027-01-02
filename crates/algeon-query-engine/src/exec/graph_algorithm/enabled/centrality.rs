@@ -8,6 +8,7 @@ use query_planning::plan::{
     GraphAlgorithmParams, GraphAlgorithmSpec, GraphBetweennessSeeds, GraphPageRankPersonalizationInput,
     GraphPredicateInput, planned_resident_graph_key,
 };
+use query_runtime::runtime::resident::ResidentReads;
 
 use super::{
     DataFrame, ExecutionContext, GpuDataFrame, GraphAlgorithmExecutionInputs, GraphAlgorithmExecutionResult,
@@ -34,6 +35,7 @@ pub(super) fn execute_pagerank(
     };
 
     let resident_key = input.graph_residency().and_then(|descriptor| planned_resident_graph_key(descriptor, spec));
+    let reads = ResidentReads::of([&input]);
     let input = input.into_frame();
     let (edges, _) = project_edge_list(input, spec)?;
     let options = table_graph_options(spec);
@@ -61,6 +63,7 @@ pub(super) fn execute_pagerank(
     {
         run_with_accounted_resident_cugraph_graph::<cugraph::Transposed, _>(
             context,
+            &reads,
             edges,
             options,
             resident_key,
@@ -284,11 +287,15 @@ pub(super) fn execute_betweenness_centrality(
     let seed_count =
         params.seeds.as_ref().map(|seeds| betweenness_seed_count(seeds, &inputs.side_inputs)).transpose()?;
     let i32_seeds = match (vertex_type, params.seeds.as_ref()) {
-        (cudf::TypeId::Int32, Some(seeds)) => Some(betweenness_i32_seeds(seeds, &inputs.side_inputs)?),
+        (cudf::TypeId::Int32, Some(seeds)) => {
+            Some(betweenness_i32_seeds(&context.runtime()?, seeds, &inputs.side_inputs)?)
+        },
         _ => None,
     };
     let i64_seeds = match (vertex_type, params.seeds.as_ref()) {
-        (cudf::TypeId::Int64, Some(seeds)) => Some(betweenness_i64_seeds(seeds, &inputs.side_inputs)?),
+        (cudf::TypeId::Int64, Some(seeds)) => {
+            Some(betweenness_i64_seeds(&context.runtime()?, seeds, &inputs.side_inputs)?)
+        },
         _ => None,
     };
     let options = table_graph_options(spec);
@@ -357,11 +364,15 @@ pub(super) fn execute_edge_betweenness_centrality(
     let seed_count =
         params.seeds.as_ref().map(|seeds| betweenness_seed_count(seeds, &inputs.side_inputs)).transpose()?;
     let i32_seeds = match (vertex_type, params.seeds.as_ref()) {
-        (cudf::TypeId::Int32, Some(seeds)) => Some(betweenness_i32_seeds(seeds, &inputs.side_inputs)?),
+        (cudf::TypeId::Int32, Some(seeds)) => {
+            Some(betweenness_i32_seeds(&context.runtime()?, seeds, &inputs.side_inputs)?)
+        },
         _ => None,
     };
     let i64_seeds = match (vertex_type, params.seeds.as_ref()) {
-        (cudf::TypeId::Int64, Some(seeds)) => Some(betweenness_i64_seeds(seeds, &inputs.side_inputs)?),
+        (cudf::TypeId::Int64, Some(seeds)) => {
+            Some(betweenness_i64_seeds(&context.runtime()?, seeds, &inputs.side_inputs)?)
+        },
         _ => None,
     };
     let options = table_graph_options(spec);
@@ -416,6 +427,7 @@ pub(super) fn execute_edge_betweenness_centrality(
 }
 
 fn betweenness_i32_seeds(
+    runtime: &cudf::Runtime,
     seeds: &GraphBetweennessSeeds,
     side_inputs: &std::collections::BTreeMap<usize, GpuDataFrame>,
 ) -> Result<Vec<i32>> {
@@ -434,31 +446,36 @@ fn betweenness_i32_seeds(
             })
             .collect(),
         GraphBetweennessSeeds::Input { input, .. } => {
-            betweenness_input_series(input, side_inputs, cudf::TypeId::Int32)?.to_vec_strict::<i32>().map_err(|error| {
-                cudf_query_error(
-                    "query_engine.graph_algorithm.betweenness_seeds",
-                    "failed to read encoded Int32 betweenness seeds",
-                    error,
-                )
-            })
+            betweenness_input_series(runtime, input, side_inputs, cudf::TypeId::Int32)?.to_vec_strict::<i32>().map_err(
+                |error| {
+                    cudf_query_error(
+                        "query_engine.graph_algorithm.betweenness_seeds",
+                        "failed to read encoded Int32 betweenness seeds",
+                        error,
+                    )
+                },
+            )
         },
     }
 }
 
 fn betweenness_i64_seeds(
+    runtime: &cudf::Runtime,
     seeds: &GraphBetweennessSeeds,
     side_inputs: &std::collections::BTreeMap<usize, GpuDataFrame>,
 ) -> Result<Vec<i64>> {
     match seeds {
         GraphBetweennessSeeds::I64(values) => Ok(values.clone()),
         GraphBetweennessSeeds::Input { input, .. } => {
-            betweenness_input_series(input, side_inputs, cudf::TypeId::Int64)?.to_vec_strict::<i64>().map_err(|error| {
-                cudf_query_error(
-                    "query_engine.graph_algorithm.betweenness_seeds",
-                    "failed to read encoded Int64 betweenness seeds",
-                    error,
-                )
-            })
+            betweenness_input_series(runtime, input, side_inputs, cudf::TypeId::Int64)?.to_vec_strict::<i64>().map_err(
+                |error| {
+                    cudf_query_error(
+                        "query_engine.graph_algorithm.betweenness_seeds",
+                        "failed to read encoded Int64 betweenness seeds",
+                        error,
+                    )
+                },
+            )
         },
     }
 }
@@ -493,7 +510,10 @@ fn betweenness_seed_count(
     }
 }
 
+/// The seed column on `runtime`, which the host then reads on that runtime's
+/// stream instead of the stream that owns the side input.
 fn betweenness_input_series(
+    runtime: &cudf::Runtime,
     input: &GraphPredicateInput,
     side_inputs: &std::collections::BTreeMap<usize, GpuDataFrame>,
     vertex_type: cudf::TypeId,
@@ -542,7 +562,13 @@ fn betweenness_input_series(
         .with_fact("side_input_dtype", format!("{:?}", side_input_dtype.id()))
         .with_fact("vertex_dtype", format!("{vertex_type:?}")));
     }
-    Ok(series)
+    series.copy_into_runtime(runtime).map_err(|error| {
+        cudf_query_error(
+            "query_engine.graph_algorithm.betweenness_seeds",
+            "failed to copy the betweenness seed side input into the query runtime",
+            error,
+        )
+    })
 }
 
 fn betweenness_algorithm_metadata(seed_count: Option<u64>, normalized: bool) -> String {

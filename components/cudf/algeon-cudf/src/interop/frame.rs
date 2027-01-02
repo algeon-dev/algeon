@@ -96,7 +96,7 @@ impl DataFrame {
             self.columns_map().values().map(AsRef::as_ref),
             self.num_rows(),
             Some(self.column_names_owned()),
-            self.execution_domain(),
+            &self.read_domain(),
             "interop::DataFrame::try_prepare_device_table_export",
         )
         // SAFETY: the clone retains each column and its readiness domain.
@@ -129,8 +129,7 @@ impl DataFrame {
         event: &'a CudaEvent,
     ) -> Result<PreparedTableExport<'a>, InteropError> {
         let operation = "interop::DataFrame::try_prepare_device_table_export_with_event";
-        let context =
-            super::table_export::DeviceTableExportContext::from_event(operation, self.execution_domain(), event)?;
+        let context = super::table_export::DeviceTableExportContext::from_event(operation, &self.read_domain(), event)?;
         prepare_device_table_export_from_columns_with_readiness(
             self.columns_map().values().map(AsRef::as_ref),
             self.num_rows(),

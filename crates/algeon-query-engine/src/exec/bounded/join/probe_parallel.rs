@@ -27,11 +27,14 @@ use query_planning::plan::{JoinNode, JoinSide, JoinType, NodeId};
 use query_runtime::runtime::resident::GpuHashJoinBuildHandle;
 
 use super::{
-    BoundedExecutionAttempt, ResidentGpuFrame, Result,
+    BoundedExecutionAttempt, GpuDataFrame, ResidentGpuFrame, Result,
     compiled::stateless_streaming_probe_supported,
     hash::{BoundedRootHashJoinBuildState, execute_bounded_root_hash_join_probe_chunk_stream_from_resident_frame},
 };
-use crate::exec::bounded::compiled::{ResidentFrameStreamPayload, lanes::AggregateLaneDispatch};
+use crate::exec::bounded::compiled::{
+    ResidentFrameStreamPayload,
+    lanes::{AggregateLaneDispatch, SharedReadWork, SharedReads},
+};
 
 /// Whether a hash join probe may run chunks in parallel with concatenation.
 ///
@@ -103,6 +106,13 @@ pub(in crate::exec::bounded) fn parallel_hash_probe_frame_stream(
     state.chunk_count = state.pending.len();
     let chunk_count = state.chunk_count;
     let shared = Arc::new(SharedHashBuild::from_build(build));
+    // Every lane probes the one build in place. It stays on this stream and is
+    // published here, after its last write. Columns that belong to another
+    // query's resident output are read under grants from that output.
+    let reads = SharedReads::publish(execution, |publication| {
+        shared.hash_join.cover_reads(publication.frame(shared.build_frame.frame()))
+    })?
+    .with_resident_frame(GpuDataFrame::clone(&shared.build_frame));
     let node_owned = node.clone();
     let mut run_on = |dispatch: &AggregateLaneDispatch, execution: &mut BoundedExecutionAttempt<'_>| {
         let width = dispatch.width();
@@ -117,18 +127,18 @@ pub(in crate::exec::bounded) fn parallel_hash_probe_frame_stream(
         dispatch.execute_work(
             execution,
             &mut state,
-            |state, _| Ok(state.pending.pop_front()),
+            |state, _| Ok(state.pending.pop_front().map(|chunk| reads.with(chunk))),
             {
                 let shared = Arc::clone(&shared);
                 let node_owned = node_owned.clone();
-                move |lane_execution, chunk| {
+                move |lane_execution, chunk: SharedReadWork<ResidentGpuFrame>| {
                     let build_ref = shared.as_build_ref();
                     execute_bounded_root_hash_join_probe_chunk_stream_from_resident_frame(
                         lane_execution,
                         node_id,
                         &node_owned,
                         &build_ref,
-                        chunk,
+                        chunk.work,
                     )
                 }
             },
@@ -182,7 +192,7 @@ struct SharedHashBuild {
     right_keys: Vec<String>,
     left_columns: Vec<String>,
     right_columns: Vec<String>,
-    build_frame: cudf::DataFrame,
+    build_frame: Arc<GpuDataFrame>,
     build_rows: u64,
     build_bytes: u64,
     hash_join: GpuHashJoinBuildHandle,
@@ -200,7 +210,7 @@ impl SharedHashBuild {
             right_keys: build.right_keys.clone(),
             left_columns: build.left_columns.clone(),
             right_columns: build.right_columns.clone(),
-            build_frame: build.build.frame.clone(),
+            build_frame: Arc::clone(&build.resident_build),
             build_rows: build.build.rows,
             build_bytes: build.build.bytes,
             hash_join: build.hash_join.clone(),
@@ -223,10 +233,11 @@ impl SharedHashBuild {
             left_columns: self.left_columns.clone(),
             right_columns: self.right_columns.clone(),
             build: super::common::BoundedJoinSideFrame {
-                frame: self.build_frame.clone(),
+                frame: self.build_frame.frame().clone(),
                 rows: self.build_rows,
                 bytes: self.build_bytes,
             },
+            resident_build: Arc::clone(&self.build_frame),
             hash_join: self.hash_join.clone(),
             hash_table_bytes: self.hash_table_bytes,
             left_indices_from_probe: self.left_indices_from_probe,

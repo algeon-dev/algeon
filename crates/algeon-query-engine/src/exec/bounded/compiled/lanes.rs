@@ -43,7 +43,9 @@ mod chunks;
 mod gpu;
 mod handoff;
 pub(in crate::exec::bounded) use chunks::AggregateLaneDispatch;
-pub(in crate::exec::bounded) use handoff::{LaneHandoff, LaneOutput};
+pub(in crate::exec::bounded) use handoff::{
+    LaneDispatchHandoff, LaneHandoff, LaneInput, LaneOutput, SharedReadWork, SharedReads,
+};
 
 const OPERATION: &str = "query_engine.exec.bounded.compiled.lane";
 

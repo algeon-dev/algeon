@@ -1,10 +1,11 @@
+use std::sync::Arc;
+
 use query_planning::error::{QueryError, ResourceBoundary};
 
 use super::{
-    BoundedExecutionAttempt, BoundedRootHashJoinBuildState, DataFrame, Exec, GpuHashJoinBuildHandle, Instant, JoinNode,
-    JoinSide, ResidentGpuFrame, Result, cudf_query_error, lower_null_equality,
-    prepare_bounded_join_side_input_from_resident_frame, probe_side, projected_input_columns,
-    state::validate_root_hash_join,
+    BoundedExecutionAttempt, BoundedJoinSideFrame, BoundedRootHashJoinBuildState, DataFrame, Exec,
+    GpuHashJoinBuildHandle, Instant, JoinNode, JoinSide, ResidentGpuFrame, Result, cudf_query_error,
+    lower_null_equality, narrow_join_input, probe_side, projected_input_columns, state::validate_root_hash_join,
 };
 use crate::exec::retry::{ResourceFailureRecovery, resource_failure_recovery};
 
@@ -36,7 +37,9 @@ pub(in crate::exec::bounded) fn execute_bounded_root_hash_join_build_from_reside
     let exec_runtime = execution.context().runtime()?;
     let overrides = exec_runtime.exec();
     let timer = Instant::now();
-    let build = prepare_bounded_join_side_input_from_resident_frame(execution, input, build_columns, build_side)?;
+    let input = narrow_join_input(execution, input, build_columns, build_side)?;
+    let resident_build = Arc::new(input.frame.clone());
+    let build = BoundedJoinSideFrame::from(input);
     let build_keys_unique = single_key_build_is_unique(&build.frame, build_keys, overrides);
     let hash_options =
         cudf::DataFrameHashJoinOptions::new().null_equality(lower_null_equality(node.spec.null_equality));
@@ -50,6 +53,7 @@ pub(in crate::exec::bounded) fn execute_bounded_root_hash_join_build_from_reside
         left_columns,
         right_columns,
         build,
+        resident_build,
         hash_join,
         hash_table_bytes,
         left_indices_from_probe: build_side == JoinSide::Right,

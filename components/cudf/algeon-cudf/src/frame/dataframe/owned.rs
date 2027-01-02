@@ -128,7 +128,7 @@ pub(crate) fn derive_frame_domain_from_columns(
         .with_detail("remedy", "use Runtime::empty_dataframe()"));
     };
 
-    let domain = Arc::clone(first_column.execution_domain());
+    let domain = Arc::clone(first_column.execution_domain().base());
     for (name, column) in columns.iter().skip(1) {
         ExecutionDomain::require_same_provenance(
             &domain,
@@ -155,6 +155,7 @@ pub(crate) fn resolve_frame_domain_from_authoritative_source(
     authoritative_domain: &Arc<ExecutionDomain>,
     operation: &'static str,
 ) -> Result<Arc<ExecutionDomain>> {
+    let authoritative_domain = authoritative_domain.base();
     if columns.is_empty() {
         return Ok(Arc::clone(authoritative_domain));
     }
@@ -177,7 +178,7 @@ pub(crate) fn resolve_frame_domain_from_authoritative_source(
 
 impl DataFrame {
     pub(crate) fn empty_in_domain(domain: Arc<ExecutionDomain>) -> Self {
-        Self { columns: fast_index_map(), row_count: 0, domain }
+        Self { columns: fast_index_map(), row_count: 0, domain: domain.into_base() }
     }
 
     /// Crate-private constructor from column names and owned [`Column`] values.
@@ -322,7 +323,7 @@ impl DataFrame {
             frame_domain_matches_columns(&columns, &domain),
             "dataframe::from_raw_parts requires all column domains to match the frame domain",
         );
-        Self { columns, row_count, domain }
+        Self { columns, row_count, domain: domain.into_base() }
     }
 
     /// Returns the number of columns.
@@ -529,6 +530,14 @@ impl DataFrame {
 
     pub(crate) fn execution_domain(&self) -> &Arc<ExecutionDomain> {
         &self.domain
+    }
+
+    /// The label a read of all this frame's columns goes by. It differs from
+    /// [`Self::execution_domain`] only when every column has been published
+    /// (see [`ReadPublication`](crate::ReadPublication)); pass it wherever the
+    /// frame is an input of an operation.
+    pub(crate) fn read_domain(&self) -> Arc<ExecutionDomain> {
+        ExecutionDomain::reading(&self.domain, self.columns.values().map(|column| column.execution_domain()))
     }
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn __debug_execution_domain_kind(&self) -> &'static str {

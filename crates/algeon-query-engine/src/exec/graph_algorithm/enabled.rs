@@ -98,7 +98,7 @@ pub(in crate::exec) fn execute_graph_algorithm_sanitized(
     } else {
         let runtime_spec = match runtime_spec {
             RuntimeGraphSpecResolution::Unresolved => {
-                resolve_runtime_graph_spec_for_execution(input.frame(), &node.spec)?
+                resolve_runtime_graph_spec_for_execution(&context.runtime()?, input.frame(), &node.spec)?
             },
             runtime_spec => runtime_spec,
         };

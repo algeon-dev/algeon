@@ -32,7 +32,10 @@ use crate::{
             chunks::{SourceRunStart, equal_part_row_groups, shrink_source_batch, split_chunk_at},
             compiled::{
                 CompiledGpuResource,
-                lanes::{AggregateLaneDispatch, LaneHandoff, LaneOutput},
+                lanes::{
+                    AggregateLaneDispatch, LaneDispatchHandoff, LaneHandoff, LaneInput, LaneOutput, SharedReadWork,
+                    SharedReads,
+                },
             },
         },
         retry::RetryWork,
@@ -51,9 +54,14 @@ pub(super) fn accumulate_sources(
     let accumulation = AggregateAccumulation::new(execution, target)?;
     let queue = SourceQueue::new(execution, &streams, dispatch.width())?;
     let mut run = SourceRun { queue, accumulation, committed_row_groups: 0 };
+    // The lanes filter their batches by the keys a dynamic filter retains. The keys stay on this
+    // stream and are published here.
+    let reads = SharedReads::publish(execution, |publication| {
+        streams.iter().fold(publication, |publication, stream| stream.cover_reads(publication))
+    })?;
     let work = {
         let (target, streams) = (Arc::clone(target), Arc::new(streams));
-        move |execution: &mut BoundedExecutionAttempt<'_>, work: SourceWork| match work {
+        move |execution: &mut BoundedExecutionAttempt<'_>, work: SharedReadWork<SourceWork>| match work.work {
             SourceWork::Batch(batch) => {
                 let share = batch.share;
                 let stream = &streams[batch.stream_index];
@@ -69,9 +77,12 @@ pub(super) fn accumulate_sources(
     dispatch.execute_work(
         execution,
         &mut run,
-        |run, execution| match run.accumulation.take_ready_partition() {
-            Some(partition) => Ok(Some(SourceWork::Partition(partition))),
-            None => run.next_batch(execution),
+        |run, execution| {
+            let work = match run.accumulation.take_ready_partition() {
+                Some(partition) => Some(SourceWork::Partition(partition.take_out(execution)?)),
+                None => run.next_batch(execution)?,
+            };
+            Ok(work.map(|work| reads.with(work)))
         },
         work.clone(),
         SourceRun::commit,
@@ -80,7 +91,10 @@ pub(super) fn accumulate_sources(
     dispatch.execute_work(
         execution,
         &mut run,
-        |run, _| Ok(run.accumulation.take_waiting_partition().map(SourceWork::Partition)),
+        |run, execution| match run.accumulation.take_waiting_partition() {
+            Some(partition) => Ok(Some(reads.with(SourceWork::Partition(partition.take_out(execution)?)))),
+            None => Ok(None),
+        },
         work,
         SourceRun::commit,
     )?;
@@ -101,6 +115,16 @@ struct SourceRun {
 enum SourceWork {
     Batch(BatchWork),
     Partition(InputPartition),
+}
+
+impl LaneInput for SourceWork {
+    fn move_to_lane(self, handoff: &LaneDispatchHandoff<'_>) -> Result<Self> {
+        match self {
+            // A batch names row groups, which its lane decodes on its own stream.
+            Self::Batch(batch) => Ok(Self::Batch(batch)),
+            Self::Partition(partition) => Ok(Self::Partition(partition.move_to_lane(handoff)?)),
+        }
+    }
 }
 
 struct BatchWork {

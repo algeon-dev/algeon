@@ -44,7 +44,10 @@ use super::{
 };
 use crate::{
     exec::{
-        bounded::compiled::{ResidentFrameStreamPayload, ResidentFrameStreamSource, lanes::AggregateLaneDispatch},
+        bounded::compiled::{
+            ResidentFrameStreamPayload, ResidentFrameStreamSource,
+            lanes::{AggregateLaneDispatch, SharedReadWork, SharedReads},
+        },
         join::NullAwareAntiProbe,
     },
     rapids_backend::rapids_backend,
@@ -165,10 +168,11 @@ fn concatenate_filtered_join_build_frames(
     node_id: NodeId,
     frames: Vec<BoundedJoinSideFrame>,
 ) -> Result<BoundedJoinSideFrame> {
-    let frame = concatenate_join_build_input_frames(execution, node_id, JoinSide::Right, frames)?;
-    let bytes = frame.device_bytes();
-    let frame = frame.frame.into_frame();
-    Ok(BoundedJoinSideFrame { rows: frame.num_rows() as u64, bytes, frame })
+    let frames = frames
+        .into_iter()
+        .map(|frame| ResidentGpuFrame::with_device_bytes(GpuDataFrame::new(frame.frame), frame.bytes))
+        .collect();
+    concatenate_join_build_input_frames(execution, node_id, JoinSide::Right, frames).map(BoundedJoinSideFrame::from)
 }
 
 struct FilteredJoinBuildSetup {
@@ -783,6 +787,11 @@ pub(in crate::exec::bounded) fn parallel_filtered_probe_frames(
     let mut state = FilteredProbeWorkState { pending: frames.into(), outputs: Vec::new() };
     let chunk_count = state.pending.len();
     let shared = std::sync::Arc::new(SharedFilteredBuild::from_build(build));
+    // Every lane probes the one build in place. It stays on this stream and is
+    // published here, after its last write.
+    let reads = SharedReads::publish(execution, |publication| {
+        shared.filtered_join.cover_reads(publication.frame(&shared.build_frame))
+    })?;
     let node_owned = node.clone();
     let mut run_on = |dispatch: &AggregateLaneDispatch, execution: &mut BoundedExecutionAttempt<'_>| {
         let width = dispatch.width();
@@ -797,18 +806,18 @@ pub(in crate::exec::bounded) fn parallel_filtered_probe_frames(
         dispatch.execute_work(
             execution,
             &mut state,
-            |state, _| Ok(state.pending.pop_front()),
+            |state, _| Ok(state.pending.pop_front().map(|chunk| reads.with(chunk))),
             {
                 let shared = std::sync::Arc::clone(&shared);
                 let node_owned = node_owned.clone();
-                move |lane_execution, chunk| {
+                move |lane_execution, chunk: SharedReadWork<ResidentGpuFrame>| {
                     let build_ref = shared.as_build_ref();
                     execute_compiled_filtered_join_probe_chunk_from_resident_frame(
                         lane_execution,
                         node_id,
                         &node_owned,
                         &build_ref,
-                        chunk,
+                        chunk.work,
                     )
                 }
             },

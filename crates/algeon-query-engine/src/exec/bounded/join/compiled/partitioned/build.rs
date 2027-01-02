@@ -19,10 +19,9 @@ use super::{
     GpuDataFrame, JOIN_PARTITION_HASH_SEED, JoinNode, JoinSide, JoinStrategy, KeyedHashJoinStrategyOptions, NodeId,
     PartitionedJoinSide, QueryError, QueryErrorCode, ResidentFrameStreamPayload, ResidentGpuFrame, Result,
     compiled_join_input_columns, cudf_query_error, hash_partition_join_side, join_keys_for_side,
-    materialize_bounded_join_leaf_local_parquet_source_stream, observe_device_memory_bytes,
-    partitioned_join_target_bytes_for_context, prepare_bounded_join_side_input_from_resident_frame,
-    release_bounded_join_side_frame, stream_bounded_join_leaf_local_parquet_source,
-    streamed_probe_join_partition_count,
+    materialize_bounded_join_leaf_local_parquet_source_stream, narrow_join_input, observe_device_memory_bytes,
+    partitioned_join_target_bytes_for_context, release_bounded_join_side_frame,
+    stream_bounded_join_leaf_local_parquet_source, streamed_probe_join_partition_count,
 };
 
 /// Decision to consume the rest of a build input stream partition by partition.
@@ -130,13 +129,10 @@ pub(in crate::exec::bounded) fn consume_bounded_join_build_input_stream(
     let stream_result = {
         let mut consume = |input: ResidentGpuFrame, execution: &mut BoundedExecutionAttempt<'_>| {
             let prepared = match columns.as_deref() {
-                Some(columns) => prepare_bounded_join_side_input_from_resident_frame(execution, input, columns, side)?,
-                None => {
-                    let rows = input.frame.num_rows() as u64;
-                    let bytes = input.device_bytes();
-                    BoundedJoinSideFrame { frame: input.frame.into_frame(), rows, bytes }
-                },
+                Some(columns) => narrow_join_input(execution, input, columns, side)?,
+                None => input,
             };
+            let prepared_rows = prepared.frame.num_rows() as u64;
             // A chunk that fails here is re-read in smaller pieces by the leaf
             // stream, so the accumulator must still hold only the chunks
             // before it: nothing of this chunk is kept unless the whole step
@@ -144,20 +140,22 @@ pub(in crate::exec::bounded) fn consume_bounded_join_build_input_stream(
             let observation = match &mut accumulator {
                 JoinBuildAccumulator::Pending { frames, rows, bytes } => {
                     if columns.is_none() {
-                        *rows = rows.saturating_add(prepared.rows);
-                        *bytes = bytes.saturating_add(prepared.bytes);
+                        *rows = rows.saturating_add(prepared_rows);
+                        *bytes = bytes.saturating_add(prepared.device_bytes());
                         frames.push(prepared);
                         return Ok(());
                     }
                     BoundedJoinBuildStreamObservation {
-                        rows: rows.saturating_add(prepared.rows),
-                        bytes: bytes.saturating_add(prepared.bytes),
+                        rows: rows.saturating_add(prepared_rows),
+                        bytes: bytes.saturating_add(prepared.device_bytes()),
                         chunks: frames.len() + 1,
                     }
                 },
-                JoinBuildAccumulator::DistinctKeys(distinct) => return distinct.push(execution, node_id, prepared),
+                JoinBuildAccumulator::DistinctKeys(distinct) => {
+                    return distinct.push(execution, node_id, prepared.into());
+                },
                 JoinBuildAccumulator::Partitioned(partitioned) => {
-                    return partitioned.push(execution, node_id, node, prepared);
+                    return partitioned.push(execution, node_id, node, prepared.into());
                 },
             };
             match settle(execution, observation)? {
@@ -208,11 +206,11 @@ pub(in crate::exec::bounded) fn consume_bounded_join_build_input_stream(
     }
 }
 
-/// Build chunks held so far. `Pending` keeps whole prepared frames until a commitment or the end of
-/// the stream; `DistinctKeys` holds the keys of a filtered join; `Partitioned` holds per-partition
-/// slices after a commitment.
+/// Build chunks held so far. `Pending` keeps whole prepared frames, with the resident owners of
+/// their columns, until a commitment or the end of the stream; `DistinctKeys` holds the keys of a
+/// filtered join; `Partitioned` holds per-partition slices after a commitment.
 enum JoinBuildAccumulator {
-    Pending { frames: Vec<BoundedJoinSideFrame>, rows: u64, bytes: u64 },
+    Pending { frames: Vec<ResidentGpuFrame>, rows: u64, bytes: u64 },
     DistinctKeys(Box<FilteredJoinBuildAccumulator>),
     Partitioned(Box<PartitionedJoinBuildAccumulator>),
 }
@@ -222,12 +220,12 @@ impl JoinBuildAccumulator {
         Self::Pending { frames: Vec::new(), rows: 0, bytes: 0 }
     }
 
-    fn push_pending(&mut self, prepared: BoundedJoinSideFrame) {
+    fn push_pending(&mut self, prepared: ResidentGpuFrame) {
         let Self::Pending { frames, rows, bytes } = self else {
             unreachable!("only a pending build accumulator keeps whole chunks")
         };
-        *rows = rows.saturating_add(prepared.rows);
-        *bytes = bytes.saturating_add(prepared.bytes);
+        *rows = rows.saturating_add(prepared.frame.num_rows() as u64);
+        *bytes = bytes.saturating_add(prepared.device_bytes());
         frames.push(prepared);
     }
 
@@ -241,7 +239,7 @@ impl JoinBuildAccumulator {
         node_id: NodeId,
         node: &JoinNode,
         commitment: PartitionedJoinBuildCommitment,
-        current: BoundedJoinSideFrame,
+        current: ResidentGpuFrame,
     ) -> Result<()> {
         let Self::Pending { frames, .. } = self else {
             unreachable!("only a pending build accumulator commits to partitions")
@@ -249,14 +247,14 @@ impl JoinBuildAccumulator {
         let side = node.spec.build_side;
         let mut partitioned = PartitionedJoinBuildAccumulator::new(side, commitment, join_keys_for_side(node, side));
         for frame in frames.iter() {
-            let shared = BoundedJoinSideFrame { frame: frame.frame.clone(), rows: frame.rows, bytes: frame.bytes };
-            partitioned.push(execution, node_id, node, shared)?;
+            let shared = ResidentGpuFrame::with_device_bytes(frame.frame.clone(), frame.device_bytes());
+            partitioned.push(execution, node_id, node, shared.into())?;
         }
-        partitioned.push(execution, node_id, node, current)?;
+        partitioned.push(execution, node_id, node, current.into())?;
         let pending = std::mem::take(frames);
         *self = Self::Partitioned(Box::new(partitioned));
         for frame in pending.into_iter().rev() {
-            release_bounded_join_side_frame(frame);
+            release_bounded_join_side_frame(frame.into());
         }
         Ok(())
     }
@@ -285,7 +283,7 @@ impl JoinBuildAccumulator {
         match self {
             Self::Pending { frames, .. } => {
                 for frame in frames.into_iter().rev() {
-                    release_bounded_join_side_frame(frame);
+                    release_bounded_join_side_frame(frame.into());
                 }
             },
             Self::DistinctKeys(_) | Self::Partitioned(_) => {},
@@ -297,7 +295,7 @@ pub(in crate::exec::bounded::join) fn concatenate_join_build_input_frames(
     execution: &mut BoundedExecutionAttempt<'_>,
     node_id: NodeId,
     side: JoinSide,
-    mut frames: Vec<BoundedJoinSideFrame>,
+    mut frames: Vec<ResidentGpuFrame>,
 ) -> Result<ResidentGpuFrame> {
     if frames.is_empty() {
         return Err(QueryError::new(
@@ -309,12 +307,11 @@ pub(in crate::exec::bounded::join) fn concatenate_join_build_input_frames(
         .with_fact("build_side", side));
     }
     if frames.len() == 1 {
-        let BoundedJoinSideFrame { frame, bytes, .. } = frames.pop().expect("single frame checked");
-        return Ok(ResidentGpuFrame::with_device_bytes(GpuDataFrame::new(frame), bytes));
+        return Ok(frames.pop().expect("single frame checked"));
     }
     execution.check_cancellation("query_engine.bounded.join.build_input_concat")?;
     let chunk_count = frames.len();
-    let mut inputs = frames.into_iter().map(|frame| frame.frame).collect::<Vec<_>>();
+    let mut inputs = frames.into_iter().map(|frame| frame.frame.into_frame()).collect::<Vec<_>>();
     let first = inputs.remove(0);
     let rest = inputs.iter().collect::<Vec<_>>();
     let exec_runtime = execution.context().runtime()?;

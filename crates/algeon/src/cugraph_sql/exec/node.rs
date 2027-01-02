@@ -13,7 +13,7 @@ use query_planning::{
     admission::AttemptCapabilityEvidence,
     plan::{PlanFingerprint, QueryPlan, row_bounds::query_plan_hard_row_upper_bound},
 };
-use query_runtime::runtime::{GpuFunctionCache, cache_observation_fingerprint};
+use query_runtime::runtime::{GpuFunctionCache, cache_observation_fingerprint, resident::ResidentReads};
 
 use super::{
     AlgeonNativeMetrics, Boundedness, BoxFuture, CUGRAPH_EDGE_DESTINATION_COLUMN, CUGRAPH_EDGE_ID_COLUMN,
@@ -591,7 +591,7 @@ impl CugraphAlgoExec {
     }
 
     /// Copies a publication into the follower's admitted allocation domain.
-    fn copy_follower_gpu_output(
+    pub(super) fn copy_follower_gpu_output(
         &self,
         native_context: &ExecutionContext,
         published: GpuResultHandle,
@@ -610,17 +610,28 @@ impl CugraphAlgoExec {
             "algeon_datafusion.cugraph_sql.bfs_singleflight_follower",
             "query service closed before the BFS follower acquired its runtime",
         )?;
-        // cuDF orders both streams around the copy. The publication and its
-        // drain guard remain live until the follower owner records completion.
-        let frame = published.frame().copy_into_runtime(&runtime).map_err(|error| {
-            Error::from_cudf(
-                "algeon_datafusion.cugraph_sql.bfs_singleflight_follower",
-                "failed to copy the BFS publication into the follower runtime",
-                error,
-            )
-        })?;
+        let producer = published.producer_execution_identity();
+        let input = published.into_gpu_frame();
+        // The leader's thread is the only one that submits to the stream that
+        // owns the publication, so the copy reads it under a grant.
+        let frame = ResidentReads::of([&input])
+            .read_on(&runtime, || input.frame().copy_into_runtime(&runtime))
+            .map_err(|error| {
+                Error::from_native(
+                    "algeon_datafusion.cugraph_sql.bfs_singleflight_follower",
+                    "failed to read the BFS publication from the follower runtime",
+                    error,
+                )
+            })?
+            .map_err(|error| {
+                Error::from_cudf(
+                    "algeon_datafusion.cugraph_sql.bfs_singleflight_follower",
+                    "failed to copy the BFS publication into the follower runtime",
+                    error,
+                )
+            })?;
         let (handle, bytes) = self.bind_follower_output(native_context, GpuDataFrame::new(frame))?;
-        Ok((handle.with_producer_execution_identity(published.producer_execution_identity()), bytes))
+        Ok((handle.with_producer_execution_identity(producer), bytes))
     }
 
     /// Uploads a host publication into the follower's admitted allocation domain.

@@ -162,7 +162,7 @@ pub(in crate::exec::bounded) fn execute_bounded_graph_algorithm_from_inputs(
         execution.context(),
         node_id,
         "graph_edge_null_filter",
-        input_frame.into_frame(),
+        input_frame.frame().clone(),
         &graph.spec.edge_columns,
         null_filter_scope,
         execution.metrics(),
@@ -175,7 +175,16 @@ pub(in crate::exec::bounded) fn execute_bounded_graph_algorithm_from_inputs(
     let sanitized_input_rows = filtered_input_frame.num_rows() as u64;
     let null_edge_rows_dropped =
         prior_null_edge_rows_dropped.saturating_add(input_rows.saturating_sub(sanitized_input_rows));
-    let mut filtered_input = GpuDataFrame::new(filtered_input_frame);
+    // Without null edges the filter returns the input's own columns. They can
+    // belong to a published output, and a graph-cache build takes its read
+    // grants from the owners the frame names.
+    let mut filtered_input = if sanitized_input_rows == input_rows {
+        GpuDataFrame::try_new_with_source_residency(filtered_input_frame, &input_frame)?
+    } else {
+        GpuDataFrame::new(filtered_input_frame)
+    };
+    // The graph build releases edges that only this function holds.
+    drop(input_frame);
     // A resident graph describes the unfiltered edge set. It carries over only
     // when the null filter removed nothing; otherwise the algorithm rebuilds
     // from the filtered frame.

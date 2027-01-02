@@ -11,7 +11,7 @@ use arrow::{
     error::ArrowError,
     ipc::{reader::FileReader, writer::FileWriter},
 };
-use cudf::{DataFrame, Runtime, Series, TypeId};
+use cudf::{DataFrame, ReadGrant, ReadPublication, Runtime, Series, TypeId};
 use cuvs::{
     CagraElement, CagraIndex, CuvsResources, DeviceBuffer, IndexShape, IvfElement, IvfFlatIndex, IvfPqIndex,
     MatrixLayout, OwnedMatrix, RowFilter, StreamPoolCoverage, ValidatedDeviceTensor,
@@ -23,9 +23,12 @@ use query_planning::{
         VectorIndexSearch, VectorIvfFlatParams, VectorIvfPqParams, VectorRelationBinding,
     },
 };
-use query_runtime::runtime::cache::resident_vector_index::{
-    IndexFiles, ResidentVectorIndexBuildClaim, ResidentVectorIndexInsertTransaction, ResidentVectorIndexLease,
-    ResidentVectorIndexReservation, RetainedVectorIndex, StoredIndexContents, StoredVectorIndex,
+use query_runtime::runtime::{
+    cache::resident_vector_index::{
+        IndexFiles, ResidentVectorIndexBuildClaim, ResidentVectorIndexInsertTransaction, ResidentVectorIndexLease,
+        ResidentVectorIndexReservation, RetainedVectorIndex, StoredIndexContents, StoredVectorIndex,
+    },
+    resident::ResidentReads,
 };
 
 use super::{
@@ -80,6 +83,8 @@ const LOAD_EXTRA_BYTES: u64 = 1 << 20;
 pub(super) struct ResidentIndex<T: CagraElement + IvfElement> {
     index: AnnIndex<T>,
     pub(super) row_ids: Series,
+    /// Lets the searches, which run on other streams, read `row_ids`.
+    reads: ReadPublication,
     pub(super) rows: usize,
     pub(super) dimension: usize,
 }
@@ -91,6 +96,16 @@ enum AnnIndex<T: CagraElement + IvfElement> {
 }
 
 impl<T: CagraElement + IvfElement> ResidentIndex<T> {
+    /// Publishes `row_ids`, a column of the cache scope `runtime`, once the
+    /// scope's stream has finished it.
+    fn publish(runtime: &Runtime, index: AnnIndex<T>, row_ids: Series, rows: usize, dimension: usize) -> Result<Self> {
+        runtime.synchronize().map_err(|error| {
+            cudf_query_error(EXECUTE_OPERATION, "failed to complete a kNN index in the index-cache scope", error)
+        })?;
+        let reads = ReadPublication::builder(runtime).series(&row_ids).publish_synchronized();
+        Ok(Self { index, row_ids, reads, rows, dimension })
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "native cuVS call parameters are fixed by the FFI signature and stay explicit"
@@ -136,6 +151,12 @@ pub(super) fn resident_index<'a, T: CagraElement + IvfElement>(
 }
 
 impl<T: CagraElement + IvfElement> RetainedVectorIndex for ResidentIndex<T> {
+    fn read_grant(&self, reader: &Runtime) -> Result<Option<ReadGrant>> {
+        self.reads.grant(reader).map(Some).map_err(|error| {
+            cudf_query_error(EXECUTE_OPERATION, "failed to let a search read the row ids of a kNN index", error)
+        })
+    }
+
     fn write(&self, reader: &Arc<Runtime>, files: &IndexFiles<'_>) -> Result<StoredIndexContents> {
         let resources = cache_resources(reader)?;
         let _pool_coverage = cache_pool_coverage(&resources)?;
@@ -263,7 +284,7 @@ fn load_in_scope<T: CagraElement + IvfElement>(
         }
     }
     .map_err(|error| cuvs_query_error(STORE_OPERATION, "failed to load the stored kNN index", error))?;
-    Ok(Arc::new(ResidentIndex::<T> { index, row_ids, rows, dimension: columns }))
+    Ok(Arc::new(ResidentIndex::<T>::publish(&runtime, index, row_ids, rows, columns)?))
 }
 
 fn mismatched_index() -> QueryError {
@@ -361,46 +382,54 @@ impl ResidentIndexBuild<'_> {
         let resources = cache_resources(&runtime)?;
         let _pool_coverage = cache_pool_coverage(&resources)?;
         let dataset = relation_input_for(&VECTOR_OPERATIONS, self.inputs, self.dataset.input, self.node_id, "dataset")?;
-        let row_ids = relation_id_series_for(&VECTOR_OPERATIONS, &self.dataset.row_id, dataset, "dataset")?
-            .copy_into_runtime(&runtime)
-            .map_err(|error| {
-                cudf_query_error(EXECUTE_OPERATION, "failed to copy dataset row ids into the index-cache scope", error)
-            })?;
-        with_owned_relation_matrix::<T, _>(
-            self.context,
-            self.plan,
-            self.node_id,
-            self.algorithm,
-            "dataset",
-            self.dataset,
-            self.inputs,
-            &resources,
-            self.native_version,
-            MatrixLayout::RowMajor,
-            |vectors, dimension| {
-                let rows = vectors.rows();
-                let bytes = matrix_bytes_for::<T>(&VECTOR_OPERATIONS, rows, dimension, self.node_id, "dataset")?;
-                let index = observe_native(
-                    self.context,
-                    self.node_id,
-                    self.algorithm,
-                    &resources,
-                    self.native_version,
-                    "build_index",
-                    rows,
-                    bytes,
-                    None,
-                    None,
-                    || {
-                        self.context.check_cancellation("query_engine.vector_algorithm.before_index_build")?;
-                        let index = self.build_index(&resources, vectors)?;
-                        after_index_build(self.context)?;
-                        Ok(index)
-                    },
-                )?;
-                Ok(ResidentIndex { index, row_ids, rows, dimension })
-            },
-        )
+        // The build reads the dataset on the stream of the cache scope, which
+        // the query's own grants do not cover.
+        ResidentReads::of([dataset]).read_on(&runtime, || {
+            let row_ids = relation_id_series_for(&VECTOR_OPERATIONS, &self.dataset.row_id, dataset, "dataset")?
+                .copy_into_runtime(&runtime)
+                .map_err(|error| {
+                    cudf_query_error(
+                        EXECUTE_OPERATION,
+                        "failed to copy dataset row ids into the index-cache scope",
+                        error,
+                    )
+                })?;
+            with_owned_relation_matrix::<T, _>(
+                self.context,
+                self.plan,
+                self.node_id,
+                self.algorithm,
+                "dataset",
+                self.dataset,
+                self.inputs,
+                &resources,
+                self.native_version,
+                MatrixLayout::RowMajor,
+                |vectors, dimension| {
+                    let rows = vectors.rows();
+                    let bytes = matrix_bytes_for::<T>(&VECTOR_OPERATIONS, rows, dimension, self.node_id, "dataset")?;
+                    let index = observe_native(
+                        self.context,
+                        self.node_id,
+                        self.algorithm,
+                        &resources,
+                        self.native_version,
+                        "build_index",
+                        rows,
+                        bytes,
+                        None,
+                        None,
+                        || {
+                            self.context.check_cancellation("query_engine.vector_algorithm.before_index_build")?;
+                            let index = self.build_index(&resources, vectors)?;
+                            after_index_build(self.context)?;
+                            Ok(index)
+                        },
+                    )?;
+                    ResidentIndex::publish(&runtime, index, row_ids, rows, dimension)
+                },
+            )
+        })?
     }
 
     fn build_index<T: CagraElement + IvfElement>(

@@ -144,7 +144,7 @@ impl DataFramePreparedSort {
         let output_domain = ctx.resolve_output_domain(&self.input.domain)?;
         let execution = ResolvedExecution::with_output_domain(
             Arc::clone(&output_domain),
-            [&self.input.domain, self.sorted_order.as_column().execution_domain()],
+            [&self.input.read_domain(), self.sorted_order.as_column().execution_domain()],
             operation,
         )?;
         let subset = if opts.subset.is_empty() { self.input.column_names_owned() } else { opts.subset };
@@ -284,7 +284,8 @@ impl DataFrame {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let execution = ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.domain], operation)?;
+        let execution =
+            ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.read_domain()], operation)?;
 
         let by: SmallVec<[String; SORT_KEY_INLINE_CAPACITY]> = by.into_iter().map(|s| s.as_ref().to_string()).collect();
         let by_refs: SmallVec<[&str; SORT_KEY_INLINE_CAPACITY]> = by.iter().map(|s| s.as_str()).collect();
@@ -342,7 +343,8 @@ impl DataFrame {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let execution = ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.domain], operation)?;
+        let execution =
+            ResolvedExecution::with_output_domain(Arc::clone(&output_domain), [&self.read_domain()], operation)?;
 
         let by: SmallVec<[String; SORT_KEY_INLINE_CAPACITY]> = by.into_iter().map(|s| s.as_ref().to_string()).collect();
         let by_refs: SmallVec<[&str; SORT_KEY_INLINE_CAPACITY]> = by.iter().map(|s| s.as_str()).collect();

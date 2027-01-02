@@ -28,7 +28,10 @@ fn prepare_from_column_view_with_readiness<'a>(
             projection.column.id(),
             projection.semantic_columns,
             projection.bindings,
-            PreparedAccess::Device { readiness, backend: runtime_lease::shared_cuda_lease_backend() },
+            PreparedAccess::Device {
+                readiness,
+                backend: runtime_lease::shared_cuda_lease_backend(view.execution_domain()),
+            },
         )
     }
     .map_err(|error| error.with_context("operation", operation))
@@ -72,7 +75,7 @@ fn prepare_from_owned_column_root_with_readiness(
             to_static_bindings(operation, projection.bindings)?,
             PreparedAccess::Device {
                 readiness: to_static_readiness(operation, readiness)?,
-                backend: runtime_lease::shared_cuda_lease_backend(),
+                backend: runtime_lease::shared_cuda_lease_backend(retained_column.execution_domain()),
             },
         )
     }
@@ -92,15 +95,29 @@ pub(super) fn prepare_from_owned_column<'a>(
     operation: &'static str,
 ) -> Result<PreparedColumnExport<'a>, InteropError> {
     let view = column.view().map_err(|error| map_cudf_error(InteropErrorKind::InvalidView, operation, error))?;
+    prepare_from_view_of_owned_column(column, &view, operation)
+}
+
+/// Exports `column` through `view`, a view of the whole column. Projecting a
+/// nested type runs work on the stream of `view`; the export still describes
+/// storage that is ready on the column's own stream.
+pub(crate) fn prepare_from_view_of_owned_column<'a>(
+    column: &'a Column,
+    view: &ColumnView<'a>,
+    operation: &'static str,
+) -> Result<PreparedColumnExport<'a>, InteropError> {
     let (default_device, readiness) = prepared_device_readiness(operation, column.execution_domain())?;
-    let projection = prepared_column_projection_from_view(&view, operation, default_device, 0, 0)?;
+    let projection = prepared_column_projection_from_view(view, operation, default_device, 0, 0)?;
     // SAFETY: Projection preserves the column borrow and its readiness domain.
     unsafe {
         PreparedColumnExport::try_new(
             projection.column.id(),
             projection.semantic_columns,
             projection.bindings,
-            PreparedAccess::Device { readiness, backend: runtime_lease::shared_cuda_lease_backend() },
+            PreparedAccess::Device {
+                readiness,
+                backend: runtime_lease::shared_cuda_lease_backend(column.execution_domain()),
+            },
         )
     }
     .map_err(|error| error.with_context("operation", operation))
@@ -255,7 +272,10 @@ impl Column {
                 projection.column.id(),
                 projection.semantic_columns,
                 projection.bindings,
-                PreparedAccess::Device { readiness, backend: runtime_lease::shared_cuda_lease_backend() },
+                PreparedAccess::Device {
+                    readiness,
+                    backend: runtime_lease::shared_cuda_lease_backend(self.execution_domain()),
+                },
             )
         }
         .map_err(|error| error.with_context("operation", operation))

@@ -102,7 +102,7 @@ impl DataFrame {
         operation: &'static str,
     ) -> Result<Self> {
         let output_domain = ctx.resolve_output_domain(&self.domain)?;
-        let execution = ResolvedExecution::with_output_domain(output_domain, [&self.domain], operation)?;
+        let execution = ResolvedExecution::with_output_domain(output_domain, [&self.read_domain()], operation)?;
         let index = resolve_column_names(&self.columns, &[column], operation)?[0];
         let input = self.build_table_view()?;
         let table = lists::explode_impl(
@@ -164,7 +164,7 @@ impl DataFrame {
     ) -> Result<Self> {
         let execution = ResolvedExecution::with_output_domain(
             Arc::clone(&output_domain),
-            [&self.domain, indices.execution_domain()],
+            [&self.read_domain(), indices.execution_domain()],
             operation,
         )?;
         let output_domain = Arc::clone(execution.output_domain());
@@ -190,7 +190,7 @@ impl DataFrame {
     ) -> Result<Self> {
         let execution = ResolvedExecution::with_output_domain(
             Arc::clone(&output_domain),
-            [&self.domain, mask.execution_domain()],
+            [&self.read_domain(), mask.execution_domain()],
             operation,
         )?;
         let output_domain = Arc::clone(execution.output_domain());
@@ -246,7 +246,7 @@ impl DataFrame {
         operation: &'static str,
     ) -> Result<Self> {
         let (start, end) = row_range::checked_bounds_i32(start, len, operation)?;
-        let execution = ResolvedExecution::with_output_domain(output_domain, [&self.domain], operation)?;
+        let execution = ResolvedExecution::with_output_domain(output_domain, [&self.read_domain()], operation)?;
         let output_domain = Arc::clone(execution.output_domain());
         let columns = self
             .columns

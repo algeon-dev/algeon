@@ -47,7 +47,7 @@ use std::{
 };
 
 use cudf::{
-    DeviceId, Runtime,
+    DeviceId, ReadGrant, Runtime,
     runtime::{DeviceHealthSnapshot, DeviceHealthStatus, device_health_snapshot},
 };
 use query_planning::error::{QueryError, QueryErrorCode, Result};
@@ -63,7 +63,7 @@ use super::{
     ExecutionCancellation, ExecutionContext,
     context::{AttemptAuxiliaryPermit, QueryServiceResourceEpoch},
     deadline::block_until,
-    stream_cleanup::{ServiceStreamTestProbeSlot, StreamCleanupCompletion, StreamCleanupSupervisor},
+    stream_cleanup::{LeaseTail, ServiceStreamTestProbeSlot, StreamCleanupCompletion, StreamCleanupSupervisor},
 };
 use crate::{
     native_error::cudf_query_error,
@@ -1044,8 +1044,13 @@ impl StreamSlot {
             acquisition,
             host_wait_ns: u64::try_from(self.enqueued_at.elapsed().as_nanos()).unwrap_or(u64::MAX),
         });
+        // From here until cleanup has synchronized the stream, the lessee
+        // decides which thread submits to it. An idle stream has no other
+        // owner, so this does not wait.
+        let tail = LeaseTail::begin(&runtime);
         Ok(StreamLease {
             pool,
+            tail: Mutex::new(tail),
             runtime: Some(runtime),
             observation: Some(Arc::clone(&self.observation)),
             resource_epoch: None,
@@ -1063,7 +1068,9 @@ impl Drop for StreamSlot {
         let Some(action) = self.action.take() else { return };
         self.observation.terminal(StreamLeaseLifecycleState::Cancelled);
         match action {
-            SlotAction::Reuse(runtime) => self.pool.enqueue_cleanup(runtime, None, None, self.permit_class),
+            SlotAction::Reuse(runtime) => {
+                self.pool.enqueue_cleanup(runtime, None, None, self.permit_class, LeaseTail::default());
+            },
             SlotAction::Create => self.pool.discard_created_slot(self.permit_class),
         }
     }
@@ -1211,6 +1218,9 @@ impl StreamLeaseObservation {
 /// dropping thread.
 pub struct StreamLease {
     pool: ServiceStreamPool,
+    /// The stream's submit right and the read grants this lease's contexts
+    /// took. Cleanup ends both after it has synchronized the stream.
+    tail: Mutex<LeaseTail>,
     /// `None` only after `Drop` has moved the runtime into cleanup.
     runtime: Option<Arc<Runtime>>,
     observation: Option<Arc<StreamLeaseObservation>>,
@@ -1287,6 +1297,13 @@ impl StreamLease {
         self.runtime.as_ref().expect("stream lease runtime is present").device()
     }
 
+    /// Keeps `grants`, which let this lease's stream read data of other
+    /// streams, until cleanup has synchronized the stream. The owners of that
+    /// data keep it until then.
+    pub(crate) fn hold_reads(&self, grants: Vec<ReadGrant>) {
+        self.tail.lock().unwrap_or_else(PoisonError::into_inner).hold_reads(grants);
+    }
+
     /// Clone a counted cuDF runtime derived from this lease.
     ///
     /// Fails once the bound query-service epoch has closed. The returned
@@ -1330,7 +1347,8 @@ impl Drop for StreamLease {
             Ok(completion) => completion.take(),
             Err(error) => error.into_inner().take(),
         };
-        self.pool.enqueue_cleanup(runtime, self.resource_epoch.take(), cleanup_completion, self.permit_class);
+        let tail = mem::take(self.tail.get_mut().unwrap_or_else(PoisonError::into_inner));
+        self.pool.enqueue_cleanup(runtime, self.resource_epoch.take(), cleanup_completion, self.permit_class, tail);
     }
 }
 
@@ -1385,7 +1403,7 @@ mod tests {
 
     use cudf::{
         runtime::{DeviceFaultKind, DeviceFaultNativeStatus, report_device_fault},
-        testing::device_safety::DeviceSafetyTestScope,
+        testing::{device_safety::DeviceSafetyTestScope, stream::stream_synchronize_count_for_test},
     };
     use query_planning::error::QueryErrorStatus;
 
@@ -1834,6 +1852,36 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_synchronizes_the_stream_only_after_a_guest_of_the_lease_has_left() {
+        /// How long something that must not happen is watched.
+        const WATCH: Duration = Duration::from_millis(50);
+        let pool = ServiceStreamPool::new(cudf::DeviceId::DEFAULT, 1).unwrap();
+        let lease = pool.acquire().unwrap();
+        let stream = lease.runtime().unwrap().stream().clone();
+        let guest = stream.enter_submission();
+        let synchronized = stream_synchronize_count_for_test();
+
+        drop(lease);
+        let cleaning = Instant::now() + Duration::from_secs(5);
+        while pool.inner.state.lock().unwrap().active_cleanups == 0 {
+            assert!(Instant::now() < cleaning, "the cleanup starts");
+            thread::yield_now();
+        }
+        // What the guest submits from here on must still be covered.
+        let watched = Instant::now() + WATCH;
+        while Instant::now() < watched {
+            assert_eq!(stream_synchronize_count_for_test(), synchronized, "the guest is still inside the stream");
+            thread::yield_now();
+        }
+
+        drop(guest);
+        pool.wait_until_idle(Instant::now() + Duration::from_secs(5), "query_engine.service_stream_pool.test_guest")
+            .unwrap();
+        assert!(stream_synchronize_count_for_test() > synchronized);
+        assert_eq!(pool.inner.state.lock().unwrap().idle.len(), 1, "the stream is reused");
+    }
+
+    #[test]
     fn cleanup_phase_callbacks_straddle_quiescence_accounting() {
         let pool = ServiceStreamPool::new(cudf::DeviceId::DEFAULT, 1).unwrap();
         let lease = pool.acquire().unwrap();
@@ -1978,6 +2026,67 @@ mod tests {
             StreamLeaseLifecycleState::Acquired { acquisition: StreamLeaseAcquisition::Reused, .. }
         ));
         assert!(matches!(states[5], StreamLeaseLifecycleState::Released));
+    }
+
+    /// An owner that keeps freeing on a stream after its lease keeps the
+    /// stream out of the pool, and the slot gets a new stream.
+    #[test]
+    fn a_stream_retained_past_its_lease_is_replaced_instead_of_reused() {
+        let pool = ServiceStreamPool::new(cudf::DeviceId::DEFAULT, 1).unwrap();
+        let owner =
+            RuntimeObservationOwner::new("retained-stream", None, RuntimeObservationConfig::bounded(32, 32 * 1024));
+        let cancellation = ExecutionCancellation::new();
+        let acquire = || {
+            let lease = pool
+                .acquire_observed_with_cancellation(
+                    &cancellation,
+                    "query_engine.service_stream_pool.test_retained_stream",
+                    owner.handle(),
+                    RuntimeStreamLeaseScope::default(),
+                )
+                .unwrap();
+            let stream = lease.runtime().unwrap().stream().clone();
+            (lease, stream)
+        };
+        // Waits until cleanup has returned or replaced the stream.
+        let end = |lease: StreamLease| {
+            drop(lease);
+            let _ = stream_cleanup_thread_id_for_test(&pool);
+        };
+
+        let (lease, retained) = acquire();
+        let retention = retained.retain_past_lease();
+        end(lease);
+        let (lease, replacement) = acquire();
+        assert_ne!(replacement.identity(), retained.identity());
+        end(lease);
+        let (lease, reused) = acquire();
+        assert_eq!(reused.identity(), replacement.identity(), "nothing retains the new stream");
+
+        // A retention that ends during the lease does not matter to the pool.
+        drop(reused.retain_past_lease());
+        end(lease);
+        let (lease, reused) = acquire();
+        assert_eq!(reused.identity(), replacement.identity());
+        end(lease);
+        drop(retention);
+
+        let acquisitions = observed_stream_states(&owner)
+            .into_iter()
+            .filter_map(|state| match state {
+                StreamLeaseLifecycleState::Acquired { acquisition, .. } => Some(acquisition),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            acquisitions,
+            [
+                StreamLeaseAcquisition::Created,
+                StreamLeaseAcquisition::Created,
+                StreamLeaseAcquisition::Reused,
+                StreamLeaseAcquisition::Reused,
+            ]
+        );
     }
 
     #[test]

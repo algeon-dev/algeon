@@ -26,7 +26,11 @@ mod matrix;
 mod owner;
 mod placement;
 mod profiler;
+pub(crate) mod read_publication;
 pub mod stream;
+#[cfg(any(test, feature = "test-hooks"))]
+pub(crate) mod stream_submissions;
+mod submit_right;
 
 pub use binding_extension::{
     BindingExtensionGuard, BindingExtensionInitError, BindingExtensionLease, MAX_BINDING_EXTENSION_SLOTS_PER_BINDING,
@@ -56,4 +60,8 @@ pub use matrix::{DenseMatrixLayout, MissingAsNanMatrix, PackedMatrix, ValidatedP
 pub use owner::{Runtime, RuntimeBuilder, StreamDependencyOutcome};
 pub use placement::ExecutionPlacement;
 pub use profiler::{cuda_profiler_start, cuda_profiler_stop};
-pub use stream::{AttemptStreamProviderAlias, AttemptStreamProviderRegistration, CudaStream};
+pub use read_publication::{ReadGrant, ReadPublication, ReadPublicationBuilder};
+pub use stream::{
+    AttemptStreamProviderAlias, AttemptStreamProviderRegistration, CudaStream, StreamLeaseRight, StreamRetention,
+    StreamSubmission,
+};

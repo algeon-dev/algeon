@@ -1,12 +1,13 @@
 ---
 sidebar_position: 1
 title: Benchmarks
-description: MerRec queries against CPU pipelines, Algeon's TPC-H and TPC-DS runs, and concurrent TPC-H streams through Algeon server.
+description: CPU and GPU query times for TPC-H and TPC-DS, GPU algorithms on MerRec, and concurrent queries over Flight SQL.
 ---
 
 import Link from '@docusaurus/Link';
 import CodeBlock from '@theme/CodeBlock';
 import Table from '@theme/MDXComponents/Table';
+import ResultTable from '@site/src/components/datasets/ResultTable';
 import RelationalBenchmark from '@site/src/components/benchmarks/RelationalBenchmark';
 import {geometricMeanSpeedup} from '@site/src/components/benchmarks/benchmarkChartUtils';
 import ParquetLayoutTable from '@site/src/components/benchmarks/ParquetLayoutTable';
@@ -77,6 +78,10 @@ export const tpcdsNotes = tpcdsDatasets.map(({id, label, rows: allRows, summary}
 export const tpcdsCpuFailures = tpcdsDatasets.flatMap(({label, rows}) =>
   rows.filter((row) => row.cpuMs == null).map((row) => ({label, row})));
 export const tpchDatasets = tpchBenchmark.datasets;
+export const relationalDatasets = [
+  ...tpchDatasets.map((dataset) => ({...dataset, label: `TPC-H ${dataset.label}`})),
+  ...tpcdsDatasets.map((dataset) => ({...dataset, label: `TPC-DS ${dataset.label}`})),
+];
 export const tpchDataset = (id) => tpchDatasets.find((dataset) => dataset.id === id);
 export const timing = (() => {
   const tpch = tpchBenchmark.config;
@@ -90,7 +95,7 @@ export const timing = (() => {
   return tpch;
 })();
 export const unpartitioned = (() => {
-  const layouts = [...tpchDatasets, ...tpcdsDatasets].map((dataset) => dataset.layout);
+  const layouts = relationalDatasets.map((dataset) => dataset.layout);
   if (!layouts.every((layout) => layout.partitioning.kind === 'single_file_per_table' && layout.partitioning.hiveKeys.length === 0)) {
     throw new Error('A dataset layout is partitioned; the page text says no dataset is partitioned');
   }
@@ -102,7 +107,7 @@ export const layoutColumns = (datasets) => datasets.map((dataset) => ({label: da
 export const percent = (fraction) => `${(fraction * 100).toFixed(fraction < 0.1 ? 1 : 0)}%`;
 export const residency = (pageCache) =>
   `${percent(pageCache.residentFractionBefore)} before the first query and ${percent(pageCache.residentFractionAfter)} after the last`;
-export const seconds = (ms) => `${(ms / 1000).toFixed(1)} s`;
+export const seconds = (ms) => `${(ms / 1000).toFixed(1)}\u00a0s`;
 export const formatOperations = (queries, datasetRows) => {
   const ops = queries * datasetRows;
   if (ops >= 1e9) {
@@ -116,10 +121,299 @@ export const formatOperations = (queries, datasetRows) => {
 
 # Benchmarks
 
-The MerRec benchmarks compare Algeon with CPU pipelines over 1.27 billion
-events. TPC-H (scale factors 100 and 500) and TPC-DS (scale factors 100
-and 1000) compare CPU and GPU execution. The server load tests measure concurrent
-TPC-H streams over Arrow Flight SQL.
+## Relational path
+
+These TPC-H and TPC-DS runs compare DataFusion on 32 vCPUs with Algeon on
+one NVIDIA RTX PRO 6000. Both paths ran one query at a time on the same
+AWS EC2 **g7e.8xlarge**. Times include planning and execution.
+
+<ResultTable
+  columns={['Dataset', 'CPU total', 'GPU total', 'Geometric mean', 'Total time ratio', 'Timed on both', 'Results matched']}
+  rows={relationalDatasets.map(({label, rows, summary}) => [
+    <strong style={{whiteSpace: 'nowrap'}}>{label}</strong>,
+    seconds(summary.cpuTotalMs),
+    seconds(summary.gpuTotalMs),
+    <strong>{geometricMean(rows)}</strong>,
+    totalRatio(summary),
+    `${rows.filter((row) => row.cpuMs != null).length}/${summary.queryCount}`,
+    `${summary.parityMatchedCount}/${summary.queryCount}`,
+  ])}
+/>
+
+The **geometric mean** weights each query's CPU/GPU time ratio equally.
+The **total time ratio** divides the sum of CPU median times by the sum of GPU
+median times, so longer queries carry more weight.
+
+{tpcdsCpuFailures.length > 0 && (
+  <p>
+    Totals and ratios exclude {tpcdsCpuFailures.map(({label, row}) => `TPC-DS ${label} ${row.queryId}`).join(' and ')}.
+    The CPU runs reached a time or memory limit. Their GPU results matched DuckDB.
+  </p>
+)}
+
+These runs are derived from the TPC-H and TPC-DS benchmarks. They are not
+audited TPC results and are not comparable to published TPC results. TPC-H
+and TPC-DS are trademarks of the Transaction Processing Performance Council.
+
+<details>
+<summary>Hardware, timing and query coverage</summary>
+
+<ResultTable
+  columns={['Dataset', 'Queries on GPU path', 'CPU planning share', 'GPU planning share']}
+  rows={relationalDatasets.map(({label, summary}) => [
+    label,
+    `${summary.nativeQueryCount}/${summary.queryCount}`,
+    percent(summary.cpuPlanningShare),
+    percent(summary.gpuPlanningShare),
+  ])}
+/>
+
+The TPC-H suite was measured on {tpchBenchmark.environment.measuredAtUtcDate} at revision
+<code>{tpchBenchmark.environment.sourceRevision.slice(0, 9)}</code>. The TPC-DS suite
+was measured on {tpcdsBenchmark.environment.measuredAtUtcDate} at revision
+<code>{tpcdsBenchmark.environment.sourceRevision.slice(0, 9)}</code>.
+The query text is the DuckDB rendering of the TPC specifications (MIT), with
+Q11's `FRACTION` substituted as the specification defines it, 0.0001 / SF.
+
+Each path ran {timing.warmups} warm-up and {timing.iterations} measured iterations
+per completed query. Planning share divides the sum of planning times by the sum of query times.
+A measured time starts when the query text is passed to `SessionContext::sql`
+and ends when the last result batch has been collected. It covers SQL parsing,
+logical optimization, physical planning and execution; DataFusion's `dfbench`
+times its TPC-H runs over the same span. Session construction and table
+registration run before the timer starts.
+
+- CPU: Intel Xeon Platinum 8559C, 32 vCPU.
+- Memory: 256 GiB.
+- GPU: NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB.
+- Storage: local NVMe Parquet files. GPU reads use KvikIO compatibility mode
+  with Algeon's default 64 I/O threads, without GPUDirect Storage. CPU reads
+  use DataFusion's Arrow Parquet reader.
+- Both paths ran on this one GPU instance. The ratios compare its {tpchBenchmark.environment.cpuCores} CPU cores with
+  its GPU. They are not price-performance figures, and no CPU instance of the
+  same price was measured.
+- DataFusion: {tpchBenchmark.environment.dataFusionVersion} for TPC-H and
+  {tpcdsBenchmark.environment.dataFusionVersion} for TPC-DS.
+
+Both paths used the OS page cache. These runs did not measure cold storage.
+The GPU cache was disabled (`cache_cap_bytes = 0`), so every iteration read,
+copied and decoded the column pages again.
+
+</details>
+
+<details>
+<summary>Page cache residency and session reuse</summary>
+
+Before each run, files from other datasets were evicted. The resident shares
+by bytes were {tpchDatasets.map((dataset) => `${dataset.label} ${residency(dataset.pageCache)}`).join(', ')}
+for TPC-H and
+{tpcdsDatasets.map((dataset) => `${dataset.label} ${residency(dataset.pageCache)}`).join(', ')} for TPC-DS.
+TPC-H SF500 occupied {gib(tpchDataset('sf500').pageCache.totalBytes)} GiB and TPC-DS SF1000
+{gib(tpcdsDatasets.find((dataset) => dataset.id === 'sf1000').pageCache.totalBytes)} GiB on a 256 GiB host that also held the CPU working set.
+
+Every iteration used a new session. TPC-H ran one process per query. TPC-DS
+ran one process per path for all 99 queries.
+
+See [caches along the path](../../design/data-path.mdx#caches).
+
+</details>
+
+### TPC-H
+
+Both SF100 and SF500 used the raw Parquet files from
+[tpchgen-rs](https://github.com/algeon-dev/algeon/blob/main/fixture/tpc-h/generate.py).
+
+<details>
+<summary>File generation and row order</summary>
+
+`generate.py --variant raw` writes one Snappy-compressed file per table.
+`--row-group-bytes` approximates uncompressed size. Rows follow the leading
+primary key (`l_orderkey` or `o_orderkey`), without a date sort.
+`fixture/tpc/describe_layout.py` rejects optional columns because the TPC-H
+schema requires every field.
+
+</details>
+
+The benchmark compares the measured CPU and GPU outputs of each query value
+by value, with the ordering rules of the TPC-DS check below.
+Floating-point columns accept an absolute and relative error of
+<code>{String(tpchBenchmark.config.parity.floatToleranceAbsolute)}</code>;
+every other column must match exactly.
+
+Each GPU query ran alone under a [memory limit](../../design/memory-and-query-lifetime.mdx#device-profiles-and-grants)
+of {tpchDatasets[0].memoryLimits[0].limitBytes / 2 ** 30} GiB. The "Memory limits" tab repeats the
+GPU runs under that limit and smaller ones. A smaller limit means smaller source chunks and more join partitions, and
+some queries read a table twice instead of holding one scan for both uses. The
+server's default gives each of its two active queries about half of the GPU.
+
+<RelationalBenchmark suite="TPC-H" benchmark={tpchBenchmark} />
+
+#### TPC-H Parquet layout
+
+The values below were measured from the file footers, offset indexes and page
+headers by `fixture/tpc/describe_layout.py`, which also checks them against
+each directory's `_generation.json`.
+
+<ParquetLayoutTable columns={layoutColumns(tpchDatasets)} />
+
+No dataset is partitioned. Each table is one Parquet file in one directory,
+with no Hive partition keys. tpchgen sets no dictionary option and parquet-rs
+applies its default; the table counts the column chunks that carry a
+dictionary page.
+
+### TPC-DS
+
+The TPC-DS files also come from
+[tpchgen-rs](https://github.com/algeon-dev/algeon/blob/main/fixture/tpc-ds/generate.py)
+as written, one Snappy-compressed file per table in generation order.
+
+`native_tpcds_parity_report` compares the CPU and GPU results of each query
+value by value under the settings of the timed runs. Floating-point columns
+accept an absolute and relative error of
+<code>{String(tpcdsBenchmark.config.parity.floatToleranceAbsolute)}</code>;
+every other column must match exactly.
+
+<ul>
+  {tpcdsNotes.map((note) => (
+    <li key={note.id}>
+      {note.label}: {note.longest.queryId} accounts for {percent(note.longest.cpuMs / note.cpuTotalMs)} of the CPU total. The
+      other {note.queryCount - 1} queries took {seconds(note.otherCpuMs)} on the CPU and {seconds(note.otherGpuMs)} on the
+      GPU, a ratio of {(note.otherCpuMs / note.otherGpuMs).toFixed(2)}×. GPU execution was faster
+      for {note.queryCount - note.cpuLeads.length} queries.{note.cpuLeads.length > 0
+        ? ` The largest absolute CPU lead was ${note.cpuLeads[0].queryId} (${(note.cpuLeads[0].cpuMs / 1000).toFixed(2)} s CPU, ${(note.cpuLeads[0].gpuMs / 1000).toFixed(2)} s GPU).`
+        : ''}
+    </li>
+  ))}
+</ul>
+
+The fact tables are not sorted by date, so date predicates skip few row groups.
+Sorting them by date and item shortens many of the CPU runs and some of the GPU
+runs, which changes these ratios.
+
+The CPU sessions had a memory limit of {tpcdsBenchmark.config.cpuMemoryLimitBytes / 2 ** 30} GiB. A query on
+either path was stopped after {tpcdsBenchmark.config.queryTimeoutSeconds / 60} minutes and not run again.
+
+{tpcdsCpuFailures.length > 0 && (
+  <ul>
+    {tpcdsCpuFailures.map(({label, row}) => (
+      <li key={`${label} ${row.queryId}`}>
+        {label} {row.queryId} {row.cpuFailureCode === 'query_timeout' ? 'reached the time limit' : 'ran out of memory, because DataFusion\'s hash joins do not spill to disk'}.
+        It took {(row.gpuMs / 1000).toFixed(2)} s on the GPU.
+      </li>
+    ))}
+  </ul>
+)}
+
+Each GPU query ran alone under the memory limit of the TPC-H runs,
+{tpcdsDatasets[0].memoryLimits[0].limitBytes / 2 ** 30} GiB. The "Memory limits" tab repeats the GPU runs under smaller ones.
+Its times are medians of the runs that finished.
+
+<RelationalBenchmark suite="TPC-DS" logScale benchmark={tpcdsBenchmark} />
+
+#### TPC-DS Parquet layout
+
+`fixture/tpc/describe_layout.py` measured the values below the same way as for TPC-H.
+
+<ParquetLayoutTable columns={layoutColumns(tpcdsDatasets)} />
+
+<details>
+<summary>DataFusion CPU baseline configuration</summary>
+
+The TPC-DS CPU baseline ran DataFusion {tpcdsBenchmark.environment.dataFusionVersion} with these
+[settings](https://datafusion.apache.org/user-guide/configs.html). Settings
+not listed keep their defaults. The TPC-H runs above used 8,192-row batches.
+
+<Table>
+  <thead>
+    <tr><th>DataFusion setting</th><th>Recorded value</th></tr>
+  </thead>
+  <tbody>
+    {Object.entries(tpcdsBenchmark.environment.cpuSettings).map(([setting, value]) => (
+      <tr key={setting}><td><code>{setting}</code></td><td><code>{String(value)}</code></td></tr>
+    ))}
+  </tbody>
+</Table>
+
+</details>
+
+<details>
+<summary>Reproduction and TPC-DS parity verification</summary>
+
+Both paths use release builds with `target-cpu=x86-64-v3`. Both paths read
+the same Parquet files. Each query's {timing.warmups} warm-up
+precedes its {timing.iterations} measured iterations. `wall_ms` of a measured row covers SQL
+planning and execution through result collection, including reads and GPU
+result transfer; `planning_ms` and `execution_ms` split it.
+
+The TPC-H and TPC-DS runs use the server's
+[default source chunk settings](../../reference/server-configuration.mdx#native-settings).
+Statistical aggregates use
+[`gpu_native_tolerant`](../../reference/server-configuration.mdx#native-settings).
+Each query runs as the only attempt, with
+two source lanes, the value of `max_source_reads_in_flight`. The
+[grant](../../design/memory-and-query-lifetime.mdx#device-profiles-and-grants) is the memory limit above. The
+server defaults to two attempts and `source_work_per_attempt = 1`.
+
+The datasets were generated with these recorded commands:
+
+<CodeBlock language="bash">{relationalDatasets.map((dataset) => dataset.generationCommand).join('\n')}</CodeBlock>
+
+[`scripts/dev/relational_benchmarks_driver.py`](https://github.com/algeon-dev/algeon/blob/main/scripts/dev/relational_benchmarks_driver.py)
+measured the numbers in the TPC-H, TPC-DS and server load sections, each
+section from one build. Its module docstring lists the prerequisites, the
+host-facts file and the stage directories.
+
+```bash
+python3 scripts/dev/relational_benchmarks_driver.py \
+  --out-dir target/relational-benchmarks/RUN \
+  --tpch-sf100 "$TPCH_SF100" \
+  --tpch-sf500 "$TPCH_SF500" \
+  --tpcds-sf100 "$TPCDS_SF100" \
+  --tpcds-sf1000 "$TPCDS_SF1000" \
+  --host-facts host-facts.json run-all
+```
+
+`run-all` runs `build`, then `tpch` and `tpch-memory` for each TPC-H dataset,
+`tpcds` and `tpcds-memory` for each TPC-DS dataset, then `server-load` and `website`. Each stage writes `DONE` or `STOP` with
+its reasons. The `website` stage writes the three data files only when the
+worktree stayed clean and the binaries unchanged, every TPC-H row ran on the
+GPU path with matched results and {timing.iterations} samples, every query under a smaller
+memory limit returned a verified result or exceeded that limit, the TPC-DS parity report has no mismatch,
+every measured TPC-DS iteration succeeded or, on the CPU path, reached the memory or time limit
+with the GPU answer verified by DuckDB, `describe_layout` found no difference
+between a manifest and its footers, and no server-load run stopped.
+`website --only tpch` and `website --only tpcds` check the build and the stages
+of that suite alone and write only its data file; both sections were refreshed
+that way.
+
+The `tpcds` stage sets these CPU and GPU settings and runs the parity report
+before the CPU and GPU timing runs:
+
+```bash
+export ALGEON_TPCDS_CPU_TARGET_PARTITIONS=32
+export ALGEON_TPCDS_CPU_BATCH_SIZE=32768
+export ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES=257698037760
+export ALGEON_TPCDS_QUERY_TIMEOUT_SECONDS=600
+export ALGEON_TPCDS_NATIVE_DEVICE_BUDGET_BYTES=68719476736
+export ALGEON_TPCDS_NATIVE_MAX_SOURCE_CHUNK_BYTES=18446744073709551615
+export ALGEON_TPCDS_NATIVE_SOURCE_CHUNK_PLANNING_MODE=parquet_throughput
+export ALGEON_TPCDS_NATIVE_STATISTICAL_AGGREGATE_EXECUTION_MODE=gpu_native_tolerant
+```
+
+Every timed iteration also records a fingerprint of its output. Under a smaller
+memory limit, a query whose fingerprint differs from the `tpcds` stage is
+compared with the CPU path by the parity report under that limit.
+
+`native_tpcds_parity_report` runs each query on both paths in one process, with
+the CPU side on the same partition and batch settings, and compares every value.
+A top-level `ORDER BY` preserves the
+sequence of sorting keys. Rows may exchange positions only within contiguous
+groups equal on every key; unresolved keys retain emitted row order. Queries
+without top-level ordering use multiset comparison, preserving duplicate
+counts. Tie groups require exact key equality. The floating-point columns are
+the GPU variance and standard deviation outputs under `gpu_native_tolerant`.
+
+</details>
 
 ## GPU algorithms
 
@@ -302,322 +596,16 @@ accounts for {merrecSeconds(itemPageRankGraphSeconds)} of it. The aggregated
 edges and the graph stay in device memory between the `GROUP BY` and the
 PageRank call.
 
-## Relational path
+## Server throughput
 
-The TPC-H suite at scale factors 100 and 500 and the TPC-DS suite at scale
-factors 100 and 1000, CPU path against GPU path, on an AWS EC2 **g7e.8xlarge**.
-The TPC-H suite was measured on {tpchBenchmark.environment.measuredAtUtcDate} at revision
-<code>{tpchBenchmark.environment.sourceRevision.slice(0, 9)}</code>. The TPC-DS suite
-was measured on {tpcdsBenchmark.environment.measuredAtUtcDate} at revision
-<code>{tpcdsBenchmark.environment.sourceRevision.slice(0, 9)}</code>.
-These runs are derived from the TPC-H and TPC-DS benchmarks. They are not
-audited TPC results and are not comparable to published TPC results. TPC-H
-and TPC-DS are trademarks of the Transaction Processing Performance Council.
-The query text is the DuckDB rendering of the TPC specifications (MIT), with
-Q11's `FRACTION` substituted as the specification defines it, 0.0001 / SF.
-
-Each query ran {timing.warmups} warm-up and {timing.iterations} measured iterations on each
-path, and the tables and charts report the median measured iteration.
-A measured time starts when the query text is passed to `SessionContext::sql`
-and ends when the last result batch has been collected. It covers SQL parsing,
-logical optimization, physical planning and execution; DataFusion's `dfbench`
-times its TPC-H runs over the same span. Session construction and table
-registration run before the timer starts.
-
-- CPU: Intel Xeon Platinum 8559C, 32 vCPU.
-- Memory: 256 GiB.
-- GPU: NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB.
-- Storage: local NVMe Parquet files. GPU reads use KvikIO compatibility mode
-  with Algeon's default 64 I/O threads, without GPUDirect Storage. CPU reads
-  use DataFusion's Arrow Parquet reader.
-- Both paths ran on this one GPU instance. The ratios compare its {tpchBenchmark.environment.cpuCores} CPU cores with
-  its GPU. They are not price-performance figures, and no CPU instance of the
-  same price was measured.
-- DataFusion: {tpchBenchmark.environment.dataFusionVersion} for TPC-H and
-  {tpcdsBenchmark.environment.dataFusionVersion} for TPC-DS.
-
-Both paths used the OS page cache. These runs did not measure cold storage.
-The GPU cache was disabled (`cache_cap_bytes = 0`), so every iteration read,
-copied and decoded the column pages again.
-
-<details>
-<summary>Page cache residency and session reuse</summary>
-
-Before each run, files from other datasets were evicted. The resident shares
-by bytes were {tpchDatasets.map((dataset) => `${dataset.label} ${residency(dataset.pageCache)}`).join(', ')}
-for TPC-H and
-{tpcdsDatasets.map((dataset) => `${dataset.label} ${residency(dataset.pageCache)}`).join(', ')} for TPC-DS.
-TPC-H SF500 occupied {gib(tpchDataset('sf500').pageCache.totalBytes)} GiB and TPC-DS SF1000
-{gib(tpcdsDatasets.find((dataset) => dataset.id === 'sf1000').pageCache.totalBytes)} GiB on a 256 GiB host that also held the CPU working set.
-
-Every iteration used a new session. TPC-H ran one process per query. TPC-DS
-ran one process per path for all 99 queries.
-
-See [caches along the path](../../design/data-path.mdx#caches).
-
-</details>
-
-### TPC-H
-
-Both SF100 and SF500 used the raw Parquet files from
-[tpchgen-rs](https://github.com/algeon-dev/algeon/blob/main/fixture/tpc-h/generate.py).
-
-<details>
-<summary>File generation and row order</summary>
-
-`generate.py --variant raw` writes one Snappy-compressed file per table.
-`--row-group-bytes` approximates uncompressed size. Rows follow the leading
-primary key (`l_orderkey` or `o_orderkey`), without a date sort.
-`fixture/tpc/describe_layout.py` rejects optional columns because the TPC-H
-schema requires every field.
-
-</details>
-
-The benchmark compares the measured CPU and GPU outputs of each query value
-by value, with the ordering rules of the TPC-DS check below.
-Floating-point columns accept an absolute and relative error of
-<code>{String(tpchBenchmark.config.parity.floatToleranceAbsolute)}</code>;
-every other column must match exactly. The table counts the queries that ran
-on the GPU path and the queries whose output matched the CPU path.
-
-<Table>
-  <thead>
-    <tr>
-      <th>Dataset</th><th>CPU</th><th>GPU</th><th>Geometric mean</th><th>Total time ratio</th>
-      <th>Planning share, CPU</th><th>Planning share, GPU</th>
-      <th>Queries on GPU path</th><th>Results matched</th>
-    </tr>
-  </thead>
-  <tbody>
-    {tpchDatasets.map((dataset) => (
-      <tr key={dataset.id}>
-        <td>{dataset.label}</td>
-        <td>{seconds(dataset.summary.cpuTotalMs)}</td>
-        <td>{seconds(dataset.summary.gpuTotalMs)}</td>
-        <td>{geometricMean(dataset.rows)}</td>
-        <td>{totalRatio(dataset.summary)}</td>
-        <td>{percent(dataset.summary.cpuPlanningShare)}</td>
-        <td>{percent(dataset.summary.gpuPlanningShare)}</td>
-        <td>{dataset.summary.nativeQueryCount} of {dataset.summary.queryCount}</td>
-        <td>{dataset.summary.parityMatchedCount} of {dataset.summary.queryCount}</td>
-      </tr>
-    ))}
-  </tbody>
-</Table>
-
-Times sum the median time of each query, planning included. The geometric mean
-is taken over the CPU / GPU ratio of each query, so every query counts equally.
-The total time ratio divides the summed times, so long queries dominate it. The
-planning share is the summed planning time divided by the summed time.
-
-Each GPU query ran alone under a [memory limit](../../design/memory-and-query-lifetime.mdx#device-profiles-and-grants)
-of {tpchDatasets[0].memoryLimits[0].limitBytes / 2 ** 30} GiB. The "Memory limits" tab repeats the
-GPU runs under that limit and smaller ones. A smaller limit means smaller source chunks and more join partitions, and
-some queries read a table twice instead of holding one scan for both uses. The
-server's default gives each of its two active queries about half of the GPU.
-
-<RelationalBenchmark suite="TPC-H" benchmark={tpchBenchmark} />
-
-#### TPC-H Parquet layout
-
-The values below were measured from the file footers, offset indexes and page
-headers by `fixture/tpc/describe_layout.py`, which also checks them against
-each directory's `_generation.json`.
-
-<ParquetLayoutTable columns={layoutColumns(tpchDatasets)} />
-
-No dataset is partitioned. Each table is one Parquet file in one directory,
-with no Hive partition keys. tpchgen sets no dictionary option and parquet-rs
-applies its default; the table counts the column chunks that carry a
-dictionary page.
-
-### TPC-DS
-
-The TPC-DS files also come from
-[tpchgen-rs](https://github.com/algeon-dev/algeon/blob/main/fixture/tpc-ds/generate.py)
-as written, one Snappy-compressed file per table in generation order.
-
-`native_tpcds_parity_report` compares the CPU and GPU results of each query
-value by value under the settings of the timed runs. Floating-point columns
-accept an absolute and relative error of
-<code>{String(tpcdsBenchmark.config.parity.floatToleranceAbsolute)}</code>;
-every other column must match exactly.
-
-<Table>
-  <thead>
-    <tr>
-      <th>Dataset</th><th>CPU</th><th>GPU</th><th>Geometric mean</th><th>Total time ratio</th>
-      <th>Planning share, CPU</th><th>Planning share, GPU</th>
-      <th>Queries on GPU path</th><th>Results matched</th>
-    </tr>
-  </thead>
-  <tbody>
-    {tpcdsDatasets.map((dataset) => (
-      <tr key={dataset.id}>
-        <td>{dataset.label}</td>
-        <td>{seconds(dataset.summary.cpuTotalMs)}</td>
-        <td>{seconds(dataset.summary.gpuTotalMs)}</td>
-        <td>{geometricMean(dataset.rows)}</td>
-        <td>{totalRatio(dataset.summary)}</td>
-        <td>{percent(dataset.summary.cpuPlanningShare)}</td>
-        <td>{percent(dataset.summary.gpuPlanningShare)}</td>
-        <td>{dataset.summary.nativeQueryCount} of {dataset.summary.queryCount}</td>
-        <td>{dataset.summary.parityMatchedCount} of {dataset.summary.queryCount}</td>
-      </tr>
-    ))}
-  </tbody>
-</Table>
-
-<ul>
-  {tpcdsNotes.map((note) => (
-    <li key={note.id}>
-      {note.label}: {note.longest.queryId} accounts for {percent(note.longest.cpuMs / note.cpuTotalMs)} of the CPU total. The
-      other {note.queryCount - 1} queries took {seconds(note.otherCpuMs)} on the CPU and {seconds(note.otherGpuMs)} on the
-      GPU, a ratio of {(note.otherCpuMs / note.otherGpuMs).toFixed(2)}×. GPU execution was faster
-      for {note.queryCount - note.cpuLeads.length} queries.{note.cpuLeads.length > 0
-        ? ` The largest absolute CPU lead was ${note.cpuLeads[0].queryId} (${(note.cpuLeads[0].cpuMs / 1000).toFixed(2)} s CPU, ${(note.cpuLeads[0].gpuMs / 1000).toFixed(2)} s GPU).`
-        : ''}
-    </li>
-  ))}
-</ul>
-
-The fact tables are not sorted by date, so date predicates skip few row groups.
-Sorting them by date and item shortens many of the CPU runs and some of the GPU
-runs, which changes these ratios.
-
-The CPU sessions had a memory limit of {tpcdsBenchmark.config.cpuMemoryLimitBytes / 2 ** 30} GiB. A query on
-either path was stopped after {tpcdsBenchmark.config.queryTimeoutSeconds / 60} minutes and not run again.
-
-{tpcdsCpuFailures.length > 0 && (
-  <ul>
-    {tpcdsCpuFailures.map(({label, row}) => (
-      <li key={`${label} ${row.queryId}`}>
-        {label} {row.queryId} {row.cpuFailureCode === 'query_timeout' ? 'reached the time limit' : 'ran out of memory, because DataFusion\'s hash joins do not spill to disk'}.
-        It took {(row.gpuMs / 1000).toFixed(2)} s on the GPU.
-      </li>
-    ))}
-  </ul>
-)}
-
-The totals and ratios leave out these queries. DuckDB verified their GPU results.
-
-Each GPU query ran alone under the memory limit of the TPC-H runs,
-{tpcdsDatasets[0].memoryLimits[0].limitBytes / 2 ** 30} GiB. The "Memory limits" tab repeats the GPU runs under smaller ones.
-Its times are medians of the runs that finished.
-
-<RelationalBenchmark suite="TPC-DS" logScale benchmark={tpcdsBenchmark} />
-
-#### TPC-DS Parquet layout
-
-`fixture/tpc/describe_layout.py` measured the values below the same way as for TPC-H.
-
-<ParquetLayoutTable columns={layoutColumns(tpcdsDatasets)} />
-
-<details>
-<summary>DataFusion CPU baseline configuration</summary>
-
-The TPC-DS CPU baseline ran DataFusion {tpcdsBenchmark.environment.dataFusionVersion} with these
-[settings](https://datafusion.apache.org/user-guide/configs.html). Settings
-not listed keep their defaults. The TPC-H runs above used 8,192-row batches.
-
-<Table>
-  <thead>
-    <tr><th>DataFusion setting</th><th>Recorded value</th></tr>
-  </thead>
-  <tbody>
-    {Object.entries(tpcdsBenchmark.environment.cpuSettings).map(([setting, value]) => (
-      <tr key={setting}><td><code>{setting}</code></td><td><code>{String(value)}</code></td></tr>
-    ))}
-  </tbody>
-</Table>
-
-</details>
-
-<details>
-<summary>Reproduction and TPC-DS parity verification</summary>
-
-Both paths use release builds with `target-cpu=x86-64-v3`. Both paths read
-the same Parquet files. Each query's {timing.warmups} warm-up
-precedes its {timing.iterations} measured iterations. `wall_ms` of a measured row covers SQL
-planning and execution through result collection, including reads and GPU
-result transfer; `planning_ms` and `execution_ms` split it.
-
-The TPC-H and TPC-DS runs use the server's
-[default source chunk settings](../../reference/server-configuration.mdx#native-settings).
-Statistical aggregates use
-[`gpu_native_tolerant`](../../reference/server-configuration.mdx#native-settings).
-Each query runs as the only attempt, with
-two source lanes, the value of `max_source_reads_in_flight`. The
-[grant](../../design/memory-and-query-lifetime.mdx#device-profiles-and-grants) is the memory limit above. The
-server defaults to two attempts and `source_work_per_attempt = 1`.
-
-The datasets were generated with these recorded commands:
-
-<CodeBlock language="bash">{[...tpchDatasets, ...tpcdsDatasets].map((dataset) => dataset.generationCommand).join('\n')}</CodeBlock>
-
-[`scripts/dev/relational_benchmarks_driver.py`](https://github.com/algeon-dev/algeon/blob/main/scripts/dev/relational_benchmarks_driver.py)
-measured the numbers in the TPC-H, TPC-DS and server load sections, each
-section from one build. Its module docstring lists the prerequisites, the
-host-facts file and the stage directories.
-
-```bash
-python3 scripts/dev/relational_benchmarks_driver.py \
-  --out-dir target/relational-benchmarks/RUN \
-  --tpch-sf100 "$TPCH_SF100" \
-  --tpch-sf500 "$TPCH_SF500" \
-  --tpcds-sf100 "$TPCDS_SF100" \
-  --tpcds-sf1000 "$TPCDS_SF1000" \
-  --host-facts host-facts.json run-all
-```
-
-`run-all` runs `build`, then `tpch` and `tpch-memory` for each TPC-H dataset,
-`tpcds` and `tpcds-memory` for each TPC-DS dataset, then `server-load` and `website`. Each stage writes `DONE` or `STOP` with
-its reasons. The `website` stage writes the three data files only when the
-worktree stayed clean and the binaries unchanged, every TPC-H row ran on the
-GPU path with matched results and {timing.iterations} samples, every query under a smaller
-memory limit returned a verified result or exceeded that limit, the TPC-DS parity report has no mismatch,
-every measured TPC-DS iteration succeeded or, on the CPU path, reached the memory or time limit
-with the GPU answer verified by DuckDB, `describe_layout` found no difference
-between a manifest and its footers, and no server-load run stopped.
-`website --only tpch` and `website --only tpcds` check the build and the stages
-of that suite alone and write only its data file; both sections were refreshed
-that way.
-
-The `tpcds` stage sets these CPU and GPU settings and runs the parity report
-before the CPU and GPU timing runs:
-
-```bash
-export ALGEON_TPCDS_CPU_TARGET_PARTITIONS=32
-export ALGEON_TPCDS_CPU_BATCH_SIZE=32768
-export ALGEON_TPCDS_CPU_MEMORY_LIMIT_BYTES=257698037760
-export ALGEON_TPCDS_QUERY_TIMEOUT_SECONDS=600
-export ALGEON_TPCDS_NATIVE_DEVICE_BUDGET_BYTES=68719476736
-export ALGEON_TPCDS_NATIVE_MAX_SOURCE_CHUNK_BYTES=18446744073709551615
-export ALGEON_TPCDS_NATIVE_SOURCE_CHUNK_PLANNING_MODE=parquet_throughput
-export ALGEON_TPCDS_NATIVE_STATISTICAL_AGGREGATE_EXECUTION_MODE=gpu_native_tolerant
-```
-
-Every timed iteration also records a fingerprint of its output. Under a smaller
-memory limit, a query whose fingerprint differs from the `tpcds` stage is
-compared with the CPU path by the parity report under that limit.
-
-`native_tpcds_parity_report` runs each query on both paths in one process, with
-the CPU side on the same partition and batch settings, and compares every value.
-A top-level `ORDER BY` preserves the
-sequence of sorting keys. Rows may exchange positions only within contiguous
-groups equal on every key; unresolved keys retain emitted row order. Queries
-without top-level ordering use multiset comparison, preserving duplicate
-counts. Tie groups require exact key equality. The floating-point columns are
-the GPU variance and standard deviation outputs under `gpu_native_tolerant`.
-
-</details>
+The throughput and overload tests ran on {serverLoadBenchmark.environment.measuredDate}
+at revision <code>{serverLoadBenchmark.environment.sourceRevision.slice(0, 9)}</code>.
 
 ### Concurrent TPC-H streams through Algeon server
 
-The runs above time one query at a time inside a benchmark process. In this
-run, 1 to 16 concurrent Flight SQL clients ran the 22 TPC-H SF100 queries
-against `Algeon server` on the same g7e.8xlarge. Each client ran one stream: the 22
-queries in its own seeded order, twice, with the first pass as warm-up. The
+On one g7e.8xlarge, 1 to 16 concurrent Flight SQL clients ran the 22 TPC-H SF100
+queries against Algeon server. Each client ran the queries twice in its own
+seeded order, with the first pass as warm-up. The
 GPU server ran every query in `native_required` mode. The CPU path is the same
 binary with `execution_mode = "functions_only"`, which plans every query
 through DataFusion on the CPU. Queries that call GPU UDTFs go through the same
@@ -685,9 +673,7 @@ reported no active queries and no remaining memory grants.
   client to {serverLoadBenchmark.environment.clientCpuThreads} vCPUs and the
   server to the other {serverLoadBenchmark.environment.serverCpuThreads}. The
   Parquet files were fully resident in the page cache before each run.
-- The runs were measured on {serverLoadBenchmark.environment.measuredDate} at
-  revision <code>{serverLoadBenchmark.environment.sourceRevision.slice(0, 9)}</code>.
-  The server runs a release build configured by
+- The server runs a release build configured by
   [`tpch-sf100-server.toml`](https://github.com/algeon-dev/algeon/blob/main/crates/tools/fixtures/stress/tpch-sf100-server.toml),
   which sets only `native_required` and the table registrations. The run's
   copy registers the files of the TPC-H SF100 dataset above. A=1 and A=3

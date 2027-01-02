@@ -5,9 +5,11 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     fs::File,
+    panic::resume_unwind,
     path::{Path, PathBuf},
-    sync::{Arc, Barrier, Mutex, MutexGuard},
+    sync::{Arc, Barrier, Condvar, Mutex, MutexGuard, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -16,57 +18,88 @@ use arrow::{
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
-use cudf::testing::{event::EventSynchronizeFault, memory::PhysicalAllocationFault, stream::StreamSynchronizeBlock};
+use cudf::{
+    DataFrame, Runtime, Series,
+    testing::{
+        device_copy::device_to_device_copy_count_for_test,
+        event::{EventSynchronizeFault, event_synchronize_count_for_test, reset_event_observation_for_test},
+        memory::PhysicalAllocationFault,
+        stream::StreamSynchronizeBlock,
+        stream_gate::HeldStream,
+        stream_submissions::{self, StreamSubmission, StreamSubmissionKind},
+    },
+};
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 use query_planning::{
     admission::{AttemptCapabilityEvidence, admit},
+    capability::JoinStrategy,
     chunk::{SourceChunk, SourceChunkBatch, plan_source_chunk_batches},
-    error::{QueryErrorCode, Result},
+    error::{QueryError, QueryErrorCode, Result},
     execution_contracts::SourceChunkPlanningMode,
     expr::{AggregateExpr, AggregateFunction, AggregateSpec, BinaryOp, ColumnRef, Expr, LimitSpec, LiteralValue},
     mode::StatisticalAggregateExecutionMode,
     pipeline::{CompiledPipeline, PipelineTaskKind, ResidentDataForm},
     plan::{
-        FilterNode, JoinKey, JoinOutputColumn, JoinSide, JoinSpec, JoinType, ProjectionOutput, QueryPlan,
-        QueryPlanBuilder,
+        FilterNode, JoinKey, JoinNode, JoinOutputColumn, JoinSide, JoinSpec, JoinType, NodeId, ProjectionOutput,
+        QueryPlan, QueryPlanBuilder,
     },
     policy::PlanningPolicy,
-    source::{LiteralBatchSource, LocalParquetFile, LocalParquetSource, SourceNode},
+    source::{GpuResidentSource, LiteralBatchSource, LocalParquetFile, LocalParquetSource, SourceNode},
 };
 use query_runtime::{
     attempt::{AttemptOwner, BeginAttemptRequest},
     metrics::QueryMetrics,
+    native_error::cudf_query_error,
     observability::{
         AttemptCleanupDisposition, AttemptDisposition, AttemptOutcome, AttemptQueryId, PlanExecutionId,
         RuntimeObservationConfig, RuntimeObservationOwner, RuntimeObservationPayload, RuntimePlanExecutionLifecycle,
         RuntimeTaskId, RuntimeTimelineEvent, RuntimeWorkerId, StreamLeaseLifecycleState,
     },
     runtime::{
-        AdmittedQueryContext, ExecutionCancellation, ExecutionContext, GpuBackendConfig, GpuBackendCore,
-        GpuBackendDeviceConfig, GpuBackendDeviceInstallationBounds, GpuBackendDeviceProfile, GpuExecutionJobKind,
-        GpuMemoryOwnership, QueryAdmissionRequest, QueryExecutionConfig, QueryHandle, QueueBounds,
-        resident::GpuResidentInputMap,
+        AdmittedQueryContext, AttemptBatchUsage, ExecutionCancellation, ExecutionContext, GpuBackendConfig,
+        GpuBackendCore, GpuBackendDeviceConfig, GpuBackendDeviceInstallationBounds, GpuBackendDeviceProfile,
+        GpuBackendSession, GpuExecutionJobKind, GpuMemoryOwnership, NextUse, PoolBlockingWork, QueryAdmissionRequest,
+        QueryExecutionConfig, QueryHandle, QueueBounds, Spare,
+        resident::{GpuResidentInputMap, GpuResultHandle},
     },
 };
 use tokio::runtime::Builder as TokioRuntimeBuilder;
 
-use super::{AggregateLaneDispatch, LaneDispatchSupport, run_resident_lane_borrow};
+use super::{
+    AggregateLaneDispatch, LaneDispatchSupport, LaneHandoff, LaneOutput, SharedReadWork, SharedReads,
+    run_resident_lane_borrow,
+};
 use crate::{
     exec::{
         ExecutionMetrics, QueryExecutionRequest, admit_query_plan,
         bounded::{
-            BoundedExecutionAttempt,
-            compiled::{CompiledGpuTaskExecutor, CompiledPipelineScheduler},
+            BoundedExecutionAttempt, BoundedJoinBuildInputStream, BoundedJoinBuildStreamOutcome, GpuDataFrame,
+            JoinBuildInputMode, JoinOutputConsumer, ResidentGpuFrame,
+            compiled::{CompiledGpuTaskExecutor, CompiledPipelineScheduler, ResidentFrameStreamPayload},
+            consume_bounded_join_build_input_stream, execute_bounded_compiled_join_build_from_resident_frame,
+            execute_bounded_compiled_join_materialize, execute_bounded_compiled_join_probe_from_frame_stream,
+            execute_bounded_gpu_resident_source,
         },
         execute_query_plan, materialize_gpu_result_to_host,
         output::QueryOutput,
+        retry::run_step,
     },
     rapids_backend::rapids_analysis_context,
 };
 
-static LANE_BACKEND: Mutex<Option<GpuBackendCore>> = Mutex::new(None);
+/// What a lane backend is built for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LaneBackendShape {
+    lanes: usize,
+    /// Host memory the stored batches of one attempt may take. Zero keeps them on the device.
+    host_spill_limit_bytes: u64,
+}
 
-fn build_lane_backend() -> Result<GpuBackendCore> {
+/// The installed backend with the shape it was built for.
+static LANE_BACKEND: Mutex<Option<(LaneBackendShape, GpuBackendCore)>> = Mutex::new(None);
+
+fn build_lane_backend(shape: LaneBackendShape) -> Result<GpuBackendCore> {
+    let LaneBackendShape { lanes, host_spill_limit_bytes } = shape;
     let policy = QueryExecutionConfig {
         max_source_chunk_bytes: 1024 * 1024,
         max_row_groups_per_chunk: 1,
@@ -76,14 +109,15 @@ fn build_lane_backend() -> Result<GpuBackendCore> {
         source_chunk_planning_mode: SourceChunkPlanningMode::Conservative,
         ..QueryExecutionConfig::default()
     };
-    // Two forks per attempt back two execution lanes; two execution workers,
-    // beside the worker reserved for lifecycle jobs, let both lanes run at once,
-    // each on its own worker.
+    // One fork per lane backs that many execution lanes; one execution worker
+    // per lane, beside the worker reserved for lifecycle jobs, lets all lanes
+    // run at once, each on its own worker.
     let device = GpuBackendDeviceConfig::new(
         GpuBackendDeviceProfile::new(0)
             .with_max_active_attempts(1)
-            .with_installation_bounds(GpuBackendDeviceInstallationBounds::new(4, 3, 2))
-            .with_source_work_per_attempt(2),
+            .with_installation_bounds(GpuBackendDeviceInstallationBounds::new(lanes + 2, lanes + 1, 2))
+            .with_source_work_per_attempt(lanes)
+            .with_host_spill_limit_bytes(host_spill_limit_bytes),
         GpuMemoryOwnership::WholeDeviceExclusive,
     );
     GpuBackendCore::new(
@@ -91,21 +125,38 @@ fn build_lane_backend() -> Result<GpuBackendCore> {
     )
 }
 
-fn ensure_lane_backend(backend: &mut Option<GpuBackendCore>) -> Result<()> {
-    if backend.is_none() {
-        *backend = Some(build_lane_backend()?);
+fn ensure_lane_backend(
+    backend: &mut Option<(LaneBackendShape, GpuBackendCore)>,
+    shape: LaneBackendShape,
+) -> Result<&GpuBackendCore> {
+    if let Some((_, previous)) = backend.take_if(|(installed, _)| *installed != shape) {
+        // A backend owns the whole device until its close completes, and a
+        // drop only signals that close.
+        previous.close_and_wait(Duration::from_secs(30))?;
     }
-    Ok(())
+    if backend.is_none() {
+        *backend = Some((shape, build_lane_backend(shape)?));
+    }
+    Ok(&backend.as_ref().expect("lane backend is installed").1)
 }
 
 struct LaneBackendGuard {
-    backend: RefCell<MutexGuard<'static, Option<GpuBackendCore>>>,
+    backend: RefCell<MutexGuard<'static, Option<(LaneBackendShape, GpuBackendCore)>>>,
+    shape: LaneBackendShape,
 }
 
 impl LaneBackendGuard {
     fn acquire() -> Result<Self> {
+        Self::acquire_with_lanes(2)
+    }
+
+    fn acquire_with_lanes(lanes: usize) -> Result<Self> {
+        Self::acquire_with_shape(LaneBackendShape { lanes, host_spill_limit_bytes: 0 })
+    }
+
+    fn acquire_with_shape(shape: LaneBackendShape) -> Result<Self> {
         let backend = LANE_BACKEND.lock().expect("lane backend lock is not poisoned");
-        Ok(Self { backend: RefCell::new(backend) })
+        Ok(Self { backend: RefCell::new(backend), shape })
     }
 
     fn admit(&self, plan: &QueryPlan, cap_bytes: Option<u64>) -> Result<LaneTestContext> {
@@ -123,16 +174,12 @@ impl LaneBackendGuard {
         admit_query_plan(plan, StatisticalAggregateExecutionMode::default(), PlanningPolicy::default())?;
         let evidence = AttemptCapabilityEvidence::for_query_plan(plan);
         let mut backend = self.backend.borrow_mut();
-        ensure_lane_backend(&mut backend)?;
+        let backend = ensure_lane_backend(&mut backend, self.shape)?;
         let mut request = QueryAdmissionRequest::test_attempt().with_query_plan_capability_evidence(evidence);
         if let Some(cap) = cap_bytes {
             request = request.with_query_cap_bytes(cap);
         }
-        let handle = backend
-            .as_ref()
-            .expect("lane backend is installed")
-            .session_capability()
-            .admit_query_with_request(request)?;
+        let handle = backend.session_capability().admit_query_with_request(request)?;
         let context = handle.acquire_context_with_cancellation(cancellation)?;
         Ok(LaneTestContext { context, _handle: handle, _attempt: None })
     }
@@ -143,8 +190,7 @@ impl LaneBackendGuard {
         admit_query_plan(plan, StatisticalAggregateExecutionMode::default(), PlanningPolicy::default())?;
         let evidence = AttemptCapabilityEvidence::for_query_plan(plan);
         let mut backend = self.backend.borrow_mut();
-        ensure_lane_backend(&mut backend)?;
-        let session = backend.as_ref().expect("lane backend is installed").session_capability();
+        let session = ensure_lane_backend(&mut backend, self.shape)?.session_capability();
         let attempt = session
             .begin_attempt(BeginAttemptRequest {
                 query_id: Some(AttemptQueryId::new(query_id)?),
@@ -2133,4 +2179,1259 @@ fn join_leaf_read_ahead_released_by_a_retry_waits_for_its_consumer_to_resume() {
     read_ahead.resume();
     assert!(take(1, 2).is_none());
     assert_eq!(started_and_abandoned(), (3, 3), "a read-ahead its owner released stays stopped");
+}
+
+const WINDOW_LANES: usize = 4;
+/// Bounds every wait of the window tests, so a scheduling regression fails the
+/// test and does not hang it.
+const WINDOW_WAIT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowEvent {
+    /// The coordinator asked for the next chunk.
+    Pulled,
+    /// A chunk's work entered on the lane stream with this identity.
+    Started { ordinal: usize, stream: usize },
+    /// The test lets the chunk's work continue.
+    Released(usize),
+    /// The chunk's work left its closure, by return or by panic.
+    Finished(usize),
+    /// The coordinator joined the chunk's job and holds its output.
+    Joined(usize),
+    /// `commit` was called with the output that holds this ordinal.
+    Committed(usize),
+    /// The chunk's output was dropped, committed or not.
+    OutputDropped(usize),
+    /// The jobs that saturated the pool may return.
+    SaturationReleased,
+}
+
+/// Ordered record of one window's events. The coordinator, the lanes and the
+/// controlling thread append to it and wait on it.
+#[derive(Default)]
+struct WindowLog {
+    events: Mutex<Vec<WindowEvent>>,
+    changed: Condvar,
+}
+
+impl WindowLog {
+    fn record(&self, event: WindowEvent) {
+        self.events.lock().expect("window log lock is not poisoned").push(event);
+        self.changed.notify_all();
+    }
+
+    fn snapshot(&self) -> Vec<WindowEvent> {
+        self.events.lock().expect("window log lock is not poisoned").clone()
+    }
+
+    #[track_caller]
+    fn wait_until(&self, expectation: &str, reached: impl Fn(&[WindowEvent]) -> bool) {
+        let events = self.events.lock().expect("window log lock is not poisoned");
+        let (events, timeout) = self
+            .changed
+            .wait_timeout_while(events, WINDOW_WAIT, |events| !reached(events))
+            .expect("window log lock is not poisoned");
+        let seen = events.clone();
+        // A panic while the guard is held would poison the log for the lanes
+        // and the coordinator, which still have to drain.
+        drop(events);
+        assert!(!timeout.timed_out(), "timed out waiting until {expectation}; events: {seen:?}");
+    }
+
+    #[track_caller]
+    fn wait_for(&self, event: WindowEvent) {
+        self.wait_until(&format!("{event:?} is recorded"), |events| events.contains(&event));
+    }
+
+    #[track_caller]
+    fn wait_for_starts(&self, ordinals: &[usize]) {
+        self.wait_until(&format!("chunks {ordinals:?} started"), |events| {
+            let started = started_chunks(events);
+            ordinals.iter().all(|ordinal| started.iter().any(|(chunk, _)| chunk == ordinal))
+        });
+    }
+}
+
+/// Records `event` when dropped, including during an unwind.
+struct RecordOnDrop {
+    log: Arc<WindowLog>,
+    event: WindowEvent,
+}
+
+impl Drop for RecordOnDrop {
+    fn drop(&mut self) {
+        self.log.record(self.event);
+    }
+}
+
+/// A one-row frame that holds its chunk's ordinal. The frame is declared first
+/// so that its buffers are released before the drop is recorded.
+struct WindowOutput {
+    frame: GpuDataFrame,
+    _dropped: RecordOnDrop,
+}
+
+impl LaneOutput for WindowOutput {
+    fn move_to_coordinator(self, handoff: &LaneHandoff<'_>) -> Result<Self> {
+        Ok(Self { frame: handoff.frame(self.frame)?, _dropped: self._dropped })
+    }
+}
+
+/// Started chunks with their lane stream, in start order.
+fn started_chunks(events: &[WindowEvent]) -> Vec<(usize, usize)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            WindowEvent::Started { ordinal, stream } => Some((*ordinal, *stream)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn committed_chunks(events: &[WindowEvent]) -> Vec<usize> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            WindowEvent::Committed(ordinal) => Some(*ordinal),
+            _ => None,
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoordinatedFault {
+    None,
+    /// `commit` of chunk 0 returns an error.
+    FailFirstCommit,
+    /// The work of chunk 0 panics once released.
+    PanicInFirstChunk,
+    /// The pool's execution class is full when chunk 4 is submitted.
+    SaturatePoolBeforeFifthChunk,
+}
+
+/// Fills the execution class of lane jobs with jobs that wait until `log` records
+/// `SaturationReleased`, so the next submission is refused.
+fn saturate_execution_class(context: &ExecutionContext, log: &Arc<WindowLog>) -> Result<Vec<PoolBlockingWork<()>>> {
+    let pool = context.gpu_executor()?;
+    let mut jobs = Vec::new();
+    loop {
+        let job_log = Arc::clone(log);
+        match pool.submit_blocking(GpuExecutionJobKind::AttemptWork, context.runtime_observation().clone(), move || {
+            job_log.wait_for(WindowEvent::SaturationReleased)
+        }) {
+            Ok(job) => jobs.push(job),
+            Err(_) => return Ok(jobs),
+        }
+        assert!(jobs.len() <= WINDOW_LANES, "the execution class is bounded");
+    }
+}
+
+/// Runs six chunks through a four-lane window. Each chunk blocks on its lane
+/// until `control`, on its own thread, records its release. Returns the result
+/// with the events recorded up to the moment `execute_work` returned.
+fn run_four_lane_window(
+    context: &ExecutionContext,
+    fault: CoordinatedFault,
+    control: impl FnOnce(&WindowLog) + Send,
+) -> (Result<()>, Vec<WindowEvent>) {
+    let route = context.attempt_stream_provider_route().expect("admitted context carries a fork route");
+    assert_eq!(route.lane_capacity(), WINDOW_LANES, "these tests hold four lanes at once");
+
+    let metrics = ExecutionMetrics::detached("lane-window");
+    let log = Arc::new(WindowLog::default());
+    let mut saturating_jobs = Vec::new();
+    let (result, events) = std::thread::scope(|scope| {
+        let control_log = Arc::clone(&log);
+        scope.spawn(move || control(&control_log));
+
+        let mut execution = BoundedExecutionAttempt::new(context, context.device_budget_bytes(), &metrics);
+        let coordinator =
+            (context.runtime().expect("the attempt is open").stream().identity(), std::thread::current().id());
+        stream_submissions::start();
+        let result = AggregateLaneDispatch::with_available_lanes(&mut execution, |dispatch, execution| {
+            let joined_log = Arc::clone(&log);
+            let dispatch = dispatch
+                .clone()
+                .with_joined_observer(Arc::new(move |ordinal| joined_log.record(WindowEvent::Joined(ordinal))));
+            let work_log = Arc::clone(&log);
+            let mut next_ordinal = 0;
+            // Every chunk slices its row out of this frame, which stays on the
+            // coordinator's stream.
+            let parent = execution
+                .context()
+                .runtime()?
+                .series(&[0_i64, 1, 2, 3, 4, 5])
+                .and_then(|series| DataFrame::from_series([("ordinal", series)]))
+                .map(GpuDataFrame::new)
+                .map_err(|error| {
+                    cudf_query_error("query_engine.test.lane_window", "failed to build the parent frame", error)
+                })?;
+            let reads = SharedReads::publish(execution, |publication| publication.frame(parent.frame()))?;
+            let lane_parent = parent;
+            dispatch.execute_work(
+                execution,
+                &mut next_ordinal,
+                |next_ordinal, execution| {
+                    log.record(WindowEvent::Pulled);
+                    let ordinal = *next_ordinal;
+                    if ordinal == 6 {
+                        return Ok(None);
+                    }
+                    *next_ordinal += 1;
+                    if fault == CoordinatedFault::SaturatePoolBeforeFifthChunk && ordinal == 4 {
+                        saturating_jobs = saturate_execution_class(execution.context(), &log)?;
+                    }
+                    Ok(Some(reads.with(ordinal)))
+                },
+                move |execution, chunk: SharedReadWork<usize>| {
+                    let ordinal = chunk.work;
+                    let runtime = execution.context().runtime()?;
+                    work_log.record(WindowEvent::Started { ordinal, stream: runtime.stream().identity() });
+                    let _finished = RecordOnDrop { log: Arc::clone(&work_log), event: WindowEvent::Finished(ordinal) };
+                    // The read is queued before the chunk blocks, so a chunk
+                    // that fails or is discarded has already read the parent.
+                    let frame = lane_parent.frame().on(runtime.exec()).slice(ordinal, 1).map_err(|error| {
+                        cudf_query_error("query_engine.test.lane_window", "failed to slice the parent frame", error)
+                    })?;
+                    work_log.wait_for(WindowEvent::Released(ordinal));
+                    if fault == CoordinatedFault::PanicInFirstChunk && ordinal == 0 {
+                        panic!("injected lane panic");
+                    }
+                    Ok(WindowOutput {
+                        frame: GpuDataFrame::new(frame),
+                        _dropped: RecordOnDrop {
+                            log: Arc::clone(&work_log),
+                            event: WindowEvent::OutputDropped(ordinal),
+                        },
+                    })
+                },
+                |_, execution, output| {
+                    let coordinator = execution.context().runtime()?;
+                    let frame = output.frame.frame();
+                    assert!(frame.uses_stream(coordinator.stream()), "a committed frame is on the coordinator stream");
+                    let values =
+                        frame.series("ordinal").and_then(|series| series.to_vec_strict::<i64>()).map_err(|error| {
+                            cudf_query_error("query_engine.test.lane_window", "failed to read the chunk frame", error)
+                        })?;
+                    let [ordinal] = values[..] else { panic!("a chunk frame holds one row, got {values:?}") };
+                    log.record(WindowEvent::Committed(ordinal as usize));
+                    if fault == CoordinatedFault::FailFirstCommit && ordinal == 0 {
+                        return Err(QueryError::new(
+                            QueryErrorCode::Internal,
+                            "query_engine.test.injected_commit_failure",
+                            "injected commit failure",
+                        ));
+                    }
+                    Ok(())
+                },
+            )
+        });
+        let submissions = stream_submissions::finish();
+        let foreign = submissions
+            .iter()
+            .filter(|entry| entry.stream == coordinator.0 && entry.thread != coordinator.1)
+            .collect::<Vec<_>>();
+        assert!(foreign.is_empty(), "a lane submitted to the coordinator's stream: {foreign:?}");
+        let publications = submissions
+            .iter()
+            .filter(|entry| entry.stream == coordinator.0 && entry.kind == StreamSubmissionKind::Publish)
+            .count();
+        assert_eq!(publications, 1, "the chunks read one publication of the parent");
+        (result, log.snapshot())
+    });
+    log.record(WindowEvent::SaturationReleased);
+    for job in saturating_jobs {
+        job.join().expect("a saturating job returns once released");
+    }
+
+    let coordinator = context.runtime().expect("the attempt is still open").stream().identity();
+    let started = started_chunks(&events);
+    assert!(started.iter().all(|(_, stream)| *stream != coordinator), "lanes run beside the coordinator stream");
+    let mut started_ordinals = started.iter().map(|(ordinal, _)| *ordinal).collect::<Vec<_>>();
+    started_ordinals.sort_unstable();
+    let mut finished_ordinals = events
+        .iter()
+        .filter_map(|event| match event {
+            WindowEvent::Finished(ordinal) => Some(*ordinal),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    finished_ordinals.sort_unstable();
+    assert_eq!(started_ordinals, finished_ordinals, "every started job is joined before the window returns");
+    // The coordinator submits to a lane's stream when it takes the lane's
+    // output, or frees it. Until then the lane takes no new work.
+    let mut last_on_stream = HashMap::new();
+    for (position, event) in events.iter().enumerate() {
+        let WindowEvent::Started { ordinal, stream } = event else { continue };
+        if let Some(earlier) = last_on_stream.insert(*stream, *ordinal) {
+            let settled = events[..position].iter().any(|event| {
+                *event == WindowEvent::Committed(earlier) || *event == WindowEvent::OutputDropped(earlier)
+            });
+            assert!(
+                settled,
+                "chunk {ordinal} started on the lane of chunk {earlier}, whose output the coordinator still held"
+            );
+        }
+    }
+    (result, events)
+}
+
+fn stream_of(started: &[(usize, usize)], ordinal: usize) -> usize {
+    started.iter().find(|(chunk, _)| *chunk == ordinal).expect("the chunk started").1
+}
+
+/// A lane whose output waits for a smaller ordinal takes no new work until
+/// that output commits. Chunks 1 and 3 finish first and wait for chunk 0. Once
+/// 0 and 1 commit, chunks 4 and 5 must run on those two lanes: chunk 3 still
+/// waits for chunk 2, and the coordinator has yet to submit to its stream.
+#[test]
+fn a_lane_takes_new_work_only_after_its_output_commits() {
+    let backend = LaneBackendGuard::acquire_with_lanes(WINDOW_LANES).expect("lane backend lock acquires");
+    let admitted = backend.admit(&literal_union_plan(), None).expect("lane attempt admits");
+    let (result, events) = run_four_lane_window(admitted.context.context(), CoordinatedFault::None, |log| {
+        log.wait_for_starts(&[0, 1, 2, 3]);
+        for ordinal in [1, 3] {
+            log.record(WindowEvent::Released(ordinal));
+            log.wait_for(WindowEvent::Joined(ordinal));
+        }
+        log.record(WindowEvent::Released(0));
+        log.wait_for_starts(&[4, 5]);
+        for ordinal in [4, 5, 2] {
+            log.record(WindowEvent::Released(ordinal));
+        }
+    });
+    result.expect("every chunk commits");
+    assert_eq!(committed_chunks(&events), (0..6).collect::<Vec<_>>(), "outputs commit in dispatch order");
+
+    let started = started_chunks(&events);
+    let mut initial_streams = (0..WINDOW_LANES).map(|ordinal| stream_of(&started, ordinal)).collect::<Vec<_>>();
+    initial_streams.sort_unstable();
+    initial_streams.dedup();
+    assert_eq!(initial_streams.len(), WINDOW_LANES, "the initial chunks run on distinct lane streams");
+
+    let mut reused = [stream_of(&started, 4), stream_of(&started, 5)];
+    let mut committed = [stream_of(&started, 0), stream_of(&started, 1)];
+    reused.sort_unstable();
+    committed.sort_unstable();
+    assert_eq!(
+        reused,
+        committed,
+        "chunks 4 and 5 run on the lanes of committed chunks 0 and 1; chunk 2 still runs on {} and chunk 3 is uncommitted on {}",
+        stream_of(&started, 2),
+        stream_of(&started, 3)
+    );
+}
+
+/// Runs a query on `backend` after an attempt whose dispatch failed.
+fn assert_next_query_runs(backend: &LaneBackendGuard) {
+    let plan = literal_union_plan();
+    // One attempt is active at a time, so this admission also proves that the
+    // failed attempt returned its grant.
+    let healthy = backend.admit(&plan, None).expect("next query admits after a failed dispatch");
+    let admitted_plan = admit_query_plan(
+        &plan,
+        healthy.context.context().statistical_aggregate_execution_mode(),
+        healthy.context.context().planning_policy(),
+    )
+    .expect("next query plan admits");
+    let output = execute_query_plan(healthy.context.context(), QueryExecutionRequest::admitted(&admitted_plan))
+        .into_parts()
+        .0
+        .expect("next query executes after a failed dispatch");
+    let QueryOutput::HostArrow(batch) = output else {
+        panic!("host sink should materialize one RecordBatch");
+    };
+    assert_eq!(int32_values(&batch, 0), vec![Some(1), Some(2), Some(3)]);
+}
+
+/// Fails a four-lane window while chunks 1 and 3 are joined and chunk 2 still
+/// runs, then runs a query on the same backend.
+///
+/// `trigger` causes the failure and returns a guard that stays alive until
+/// chunk 2 is released. Chunk 2 is released only once the abort has dropped the
+/// output of chunk 3, so the window always has a running job left to join.
+/// Returns the error and the committed ordinals.
+fn fail_four_lane_window<G>(
+    fault: CoordinatedFault,
+    expected_pulls: usize,
+    trigger: impl FnOnce(&WindowLog, &ExecutionCancellation) -> G + Send,
+) -> (QueryError, Vec<usize>) {
+    let backend = LaneBackendGuard::acquire_with_lanes(WINDOW_LANES).expect("lane backend lock acquires");
+    let plan = literal_union_plan();
+    let (error, events) = {
+        let admitted = backend.admit(&plan, None).expect("lane attempt admits");
+        let context = admitted.context.context();
+        let cancellation = context.cancellation().clone();
+        let (result, events) = run_four_lane_window(context, fault, move |log| {
+            log.wait_for_starts(&[0, 1, 2, 3]);
+            for ordinal in [1, 3] {
+                log.record(WindowEvent::Released(ordinal));
+                log.wait_for(WindowEvent::Joined(ordinal));
+            }
+            let _guard = trigger(log, &cancellation);
+            log.wait_for(WindowEvent::OutputDropped(3));
+            log.record(WindowEvent::Released(2));
+        });
+        (result.expect_err("the window fails"), events)
+    };
+
+    let mut started = started_chunks(&events).iter().map(|(ordinal, _)| *ordinal).collect::<Vec<_>>();
+    started.sort_unstable();
+    assert_eq!(started, [0, 1, 2, 3], "no chunk starts after the failure, and none starts twice");
+    let pulls = events.iter().filter(|event| **event == WindowEvent::Pulled).count();
+    assert_eq!(pulls, expected_pulls, "the coordinator pulls no input after the failure");
+
+    assert_next_query_runs(&backend);
+
+    (error, committed_chunks(&events))
+}
+
+/// A run is cancelled after two lanes took new work. Chunk 3 still waits for
+/// chunk 2 then, and its lane stays without work until the coordinator has
+/// dropped its output. No committed chunk runs again.
+#[test]
+fn a_failure_after_lanes_took_new_work_keeps_the_lane_of_an_uncommitted_output_idle() {
+    let backend = LaneBackendGuard::acquire_with_lanes(WINDOW_LANES).expect("lane backend lock acquires");
+    let (error, events) = {
+        let admitted = backend.admit(&literal_union_plan(), None).expect("lane attempt admits");
+        let context = admitted.context.context();
+        let cancellation = context.cancellation().clone();
+        let (result, events) = run_four_lane_window(context, CoordinatedFault::None, move |log| {
+            log.wait_for_starts(&[0, 1, 2, 3]);
+            for ordinal in [1, 3] {
+                log.record(WindowEvent::Released(ordinal));
+                log.wait_for(WindowEvent::Joined(ordinal));
+            }
+            log.record(WindowEvent::Released(0));
+            log.wait_for_starts(&[4, 5]);
+            cancellation.cancel();
+            for ordinal in [4, 5, 2] {
+                log.record(WindowEvent::Released(ordinal));
+            }
+        });
+        (result.expect_err("the window fails"), events)
+    };
+    assert_eq!(error.code(), QueryErrorCode::Cancelled);
+    assert_eq!(committed_chunks(&events), [0, 1], "the chunks committed before the cancellation commit once");
+    let mut started = started_chunks(&events).iter().map(|(ordinal, _)| *ordinal).collect::<Vec<_>>();
+    started.sort_unstable();
+    assert_eq!(started, (0..6).collect::<Vec<_>>(), "no chunk starts twice");
+    assert_next_query_runs(&backend);
+}
+
+/// A failed commit is not retried, and the outputs behind it never commit.
+#[test]
+fn commit_failure_discards_later_outputs_and_joins_running_lanes() {
+    let (error, committed) = fail_four_lane_window(CoordinatedFault::FailFirstCommit, 4, |log, _| {
+        log.record(WindowEvent::Released(0));
+    });
+    assert_eq!(error.operation(), "query_engine.test.injected_commit_failure");
+    assert_eq!(committed, [0], "only the failing commit was attempted");
+}
+
+/// A lane panic reaches the caller as the pool's typed error.
+#[test]
+fn lane_panic_discards_completed_outputs_and_joins_running_lanes() {
+    let (error, committed) = fail_four_lane_window(CoordinatedFault::PanicInFirstChunk, 4, |log, _| {
+        log.record(WindowEvent::Released(0));
+    });
+    assert_eq!(error.code(), QueryErrorCode::Internal);
+    assert_eq!(error.fact_value("reason"), Some("job_panicked"));
+    assert!(committed.is_empty(), "nothing commits past the panicked head chunk");
+}
+
+/// Cancellation stops the window even when the head chunk completes after it.
+#[test]
+fn cancellation_discards_completed_outputs_and_joins_running_lanes() {
+    let (error, committed) = fail_four_lane_window(CoordinatedFault::None, 4, |log, cancellation| {
+        cancellation.cancel();
+        log.record(WindowEvent::Released(0));
+    });
+    assert_eq!(error.code(), QueryErrorCode::Cancelled);
+    assert!(committed.is_empty(), "no output commits after cancellation");
+}
+
+/// A failed readiness fence of the head chunk carries its ordinal, although
+/// chunks 1 and 3 completed before it.
+#[test]
+fn readiness_failure_discards_completed_outputs_and_joins_running_lanes() {
+    let (error, committed) = fail_four_lane_window(CoordinatedFault::None, 4, |log, _| {
+        let fault = EventSynchronizeFault::inject();
+        log.record(WindowEvent::Released(0));
+        fault
+    });
+    assert_eq!(error.operation(), "query_engine.compiled.chunk_readiness_sync");
+    assert_eq!(error.fact_value("chunk_ordinal"), Some("0"));
+    assert!(committed.is_empty(), "no output commits after the head fence fails");
+}
+
+/// A refused submission keeps the commits made before it and discards the
+/// output that still waits for chunk 2.
+#[test]
+fn refused_submission_discards_completed_outputs_and_joins_running_lanes() {
+    let (error, committed) = fail_four_lane_window(CoordinatedFault::SaturatePoolBeforeFifthChunk, 5, |log, _| {
+        log.record(WindowEvent::Released(0));
+    });
+    assert_eq!(error.code(), QueryErrorCode::ServiceOverloaded);
+    assert_eq!(error.fact_value("reason"), Some("gpu_execution_pool_class_saturated"));
+    assert_eq!(committed, [0, 1], "the chunks before the refused submission commit once");
+}
+
+/// A lane that panics after it has read the parent leaves reads that nobody
+/// saw complete. While its stream cannot be drained either, the parent is
+/// never freed and the device takes no more work.
+#[test]
+fn a_lane_that_cannot_be_drained_keeps_the_published_parent_and_closes_the_device() {
+    use cudf::{
+        DeviceId,
+        runtime::{DeviceHealthStatus, device_health_snapshot},
+        testing::stream::StreamSynchronizeFault,
+    };
+
+    let backend = LaneBackendGuard::acquire_with_lanes(WINDOW_LANES).expect("lane backend lock acquires");
+    let fault = Mutex::new(None);
+    {
+        let admitted = backend.admit(&literal_union_plan(), None).expect("lane attempt admits");
+        let (result, _) =
+            run_four_lane_window(admitted.context.context(), CoordinatedFault::PanicInFirstChunk, |log| {
+                log.wait_for_starts(&[0, 1, 2, 3]);
+                *fault.lock().expect("fault slot") = Some(StreamSynchronizeFault::inject());
+                for ordinal in 0..WINDOW_LANES {
+                    log.record(WindowEvent::Released(ordinal));
+                }
+            });
+        let error = result.expect_err("the window fails");
+        assert_eq!(error.fact_value("reason"), Some("job_panicked"));
+        // The attempt ends here, while no stream can be synchronized.
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while device_health_snapshot(DeviceId::DEFAULT).status() != DeviceHealthStatus::Unhealthy {
+        assert!(Instant::now() < deadline, "the reads that cannot be proven complete close the device");
+        std::thread::yield_now();
+    }
+    drop(fault);
+    assert!(device_health_snapshot(DeviceId::DEFAULT).quarantined_teardown_count() > 0, "the parent is kept");
+    backend.admit(&literal_union_plan(), None).map(drop).expect_err("the device admits no further attempt");
+}
+
+/// Names one lane input's columns. A series given twice is one column under two names.
+fn lane_input(columns: &[(&str, &Series)]) -> ResidentGpuFrame {
+    let frame = DataFrame::from_series(columns.iter().map(|(name, series)| (*name, (*series).clone())))
+        .expect("lane input frame");
+    let bytes = frame.host_layout_bytes().expect("lane input layout") as u64;
+    ResidentGpuFrame::with_device_bytes(GpuDataFrame::new(frame), bytes)
+}
+
+fn series(runtime: &Runtime, values: std::ops::Range<i64>) -> Series {
+    runtime.series(&values.collect::<Vec<_>>()).expect("lane input column")
+}
+
+fn allocations(frame: &DataFrame) -> Vec<usize> {
+    frame.backing_allocation_pointers().expect("device buffers are observable")
+}
+
+fn int64_columns(frame: &DataFrame) -> Vec<Vec<i64>> {
+    let batch = frame.to_record_batch().expect("frame downloads");
+    (0..batch.num_columns())
+        .map(|column| int64_values(&batch, column).into_iter().map(|value| value.expect("no NULL")).collect())
+        .collect()
+}
+
+/// Bytes of frozen resident outputs the backend's device still charges.
+fn frozen_resident_bytes(backend: &GpuBackendSession) -> u64 {
+    backend.diagnostics().expect("backend diagnostics").ledgers[0].frozen_resident_bytes
+}
+
+/// The output of an attempt that has ended, as a later query receives it, and the stream that
+/// produced it.
+fn other_querys_output(
+    guard: &LaneBackendGuard,
+    output: impl FnOnce(&Runtime) -> GpuDataFrame,
+) -> (GpuResultHandle, usize) {
+    let producer = guard.admit(&literal_union_plan(), None).expect("producer attempt admits");
+    let context = producer.context.context();
+    let runtime = context.runtime().expect("producer runtime");
+    let output = resident_output(context, output(&runtime));
+    producer._handle.commit_test_attempt(AttemptOutcome::Succeeded);
+    (output, runtime.stream().identity())
+}
+
+/// Binds `frame` of int64 columns as an output of `context`'s attempt, the way the compiled
+/// executor does.
+fn resident_output(context: &ExecutionContext, frame: GpuDataFrame) -> GpuResultHandle {
+    let owner = context
+        .memory_grant()
+        .expect("producer grant access")
+        .expect("producer grant")
+        .retain_resident_owner_for_test(frame.device_allocated_size_bytes().expect("output bytes"))
+        .expect("the output fits the producer cap");
+    let names = frame.frame().column_names();
+    let fields = names.iter().map(|name| Field::new(*name, DataType::Int64, false)).collect::<Vec<_>>();
+    let schema = Arc::new(Schema::new(fields));
+    GpuResultHandle::new_with_resident_owner(context, frame, schema, owner).expect("resident output owner")
+}
+
+/// A lane reads another query's resident output in place. Neither the lane nor the coordinator
+/// submits an event to the producer's stream, and the output stays charged until the coordinator
+/// has seen the lane's reads complete, although every handle is gone while they still run.
+#[test]
+fn a_lane_reads_another_querys_resident_output_without_its_stream() {
+    let guard = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    let plan = literal_union_plan();
+    let (output, producer_stream) = other_querys_output(&guard, |runtime| {
+        let frame = lane_input(&[("v", &series(runtime, 0..1_000))]).frame;
+        // The first launch of a kernel can wait for every stream, so the slice the lane makes on
+        // a held stream runs once before.
+        drop(frame.frame().on(runtime.exec()).slice(0, 10).expect("the producer slices its output"));
+        frame
+    });
+    // One attempt is active at a time, so this admission follows the producer's release.
+    let admitted = guard.admit(&plan, None).expect("reader attempt admits");
+    let backend = guard.backend.borrow().as_ref().expect("lane backend is installed").1.session_capability();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while frozen_resident_bytes(&backend) == 0 {
+        assert!(Instant::now() < deadline, "the producer's output freezes");
+        std::thread::yield_now();
+    }
+    let frozen = frozen_resident_bytes(&backend);
+
+    let context: &ExecutionContext = admitted.context.context();
+    let metrics = ExecutionMetrics::detached("lane-resident-input");
+    let mut execution = BoundedExecutionAttempt::new(context, context.device_budget_bytes(), &metrics);
+    let frame = output.into_gpu_frame();
+    let device_bytes = frame.device_allocated_size_bytes().expect("output bytes");
+    let mut input = Some(ResidentGpuFrame::with_device_bytes(frame, device_bytes));
+    let mut committed = Vec::new();
+    let (held, holding) = mpsc::channel();
+    let coordinator =
+        (context.runtime().expect("coordinator runtime").stream().identity(), std::thread::current().id());
+    assert_ne!(coordinator.0, producer_stream, "the output keeps its stream out of the pool");
+    reset_event_observation_for_test();
+    stream_submissions::start();
+    std::thread::scope(|scope| {
+        let backend = &backend;
+        let observer = scope.spawn(move || {
+            let held: HeldStream = holding.recv().expect("the lane holds its stream");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while event_synchronize_count_for_test() == 0 {
+                assert!(Instant::now() < deadline, "the coordinator waits for the lane's work");
+                std::thread::yield_now();
+            }
+            let charged = frozen_resident_bytes(backend);
+            held.release();
+            charged
+        });
+        AggregateLaneDispatch::with_available_lanes(&mut execution, |dispatch, execution| {
+            dispatch.execute_work(
+                execution,
+                &mut committed,
+                |_, _| Ok(input.take()),
+                move |execution, input| {
+                    let lane = execution.context().runtime()?;
+                    let worker = (lane.stream().identity(), std::thread::current().id());
+                    assert!(worker.0 != coordinator.0 && worker.1 != coordinator.1, "the work runs on a lane");
+                    held.send(HeldStream::new(&lane)).expect("the observer receives the held stream");
+                    let slice = input.frame.frame().on(lane.exec()).slice(0, 10).expect("the lane slices the output");
+                    // The last frame that names the output goes before the lane has read it.
+                    drop(input);
+                    Ok(GpuDataFrame::new(slice))
+                },
+                |committed, _, output| {
+                    committed.extend(int64_columns(output.frame()));
+                    Ok(())
+                },
+            )
+        })
+        .expect("the work runs on a lane");
+        assert_eq!(observer.join().expect("observer thread"), frozen, "a queued read keeps the output charged");
+    });
+    let log = stream_submissions::finish();
+    assert_eq!(committed, [(0..10).collect::<Vec<_>>()]);
+    assert_eq!(frozen_resident_bytes(&backend), 0, "the committed chunk was the last reader");
+    // The release of the output, once its last reader is done, is the one submission its stream takes.
+    let on_producer_stream = log
+        .iter()
+        .filter(|entry| entry.stream == producer_stream && entry.kind != StreamSubmissionKind::Free)
+        .collect::<Vec<_>>();
+    assert!(on_producer_stream.is_empty(), "the dispatch used the producer's stream: {on_producer_stream:?}");
+}
+
+/// Reads `output` as the input of `execution`'s query, the way a resident source does.
+fn read_as_input(execution: &mut BoundedExecutionAttempt<'_>, output: GpuResultHandle) -> ResidentGpuFrame {
+    let source = GpuResidentSource::new("input", Arc::clone(output.schema()));
+    let inputs = GpuResidentInputMap::from_iter([("input".to_string(), output)]);
+    execute_bounded_gpu_resident_source(execution, &source, &inputs).expect("the query reads its resident input")
+}
+
+/// What the streams saw while lanes ran. Host waits are not compared: the
+/// count is process-wide, and the cleanup of an earlier attempt's stream adds
+/// to it from its own thread.
+struct LaneReads {
+    /// Reads of another stream's storage that a grant covered.
+    leased: usize,
+    log: Vec<StreamSubmission>,
+}
+
+impl LaneReads {
+    fn observe<T>(work: impl FnOnce() -> T) -> (T, Self) {
+        let leased = stream_submissions::leased_read_count();
+        stream_submissions::start();
+        let output = work();
+        let log = stream_submissions::finish();
+        let leased = stream_submissions::leased_read_count() - leased;
+        (output, Self { leased, log })
+    }
+
+    /// Everything submitted to `stream` except the release of its storage.
+    fn submissions_to(&self, stream: usize) -> Vec<&StreamSubmission> {
+        self.log.iter().filter(|entry| entry.stream == stream && entry.kind != StreamSubmissionKind::Free).collect()
+    }
+}
+
+/// How the build input of a hash join reaches the build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HashBuildInput {
+    Frame,
+    /// A stream of one frame, which the build keeps whole.
+    FrameStream,
+}
+
+/// Joins four probe chunks on lanes with one hash build over `build`. Returns the joined rows,
+/// what the build did and what the probe did.
+fn probe_hash_build_on_lanes(
+    execution: &mut BoundedExecutionAttempt<'_>,
+    build: ResidentGpuFrame,
+    input: HashBuildInput,
+) -> (Vec<Vec<i64>>, LaneReads, LaneReads) {
+    const CHUNKS: i64 = 4;
+    const CHUNK_ROWS: i64 = 100;
+    let node_id = NodeId::from_index_for_test(2);
+    let node = JoinNode {
+        inputs: [NodeId::from_index_for_test(0), NodeId::from_index_for_test(1)],
+        spec: JoinSpec::new(
+            JoinType::Inner,
+            vec![JoinKey::new(ColumnRef::input(0, "k", "k"), ColumnRef::input(1, "k", "k"))],
+        )
+        .with_build_side(JoinSide::Right)
+        .with_output_projection(vec![
+            JoinOutputColumn::left(ColumnRef::input(0, "k", "k"), "k"),
+            JoinOutputColumn::right(ColumnRef::input(1, "v", "v"), "v"),
+        ]),
+    };
+    let build = match input {
+        HashBuildInput::Frame => build,
+        HashBuildInput::FrameStream => {
+            let outcome = consume_bounded_join_build_input_stream(
+                execution,
+                node_id,
+                &node,
+                BoundedJoinBuildInputStream::Frames(ResidentFrameStreamPayload::new(vec![build])),
+                JoinBuildInputMode::KeyedHash,
+                &mut |_, _| Ok(None),
+            );
+            let Ok(BoundedJoinBuildStreamOutcome::Materialized(build)) = outcome else {
+                panic!("an undecided build stays one frame");
+            };
+            build
+        },
+    };
+    let (build, build_reads) = LaneReads::observe(|| {
+        execute_bounded_compiled_join_build_from_resident_frame(
+            execution,
+            node_id,
+            &node,
+            None,
+            JoinStrategy::ReusableHashEqui,
+            PlanningPolicy::default().keyed_hash_join,
+            build,
+        )
+        .expect("the hash build runs")
+    });
+    let runtime = execution.context().runtime().expect("coordinator runtime");
+    let chunks = (0..CHUNKS)
+        .map(|chunk| lane_input(&[("k", &series(&runtime, chunk * CHUNK_ROWS..(chunk + 1) * CHUNK_ROWS))]))
+        .collect();
+    let (probe, reads) = LaneReads::observe(|| {
+        AggregateLaneDispatch::with_available_lanes(execution, |dispatch, execution| {
+            assert!(dispatch.width() >= 2, "the chunks run on lanes");
+            execute_bounded_compiled_join_probe_from_frame_stream(
+                execution,
+                node_id,
+                &node,
+                build,
+                ResidentFrameStreamPayload::new(chunks),
+                JoinOutputConsumer::Frame,
+                Some(dispatch),
+            )
+        })
+        .expect("the probe runs on lanes")
+    });
+    let joined = execute_bounded_compiled_join_materialize(execution, node_id, &node, probe, None)
+        .expect("the join output materializes");
+    (int64_columns(joined.frame.frame()), build_reads, reads)
+}
+
+/// The build input of the hash joins below: keys `0..rows` and values from 5,000 up.
+fn hash_build_columns(runtime: &Runtime, rows: i64) -> ResidentGpuFrame {
+    lane_input(&[
+        ("k", &series(runtime, 0..rows)),
+        ("unused", &series(runtime, 0..rows)),
+        ("v", &series(runtime, 5_000..5_000 + rows)),
+    ])
+}
+
+/// Joins with a build of `rows` rows that the coordinator produced, then with the same build as
+/// `output` of another query. The two joins agree in rows and leased reads, and nothing
+/// but the release of the output is submitted to the stream that produced it.
+fn assert_hash_join_leaves_the_producers_stream_alone(
+    guard: &LaneBackendGuard,
+    input: HashBuildInput,
+    rows: i64,
+    (output, producer_stream): (GpuResultHandle, usize),
+) {
+    let joined = rows.min(400);
+    let expected = [(0..joined).collect::<Vec<_>>(), (5_000..5_000 + joined).collect()];
+    let admitted = guard.admit(&literal_union_plan(), None).expect("reader attempt admits");
+    let context: &ExecutionContext = admitted.context.context();
+    let metrics = ExecutionMetrics::detached("lane-hash-build");
+    let mut execution = BoundedExecutionAttempt::new(context, context.device_budget_bytes(), &metrics);
+    let coordinator = context.runtime().expect("coordinator runtime");
+    assert_ne!(coordinator.stream().identity(), producer_stream, "the output keeps its stream out of the pool");
+
+    let (own_rows, _, own) = probe_hash_build_on_lanes(&mut execution, hash_build_columns(&coordinator, rows), input);
+    assert_eq!(own_rows, expected);
+    let build = read_as_input(&mut execution, output);
+    let (foreign_rows, build_reads, foreign) = probe_hash_build_on_lanes(&mut execution, build, input);
+    assert_eq!(foreign_rows, expected);
+
+    let submitted = foreign.submissions_to(producer_stream);
+    assert!(submitted.is_empty(), "{input:?}: the probe used the producer's stream: {submitted:?}");
+    let submitted = build_reads.submissions_to(producer_stream);
+    assert!(submitted.is_empty(), "{input:?}: the build used the producer's stream: {submitted:?}");
+    assert!(own.leased > 0, "{input:?}: the lanes read the coordinator's build under a grant");
+    assert_eq!(
+        foreign.leased, own.leased,
+        "{input:?}: as many reads are leased as over the coordinator's own build, so none fell back to a host wait"
+    );
+}
+
+/// The build of a hash join can hold columns of another query's resident output. The lanes that
+/// probe it read those columns under grants, as they read a build the coordinator produced.
+#[test]
+fn hash_probe_lanes_read_another_querys_build_without_its_stream() {
+    let guard = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    for input in [HashBuildInput::Frame, HashBuildInput::FrameStream] {
+        let output = other_querys_output(&guard, |runtime| hash_build_columns(runtime, 1_000).frame);
+        assert_hash_join_leaves_the_producers_stream_alone(&guard, input, 1_000, output);
+    }
+}
+
+/// An empty output holds no device memory, so no resident owner publishes it or could grant a read,
+/// and its stream can serve another query. The reader takes empty columns of its own.
+#[test]
+fn hash_probe_lanes_read_another_querys_empty_build_without_its_stream() {
+    let guard = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    let (empty, _stream_holder, producer_stream) = {
+        let producer = guard.admit(&literal_union_plan(), None).expect("producer attempt admits");
+        let context = producer.context.context();
+        let runtime = context.runtime().expect("producer runtime");
+        let empty = resident_output(context, hash_build_columns(&runtime, 0).frame);
+        // A second output keeps the stream out of the pool, so the reader gets another one.
+        let holder = resident_output(context, hash_build_columns(&runtime, 1).frame);
+        producer._handle.commit_test_attempt(AttemptOutcome::Succeeded);
+        (empty, holder, runtime.stream().identity())
+    };
+    assert_hash_join_leaves_the_producers_stream_alone(&guard, HashBuildInput::Frame, 0, (empty, producer_stream));
+}
+
+/// What the work of a lane saw of its input.
+#[derive(Debug)]
+struct LaneView {
+    on_lane_stream: bool,
+    on_coordinator_stream: bool,
+    allocations: Vec<usize>,
+    columns: Vec<Vec<i64>>,
+    /// Device copies the process made between the dispatch and this work.
+    device_copies: usize,
+}
+
+/// Runs one work item that owns `input` on a lane of `context`.
+fn view_on_a_lane(context: &ExecutionContext, input: ResidentGpuFrame) -> LaneView {
+    let metrics = ExecutionMetrics::detached("lane-input-handoff");
+    let mut execution = BoundedExecutionAttempt::new(context, context.device_budget_bytes(), &metrics);
+    let coordinator = context.runtime().expect("coordinator runtime").stream().clone();
+    let copies_before = device_to_device_copy_count_for_test();
+    let (view, viewed) = mpsc::channel();
+    AggregateLaneDispatch::with_available_lanes(&mut execution, |dispatch, execution| {
+        dispatch.execute_work(
+            execution,
+            &mut Some(input),
+            |input, _| Ok(input.take()),
+            move |execution, input| {
+                let device_copies = device_to_device_copy_count_for_test() - copies_before;
+                let lane = execution.context().runtime()?;
+                let frame = input.frame.frame();
+                view.send(LaneView {
+                    on_lane_stream: frame.uses_stream(lane.stream()),
+                    on_coordinator_stream: frame.uses_stream(&coordinator),
+                    allocations: allocations(frame),
+                    columns: int64_columns(frame),
+                    device_copies,
+                })
+                .expect("the test receives the view");
+                Ok(())
+            },
+            |_, _, ()| Ok(()),
+        )
+    })
+    .expect("the work runs on a lane");
+    viewed.try_recv().expect("the work ran once")
+}
+
+/// A frame its work owns alone reaches the lane in its own buffers, one column listed under two
+/// names included. A column that the caller still shares is copied once, and the caller's frame
+/// keeps the original on the coordinator stream. A frame on a stream of neither side stays there.
+#[test]
+fn a_lane_takes_over_the_buffers_its_input_owns_alone_and_copies_shared_ones() {
+    let backend = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    let admitted = backend.admit(&literal_union_plan(), None).expect("lane attempt admits");
+    let context: &ExecutionContext = admitted.context.context();
+    let coordinator = context.runtime().expect("coordinator runtime");
+    let (a, b) = ((0..1_000).collect::<Vec<i64>>(), (5_000..6_000).collect::<Vec<i64>>());
+
+    let input = lane_input(&[("a", &series(&coordinator, 0..1_000)), ("b", &series(&coordinator, 5_000..6_000))]);
+    let original = allocations(input.frame.frame());
+    assert_eq!(original.len(), 2);
+    let view = view_on_a_lane(context, input);
+    assert!(view.on_lane_stream && !view.on_coordinator_stream, "{view:?}");
+    assert_eq!((view.device_copies, &view.allocations), (0, &original), "an owned frame keeps its buffers");
+    assert_eq!(view.columns, [a.clone(), b.clone()]);
+
+    let twice = {
+        let column = series(&coordinator, 0..1_000);
+        lane_input(&[("a", &column), ("again", &column)])
+    };
+    let original = allocations(twice.frame.frame());
+    assert_eq!(original.len(), 1);
+    let view = view_on_a_lane(context, twice);
+    assert!(view.on_lane_stream && !view.on_coordinator_stream, "{view:?}");
+    assert_eq!((view.device_copies, &view.allocations), (0, &original), "two names of one owned column are one owner");
+    assert_eq!(view.columns, [a.clone(), a.clone()]);
+
+    // The caller keeps column `a`, which the input lists twice, and not `b`.
+    let (kept, input, owned) = {
+        let (shared, owned) = (series(&coordinator, 0..1_000), series(&coordinator, 5_000..6_000));
+        let owned_allocations = allocations(lane_input(&[("b", &owned)]).frame.frame());
+        let input = lane_input(&[("a", &shared), ("again", &shared), ("b", &owned)]);
+        (lane_input(&[("a", &shared)]), input, owned_allocations)
+    };
+    let original = allocations(kept.frame.frame());
+    let view = view_on_a_lane(context, input);
+    assert!(view.on_lane_stream && !view.on_coordinator_stream, "{view:?}");
+    assert_eq!(view.device_copies, 1, "the input had a shared column");
+    assert_eq!(view.allocations.len(), 2, "the shared column is copied once for both of its names");
+    assert!(view.allocations.contains(&owned[0]), "the column the input owns alone keeps its buffer");
+    assert!(!view.allocations.contains(&original[0]), "the lane holds a copy of the shared column");
+    assert_eq!(view.columns, [a.clone(), a.clone(), b]);
+    let kept = kept.frame.frame();
+    assert!(kept.uses_stream(coordinator.stream()), "the caller's frame stays on the coordinator stream");
+    assert_eq!((allocations(kept), int64_columns(kept)), (original, vec![a.clone()]));
+
+    let elsewhere = Runtime::new().expect("a runtime on a stream of its own");
+    let input = lane_input(&[("a", &series(&elsewhere, 0..1_000))]);
+    let original = allocations(input.frame.frame());
+    let view = view_on_a_lane(context, input);
+    assert!(!view.on_lane_stream && !view.on_coordinator_stream, "{view:?}");
+    assert_eq!((view.device_copies, view.allocations, view.columns), (0, original, vec![a]));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureAfterHandoff {
+    /// The pool refuses the job whose input was just moved.
+    RefusedSubmission,
+    /// The coordinator fails to pull the input after the moved one.
+    NextInput,
+}
+
+/// A dispatch that fails once an input moved to its lane returns the failure and releases the input.
+/// The frame that shared a column with the input stays readable, and the next query runs.
+#[test]
+fn a_dispatch_that_fails_after_the_handoff_releases_its_input() {
+    let backend = LaneBackendGuard::acquire().expect("lane backend lock acquires");
+    for failure in [FailureAfterHandoff::RefusedSubmission, FailureAfterHandoff::NextInput] {
+        let admitted = backend.admit(&literal_union_plan(), None).expect("lane attempt admits");
+        let context: &ExecutionContext = admitted.context.context();
+        let coordinator = context.runtime().expect("coordinator runtime");
+        let shared = series(&coordinator, 0..1_000);
+        let mut inputs = Some(vec![
+            lane_input(&[("owned", &series(&coordinator, 5_000..6_000))]),
+            lane_input(&[("shared", &shared)]),
+        ]);
+
+        let metrics = ExecutionMetrics::detached("lane-input-failure");
+        let mut execution = BoundedExecutionAttempt::new(context, context.device_budget_bytes(), &metrics);
+        let log = Arc::new(WindowLog::default());
+        let mut saturating_jobs = Vec::new();
+        let copies_before = device_to_device_copy_count_for_test();
+        let error = AggregateLaneDispatch::with_available_lanes(&mut execution, |dispatch, execution| {
+            dispatch.execute_work(
+                execution,
+                &mut inputs,
+                |inputs, execution| {
+                    if failure == FailureAfterHandoff::RefusedSubmission {
+                        saturating_jobs = saturate_execution_class(execution.context(), &log)?;
+                    }
+                    inputs.take().map(Some).ok_or_else(|| {
+                        QueryError::new(
+                            QueryErrorCode::Internal,
+                            "query_engine.test.injected_input_failure",
+                            "injected input failure",
+                        )
+                    })
+                },
+                |_, inputs: Vec<ResidentGpuFrame>| {
+                    assert_eq!(int64_columns(inputs[0].frame.frame()), [(5_000..6_000).collect::<Vec<_>>()]);
+                    Ok(())
+                },
+                |_, _, ()| panic!("a failed dispatch commits nothing"),
+            )
+        })
+        .expect_err("the dispatch fails");
+        log.record(WindowEvent::SaturationReleased);
+        for job in saturating_jobs {
+            job.join().expect("a saturating job returns once released");
+        }
+
+        match failure {
+            FailureAfterHandoff::RefusedSubmission => assert_eq!(error.code(), QueryErrorCode::ServiceOverloaded),
+            FailureAfterHandoff::NextInput => {
+                assert_eq!(error.operation(), "query_engine.test.injected_input_failure");
+            },
+        }
+        assert_eq!(
+            device_to_device_copy_count_for_test() - copies_before,
+            1,
+            "{failure:?}: the input had moved, which copied its shared column"
+        );
+        assert_eq!(int64_columns(lane_input(&[("shared", &shared)]).frame.frame()), [(0..1_000).collect::<Vec<_>>()]);
+        drop((shared, coordinator));
+        drop(admitted);
+        assert_next_query_runs(&backend);
+    }
+}
+
+/// Runs `test` on its own thread and aborts the process when it does not return in time. A lane job
+/// that waits for an answer that never comes cannot be joined, and a process that exits with such a
+/// job waits for it, so a panic would report the failure and then hang.
+fn within_window_wait(test: impl FnOnce() + Send + 'static) {
+    let (finished, is_finished) = mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        test();
+        let _ = finished.send(());
+    });
+    if is_finished.recv_timeout(2 * WINDOW_WAIT) == Err(mpsc::RecvTimeoutError::Timeout) {
+        eprintln!("a lane job or its coordinator still waits after {:?}", 2 * WINDOW_WAIT);
+        std::process::abort();
+    }
+    if let Err(panic) = thread.join() {
+        resume_unwind(panic);
+    }
+}
+
+/// What the coordinator does while a lane job asks it for room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoordinatorState {
+    /// It waits for the job to complete.
+    AwaitsCompletion,
+    /// The query cap rejected a step of its own, which waits for a job of the attempt to end.
+    AwaitsJobEndInStep,
+    /// It fails to pull the next input and joins the job.
+    Aborts,
+}
+
+const ROOM_STAGE: &str = "query_engine.test.lane_room";
+
+fn cap_rejection(failed_allocation_bytes: u64) -> QueryError {
+    QueryError::new(QueryErrorCode::QueryMemoryLimitExceeded, ROOM_STAGE, "query cap rejected the step")
+        .with_failed_allocation_bytes(failed_allocation_bytes)
+}
+
+/// The query cap rejects a step of a lane job once while the coordinator stores a batch on its own
+/// stream. An eviction on the lane's stream moves nothing, so only the coordinator can move the
+/// batch. It does so wherever it waits, and the step runs again. A coordinator that aborts moves
+/// nothing, and the step fails without holding up the join.
+fn a_rejected_lane_step_asks_its_coordinator_for_room(state: CoordinatorState) {
+    let shape = LaneBackendShape { lanes: 2, host_spill_limit_bytes: 64 << 20 };
+    let backend = LaneBackendGuard::acquire_with_shape(shape).expect("lane backend lock acquires");
+    let admitted = backend.admit(&literal_union_plan(), None).expect("lane attempt admits");
+    let context: &ExecutionContext = admitted.context.context();
+    let store = context.attempt_batches();
+    let input = lane_input(&[("v", &series(&context.runtime().expect("coordinator runtime"), 0..1_000))]);
+    let bytes = input.device_bytes();
+    let waiting = store.insert(input.frame, bytes, NextUse::new(0, 0));
+
+    let metrics = ExecutionMetrics::detached("lane-room");
+    let mut execution = BoundedExecutionAttempt::new(context, context.device_budget_bytes(), &metrics);
+    // What the store held at each run of the lane's step.
+    let lane_runs = Arc::new(Mutex::new(Vec::<AttemptBatchUsage>::new()));
+    let (rejects, lane_rejects) = mpsc::channel();
+    let mut coordinator_runs = 0;
+    let result = AggregateLaneDispatch::with_available_lanes(&mut execution, |dispatch, execution| {
+        let lane_runs = Arc::clone(&lane_runs);
+        dispatch.execute_work(
+            execution,
+            &mut 0,
+            |pulls, execution| {
+                *pulls += 1;
+                if *pulls == 1 {
+                    return Ok(Some(()));
+                }
+                if state == CoordinatorState::AwaitsCompletion {
+                    return Ok(None);
+                }
+                lane_rejects.recv_timeout(WINDOW_WAIT).expect("the lane's step is rejected");
+                if state == CoordinatorState::Aborts {
+                    return Err(QueryError::new(QueryErrorCode::Internal, ROOM_STAGE, "injected input failure"));
+                }
+                // The rejection names no bytes, so only the end of the lane's job lets it run again.
+                run_step(execution, ROOM_STAGE, |_| {
+                    coordinator_runs += 1;
+                    if coordinator_runs == 1 { Err(cap_rejection(0)) } else { Ok(None) }
+                })
+            },
+            move |execution, ()| {
+                run_step(execution, ROOM_STAGE, |execution| {
+                    let store = execution.context().attempt_batches();
+                    let first = {
+                        let mut runs = lane_runs.lock().expect("lane runs lock is not poisoned");
+                        runs.push(store.usage());
+                        runs.len() == 1
+                    };
+                    if !first {
+                        return Ok(());
+                    }
+                    let spare = Spare::UsedBefore(NextUse::new(0, 0));
+                    let own = execution.context().evict_attempt_batches(u64::MAX, spare, execution.metrics())?;
+                    assert_eq!(own.freed_bytes, 0, "no stored batch is bound to the lane's stream");
+                    // Only some coordinator states listen.
+                    let _ = rejects.send(());
+                    Err(cap_rejection(bytes))
+                })
+            },
+            |_, _, ()| Ok(()),
+        )
+    });
+
+    let lane_runs = lane_runs.lock().expect("lane runs lock is not poisoned");
+    let device_bytes = lane_runs.iter().map(|usage| usage.stored_bytes).collect::<Vec<_>>();
+    let spilled = metrics.snapshot().host_spilled_batches;
+    if state == CoordinatorState::Aborts {
+        let error = result.expect_err("the input failure ends the dispatch");
+        assert_eq!(error.code(), QueryErrorCode::Internal);
+        assert_eq!((device_bytes, spilled), (vec![bytes], 0), "an aborting coordinator moves nothing");
+        assert_eq!(store.usage().stored_bytes, bytes);
+    } else {
+        result.expect("the step fits once the batch moved");
+        assert_eq!((device_bytes, spilled), (vec![bytes, 0], 1), "the step runs again once the batch moved");
+        assert!(lane_runs[1].host_bytes >= bytes, "the batch waits in host memory: {lane_runs:?}");
+    }
+    assert_eq!(coordinator_runs, if state == CoordinatorState::AwaitsJobEndInStep { 2 } else { 0 });
+    let pin = waiting.pin(&metrics).expect("the batch is read back");
+    assert_eq!(int64_columns(pin.frame().frame()), [(0..1_000).collect::<Vec<_>>()]);
+}
+
+#[test]
+fn a_coordinator_awaiting_a_completion_makes_room_for_a_lane() {
+    within_window_wait(|| a_rejected_lane_step_asks_its_coordinator_for_room(CoordinatorState::AwaitsCompletion));
+}
+
+#[test]
+fn a_coordinator_whose_own_step_waits_makes_room_for_a_lane() {
+    within_window_wait(|| a_rejected_lane_step_asks_its_coordinator_for_room(CoordinatorState::AwaitsJobEndInStep));
+}
+
+#[test]
+fn an_aborting_coordinator_releases_a_lane_that_asks_for_room() {
+    within_window_wait(|| a_rejected_lane_step_asks_its_coordinator_for_room(CoordinatorState::Aborts));
+}
+
+/// A top-k whose input leaves no room to sort it whole splits it into ranges,
+/// and each lane sorts its range out of the one parent. The coordinator
+/// publishes the parent once, and no lane records an event on its stream,
+/// makes it wait or frees its storage. A parent that is another query's
+/// resident output is read the same way, and nothing but its release is
+/// submitted to the stream that produced it.
+#[test]
+fn the_lanes_of_a_topk_slice_one_published_parent() {
+    use query_planning::{
+        expr::{SortExpr, SortSpec},
+        plan::{LimitNode, SortNode},
+    };
+
+    use crate::exec::bounded::final_sort::execute_final_sort_node_with_retry;
+
+    const ROWS: i64 = 60_000;
+    let backend = LaneBackendGuard::acquire_with_lanes(WINDOW_LANES).expect("lane backend lock acquires");
+    // Descending keys put the rows the top-k keeps into the last range.
+    let keys = |runtime: &Runtime| {
+        let keys = runtime.series(&(0..ROWS).rev().collect::<Vec<_>>()).expect("top-k keys");
+        lane_input(&[("k", &keys)])
+    };
+    let (output, producer_stream) = other_querys_output(&backend, |runtime| keys(runtime).frame);
+    let plan = literal_union_plan();
+    let admitted = backend.admit(&plan, None).expect("lane attempt admits");
+    let context = admitted.context.context();
+    let runtime = context.runtime().expect("coordinator runtime");
+    let coordinator = (runtime.stream().identity(), std::thread::current().id());
+    assert_ne!(coordinator.0, producer_stream, "the output keeps its stream out of the pool");
+    let sort = SortNode {
+        input: NodeId::from_index_for_test(0),
+        spec: SortSpec::new(vec![SortExpr::new(Expr::column("k"), false, false)]),
+    };
+    let limit = LimitNode { input: NodeId::from_index_for_test(1), spec: LimitSpec::fetch(5) };
+    let metrics = ExecutionMetrics::detached("topk-lane-parent");
+    let topk = |input: ResidentGpuFrame| {
+        // Two inputs' worth of room holds two thirds of the rows in one sort, so the top-k must split.
+        let mut execution = BoundedExecutionAttempt::new(context, input.device_bytes() * 3, &metrics);
+        let (output, reads) = LaneReads::observe(|| {
+            AggregateLaneDispatch::with_available_lanes(&mut execution, |dispatch, execution| {
+                execute_final_sort_node_with_retry(
+                    execution,
+                    NodeId::from_index_for_test(1),
+                    &sort,
+                    Some(&limit),
+                    input,
+                    Some(dispatch),
+                )
+            })
+            .expect("the top-k runs on lanes")
+        });
+        assert_eq!(int64_columns(output.frame.frame()), [vec![0, 1, 2, 3, 4]]);
+        let foreign = reads
+            .log
+            .iter()
+            .filter(|entry| entry.stream == coordinator.0 && entry.thread != coordinator.1)
+            .collect::<Vec<_>>();
+        assert!(foreign.is_empty(), "a lane submitted to the coordinator's stream: {foreign:?}");
+        let publications = reads
+            .log
+            .iter()
+            .filter(|entry| entry.stream == coordinator.0 && entry.kind == StreamSubmissionKind::Publish)
+            .count();
+        assert_eq!(publications, 1, "every range reads one publication of the parent");
+        reads
+    };
+
+    let own = topk(keys(&runtime));
+    assert!(own.leased >= 2, "at least two lanes slice the parent under its publication");
+
+    let mut execution = BoundedExecutionAttempt::new(context, context.device_budget_bytes(), &metrics);
+    let foreign = topk(read_as_input(&mut execution, output));
+    let submitted = foreign.submissions_to(producer_stream);
+    assert!(submitted.is_empty(), "the top-k used the producer's stream: {submitted:?}");
+    assert_eq!(
+        foreign.leased, own.leased,
+        "as many reads are leased as over the coordinator's own parent, so none fell back to a host wait"
+    );
 }

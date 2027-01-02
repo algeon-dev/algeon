@@ -42,10 +42,13 @@ use std::{
     collections::BTreeMap,
     fmt,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
-use cudf::runtime::{CudaEvent, CudaStream};
+use cudf::{
+    DataFrame, ReadGrant, ReadPublication, Runtime as CudfRuntime,
+    runtime::{CudaEvent, CudaStream},
+};
 use query_planning::error::{QueryError, QueryErrorCode, Result};
 use serde::Serialize;
 
@@ -1056,9 +1059,11 @@ pub struct MemoryGrant {
 #[derive(Clone)]
 pub struct ResidentOwnerLease {
     inner: Arc<ResidentOwnerLeaseInner>,
-    // Keep-alive set on the lease a reader holds; the reader's completion is
-    // recorded when its last clone drops.
-    _reader: Option<Arc<ResidentReader>>,
+    /// The publication of the output this lease owns, set when the output is
+    /// bound and shared by every clone. It keeps the output's columns and
+    /// `inner` until every reader has finished, frees the columns on their
+    /// stream, and only then lets `inner` return the bytes.
+    reads: Arc<OnceLock<ReadPublication>>,
 }
 
 struct ResidentOwnerLeaseInner {
@@ -1071,37 +1076,20 @@ struct ResidentOwnerLeaseInner {
     completion_fences: Mutex<ResidentCompletionFences>,
 }
 
-/// One completion event per stream that produced or read a resident output,
-/// each recorded after that stream's last use of it. A frozen owner's final
-/// release waits on every one; the pooled streams themselves may already run
-/// another query.
+/// One completion event per stream that produced a resident output, each
+/// recorded by that stream's own thread after its last write. A frozen
+/// owner's final release waits on every one. Readers are not listed here:
+/// the owner's publication waits for them.
 #[derive(Default)]
 struct ResidentCompletionFences {
     fences: Vec<ResidentCompletionFence>,
-    // The first reader whose completion could not be recorded. The final
-    // release cannot prove that reader finished, so it closes admission.
-    record_failure: Option<String>,
 }
 
 struct ResidentCompletionFence {
-    stream_identity: usize,
-    event: CudaEvent,
-}
-
-/// A reader of a resident output on `stream`. Its drop records the stream's
-/// completion, so the owner's final release waits for the reads it enqueued.
-struct ResidentReader {
-    owner: Arc<ResidentOwnerLeaseInner>,
+    /// Keeps the stream alive, so its identity cannot name a newer stream
+    /// while this fence is compared against it.
     stream: CudaStream,
-}
-
-impl Drop for ResidentReader {
-    fn drop(&mut self) {
-        if let Err(error) = self.owner.record_completion(&self.stream) {
-            let mut fences = self.owner.completion_fences.lock().unwrap_or_else(PoisonError::into_inner);
-            fences.record_failure.get_or_insert_with(|| format!("resident reader completion failed: {error}"));
-        }
-    }
+    event: CudaEvent,
 }
 
 struct MemoryGrantInner {
@@ -1552,7 +1540,7 @@ impl MemoryGrant {
                 owner_id,
                 completion_fences: Mutex::new(ResidentCompletionFences::default()),
             }),
-            _reader: None,
+            reads: Arc::default(),
         })
     }
 
@@ -1579,14 +1567,55 @@ impl ResidentOwnerLease {
         self.inner.record_completion(stream)
     }
 
-    /// A lease for a reader on `stream`. When the lease and every clone of it
-    /// have dropped, the owner's release also waits for the work `stream`
-    /// had enqueued by then.
-    pub(crate) fn for_reader(&self, stream: CudaStream) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-            _reader: Some(Arc::new(ResidentReader { owner: Arc::clone(&self.inner), stream })),
+    /// Publishes `frame`, the output this lease owns, after `producer`'s
+    /// stream made its last write to it. Call it on the thread that submits
+    /// to that stream. Other streams then read the output under a
+    /// [`read_grant`](Self::read_grant) and submit nothing to the producer's
+    /// stream. An output that is already published, such as one that only
+    /// aliases an input, keeps its first publication.
+    ///
+    /// The publication holds the columns past every holder of the output.
+    /// Once the last reader has finished it frees them as one submission to
+    /// the producer's stream, and the bytes return to the grant after that.
+    pub(crate) fn publish(&self, producer: &CudfRuntime, frame: &DataFrame) -> Result<()> {
+        if self.reads.get().is_some() {
+            return Ok(());
         }
+        let publication = ReadPublication::builder(producer)
+            .frame(frame)
+            .keep(Arc::clone(&self.inner) as _)
+            .outlives_lease()
+            .publish()
+            .map_err(|error| {
+                cudf_query_error(
+                    "query_engine.runtime.gpu.resident_lease.publish",
+                    "failed to publish a resident output for readers on other streams",
+                    error,
+                )
+            })?;
+        // A publication that lost a race covers the same columns and frees
+        // nothing: the winner holds them.
+        let _ = self.reads.set(publication);
+        Ok(())
+    }
+
+    /// Lets `reader`'s stream read the output this lease owns. Call it on the
+    /// thread that submits to that stream. The owner keeps the output until
+    /// the grant ends. `None` for an output that was never published, which
+    /// other streams read with the usual ordering.
+    pub(crate) fn read_grant(&self, reader: &CudfRuntime) -> Result<Option<ReadGrant>> {
+        self.reads
+            .get()
+            .map(|publication| {
+                publication.grant(reader).map_err(|error| {
+                    cudf_query_error(
+                        "query_engine.runtime.gpu.resident_lease.read_grant",
+                        "failed to let a stream read a resident output",
+                        error,
+                    )
+                })
+            })
+            .transpose()
     }
 
     pub(crate) fn set_backing_allocation_pointers(&self, mut pointers: Vec<usize>) {
@@ -1661,9 +1690,9 @@ impl ResidentOwnerLeaseInner {
             cudf_query_error(operation, "failed to record the resident output's completion event", error)
         })?;
         let stream_identity = stream.identity();
-        match completion_fences.fences.iter_mut().find(|fence| fence.stream_identity == stream_identity) {
+        match completion_fences.fences.iter_mut().find(|fence| fence.stream.identity() == stream_identity) {
             Some(fence) => fence.event = event,
-            None => completion_fences.fences.push(ResidentCompletionFence { stream_identity, event }),
+            None => completion_fences.fences.push(ResidentCompletionFence { stream: stream.clone(), event }),
         }
         Ok(())
     }
@@ -1683,7 +1712,7 @@ impl ResidentOwnerLeaseInner {
         if completion_fences.fences.is_empty() {
             return Some("frozen resident owner reached final release without a completion fence".to_string());
         }
-        let mut failure = completion_fences.record_failure.take();
+        let mut failure = None;
         for fence in &completion_fences.fences {
             if let Err(error) =
                 fence.event.synchronize_for_teardown("query_engine.runtime.gpu.frozen_resident_lease.drop")

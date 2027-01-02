@@ -18,6 +18,8 @@ use query_runtime::runtime::cache::resident_graph::GpuResidentGraphCacheInsert;
 use query_runtime::runtime::cache::resident_graph::GpuResidentGraphCheckout;
 #[cfg(feature = "cugraph")]
 use query_runtime::runtime::cache::resident_graph::GpuResidentGraphTransposition;
+#[cfg(feature = "cugraph")]
+use query_runtime::runtime::resident::ResidentReads;
 
 use super::{
     DataFrame, ExecutionContext, GraphAlgorithmExecutionResult, QueryError, QueryErrorCode, Result, cudf_query_error,
@@ -52,9 +54,14 @@ where
 /// they charge to the borrower's grant. The cache share is not charged. Only the
 /// final dataframe is retained into the attempt domain, and the graph is
 /// re-parked before the checkout returns to the cache.
+///
+/// `reads` names the published outputs behind `edges` and the side inputs of
+/// `f`. A cache build reads them on the stream of the cache scope, which the
+/// attempt's own read grants do not cover.
 #[cfg(feature = "cugraph")]
 pub(super) fn run_with_accounted_resident_cugraph_graph<T, F>(
     context: &ExecutionContext,
+    reads: &ResidentReads,
     edges: DataFrame,
     options: TableGraphOptions,
     resident_key: Option<ResidentGraphKey>,
@@ -124,9 +131,20 @@ where
     // are not present in the admitted attempt domain's event ring.
     let mut cache_scope_correlation = context.begin_cache_scope_allocator_correlation(transaction.allocation_scope());
     let cache_runtime = transaction.runtime();
-    let cached_edges = match edges.copy_into_runtime(cache_runtime.as_ref()) {
-        Ok(edges) => edges,
-        Err(error) if error.kind() == ErrorKind::ResourceExhausted => {
+    let copied = match reads.read_on(&cache_runtime, || edges.copy_into_runtime(&cache_runtime)) {
+        Ok(Err(error)) if error.kind() == ErrorKind::ResourceExhausted => Ok(None),
+        Ok(copied) => copied.map(Some).map_err(|error| {
+            cudf_query_error(
+                "query_engine.graph_algorithm.resident_cache.copy_edges",
+                "failed to copy graph edges into the resident-cache allocation domain",
+                error,
+            )
+        }),
+        Err(error) => Err(error),
+    };
+    let cached_edges = match copied {
+        Ok(Some(edges)) => edges,
+        Ok(None) => {
             // The runtime can retain a current-resource route, so release it before scope teardown proof.
             drop(cache_runtime);
             if let Some(correlation) = cache_scope_correlation.take() {
@@ -138,12 +156,7 @@ where
                 GpuCacheOutcome::Bypass,
             );
         },
-        Err(error) => {
-            let primary = cudf_query_error(
-                "query_engine.graph_algorithm.resident_cache.copy_edges",
-                "failed to copy graph edges into the resident-cache allocation domain",
-                error,
-            );
+        Err(primary) => {
             // The runtime can retain a current-resource route, so release it before scope teardown proof.
             drop(cache_runtime);
             // Keep an unsuccessful cache-scope interval fail-closed.
@@ -211,7 +224,9 @@ where
             ))?;
             graph
         };
-        let outcome = f(cache_runtime.as_ref(), &entered, &mut graph)
+        let outcome = reads
+            .read_on(&cache_runtime, || f(cache_runtime.as_ref(), &entered, &mut graph))
+            .and_then(|outcome| outcome)
             .and_then(|outcome| copy_graph_result_into_attempt(outcome, &attempt_runtime));
         let parked = graph.park(&entered).map_err(map_cugraph_error(
             "query_engine.graph_algorithm.resident_cache.park_graph",

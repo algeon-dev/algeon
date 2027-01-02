@@ -19,7 +19,7 @@
 use std::sync::{Arc, Weak};
 
 use arrow::datatypes::SchemaRef;
-use cudf::{DeviceId, Error as CudfError, Runtime as CudfRuntime, io::parquet::ParquetFooterCache};
+use cudf::{DeviceId, Error as CudfError, ReadGrant, Runtime as CudfRuntime, io::parquet::ParquetFooterCache};
 use query_planning::{
     admission::AttemptCapabilityEvidence,
     chunk::SourceChunkPlanningOptions,
@@ -32,7 +32,8 @@ use query_planning::{
 };
 
 use super::{
-    AttemptBatchStore, GpuExecutionPool, GpuExecutorLease, MemoryGrant, ServiceStreamPool, SourceSchedulerPolicy,
+    AttemptBatchStore, Eviction, GpuExecutionPool, GpuExecutorLease, MemoryGrant, ServiceStreamPool,
+    SourceSchedulerPolicy, Spare,
     attempt_domain::AttemptStreamProviderRoute,
     cache::{local_parquet::GpuLocalParquetSourceCache, resident_vector_index::GpuResidentVectorIndexCache},
     gpu::{GrantIdentity, ledger::ResidentOwnerLease},
@@ -43,8 +44,9 @@ use super::{
 #[cfg(feature = "cugraph")]
 use super::{allocator_correlation::CacheScopeCorrelationGuard, cache::resident_graph::GpuResidentGraphCache};
 use crate::observability::{
-    AttemptId, AttemptOutcome, PlanExecutionId, RuntimeExecutionObservationScope, RuntimeObservationHandle,
-    RuntimePlanExecutionLifecycle, RuntimeQueryLifecycle, RuntimeStreamLeaseScope, SealedRuntimeObservationSnapshot,
+    AttemptId, AttemptOutcome, MetricsRecorder, PlanExecutionId, RuntimeExecutionObservationScope,
+    RuntimeObservationHandle, RuntimePlanExecutionLifecycle, RuntimeQueryLifecycle, RuntimeStreamLeaseScope,
+    SealedRuntimeObservationSnapshot,
 };
 
 mod admitted;
@@ -68,13 +70,13 @@ pub(crate) use epoch::{
     QueryResourceAnchor, QueryResourceEpoch, QueryServiceEpoch, QueryServiceEpochUser, QueryServiceResourceEpoch,
 };
 pub(crate) use job_activity::AttemptJobActivity;
-pub use job_activity::{AttemptJob, AttemptJobsEnded};
+pub use job_activity::{AttemptJob, AttemptJobsEnded, RoomWindow};
 pub use pending_device::PendingDeviceAllocation;
 pub(in crate::runtime) use pending_device::PendingDeviceBytes;
 pub(in crate::runtime) use read_ahead::ReadAheadRegistry;
 pub use read_ahead::ReadAheadRelease;
 use scope::QueryScope;
-pub(in crate::runtime) use scope::{AdmittedAttempt, DeviceRuntime, PlanScope, StreamBinding};
+pub(in crate::runtime) use scope::{AdmittedAttempt, DeviceRuntime, HeldReads, PlanScope, StreamBinding};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use standalone::{RuntimeObservationBuildError, RuntimeObservedExecutionContext, StandaloneConfig};
 pub(crate) use stream_pool::QueryServiceStreamPool;
@@ -390,6 +392,15 @@ impl ExecutionContext {
         self.stream.runtime().synchronize()
     }
 
+    /// Keeps `grants`, under which this context's stream reads another
+    /// query's resident output, until the stream has finished its work. The
+    /// output's owner keeps it until then.
+    pub(crate) fn hold_read_grants(&self, grants: Vec<ReadGrant>) {
+        if !grants.is_empty() {
+            self.stream.hold_reads(grants);
+        }
+    }
+
     /// Returns a shared handle to the runtime.
     ///
     /// The caller receives the same runtime object. A new runtime with copied
@@ -617,19 +628,43 @@ impl ExecutionContext {
     /// `true` at once when one already ended after `since`, `false` at once
     /// when none did and no other job is running, and otherwise blocks until a
     /// running job ends. `waiter` is the caller's own job, if it runs as one;
-    /// it does not count as running while it waits. Cancellation, a closed
-    /// epoch or the deadline fails with the error [`Self::check_cancellation`]
-    /// reports.
+    /// it does not count as running while it waits. A caller that is no job is
+    /// a coordinator: while it waits it answers the room requests of lane jobs
+    /// ([`Self::answer_room_requests`]), recording the moves in `metrics`.
+    /// Cancellation, a closed epoch or the deadline fails with the error
+    /// [`Self::check_cancellation`] reports.
     #[doc(hidden)]
     pub fn wait_for_attempt_job_end(
         &self,
         waiter: Option<&AttemptJob>,
         since: Option<AttemptJobsEnded>,
         operation: &'static str,
+        metrics: &MetricsRecorder,
     ) -> Result<bool> {
-        let ended = self.job_activity().wait_for_job_end(waiter, since, self.cancellation(), operation)?;
+        let answer = || {
+            if waiter.is_none() {
+                self.answer_room_requests(metrics);
+            }
+        };
+        let ended = self.job_activity().wait_for_job_end(waiter, since, self.cancellation(), operation, answer)?;
         self.check_cancellation(operation)?;
         Ok(ended)
+    }
+
+    /// A window for the room requests of the lane jobs this context's
+    /// coordinator is about to dispatch.
+    #[doc(hidden)]
+    pub fn open_room_window(&self) -> RoomWindow {
+        self.job_activity().open_room_window()
+    }
+
+    /// Answers the pending room requests of the attempt's lane jobs by moving
+    /// stored batches bound to this context's stream to host memory. The
+    /// caller is the coordinator that submits to that stream, between two of
+    /// its own steps.
+    #[doc(hidden)]
+    pub fn answer_room_requests(&self, metrics: &MetricsRecorder) {
+        self.job_activity().answer_room_requests(|bytes, spare| self.evict_attempt_batches(bytes, spare, metrics));
     }
 
     /// Returns whether a job of this context's attempt other than `waiter`
@@ -647,6 +682,15 @@ impl ExecutionContext {
             QueryScope::Standalone(query) => &query.batches,
             QueryScope::Admitted(attempt) => &attempt.batches,
         }
+    }
+
+    /// Moves stored batches of the attempt that are bound to this context's stream to host
+    /// memory, as [`AttemptBatchStore::evict`] does. The caller is the thread that submits to
+    /// that stream. The query epoch does not gate the move, so a step that was rejected while
+    /// its query is being cancelled still frees what it can.
+    #[doc(hidden)]
+    pub fn evict_attempt_batches(&self, bytes: u64, spare: Spare, metrics: &MetricsRecorder) -> Result<Eviction> {
+        self.attempt_batches().evict(bytes, spare, self.stream.runtime().stream(), metrics)
     }
 
     fn job_activity(&self) -> &Arc<AttemptJobActivity> {

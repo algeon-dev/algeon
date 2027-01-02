@@ -14,7 +14,7 @@ use arrow::{
     datatypes::{DataType, Field, Schema},
     record_batch::RecordBatch,
 };
-use cudf::testing;
+use cudf::testing::{self, stream_submissions};
 use datafusion::{
     common::{
         Constraint, Constraints, DataFusionError, Result as DataFusionResult, ScalarValue, Statistics,
@@ -1729,6 +1729,10 @@ fn installed_backend_admission_cases() {
             bfs_singleflight_follower_metrics_identify_coalescing_not_a_graph_cache,
         ),
         (
+            "bfs_singleflight_follower_leaves_the_leader_stream_alone",
+            bfs_singleflight_follower_leaves_the_leader_stream_alone,
+        ),
+        (
             "admission_backed_cugraph_allows_native_child_execution",
             admission_backed_cugraph_allows_native_child_execution,
         ),
@@ -2191,6 +2195,37 @@ fn bfs_singleflight_follower_metrics_identify_coalescing_not_a_graph_cache() {
     for row in recorded.graph_runtime_rows {
         assert!(row.algorithm_metadata.contains("bfs_singleflight=follower"), "{row:?}");
         assert!(!row.algorithm_metadata.contains("graph_cache="), "{row:?}");
+    }
+}
+
+/// The leader can still submit to its stream while a follower copies the
+/// published result.
+fn bfs_singleflight_follower_leaves_the_leader_stream_alone() {
+    let exec = singleflight_test_exec(1, None);
+    let backend = test_gpu_backend();
+    let attempts = [(); 2].map(|()| backend.admit_query().expect("attempt admission"));
+    let [leader, follower] = attempts.each_ref().map(|attempt| attempt.acquire_context().expect("attempt context"));
+    let (leader, follower) = (leader.context(), follower.context());
+    let leader_runtime = leader.shared_runtime().expect("leader runtime");
+    let values: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+    let columns = exec.schema().fields().iter().map(|field| cast(&values, field.data_type()).unwrap()).collect();
+    let result = RecordBatch::try_new(exec.schema(), columns).unwrap();
+    let frame = GpuDataFrame::new(cudf::DataFrame::from_record_batch(&leader_runtime, &result).expect("upload"));
+    let bytes = frame.device_allocated_size_bytes().expect("result bytes");
+    let owner = leader.retain_resident_output_owner(bytes).expect("result owner");
+    let published =
+        GpuResultHandle::new_with_resident_owner(leader, frame, exec.schema(), owner).expect("published result");
+
+    let leased = stream_submissions::leased_read_count();
+    stream_submissions::start();
+    let (copy, _) = exec.copy_follower_gpu_output(follower, published.clone()).expect("the follower copies");
+    let log = stream_submissions::finish();
+    assert_eq!(stream_submissions::leased_read_count() - leased, result.num_columns());
+    let leader_stream = leader_runtime.stream().identity();
+    let on_leader_stream = log.iter().filter(|entry| entry.stream == leader_stream).collect::<Vec<_>>();
+    assert!(on_leader_stream.is_empty(), "the follower submitted to the leader's stream: {on_leader_stream:?}");
+    for handle in [copy, published] {
+        assert_eq!(handle.to_host_record_batch().expect("the result is readable"), result);
     }
 }
 

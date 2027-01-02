@@ -8,7 +8,7 @@ use crate::{
         ConditionalFullJoinSizeData, FilteredJoin, FilteredJoinOptions, FilteredJoinProbeState, HashJoin,
         HashJoinOptions, MixedJoinSizeData, MixedSingleSideJoinSizeData, NullableJoin,
     },
-    runtime::{DeviceId, ExecutionPlacement, execution_context::Exec},
+    runtime::{DeviceId, ExecutionPlacement, execution_context::Exec, read_publication::ReadParts},
 };
 
 // libcudf join APIs return INT32 row indices (`cudf::size_type`).
@@ -867,6 +867,14 @@ pub struct DataFrameMixedSingleSideJoinSizeData<'a> {
 }
 
 impl DataFrameHashJoin {
+    /// Adds the build frame, the key table and the hash table to a publication.
+    pub(crate) fn add_read_parts(&self, parts: &mut ReadParts<'_>) {
+        for column in self.build.columns_map().values() {
+            parts.column(column);
+        }
+        self.join.add_read_parts(parts);
+    }
+
     /// Borrow the retained build DataFrame.
     pub fn build(&self) -> &DataFrame {
         &self.build
@@ -906,6 +914,14 @@ impl DataFrameHashJoin {
 }
 
 impl DataFrameFilteredJoin {
+    /// Adds the build frame, the key table and the hash table to a publication.
+    pub(crate) fn add_read_parts(&self, parts: &mut ReadParts<'_>) {
+        for column in self.build.columns_map().values() {
+            parts.column(column);
+        }
+        self.join.add_read_parts(parts);
+    }
+
     /// Borrow the retained build DataFrame.
     pub fn build(&self) -> &DataFrame {
         &self.build
